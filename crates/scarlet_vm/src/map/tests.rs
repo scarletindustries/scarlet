@@ -218,3 +218,73 @@ fn a_set_over_a_freed_value_is_a_dead_cell() {
     release(&mut heap, v);
     assert_eq!(set_owned(&mut heap, map, k, k), Err(Fault::DeadCell));
 }
+
+/// A key that is a literal and one that is a cell with the same bytes are one key, whichever
+/// of them the map was given first, and when whole hashes clash too.
+#[test]
+fn a_literal_and_a_cell_are_one_key() {
+    let names: Vec<String> = (0..40).map(|n| format!("k{n}")).collect();
+    let mut freezing = crate::frozen::Freezing::default();
+    let lits: Vec<Value> = names
+        .iter()
+        .map(|t| Value::frozen(freezing.string(t).expect("room")))
+        .collect();
+    let mut heap = Heap::with_literals(freezing.finish());
+    let cells: Vec<Value> = names
+        .iter()
+        .map(|t| Value::cell(heap.string(t.as_bytes()).expect("room")))
+        .collect();
+    let same: Hasher = |_, _| 7;
+    let few: Hasher = |heap, v| hash::hash(heap, v) % 3;
+    for hash in [hash::hash, same, few] {
+        for (first, second) in [(&lits, &cells), (&cells, &lits)] {
+            let mut map = empty(&mut heap).expect("room");
+            let int = |n: usize| Value::int(i64::try_from(n).expect("small")).expect("small");
+            for (keys, put) in [(first, 0), (second, 100)] {
+                for (n, k) in keys.iter().enumerate() {
+                    let next = set_by(&mut heap, map, *k, int(n + put), hash).expect("room");
+                    heap.release(map).expect("live");
+                    map = next;
+                }
+                assert_eq!(size(&heap, map), 40);
+            }
+            for (n, (a, b)) in first.iter().zip(second).enumerate() {
+                for k in [a, b] {
+                    let got = get_by(&heap, map, *k, hash).map(Value::bits);
+                    assert_eq!(got, Some(int(n + 100).bits()));
+                }
+            }
+            for k in second {
+                let next = delete_by(&mut heap, map, *k, hash).expect("room");
+                heap.release(map).expect("live");
+                map = next;
+            }
+            assert_eq!(size(&heap, map), 0);
+            heap.release(map).expect("live");
+        }
+    }
+    for k in cells {
+        release(&mut heap, k);
+    }
+    assert_eq!(heap.live(), 0);
+}
+
+/// Keys that are Ints are told apart by their words, unless one is a big Int, and no key
+/// is told from another of its kind by its word alone.
+#[test]
+fn two_keys_are_one_when_they_are_equal() {
+    let mut heap = Heap::default();
+    let int = |n| Value::int(n).expect("small");
+    let big = [(); 2].map(|()| {
+        let n = num_bigint::BigInt::from(1) << 70;
+        Value::cell(heap.big_int(&n).expect("room"))
+    });
+    let all = [int(0), int(1), big[0], Value::float(0.0), Value::float(1.0)];
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            assert_eq!(same_key(&heap, *a, *b), i == j, "{a:?} {b:?}");
+        }
+    }
+    assert!(same_key(&heap, big[0], big[1]));
+    assert!(same_key(&heap, Value::float(0.0), Value::float(-0.0)));
+}

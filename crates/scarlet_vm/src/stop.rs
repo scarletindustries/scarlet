@@ -243,6 +243,8 @@ pub(crate) enum Broken {
     NotOnNonBool(View),
     StringLength(View),
     NotUtf8,
+    /// The program spells a binary with fewer bytes than its bits are.
+    TooFewBytes,
     NotAFloat {
         text: String,
     },
@@ -277,7 +279,6 @@ pub(crate) enum Broken {
         want: usize,
     },
     FloatOperation(View),
-    BinaryCell,
     /// A constructor's cell that is none of the program's constructors.
     CtorCell,
     /// A closure's cell that names no function.
@@ -398,6 +399,9 @@ impl fmt::Display for BadProgram {
             Broken::NotOnNonBool(v) => write!(f, "`!` on {v:?}, not a Bool"),
             Broken::StringLength(v) => write!(f, "`string.length` of {v:?}"),
             Broken::NotUtf8 => f.write_str("a string that is not UTF-8"),
+            Broken::TooFewBytes => {
+                f.write_str("a binary in the program with fewer bytes than it has bits")
+            }
             Broken::NotAFloat { text } => write!(f, "`{text}` is not a float"),
             Broken::ReadPastEnd { at, len, bits } => {
                 write!(
@@ -443,7 +447,6 @@ impl fmt::Display for BadProgram {
                 write!(f, "{func} called with {got} arguments, not {want}")
             }
             Broken::FloatOperation(v) => write!(f, "a Float operation on {v:?}"),
-            Broken::BinaryCell => f.write_str("a binary cell that is not a binary"),
             Broken::CtorCell => f.write_str("a constructor cell of no constructor"),
             Broken::ClosureCell => f.write_str("a closure cell with no function"),
             Broken::TreePiece => {

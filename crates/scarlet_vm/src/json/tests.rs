@@ -7,8 +7,8 @@ fn doc(src: &str) -> (Heap, Bits, Bits) {
     let t = binary::make(&mut heap, &tape, tape.len() as u64 * 8).expect("room");
     let a = binary::make(&mut heap, &arena, arena.len() as u64 * 8).expect("room");
     let (t, a) = (
-        binary::bits(&heap, t).expect("a binary"),
-        binary::bits(&heap, a).expect("a binary"),
+        binary::bits(&heap, Value::cell(t)).expect("a binary"),
+        binary::bits(&heap, Value::cell(a)).expect("a binary"),
     );
     (heap, t, a)
 }
@@ -148,8 +148,8 @@ fn a_node_off_the_tape_is_none() {
     let a = binary::make(&mut heap, &[], 0).expect("room");
     let tape = Tape {
         heap: &heap,
-        tape: binary::bits(&heap, t).expect("a binary"),
-        arena: binary::bits(&heap, a).expect("a binary"),
+        tape: binary::bits(&heap, Value::cell(t)).expect("a binary"),
+        arena: binary::bits(&heap, Value::cell(a)).expect("a binary"),
     };
     assert!(tape.element(0, 0).is_some());
     assert_eq!(tape.element(0, 1), None);

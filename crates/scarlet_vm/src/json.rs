@@ -283,7 +283,7 @@ impl Tape<'_> {
 pub(crate) fn doc_image(heap: &Heap, cell: Cell) -> String {
     let bits = |i| {
         let v: Value = heap.field(cell, i)?;
-        binary::bits(heap, v.as_cell()?)
+        binary::bits(heap, v)
     };
     let idx = heap.field(cell, 2).and_then(|v| match v.view() {
         View::Int(n) => usize::try_from(n).ok(),
@@ -293,7 +293,8 @@ pub(crate) fn doc_image(heap: &Heap, cell: Cell) -> String {
         | View::EmptyArray
         | View::Func(_)
         | View::Cell(_)
-        | View::Nullary(_) => None,
+        | View::Nullary(_)
+        | View::Frozen(_) => None,
     });
     match (bits(0), bits(1), idx) {
         (Some(arena), Some(tape), Some(idx)) => Tape { heap, tape, arena }.image(idx),

@@ -8,6 +8,7 @@ use scarlet_ir::intrinsic::Intrinsic;
 
 use super::Makes;
 use crate::array::End;
+use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
 use crate::value::{Float, SmallInt, Tag, Value};
@@ -1147,14 +1148,6 @@ impl<R: Names> Lists<R> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Newline(pub(crate) bool);
 
-/// A string the program spells, by its number in `Code::texts`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct TextId(pub(crate) u32);
-
-/// A binary the program spells, by its number in `Code::binaries`.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BinaryId(pub(crate) u32);
-
 /// Why an [`Ins::Bad`] stops the run, by its number in `Code::whys`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WhyId(pub(crate) u32);
@@ -1201,6 +1194,6 @@ macro_rules! plain {
 }
 
 plain! {
-    Newline, u16, u32, i64, f64, Value, SmallInt, Float, Tag, Ctor, Layout, TextId, BinaryId, WhyId,
+    Newline, u16, u32, i64, f64, Value, SmallInt, Float, Tag, Ctor, Layout, Lit, WhyId,
     BlockId, BitsOp, End, Length, Near, Makes, NumOp, Intrinsic, FuncIdx, ConstId, GlobalSlot,
 }

@@ -48,7 +48,8 @@ pub(crate) fn read(heap: &Heap, v: Value) -> Result<Int, Stop> {
         | View::EmptyArray
         | View::Func(_)
         | View::Cell(_)
-        | View::Nullary(_)) => Err(Stop::missing(Missing::IntOperation(v))),
+        | View::Nullary(_)
+        | View::Frozen(_)) => Err(Stop::missing(Missing::IntOperation(v))),
     }
 }
 

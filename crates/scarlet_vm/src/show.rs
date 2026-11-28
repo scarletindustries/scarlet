@@ -25,8 +25,10 @@ use scarlet_ir::core_ir::{FuncIdx, TypeNames, VariantNames, VariantRef};
 use crate::Stop;
 use crate::array::{self, Seq};
 use crate::code::Code;
+use crate::frozen::LitKind;
 use crate::heap::{Cell, Heap, Kind};
 use crate::stop::{Broken, Missing};
+use crate::text;
 use crate::value::{Value, View};
 
 /// Every type's names, by its id, from [`scarlet_ir::core_ir::Program::types`].
@@ -86,7 +88,7 @@ fn value<'t>(
             out.extend_from_slice(names.name.as_bytes());
         }
         View::Cell(cell) => match heap.kind(cell) {
-            Some(Kind::String) => heap.read_string(cell, out),
+            Some(Kind::String) => string(heap, v, out)?,
             Some(Kind::BigInt) => {
                 out.extend_from_slice(heap.read_big_int(cell).to_string().as_bytes());
             }
@@ -118,12 +120,7 @@ fn value<'t>(
                 Some(Seq::Range { start, end }) => range(start, end, layout, out)?,
                 Some(Seq::Empty) | None => return Err(Stop::broken(Broken::ArrayCell)),
             },
-            Some(Kind::Binary | Kind::BinarySlice) => match crate::binary::bits(heap, cell) {
-                Some(b) => out.extend_from_slice(crate::binary::text(heap, b).as_bytes()),
-                None => {
-                    return Err(Stop::broken(Broken::BinaryCell));
-                }
-            },
+            Some(Kind::Binary | Kind::BinarySlice) => binary(heap, v, out)?,
             Some(Kind::Map) => map(heap, cell, todo),
             // A socket or a listener shows as the host's number for it.
             Some(Kind::Handle) => {
@@ -137,8 +134,28 @@ fn value<'t>(
             }
             None => return Err(Stop::missing(Missing::Printing)),
         },
+        View::Frozen(lit) => match lit.kind() {
+            LitKind::String => string(heap, v, out)?,
+            LitKind::Binary => binary(heap, v, out)?,
+        },
         View::Func(f) => function(code, f, out),
         View::Float(f) => out.extend_from_slice(crate::float::text(f).as_bytes()),
+    }
+    Ok(())
+}
+
+fn string(heap: &Heap, v: Value, out: &mut Vec<u8>) -> Result<(), Stop> {
+    match text::of(heap, v) {
+        Some(text) => text.read(out),
+        None => return Err(Stop::broken(Broken::NotString(v.view()))),
+    }
+    Ok(())
+}
+
+fn binary(heap: &Heap, v: Value, out: &mut Vec<u8>) -> Result<(), Stop> {
+    match crate::binary::bits(heap, v) {
+        Some(b) => out.extend_from_slice(crate::binary::text(heap, b).as_bytes()),
+        None => return Err(Stop::broken(Broken::NotBinary(v.view()))),
     }
     Ok(())
 }
@@ -423,12 +440,9 @@ fn small(heap: &Heap, v: Value) -> bool {
         | View::Func(_)
         | View::Nullary(_) => true,
         View::Cell(cell) => match heap.kind(cell) {
-            Some(Kind::String) => heap.string_len(cell) < SMALL_STRING,
+            Some(Kind::String) => small_string(heap, v),
             Some(Kind::BigInt | Kind::Closure | Kind::Handle) => true,
-            // Up to 8 bytes, as the old VM had it.
-            Some(Kind::Binary | Kind::BinarySlice) => {
-                crate::binary::bits(heap, cell).is_some_and(|b| b.len.div_ceil(8) <= 8)
-            }
+            Some(Kind::Binary | Kind::BinarySlice) => small_binary(heap, v),
             Some(
                 Kind::Ctor
                 | Kind::Tuple
@@ -442,9 +456,22 @@ fn small(heap: &Heap, v: Value) -> bool {
             )
             | None => false,
         },
+        View::Frozen(lit) => match lit.kind() {
+            LitKind::String => small_string(heap, v),
+            LitKind::Binary => small_binary(heap, v),
+        },
         // As every other array is, so that what holds one is laid out alike.
         View::EmptyArray => false,
     }
+}
+
+fn small_string(heap: &Heap, v: Value) -> bool {
+    text::of(heap, v).is_some_and(|text| text.len() < SMALL_STRING)
+}
+
+/// Up to 8 bytes, as the old VM had it.
+fn small_binary(heap: &Heap, v: Value) -> bool {
+    crate::binary::bits(heap, v).is_some_and(|b| b.len.div_ceil(8) <= 8)
 }
 
 /// The names of constructor `v` and its type. The loader refuses a program that

@@ -1,12 +1,13 @@
 use scarlet_ir::TypeId;
 
 use super::*;
+use crate::text::{self, Text};
 use crate::value::{Tag, View};
 
 /// A heap for a program with no constructors.
 impl Default for Heap {
     fn default() -> Heap {
-        Heap::new(Numbering::default().finish())
+        Heap::new(Numbering::default().finish(), Frozen::default())
     }
 }
 
@@ -19,7 +20,12 @@ impl Heap {
             .iter()
             .map(|(v, fields)| numbering.add(*v, *fields).expect("few constructors"))
             .collect();
-        (Heap::new(numbering.finish()), made)
+        (Heap::new(numbering.finish(), Frozen::default()), made)
+    }
+
+    /// A heap for a program with no constructors and these literals.
+    pub(crate) fn with_literals(frozen: Frozen) -> Heap {
+        Heap::new(Numbering::default().finish(), frozen)
     }
 
     /// A heap that holds at most `limit` words.
@@ -31,7 +37,7 @@ impl Heap {
     pub(crate) fn limited_for(limit: usize, ctors: Ctors) -> Heap {
         Heap {
             limit: limit.min(LIMIT_WORDS),
-            ..Heap::new(ctors)
+            ..Heap::new(ctors, Frozen::default())
         }
     }
 
@@ -89,6 +95,24 @@ impl Heap {
     /// How many cells are not yet freed.
     pub(crate) fn live(&self) -> usize {
         self.live_cells().expect("an arena of whole cells")
+    }
+}
+
+impl Heap {
+    /// How many bytes the string `cell` has, which is none when it is no string.
+    fn string_len(&self, cell: Cell) -> usize {
+        text::of(self, Value::cell(cell)).map_or(0, Text::len)
+    }
+
+    /// Whether `cell` is the string `bytes`.
+    pub(crate) fn string_is(&self, cell: Cell, bytes: &[u8]) -> bool {
+        text::of(self, Value::cell(cell)).is_some_and(|t| t.to_vec() == bytes)
+    }
+
+    /// Put the bytes of the string `cell` at the end of `out`.
+    pub(crate) fn read_string(&self, cell: Cell, out: &mut Vec<u8>) {
+        let text = text::of(self, Value::cell(cell)).expect("a string");
+        text.read(out);
     }
 }
 

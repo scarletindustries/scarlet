@@ -192,3 +192,49 @@ fn the_empty_array_hashes_as_an_array_of_length_0() {
         assert_ne!(hash(&heap, v), want);
     }
 }
+
+/// A string hashes as its length and its bytes, and a binary as its length in bits and its
+/// bytes, in a cell or as a literal. A map keyed by one keeps the order it always had.
+#[test]
+fn a_literal_hashes_as_a_cell_does() {
+    let lens = (0..=17).chain([2016, 2017, 2031, 5000]);
+    let texts: Vec<String> = lens
+        .map(|n| "abcé漢😀g".chars().cycle().take(n).collect())
+        .collect();
+    let mut freezing = crate::frozen::Freezing::default();
+    let strings: Vec<_> = texts.iter().map(|t| freezing.string(t)).collect();
+    let binaries: Vec<_> = texts
+        .iter()
+        .map(|t| freezing.binary(t.as_bytes(), (t.len() as u64 * 8).saturating_sub(3)))
+        .collect();
+    let mut heap = Heap::with_literals(freezing.finish());
+    let sip = |tag, len: u64, bytes: &[u8]| {
+        let mut s = Sip::<1, 3>::new(K0, K1);
+        s.tag(tag);
+        s.word(len);
+        s.bytes(bytes);
+        s.finish()
+    };
+    for ((text, string), binary) in texts.iter().zip(strings).zip(binaries) {
+        let want = sip(Tag::String, text.len() as u64, text.as_bytes());
+        let cell = heap.string(text.as_bytes()).expect("room");
+        let lit = Value::frozen(string.expect("room"));
+        assert_eq!(hash(&heap, Value::cell(cell)), want);
+        assert_eq!(hash(&heap, lit), want);
+        let held = [lit, Value::cell(cell)].map(|v| {
+            let held = heap.tuple(&[v, Value::NIL, v]).expect("room");
+            hash(&heap, Value::cell(held))
+        });
+        assert_eq!(held[0], held[1]);
+
+        let lit = Value::frozen(binary.expect("room"));
+        let b = crate::binary::bits(&heap, lit).expect("a binary");
+        let bytes = crate::binary::bytes(&heap, b);
+        let want = sip(Tag::Binary, b.len, &bytes);
+        let cell = crate::binary::make(&mut heap, text.as_bytes(), b.len).expect("room");
+        let slice = crate::binary::slice(&mut heap, b, 0, b.len).expect("room");
+        for v in [lit, Value::cell(cell), Value::cell(slice)] {
+            assert_eq!(hash(&heap, v), want);
+        }
+    }
+}

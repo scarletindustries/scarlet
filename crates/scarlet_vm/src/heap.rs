@@ -60,8 +60,9 @@ use num_bigint::{BigInt, Sign};
 use scarlet_ir::core_ir::{ConstId, FuncIdx, VariantRef};
 use scarlet_ir::tivec::Idx;
 
+use crate::frozen::Frozen;
 use crate::value::Value;
-use crate::word::{low_byte, low_u16, low_u32, to_usize};
+use crate::word::{high_u32, low_byte, low_u16, low_u32};
 
 mod audit;
 mod ctors;
@@ -451,11 +452,13 @@ pub(crate) struct Heap {
     released: Vec<u64>,
     /// The program's constructors, by class.
     ctors: Ctors,
+    /// The program's literals, which are in no cell.
+    frozen: Frozen,
 }
 
 impl Heap {
-    /// An empty heap for a program with these constructors.
-    pub(crate) fn new(ctors: Ctors) -> Heap {
+    /// An empty heap for a program with these constructors and literals.
+    pub(crate) fn new(ctors: Ctors, frozen: Frozen) -> Heap {
         Heap {
             arena: Vec::new(),
             outside: Vec::new(),
@@ -467,6 +470,7 @@ impl Heap {
             made: 0,
             released: Vec::new(),
             ctors,
+            frozen,
         }
     }
 
@@ -1360,35 +1364,14 @@ impl Heap {
 
     /// A new string cell holding `text`.
     pub(crate) fn string(&mut self, text: &[u8]) -> Result<Cell, Fault> {
-        let words = text.chunks(8).map(padded_word);
-        self.cell(Make::of(Kind::String), [text.len() as u64], words)
+        let first = [text.len() as u64];
+        self.cell(Make::of(Kind::String), first, text_words(text))
     }
 
-    /// A string cell's length in bytes.
-    pub(crate) fn string_len(&self, cell: Cell) -> usize {
-        to_usize(self.word(cell.index(), 1))
-    }
-
-    /// Whether a string cell holds exactly `text`.
-    pub(crate) fn string_is(&self, cell: Cell, text: &[u8]) -> bool {
-        let words = self.words(cell.index(), 2);
-        self.string_len(cell) == text.len()
-            && words.len() == text.len().div_ceil(8)
-            && words
-                .iter()
-                .zip(text.chunks(8))
-                .all(|(w, bytes)| *w == padded_word(bytes))
-    }
-
-    /// A string cell's bytes, appended to `out`.
-    pub(crate) fn read_string(&self, cell: Cell, out: &mut Vec<u8>) {
-        let len = to_usize(self.word(cell.index(), 1));
-        out.extend(
-            self.words(cell.index(), 2)
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .take(len),
-        );
+    /// The program's literals.
+    #[inline]
+    pub(crate) fn frozen(&self) -> &Frozen {
+        &self.frozen
     }
 
     /// A new big-int cell holding `n`.
@@ -1434,13 +1417,12 @@ impl Heap {
             Sign::Plus
         };
         let len = (w & 0xFFFF_FFFF) as usize;
-        let bytes: Vec<u8> = self
-            .words(cell.index(), 2)
-            .iter()
-            .take(len)
-            .flat_map(|d| d.to_le_bytes())
-            .collect();
-        BigInt::from_bytes_le(sign, &bytes)
+        let words = self.words(cell.index(), 2);
+        let mut digits = Vec::with_capacity(words.len().saturating_mul(2));
+        for d in words.iter().take(len) {
+            digits.extend([low_u32(*d), high_u32(*d)]);
+        }
+        BigInt::new(sign, digits)
     }
 
     /// Which constructor a cell is, to tell it from others. It is `None` for
@@ -1591,6 +1573,21 @@ impl Heap {
             Some(words) => words,
             None => self.boxed(index, h),
         }
+    }
+
+    /// [`Self::binary_data`], when `cell` is a cell of `kind`.
+    #[inline]
+    pub(crate) fn data_of(&self, cell: Cell, kind: Kind) -> Option<&[u64]> {
+        let index = cell.index();
+        let onward = self.arena.get(index.at()..)?;
+        let h = *onward.first()?;
+        if !class(h).is(kind) {
+            return None;
+        }
+        Some(match onward.get(1..size(h)) {
+            Some(words) => words,
+            None => self.boxed(index, h),
+        })
     }
 
     /// The first `N` words of `cell` after its header, when it is a cell of `kind` in
@@ -2005,6 +2002,11 @@ fn growth(len: usize, room: usize, more: usize, limit: usize) -> impl Iterator<I
     std::iter::successors(Some(most), move |last| {
         (*last > least).then(|| (last / 2).max(least))
     })
+}
+
+/// The bytes of a string as words, as its cell has them after its length.
+pub(crate) fn text_words(text: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_ {
+    text.chunks(8).map(padded_word)
 }
 
 /// Up to eight bytes of a string, little-endian, zero-padded to a whole word.

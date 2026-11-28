@@ -14,6 +14,9 @@ use super::{
 };
 use crate::array::flat::{self, Wrong};
 use crate::array::{self, Malformed};
+use crate::binary;
+use crate::frozen::{Lit, LitKind};
+use crate::text;
 use crate::value::Value;
 use crate::word::{high_u32, low_u32, to_usize};
 
@@ -35,8 +38,8 @@ pub(crate) enum AuditFault {
     },
     /// A cell's class is none, or the rest of its header does not go with its
     /// class: its scan, how many fields its constructor has, or whether its
-    /// words are in a box. Or it is an array's and has not the words of one, or
-    /// is a root that does not say what is under it.
+    /// words are in a box. Or it is an array's or a slice's and has not the words
+    /// of one, or is a root that does not say what is under it.
     Misshapen { cell: Index },
     /// A closure's cell does not start with a function.
     NoFunction { cell: Index },
@@ -46,6 +49,12 @@ pub(crate) enum AuditFault {
     StaleSlot { cell: Index },
     /// A leaf of the tree of `root` is no short array of 32.
     PartLeaf { root: Index },
+    /// A slice's cell is of nothing that has its bits: not of a binary that is no
+    /// slice itself, or of one with fewer.
+    NoOwner { slice: Index },
+    /// A literal the program does not have. It is held by `holder`, or by the run
+    /// itself.
+    NoLiteral { holder: Option<Index>, lit: Lit },
     /// A cell's count is not the number of references to it.
     Miscounted {
         cell: Index,
@@ -95,9 +104,10 @@ impl Heap {
     /// Check that the arena is made of whole cells, that each header says
     /// what a cell of its class is, that no array's cell is empty or holds more
     /// than its elements, that every reference is to a live cell and carries its
-    /// variant, that every array's tree is whole, that every count is
-    /// the number of references to its cell, and that the free lists and the
-    /// boxes hold exactly what they should. `roots` is every reference held
+    /// variant, that every literal is one of the program's, that every array's
+    /// tree is whole, that every slice is of a binary that has its bits, that every
+    /// count is the number of references to its cell, and that the free lists and
+    /// the boxes hold exactly what they should. `roots` is every reference held
     /// outside the heap.
     ///
     /// A constant's cell is never counted, and nothing else may be. That
@@ -127,7 +137,7 @@ impl Heap {
 
         let mut holds = |holder, value: Value| {
             let Some(cell) = value.as_cell() else {
-                return Ok(());
+                return self.audit_literal(holder, value);
             };
             let to = cell.index();
             match seen.get_mut(to.at()) {
@@ -149,6 +159,7 @@ impl Heap {
         }
         for cell in self.cells() {
             self.audit_tree(cell)?;
+            self.audit_slice(cell)?;
         }
 
         for cell in self.cells() {
@@ -218,6 +229,7 @@ impl Heap {
                 Err(Wrong::Stale) => return Err(AuditFault::StaleSlot { cell }),
                 Err(Wrong::Empty) => true,
             },
+            Kind::BinarySlice if words.len() != binary::SLICE => return Err(misshapen),
             Kind::Range => match words {
                 [start, end] => start.cast_signed() >= end.cast_signed(),
                 _ => return Err(misshapen),
@@ -270,6 +282,32 @@ impl Heap {
             Ok(()) => Ok(()),
             Err(Malformed::Root) => Err(AuditFault::Misshapen { cell }),
             Err(Malformed::Leaf) => Err(AuditFault::PartLeaf { root: cell }),
+        }
+    }
+
+    /// `cell`, when it is a slice, is of a binary that has its bits.
+    fn audit_slice(&self, cell: Index) -> Result<(), AuditFault> {
+        let slice = class(self.header(cell)).is(Kind::BinarySlice);
+        if slice && !binary::audit(self, Cell::new(cell, 0)) {
+            return Err(AuditFault::NoOwner { slice: cell });
+        }
+        Ok(())
+    }
+
+    /// `value`, which `holder` holds, is one of the program's literals when it is
+    /// a literal at all.
+    fn audit_literal(&self, holder: Option<Index>, value: Value) -> Result<(), AuditFault> {
+        let Some(lit) = value.as_frozen() else {
+            return Ok(());
+        };
+        let there = match lit.kind() {
+            LitKind::String => text::of_literal(&self.frozen, lit).is_some(),
+            LitKind::Binary => binary::len_of_literal(&self.frozen, lit).is_some(),
+        };
+        if there {
+            Ok(())
+        } else {
+            Err(AuditFault::NoLiteral { holder, lit })
         }
     }
 
@@ -412,6 +450,17 @@ impl fmt::Display for AuditFault {
             AuditFault::PartLeaf { root: Index(root) } => write!(
                 f,
                 "the array's cell {root} has a leaf under it that is no array of 32"
+            ),
+            AuditFault::NoOwner {
+                slice: Index(slice),
+            } => write!(
+                f,
+                "the slice's cell {slice} is of no binary that has its bits"
+            ),
+            AuditFault::NoLiteral { holder, lit } => write!(
+                f,
+                "{} holds the literal {lit:?}, which the program does not have",
+                Holder(holder)
             ),
             AuditFault::Miscounted {
                 cell: Index(cell),

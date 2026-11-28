@@ -35,7 +35,10 @@ fn tagged() -> Vec<Value> {
             .iter()
             .map(|&(t, v)| Value::nullary(nullary(t, v))),
     );
-    assert_eq!(all.len(), 25);
+    // A string and a binary at each end of where one can be.
+    let literals = [0, u64::from(u32::MAX), 1 << 32, 1 << 32 | 9];
+    all.extend(literals.map(|l| Value::frozen(Lit::from_bits(l))));
+    assert_eq!(all.len(), 29);
     all
 }
 
@@ -172,6 +175,8 @@ fn a_tag_is_a_variant_with_fields_or_without() {
         Value::int(0).expect("small"),
         Value::float(1.5),
         Value::float(-f64::MAX),
+        Value::frozen(Lit::from_bits(0)),
+        Value::frozen(Lit::from_bits(1 << 32)),
     ];
     for v in others {
         assert!(!seen.contains(&v.tag().0), "{v:?}");
@@ -189,7 +194,8 @@ fn only_a_function_with_no_captures_is_one() {
             | View::Bool(_)
             | View::EmptyArray
             | View::Cell(_)
-            | View::Nullary(_) => None,
+            | View::Nullary(_)
+            | View::Frozen(_) => None,
         };
         assert_eq!(v.as_func(), want, "{v:?}");
     }
@@ -232,16 +238,22 @@ fn every_tagged_word_is_a_nan() {
                 | View::EmptyArray
                 | View::Func(_)
                 | View::Cell(_)
-                | View::Nullary(_)) => assert!(x.is_nan(), "{bits:#x} is {tagged:?}"),
+                | View::Nullary(_)
+                | View::Frozen(_)) => assert!(x.is_nan(), "{bits:#x} is {tagged:?}"),
             }
             if x.is_finite() {
                 assert_eq!(Value::from_bits(bits).view(), View::Float(x));
             }
-            // The two short tests agree with `view` on every word.
+            // The short tests agree with `view` on every word.
             let v = Value::from_bits(bits);
             assert_eq!(
                 v.as_cell().map(View::Cell),
                 Some(v.view()).filter(|v| matches!(v, View::Cell(_))),
+                "{bits:#x}"
+            );
+            assert_eq!(
+                v.as_frozen().map(View::Frozen),
+                Some(v.view()).filter(|v| matches!(v, View::Frozen(_))),
                 "{bits:#x}"
             );
             assert_eq!(
@@ -276,7 +288,8 @@ fn by_the_table(bits: u64) -> View {
             low_32.cast_signed(),
             u16::try_from(payload >> 32).expect("16 bits"),
         )),
-        0x7FFA | 0x7FFB | 0x7FFE | 0x7FFF => View::Nil,
+        0x7FFE => View::Frozen(Lit::from_bits(payload)),
+        0x7FFA | 0x7FFB | 0x7FFF => View::Nil,
         _ => View::Float(f64::from_bits(bits)),
     }
 }
@@ -297,7 +310,8 @@ fn view_reads_every_word_as_the_table_says() {
         | View::EmptyArray
         | View::Func(_)
         | View::Cell(_)
-        | View::Nullary(_) => None,
+        | View::Nullary(_)
+        | View::Frozen(_) => None,
     };
     let payloads = [0, 1, 2, 3, 4, 1 << 31, 1 << 32, 1 << 47, PAYLOAD];
     for top in 0..=u64::from(u16::MAX) {
@@ -323,11 +337,6 @@ fn each_kind_has_its_own_words() {
             assert_ne!(a.bits(), b.bits(), "{a:?} and {b:?}");
             assert_ne!(a.view(), b.view());
         }
-    }
-    // The tag the table keeps for later is in none of them.
-    const FROZEN: u64 = 0x7FFE;
-    for v in all {
-        assert_ne!(v.bits() >> 48, FROZEN, "{v:?}");
     }
 }
 

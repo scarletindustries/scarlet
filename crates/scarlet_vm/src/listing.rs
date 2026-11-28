@@ -21,17 +21,20 @@ use scarlet_ir::core_ir::{ConstId, FuncIdx, GlobalSlot, Program};
 use scarlet_ir::intrinsic::Intrinsic;
 
 use crate::array::End;
+use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
-    Arg, ArgList, Args, Assign, AssignList, BinaryId, BitsOp, BlockId, Dead, DeadList, Dst,
-    DstList, EntryPc, Hit, HitList, Hits, IntTable, Last, Length, LookList, Looks, Makes, MaybeDst,
-    MaybeHit, Near, Newline, Pc, PlaceList, Room, Sets, ShareList, Shared, Shares, Split, Src,
-    Table, Taken, TextId, Why, WhyId,
+    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
+    Hit, HitList, Hits, IntTable, Last, Length, LookList, Looks, Makes, MaybeDst, MaybeHit, Near,
+    Newline, Pc, PlaceList, Room, Sets, ShareList, Shared, Shares, Split, Src, Table, Taken, Why,
+    WhyId,
 };
 use crate::frame::FIRST;
+use crate::frozen::{Lit, LitKind};
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
 use crate::stop::NotBuilt;
+use crate::text::{self, Text};
 use crate::value::{Float, SmallInt, Tag, Value, View};
 use crate::{Audit, Stop};
 
@@ -176,12 +179,15 @@ impl fmt::Display for Arg<Reg> {
     }
 }
 
-/// A value an instruction holds as a constant.
-struct Literal(Value);
+/// A value an instruction of `code` holds as a constant.
+struct Constant<'a> {
+    code: &'a Code,
+    value: Value,
+}
 
-impl fmt::Display for Literal {
+impl fmt::Display for Constant<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0.view() {
+        match self.value.view() {
             View::Float(x) => write!(f, "{x:?}"),
             View::Int(n) => write!(f, "{n}"),
             View::Nil => f.write_str("nil"),
@@ -189,16 +195,25 @@ impl fmt::Display for Literal {
             View::EmptyArray => f.write_str("[]"),
             View::Func(func) => write!(f, "{func}"),
             View::Nullary(v) => write!(f, "{}.{}", v.type_id.0, v.variant_idx),
+            View::Frozen(lit) => f.write_str(&literal(self.code, lit)),
             // The loader makes no constant that is a cell.
             View::Cell(_) => f.write_str("a cell"),
         }
     }
 }
 
-/// Bytes as the text they spell, quoted.
-fn text(code: &Code, id: TextId) -> String {
-    let bytes: &[u8] = code.texts.get(id.0 as usize).map_or(&[], |t| t);
-    format!("{:?}", String::from_utf8_lossy(bytes))
+/// A string as the program spells it, or how long a binary is.
+fn literal(code: &Code, lit: Lit) -> String {
+    match lit.kind() {
+        LitKind::String => {
+            let text = text::of_literal(&code.frozen, lit).map(Text::to_vec);
+            format!("{:?}", String::from_utf8_lossy(&text.unwrap_or_default()))
+        }
+        LitKind::Binary => {
+            let len = binary::len_of_literal(&code.frozen, lit);
+            format!("{} bits", len.unwrap_or(0))
+        }
+    }
 }
 
 impl Show for Dst<Reg> {
@@ -439,13 +454,14 @@ impl Show for Room {
 
 impl Show for Value {
     fn show(self, line: &mut Line<'_>) {
-        line.part(Literal(self));
+        let (code, value) = (line.code, self);
+        line.part(Constant { code, value });
     }
 }
 
 impl Show for Float {
     fn show(self, line: &mut Line<'_>) {
-        line.part(Literal(self.value()));
+        self.value().show(line);
     }
 }
 
@@ -490,16 +506,9 @@ impl Show for Tag {
     }
 }
 
-impl Show for TextId {
+impl Show for Lit {
     fn show(self, line: &mut Line<'_>) {
-        line.part(text(line.code, self));
-    }
-}
-
-impl Show for BinaryId {
-    fn show(self, line: &mut Line<'_>) {
-        let len = line.code.binaries.get(self.0 as usize).map(|b| b.len);
-        line.part(format_args!("{} bits", len.unwrap_or(0)));
+        line.part(literal(line.code, self));
     }
 }
 

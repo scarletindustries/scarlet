@@ -2,7 +2,7 @@ use super::*;
 
 fn owner(heap: &mut Heap, bytes: &[u8], len: u64) -> Bits {
     let cell = make(heap, bytes, len).expect("room");
-    bits(heap, cell).expect("a binary")
+    bits(heap, Value::cell(cell)).expect("a binary")
 }
 
 #[test]
@@ -36,9 +36,9 @@ fn slices_read_through_to_the_owner() {
     let mut heap = Heap::default();
     let b = owner(&mut heap, &[0b1010_1100, 0b0011_0101, 0xFF], 24);
     let s1 = slice(&mut heap, b, 3, 17).expect("room");
-    let s1 = bits(&heap, s1).expect("a slice");
+    let s1 = bits(&heap, Value::cell(s1)).expect("a slice");
     let s2 = slice(&mut heap, s1, 2, 9).expect("room");
-    let s2 = bits(&heap, s2).expect("a slice");
+    let s2 = bits(&heap, Value::cell(s2)).expect("a slice");
     // Bits 5..14 of the owner: 1 0 0 0 0 1 1 0 1.
     assert_eq!(bytes(&heap, s2), vec![0b1000_0110, 0b1000_0000]);
     assert_eq!(read_uint(&heap, s2, 0, 9), BigInt::from(0b1_0000_1101));
@@ -53,7 +53,7 @@ fn join_packs_at_any_bit() {
     let a = owner(&mut heap, &[0b1010_0000], 3);
     let b = owner(&mut heap, &[0xFF, 0b1000_0000], 9);
     let j = join(&mut heap, &[a, b, a]).expect("room");
-    let j = bits(&heap, j).expect("a binary");
+    let j = bits(&heap, Value::cell(j)).expect("a binary");
     assert_eq!(j.len, 15);
     // 101, then nine 1s, then 101.
     assert_eq!(bytes(&heap, j), vec![0b1011_1111, 0b1111_1010]);
@@ -67,4 +67,140 @@ fn utf8_reads_one_code_point_or_none() {
     assert_eq!(read_utf8(&heap, b, 16), Some(('!' as u32, 8)));
     assert_eq!(read_utf8(&heap, b, 8), None);
     assert_eq!(read_utf8(&heap, b, 24), None);
+}
+
+/// Binaries of every shape, as a cell and as a literal, in one heap.
+fn both_ways() -> (Heap, Vec<[Value; 2]>) {
+    const LONG: &[u8] = &[0xC3; 3000];
+    const SOME: &[u8] = b"\x00\xff\xa5\xc3\xa9 GET /\xe6\xbc\xa2\xf0\x9f\x98\x80";
+    let shapes: Vec<(&[u8], u64)> = [0, 1, 7, 8, 9, 63, 64, 65, 66, 127, 128, 130]
+        .into_iter()
+        .map(|len| (SOME, len))
+        .chain([(LONG, 24_000), (LONG, 23_997), (&[0x10], 4), (&[0x10], 8)])
+        .collect();
+    let mut freezing = crate::frozen::Freezing::default();
+    let lits: Vec<_> = shapes
+        .iter()
+        .map(|(b, len)| freezing.binary(b, *len).expect("room"))
+        .collect();
+    let mut heap = Heap::with_literals(freezing.finish());
+    let cells = shapes.iter().map(|(b, len)| make(&mut heap, b, *len));
+    let cells: Vec<Cell> = cells.map(|c| c.expect("room")).collect();
+    let pairs = cells.into_iter().zip(lits);
+    (
+        heap,
+        pairs
+            .map(|(c, l)| [Value::cell(c), Value::frozen(l)])
+            .collect(),
+    )
+}
+
+/// Every reader gives the same of a literal as of a cell with its bits, and of a slice of
+/// each from any bit on.
+#[test]
+fn a_literal_reads_as_a_cell_does() {
+    let (mut heap, all) = both_ways();
+    for values in all {
+        let [cell, lit] = values.map(|v| bits(&heap, v).expect("a binary"));
+        for from in [0, 1, 3, 8, 13, 64, 67]
+            .into_iter()
+            .filter(|f| *f <= cell.len)
+        {
+            let left = cell.len - from;
+            for len in [left, left / 2, left & !7]
+                .into_iter()
+                .take(if from > 8 { 1 } else { 3 })
+            {
+                let cut = [cell, lit].map(|b| slice(&mut heap, b, from, len).expect("room"));
+                let [a, b] = cut.map(|c| bits(&heap, Value::cell(c)).expect("a slice"));
+                same(&mut heap, a, b, [Value::cell(cut[0]), Value::cell(cut[1])]);
+                for c in cut {
+                    heap.release(c).expect("live");
+                }
+            }
+        }
+        same(&mut heap, cell, lit, values);
+    }
+    // Whatever was cut or joined is gone, and nothing holds what it was of.
+    assert_eq!(heap.live(), 16);
+}
+
+/// Everything that reads a binary gives the same of `a` as of `b`, which `values` are.
+fn same(heap: &mut Heap, a: Bits, b: Bits, values: [Value; 2]) {
+    assert_eq!(a.len, b.len);
+    let whole = a.len / 8;
+    assert!(equal(heap, a, b) && equal(heap, b, a));
+    assert_eq!(bytes(heap, a), bytes(heap, b));
+    assert_eq!(whole_bytes(heap, a), whole_bytes(heap, b));
+    assert_eq!(text(heap, a), text(heap, b));
+    let opened = values.map(|v| open(heap, v).expect("a binary"));
+    for i in (0..whole.min(40)).chain([whole.wrapping_sub(1), whole, whole + 1]) {
+        let [x, y] = opened.map(|o| o.whole_byte(i));
+        assert_eq!(x, y, "{i}");
+        assert_eq!(x.is_some(), i < whole, "{i}");
+    }
+    for k in 0..=whole / 8 {
+        assert_eq!(word(heap, a, k), word(heap, b, k));
+        assert_eq!(word(heap, a, k).is_some(), (k + 1) * 64 <= a.len);
+    }
+    for from in [0, 1, whole / 2, whole] {
+        for n in [0, 1, whole / 2, whole, whole + 1] {
+            let [x, y] = [a, b].map(|x| byte_range(heap, x, from, n));
+            assert_eq!(x, y);
+            assert_eq!(bytes_from(heap, a, from, n), bytes_from(heap, b, from, n));
+            if let Some(x) = x {
+                assert!(bytes_are(heap, a, from, &x) && bytes_are(heap, b, from, &x));
+            }
+        }
+    }
+    for at in [0, 1, 8, 24, 72, a.len] {
+        assert_eq!(read_utf8(heap, a, at), read_utf8(heap, b, at));
+        assert_eq!(read_uint(heap, a, at, 70), read_uint(heap, b, at, 70));
+    }
+    assert!(has_at(heap, a, 0, b) && has_at(heap, b, 0, a));
+    assert!(!has_at(heap, b, 1, a) || a.len == 0);
+    let joined = [[a, b, a], [b, a, b]].map(|parts| join(heap, &parts).expect("room"));
+    let [x, y] = joined.map(|c| bits(heap, Value::cell(c)).expect("a binary"));
+    assert!(equal(heap, x, y));
+    for c in joined {
+        heap.release(c).expect("live");
+    }
+}
+
+/// A slice of a literal holds nothing, so making one counts nothing and freeing one gives
+/// nothing up, and a slice of that is a slice of the literal.
+#[test]
+fn a_slice_of_a_literal_holds_no_cell() {
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = freezing.binary(&[1, 2, 3, 4], 32).expect("room");
+    let mut heap = Heap::with_literals(freezing.finish());
+    let whole = bits(&heap, Value::frozen(lit)).expect("a binary");
+    let first = slice(&mut heap, whole, 4, 24).expect("room");
+    assert_eq!(heap.made(), 1);
+    let part = bits(&heap, Value::cell(first)).expect("a slice");
+    let second = slice(&mut heap, part, 4, 8).expect("room");
+    assert_eq!(heap.unique(first), Ok(true));
+    heap.release(first).expect("live");
+    let part = bits(&heap, Value::cell(second)).expect("a slice");
+    assert_eq!(bytes(&heap, part), [2]);
+    assert!(heap.audit(std::iter::once(Value::cell(second))).is_ok());
+    heap.release(second).expect("live");
+    assert_eq!(heap.live(), 0);
+}
+
+/// A literal that is a string is no binary, nor is one that is not there.
+#[test]
+fn nothing_else_is_a_binary() {
+    let mut freezing = crate::frozen::Freezing::default();
+    let string = freezing.string("text").expect("room");
+    let mut heap = Heap::with_literals(freezing.finish());
+    let gone = [99, 1 << 32 | 99].map(crate::frozen::Lit::from_bits);
+    let text = Value::cell(heap.string(b"text").expect("room"));
+    let lits = gone.into_iter().chain([string]).map(Value::frozen);
+    for v in lits.chain([text, Value::NIL]) {
+        assert!(
+            bits(&heap, v).is_none() && open(&heap, v).is_none(),
+            "{v:?}"
+        );
+    }
 }

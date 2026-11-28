@@ -38,6 +38,45 @@ fn labelled_args_on_a_qualified_call_take_declared_order() {
     run_project_outputs(&proj, "run", "main.sca", "-1\n-6\n");
 }
 
+/// A string that two modules spell is one key and one case, and equals one that either
+/// made. So is a string that a module binds as it is loaded.
+#[test]
+fn a_string_is_the_same_in_every_module() {
+    let long = "é".repeat(1500);
+    let proj = Project::new("literals");
+    proj.write(
+        "words.sca",
+        &format!(
+            "import scarlet/map\n\
+             pub const name = \"same\"\n\
+             pub const long = \"{long}\"\n\
+             pub const known = map::from_list([(\"same\", 1), (\"${{1}}a\", 2)])\n\
+             pub fn spelt() String {{ \"same\" }}\n\
+             pub fn made(n Int) String {{ if n == 0 {{ \"sa\" + \"me\" }} else {{ \"${{n}}a\" }} }}\n\
+             pub fn is(s String) Int {{\n\tmatch s {{\n\t\t\"same\" -> 1\n\t\t\"1a\" -> 2\n\t\t_ -> 3\n\t}}\n}}\n\
+             pub fn empty() Binary {{ <<>> }}\n"
+        ),
+    );
+    proj.write(
+        "main.sca",
+        &format!(
+            "import ./words\n\
+             import scarlet/map\n\n\
+             pub fn main() {{\n\
+             \tprintln([words::name, words::spelt(), words::made(0)] == [\"same\", \"same\", \"same\"])\n\
+             \tprintln([map::get(words::known, \"same\"), map::get(words::known, \"1a\"), map::get(words::known, words::made(1))])\n\
+             \tprintln([words::is(\"same\"), words::is(words::made(0)), words::is(\"1a\"), words::is(words::made(1)), words::is(\"\")])\n\
+             \tprintln(words::long == \"{long}\")\n\
+             \tprintln(words::empty() == <<>>)\n\
+             \tprintln(words::spelt() + \"!\" + words::name)\n\
+             }}\n"
+        ),
+    );
+    let want =
+        "True\n[\n  Some(1),\n  Some(2),\n  Some(2)\n]\n[1, 1, 2, 2, 3]\nTrue\nTrue\nsame!same\n";
+    run_project_outputs(&proj, "run", "main.sca", want);
+}
+
 #[test]
 fn aliased_module_type_unifies_with_canonical() {
     // `l.Color` under `import ./lib as l` must hydrate to the type's canonical

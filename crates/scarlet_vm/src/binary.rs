@@ -8,18 +8,23 @@
 //!
 //! - An **owner** holds the bits. It has a word with its length in bits, then
 //!   its bytes, eight to a word, with the first byte in the lowest bits.
-//! - A **slice** holds a reference to an owner, a bit offset and a length in
-//!   bits. `binary.slice_bits` and a pattern's `rest:binary` make one, so they
-//!   copy nothing, as their docs promise. A slice of a slice points at the
-//!   owner, so there is never a chain of them.
+//! - A **slice** holds the owner's value, a bit offset and a length in bits.
+//!   `binary.slice_bits` and a pattern's `rest:binary` make one, so they copy
+//!   nothing, as their docs promise. A slice of a slice points at the owner, so
+//!   there is never a chain of them. Nothing that reads a slice asks whether what
+//!   it holds is an owner with those bits. [`slice`] makes no other, and an audit
+//!   finds one that is ([`audit`]).
 //!
-//! [`Bits`] stands for either, meaning "these bits of this owner". Everything
-//! that reads a binary reads it through [`Bits`], so which kind it is doesn't
-//! matter.
+//! A literal of the loaded program ([`crate::frozen`]) is an owner too. It is no
+//! cell, and its words are those an owner's cell has after its header.
+//!
+//! [`Bits`] stands for any of them, meaning "these bits of this owner". Everything
+//! that reads a binary reads it through [`Bits`], so which it is doesn't matter.
 
 use num_bigint::{BigInt, Sign};
 
-use crate::heap::{Cell, Fault, Heap, Kind};
+use crate::frozen::{Frozen, Lit, LitKind};
+use crate::heap::{Cell, Fault, Heap, Kind, text_words};
 use crate::value::Value;
 use crate::word::{low_byte, to_usize};
 
@@ -28,10 +33,13 @@ use crate::word::{low_byte, to_usize};
 /// one makes the heap full instead.
 pub(crate) const MAX_BITS: u64 = crate::heap::MAX_CELL_WORDS as u64 * 64;
 
+/// How many words a slice's cell has after its header.
+pub(crate) const SLICE: usize = 3;
+
 /// `len` bits of `owner`'s bytes, from bit `at`.
 #[derive(Clone, Copy)]
 pub(crate) struct Bits {
-    owner: Cell,
+    owner: Value,
     at: u64,
     pub(crate) len: u64,
 }
@@ -40,34 +48,64 @@ pub(crate) struct Bits {
 /// its header and the word holding its length.
 pub(crate) const MAX_BYTES: usize = (crate::heap::MAX_CELL_WORDS - 2) * 8;
 
-/// The bits `cell` holds, or `None` when it is not a binary.
-pub(crate) fn bits(heap: &Heap, cell: Cell) -> Option<Bits> {
-    let d = heap.binary_data(cell);
-    match heap.kind(cell)? {
-        Kind::Binary => Some(Bits {
-            owner: cell,
-            at: 0,
-            len: d.first().copied().unwrap_or(0),
-        }),
-        Kind::BinarySlice => Some(Bits {
-            owner: Value::from_bits(d.first().copied()?).as_cell()?,
-            at: d.get(1).copied()?,
-            len: d.get(2).copied()?,
-        }),
-        Kind::Handle
-        | Kind::String
-        | Kind::BigInt
-        | Kind::Ctor
-        | Kind::Closure
-        | Kind::Tuple
-        | Kind::ArrayFlat
-        | Kind::ArrayRoot
-        | Kind::ArrayBranch
-        | Kind::Range
-        | Kind::Map
-        | Kind::MapNode
-        | Kind::MapCollision => None,
+/// The bits `v` holds, or `None` when it is not a binary.
+#[inline]
+pub(crate) fn bits(heap: &Heap, v: Value) -> Option<Bits> {
+    match v.as_cell() {
+        Some(cell) => match heap.data_of(cell, Kind::Binary) {
+            Some(data) => Some(Bits {
+                owner: v,
+                at: 0,
+                len: *data.first()?,
+            }),
+            None => bits_of_slice(heap, cell),
+        },
+        None => {
+            let lit = v.as_frozen()?;
+            let len = len_of_literal(heap.frozen(), lit)?;
+            Some(Bits {
+                owner: v,
+                at: 0,
+                len,
+            })
+        }
     }
+}
+
+/// How many bits the binary `lit` has.
+pub(crate) fn len_of_literal(frozen: &Frozen, lit: Lit) -> Option<u64> {
+    literal(frozen, lit)?.first().copied()
+}
+
+/// The words of the binary `lit`, as [`Heap::binary_data`] gives an owner's.
+fn literal(frozen: &Frozen, lit: Lit) -> Option<&[u64]> {
+    let words = match lit.kind() {
+        LitKind::Binary => frozen.onward(lit),
+        LitKind::String => return None,
+    };
+    let len = to_usize(words.first()?.div_ceil(64));
+    words.get(..len.checked_add(1)?)
+}
+
+/// [`bits`] of a slice.
+#[inline]
+fn bits_of_slice(heap: &Heap, cell: Cell) -> Option<Bits> {
+    let [owner, at, len] = *heap.chunk::<SLICE>(cell, Kind::BinarySlice)?;
+    let owner = Value::from_bits(owner);
+    Some(Bits { owner, at, len })
+}
+
+/// Whether the slice `cell` is of an owner, and of no more bits than that has.
+pub(crate) fn audit(heap: &Heap, cell: Cell) -> bool {
+    let Some(slice) = bits_of_slice(heap, cell) else {
+        return false;
+    };
+    let is_slice = |owner: Cell| heap.is(owner, Kind::BinarySlice);
+    if slice.owner.as_cell().is_some_and(is_slice) {
+        return false;
+    }
+    let end = slice.at.checked_add(slice.len);
+    bits(heap, slice.owner).is_some_and(|owner| end.is_some_and(|end| end <= owner.len))
 }
 
 /// A new owner holding the first `len` bits of `bytes`. The bits past `len`
@@ -76,25 +114,28 @@ pub(crate) fn make(heap: &mut Heap, bytes: &[u8], len: u64) -> Result<Cell, Faul
     if len > MAX_BITS {
         return Err(Fault::Full);
     }
+    heap.make(Kind::Binary, &words(bytes, len))
+}
+
+/// The words of an owner that holds the first `len` bits of `bytes`, and zeros for
+/// what `bytes` does not have. The caller has tested that `len` is no more than a
+/// binary may have.
+pub(crate) fn words(bytes: &[u8], len: u64) -> Vec<u64> {
     let n = to_usize(len.div_ceil(8));
-    let mut buf: Vec<u8> = bytes.iter().copied().take(n).collect();
-    buf.resize(n, 0);
+    let count = n.div_ceil(8).saturating_add(1);
+    let mut words = Vec::with_capacity(count);
+    words.push(len);
+    words.extend(text_words(bytes.get(..n).unwrap_or(bytes)));
+    words.resize(count, 0);
     // Keep the top `len % 8` bits of a last byte that is not whole.
     let rem = len % 8;
     if rem != 0
-        && let Some(last) = buf.last_mut()
+        && let Some(last) = words.last_mut()
     {
-        *last &= !(0xFFu8 >> rem);
+        let byte = n.saturating_sub(1) % 8;
+        *last &= !(0xFF >> rem << (byte << 3));
     }
-    let words = buf.chunks(8).map(|chunk| {
-        let mut word = [0u8; 8];
-        for (w, b) in word.iter_mut().zip(chunk) {
-            *w = *b;
-        }
-        u64::from_le_bytes(word)
-    });
-    let data: Vec<u64> = std::iter::once(len).chain(words).collect();
-    heap.make(Kind::Binary, &data)
+    words
 }
 
 /// How many bits `n` whole bytes are, or `None` past what a word counts.
@@ -111,8 +152,8 @@ pub(crate) fn from_bytes(heap: &mut Heap, bytes: &[u8]) -> Result<Cell, Fault> {
 /// checked that they are inside it.
 pub(crate) fn slice(heap: &mut Heap, b: Bits, from: u64, len: u64) -> Result<Cell, Fault> {
     let at = b.at.checked_add(from).ok_or(Fault::Full)?;
-    heap.share(b.owner)?;
-    heap.make(Kind::BinarySlice, &[Value::cell(b.owner).bits(), at, len])
+    let owner = heap.own(b.owner)?;
+    heap.make(Kind::BinarySlice, &[owner.bits(), at, len])
 }
 
 /// Byte `i` of an owner's data words, or 0 past its end. The data's first
@@ -128,21 +169,66 @@ fn data_byte(data: &[u64], i: u64) -> u8 {
 /// one byte reads through this, so that it looks the owner up once and not
 /// once for every byte.
 #[derive(Clone, Copy)]
-struct Opened<'h> {
+pub(crate) struct Opened<'h> {
     data: &'h [u64],
     at: u64,
     len: u64,
 }
 
-fn open(heap: &Heap, b: Bits) -> Opened<'_> {
+/// The words of `owner`, its length first.
+#[inline]
+fn data(heap: &Heap, owner: Value) -> &[u64] {
+    match owner.as_cell() {
+        Some(cell) => heap.binary_data(cell),
+        None => owner
+            .as_frozen()
+            .and_then(|lit| literal(heap.frozen(), lit))
+            .unwrap_or(&[]),
+    }
+}
+
+fn opened(heap: &Heap, b: Bits) -> Opened<'_> {
     Opened {
-        data: heap.binary_data(b.owner),
+        data: data(heap, b.owner),
         at: b.at,
         len: b.len,
     }
 }
 
+/// The bits `v` holds, opened, or `None` when it is not a binary.
+#[inline]
+pub(crate) fn open(heap: &Heap, v: Value) -> Option<Opened<'_>> {
+    let whole = v.as_cell().and_then(|c| heap.data_of(c, Kind::Binary));
+    let Some(data) = whole else {
+        return open_other(heap, v);
+    };
+    let len = *data.first()?;
+    Some(Opened { data, at: 0, len })
+}
+
+/// [`open`] of a slice or a literal. It is out of line so that a read of an owner,
+/// which a parser makes for each byte, stays short where it is made.
+#[inline(never)]
+fn open_other(heap: &Heap, v: Value) -> Option<Opened<'_>> {
+    let b = match v.as_cell() {
+        Some(cell) => bits_of_slice(heap, cell),
+        None => bits(heap, v),
+    };
+    b.map(|b| opened(heap, b))
+}
+
 impl Opened<'_> {
+    /// Whole byte `i`, or `None` past the last whole one.
+    #[inline]
+    pub(crate) fn whole_byte(self, i: u64) -> Option<u8> {
+        (i < self.len / 8).then(|| i.checked_mul(8).map(|bit| self.byte(bit)))?
+    }
+
+    /// Whether the two hold the same bits.
+    pub(crate) fn same(self, b: Opened<'_>) -> bool {
+        self.len == b.len && (0..self.len).step_by(8).all(|i| self.byte(i) == b.byte(i))
+    }
+
     /// The 8 bits from bit `i`. Bits past the end read as 0.
     fn byte(self, i: u64) -> u8 {
         let Some(left) = self.len.checked_sub(i).filter(|left| *left > 0) else {
@@ -184,10 +270,10 @@ pub(crate) fn word(heap: &Heap, b: Bits, k: u64) -> Option<u64> {
     }
     if b.at.is_multiple_of(64) {
         let at = usize::try_from((b.at / 64).checked_add(k)?).ok()?;
-        return heap.binary_data(b.owner).get(1..)?.get(at).copied();
+        return data(heap, b.owner).get(1..)?.get(at).copied();
     }
     let start = k.checked_mul(64)?;
-    let b = open(heap, b);
+    let b = opened(heap, b);
     let mut bytes = [0u8; 8];
     for (out, i) in bytes.iter_mut().zip((start..end).step_by(8)) {
         *out = b.byte(i);
@@ -202,7 +288,7 @@ pub(crate) fn byte_range(heap: &Heap, b: Bits, from: u64, n: u64) -> Option<Vec<
         return None;
     }
     let start = from.checked_mul(8)?;
-    let b = open(heap, b);
+    let b = opened(heap, b);
     Some((start..end).step_by(8).map(|i| b.byte(i)).collect())
 }
 
@@ -213,12 +299,12 @@ pub(crate) fn bytes_from(heap: &Heap, b: Bits, from: u64, n: u64) -> Vec<u8> {
     let start = from.saturating_mul(8).min(whole);
     let end = from.saturating_add(n).saturating_mul(8).min(whole);
     if !b.at.is_multiple_of(8) {
-        let b = open(heap, b);
+        let b = opened(heap, b);
         return (start..end).step_by(8).map(|i| b.byte(i)).collect();
     }
     // `b` starts on a byte boundary of the owner, so each byte is one of the
     // owner's bytes unchanged.
-    let d = heap.binary_data(b.owner);
+    let d = data(heap, b.owner);
     let base = b.at / 8;
     (start / 8..end / 8)
         .map(|k| base.checked_add(k).map_or(0, |i| data_byte(d, i)))
@@ -238,7 +324,7 @@ pub(crate) fn bytes_are(heap: &Heap, b: Bits, from: u64, text: &[u8]) -> bool {
     let Some(start) = from.checked_mul(8) else {
         return false;
     };
-    let b = open(heap, b);
+    let b = opened(heap, b);
     text.iter()
         .zip((start..end).step_by(8))
         .all(|(&t, i)| b.byte(i) == t)
@@ -246,7 +332,7 @@ pub(crate) fn bytes_are(heap: &Heap, b: Bits, from: u64, text: &[u8]) -> bool {
 
 /// `b` as whole bytes, the last one padded with zero bits.
 pub(crate) fn bytes(heap: &Heap, b: Bits) -> Vec<u8> {
-    let b = open(heap, b);
+    let b = opened(heap, b);
     (0..b.len).step_by(8).map(|i| b.byte(i)).collect()
 }
 
@@ -259,19 +345,13 @@ fn whole_bits(b: Bits) -> u64 {
 /// the ASCII built-ins read it.
 pub(crate) fn whole_bytes(heap: &Heap, b: Bits) -> Vec<u8> {
     let whole = whole_bits(b);
-    let b = open(heap, b);
+    let b = opened(heap, b);
     (0..whole).step_by(8).map(|i| b.byte(i)).collect()
 }
 
-/// Whole byte `i` of `b`, or `None` past the last whole one.
-pub(crate) fn whole_byte(heap: &Heap, b: Bits, i: u64) -> Option<u8> {
-    (i < b.len / 8).then(|| i.checked_mul(8).map(|bit| open(heap, b).byte(bit)))?
-}
-
 /// Whether `a` and `b` hold the same bits.
-pub(crate) fn equal(heap: &Heap, a: Bits, b: Bits) -> bool {
-    let (a, b) = (open(heap, a), open(heap, b));
-    a.len == b.len && (0..a.len).step_by(8).all(|i| a.byte(i) == b.byte(i))
+fn equal(heap: &Heap, a: Bits, b: Bits) -> bool {
+    a.len == b.len && opened(heap, a).same(opened(heap, b))
 }
 
 /// Whether `b` holds `prefix` from bit `at`.
@@ -305,7 +385,7 @@ pub(crate) fn join(heap: &mut Heap, parts: &[Bits]) -> Result<Cell, Fault> {
     // exact.
     let mut at = 0u64;
     for p in parts {
-        let p = open(heap, *p);
+        let p = opened(heap, *p);
         for i in (0..p.len).step_by(8) {
             let chunk = p.byte(i);
             let n = p.len.saturating_sub(i).min(8);
@@ -388,7 +468,7 @@ pub(crate) fn read_utf8(heap: &Heap, b: Bits, at: u64) -> Option<(u32, u64)> {
     if at.checked_add(8)? > b.len {
         return None;
     }
-    let b = open(heap, b);
+    let b = opened(heap, b);
     let b0 = b.byte(at);
     let n: u64 = if b0 < 0x80 {
         1
@@ -415,7 +495,7 @@ pub(crate) fn read_utf8(heap: &Heap, b: Bits, at: u64) -> Option<(u32, u64)> {
 /// shows as `5:size(3)`.
 pub(crate) fn text(heap: &Heap, b: Bits) -> String {
     let whole = whole_bits(b);
-    let b = open(heap, b);
+    let b = opened(heap, b);
     let mut parts: Vec<String> = (0..whole)
         .step_by(8)
         .map(|i| b.byte(i).to_string())

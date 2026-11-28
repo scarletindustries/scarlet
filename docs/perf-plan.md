@@ -947,6 +947,24 @@ From: text 1. Needs: 9, 11.
 
 **Carried from step 14.** A string that a turn makes and does not pass is a `Drop` at the end of the turn, where the tail call swept it. string_keys runs 17.9 million of them, half of them of the `""` it makes as a default. A literal that is an immediate word makes those go, and `Ins::makes` should say so of `Str`.
 
+**What happened.** The geomean moved by a factor of 0.968 (0.996 was expected). strings runs 30.0% fewer machine instructions, string_keys 21.3%, json 9.2% and deriv 4.8%. map_churn runs 0.7% fewer. The other 18 rows are level, to within 0.3% down and 0.01% up, and the startup row is level. Little of that is the cost of making a literal and freeing it. A short literal that is passed to a call and dropped was about 100 machine instructions dearer than a number (287 a turn against 186) and one of 60 bytes about 205 dearer, where the forecast was made with 360, and both now cost what a number does. There are 2.7 million literals in strings, 2.0 million in string_keys and 1.2 million in json, so about 2% of each is that. In strings and string_keys the rest is the door. Once `text::of` gives a string's words where they lie, `==` compares them, the hash is fed them and a copy takes eight bytes at a time, where each used to copy the string out a byte at a time first. deriv's gain and about half of json's is that a literal is in one place: deriv compares names that are spelt 620,130 times and json a buffer with `""` 584,700 times, and `==` of a literal with itself ends at the words of the two values. Most of the rest of json is that `byte_at` looks its binary up once.
+
+Probes, old against new, as machine instructions a turn. `s == "x7"` of a string that was made is 1,063 to 400, of the same literal 1,091 to 290 and of another 1,073 to 317. Two strings that were made, equal and not one cell: 1,014 to 511. A match on strings whose first arm it is 358 to 189, the fourth of literals 835 to 293, the third of one that was made 651 to 551. A map lookup by a literal 1,582 to 466, by a string that was made 1,610 to 602, and a set 2,565 to 1,424. A join of a short string and a literal 1,032 to 870, of two that were made 893 to 872, and an interpolation of an Int 1,829 to 1,561. `string::length` of 11 bytes 767 to 672 and of 4,000 26,805 to 10,712, `split` 3,815 to 3,612. `binary::byte_at` is 304 to 280, and 348 to 295 of a long one, and the same as before of a slice. A prefix pattern 1,759 to 1,016. `<<1, 2, 3>>` is 7,583 to 6,780, because an owner's words are made in one Vec and not in two. Showing starts with room for 64 bytes, so a tuple of two strings is 2,766 to 2,397 and an array of four 4,541 to 3,467. `==` asks the kind of one cell and then whether the other is of it, and takes a binary's words in the one lookup that says it is one: a record of two Ints is 1,638 to 1,571, a list of 100 86,835 to 79,055, a map 1,990 to 1,710, two binaries 797 to 772 and a slice against one 757 to 758. A big Int's digits are read as words, and two of them compare 1,973 to 1,862.
+
+Dearer are showing a tuple of a string and an Int (1% to 2%, 2,527 to 2,574), a match on a binary's first byte and its rest (1%), `eq_ignore_ascii_case` (1.5%) and a generic `==` of two constructors with no fields (1%). The malloc under a turn moves these by up to 65 a turn from one run to the next, so they are the least of several. Loading a program of 500 functions of six strings is level or 0.5% cheaper, and one that imports twelve modules of the stdlib is 0.2% to 0.3% dearer from start to end.
+
+- **A literal has no header.** The design has a cell-shaped run of words, header and all. The reader of a literal knows its kind from the value's word, where the 16 bits above the place are free, and how many words it has from its length, so nothing would read the header, and the one thing that a header cannot say is how long a long literal is. `frozen.rs` has the run (`Frozen`), the word's payload (`Lit`) and what the loader makes the run with (`Freezing`). A heap holds the run by an `Arc<[u64]>`, as it holds the table of constructors, and `Heap` has no lifetime.
+- **A string is put in once, and the code leans on that.** Literals are found by their whole content (a binary's length in bits with its bytes), so two words for strings that differ are two strings, and `==` and `JumpUnlessStr` say no at once. Two binaries are compared, because the bits past a binary's end are cleared in the run and are not in what it is found by. A word for a literal means something only with the run it was put in. A heap has one for as long as it lives, so a value that goes to another program has to be copied out.
+- **`JumpUnlessStr` holds the literal** and compares words first. `Str` and `BinaryConst` are gone, and so are `Code::texts` and `Code::binaries`. A test whose literal the program does not have stops with `NoPlace`, as before. A binary constant with fewer bytes than it has bits is refused by the loader (`Broken::TooFewBytes`), where it was padded with zeros when it was made, so that one that says it has 2^64 bits asks for no memory.
+- **A binary literal in an expression is no constant.** The elaborator makes `Const::Binary` for `<<>>` and for the text at the head of a pattern and for nothing else, so `<<1, 2, 3>>` and `<<"GET ">>` are still made from their segments each time.
+- **`same_key` in map.rs was the trap.** It took a word that is neither a cell nor a Float to have one form, which a literal has not. It asks now whether both keys are small Ints, which is less work for those.
+- **Equality and the hash read words here and not at step 26.** The readers had to be rewritten to take a literal, and the copy was all that the old form had. The hash is what it was for every string and binary, and a test pins that.
+- **The audit upholds what the readers lean on.** A read of a slice takes the word it holds for its owner with no test, and the hash leaves out a literal that is not there. So the audit finds a word for a literal that the program does not have (`NoLiteral`), and a slice of anything but a binary that is no slice and has its bits (`NoOwner`).
+
+What is checked. Each reader is run on a literal and on a cell with the same bytes, at each length from 0 to 25 and round 2,016 and 5,000, with characters of one byte to four, and each reader of a binary on both and on slices of both from several bits. A program asks everything it can of 169 pairs of strings, each of the two spelt and made. Literals of 251 to 20,000 units, in two modules, in the toplevels of modules, behind an `or`, in closures, in the REPL's entries, as keys, sent to a file and as its path have tests. Of 94 mutants of the code as it stands five live: three only change how much room a Vec asks for or ask a length twice, one leaves reasons that nothing names in their table after a second try, and one lets a big Int be read past its digits, where no cell has words yet. One more makes the tests run on without end and is stopped. Outside the tree `oracle25.py` runs random programs of strings, binaries and maps whose values are a mix of literals and made ones, against Python and the old binary. No run makes a cell more than before or leaves one more alive.
+
+**Not done.** Big Int constants are cells still.
+
 ### Step 26. Equality and hashing read whole words through `bytemuck::cast_slice`, and the hasher loses its tail buffer.
 
 From: text 2. Needs: 25, the owner's answers on the hash and on bytemuck.
@@ -956,6 +974,8 @@ From: text 2. Needs: 25, the owner's answers on the hash and on bytemuck.
 **Expected gain.** About 0.994 (string_keys 11.5%). String-keyed maps change their order once.
 
 **Carried from step 21.** Equality and the hash ask a cell's kind before they ask whether it is an array, so a string compares 27 cheaper and hashes 5 to 30 cheaper. Two strings that are equal and are not one cell are 890 a turn where they were 917.
+
+**Carried from step 25.** Most of this step's gain is taken. `==` of two strings compares their words (`Text`'s `==`), a string's whole words go to the hasher as words, and only its last one goes byte by byte through the tail buffer. A map lookup by a short string went from about 1,600 a turn to 466 for a literal and 602 for a string that was made, and the set from 2,565 to 1,424. What is left is the hash of the last word, which needs the owner's answer because it moves the order of keys, the hash and `==` of binaries, which still copy and go byte by byte, and bytemuck. Expect 0.997 at most.
 
 ### Step 27. `text::write` as the one maker of strings, with raw cells rounded to the heap's size classes and the rule that capacity is the cell's size. `length`, `contains`, `trim`, `split` and the other readers work in place.
 
@@ -970,6 +990,8 @@ From: text 3 (with heap 2's raw rounding). Needs: 22, 26.
 **Why here.** It needs the door of step 25 and the array builder of step 22, and it is where the string layout rule has to be stated once for both heap and text.
 
 **Expected gain.** Text says 0.993 (strings 14%). Part of split's cost is the array build that step 22 already made cheaper, so expect about 0.995.
+
+**Carried from step 25.** Every reader takes a string through `text::of`, which gives its length and its words. `Text::read` copies it eight bytes at a time, so `length`, `contains`, `trim` and `split` already cost 6% to 60% less, and what is left of their copy is a malloc and that. `Text` has words and no bytes, so reading in place needs `bytemuck` or the words themselves. `text_words` in heap.rs is the layout of a string's bytes, and cells, literals and binaries are all made with it. strings has fallen 30.0% at step 25, which is more than this step's 14% of it, so expect about 0.997.
 
 ### Step 28. Int and Float conversions without a bignum or a copy.
 
@@ -991,6 +1013,8 @@ From: text 5. Needs: 27.
 
 **Expected gain.** Text says 0.976 (string_keys 20%, strings 29%). Part of that was the cost of making and freeing a cell, which step 7 already cut, so expect about 0.98.
 
+**Carried from step 25.** `Concat` goes over its parts twice, once for the room and once to copy, into one Vec of the right size, and then into the cell. Two short strings that were made are 872 a turn, and a literal among them does not matter any more. An interpolation of three parts went from 2,225 to 1,580 and of eight from 4,277 to 2,580, and two long strings from 16,209 to 7,400. That is the reading of the parts, which this forecast counted, so what is left is one copy and the Vec of each join, and the chain. Expect about 0.99.
+
 ### Step 30. Append in place when the instruction owns the last reference to its first part (the `Sole` witness) and the bytes fit the cell, with the counter and the tests that pin the ownership rule.
 
 From: text 6. Needs: 2, 29.
@@ -1002,6 +1026,8 @@ From: text 6. Needs: 2, 29.
 **Expected gain.** About 0.999 (string_keys 2% to 3%).
 
 **Carried from step 16.** `P(..p, s: p.s + x)` is never an `Update`, because a concatenation and an interpolation are not brief and a String is not a number, so `p` is given up before the append as step 4 has it and the string may have one holder. Keep it so in `brief` (scarlet_lower's update.rs) if either becomes an instruction that looks cheap.
+
+**Carried from step 25.** A literal is no cell, so it is never the one to append to in place.
 
 ### Step 31. `string::replace`, `string::join`, `string::concat` and `binary::concat` as linear two-pass built-ins, and `int::from_string` as the built-in itself.
 
@@ -1020,6 +1046,8 @@ From: text 8. Needs: 25, 30.
 **Why here.** It is independent of the string steps but shares their witness and their door, so it follows them.
 
 **Expected gain.** About 0.995 (json about 10% after the built-in call path is already cheaper). No probe was built for it, so every number is arithmetic.
+
+**Carried from step 25.** `binary::open` gives the bits of a value with its owner's words in hand, in one lookup for an owner. `byte_at` uses it (280 a turn, and 309 of a slice) and so does `==`, and the other built-ins still look the binary up twice. json has fallen 9.2%, and about a third of that is this step's, so expect about 0.997. A binary that a program spells in an expression is built from its segments (`<<1, 2, 3>>` is 6,780), and folding it to a constant is the elaborator's to do.
 
 ### Step 33. Owned map edits come from liveness: `MapSet` and `MapDelete` take an `Arg` whose `moved` the loader sets, and the two let-then-drop recognitions go. The widened lookup pattern in text's step is not built, because step 19 already replaced it.
 

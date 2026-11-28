@@ -179,11 +179,10 @@ fn make_collision(heap: &mut Heap, hash: u64, entries: &[(Value, Value)]) -> Res
     Ok(Value::cell(heap.make(Kind::MapCollision, &words)?))
 }
 
-/// Whether two keys are `==`. A word that is neither a cell nor a Float has
-/// one form, so for two of those the words alone decide, without a walk.
+/// Whether two keys are `==`. Two small Ints are when they are the same word, so
+/// for those the words alone decide, without a walk.
 fn same_key(heap: &Heap, a: Value, b: Value) -> bool {
-    let deep = |v: Value| v.as_cell().is_some() || matches!(v.view(), crate::value::View::Float(_));
-    a.bits() == b.bits() || ((deep(a) || deep(b)) && eq::equal(heap, a, b))
+    a.bits() == b.bits() || (a.both_small(b).is_none() && eq::equal(heap, a, b))
 }
 
 fn release(heap: &mut Heap, w: u64) -> Result<(), DeadCell> {

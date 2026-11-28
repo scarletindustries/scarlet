@@ -149,3 +149,121 @@ fn arrays_compare_in_every_form() {
         }
     }
 }
+
+/// A literal equals whatever has its bytes, a literal or a cell, by itself and inside
+/// another value, and nothing else. A string is never a binary.
+#[test]
+fn a_literal_equals_what_has_its_bytes() {
+    let texts = ["", "a", "a\0", "abcdefgh", "abcdefghi", "漢字"];
+    let long = "x".repeat(3000);
+    let texts = texts.map(String::from).into_iter().chain([long]);
+    let texts: Vec<String> = texts.collect();
+    // Bytes, and how many bits of them.
+    let binaries: [(&[u8], u64); 6] = [
+        (b"", 0),
+        (b"a", 8),
+        (&[0x10], 4),
+        (&[0x10], 8),
+        // The same two bits as each other, in two literals.
+        (&[0x40], 2),
+        (&[0x7F], 2),
+    ];
+    let mut freezing = crate::frozen::Freezing::default();
+    let mut lits = Vec::new();
+    for t in &texts {
+        lits.push(Value::frozen(freezing.string(t).expect("room")));
+    }
+    for (b, len) in binaries {
+        lits.push(Value::frozen(freezing.binary(b, len).expect("room")));
+    }
+    let mut heap = Heap::with_literals(freezing.finish());
+    let mut cells = Vec::new();
+    for t in &texts {
+        cells.push(Value::cell(heap.string(t.as_bytes()).expect("room")));
+    }
+    for (b, len) in binaries {
+        cells.push(Value::cell(binary::make(&mut heap, b, len).expect("room")));
+    }
+    let last = lits.len() - 1;
+    let is_same = |i: usize, j: usize| i == j || (i.min(j) == last - 1 && i.max(j) == last);
+    for (i, pair) in lits.iter().zip(&cells).enumerate() {
+        for (j, other) in lits.iter().zip(&cells).enumerate() {
+            for a in [*pair.0, *pair.1] {
+                for b in [*other.0, *other.1] {
+                    assert_eq!(equal(&heap, a, b), is_same(i, j), "{a:?} {b:?}");
+                    let [x, y] = [a, b].map(|v| {
+                        let held = heap.tuple(&[Value::NIL, v]).expect("room");
+                        array::from_values(&mut heap, &[Value::cell(held), v]).expect("room")
+                    });
+                    assert_eq!(equal(&heap, x, y), is_same(i, j), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+    // Nor anything of another kind.
+    let odd = [
+        Value::NIL,
+        Value::EMPTY_ARRAY,
+        Value::bool(false),
+        Value::float(0.0),
+        Value::int(0).expect("small"),
+        Value::func(FuncIdx(0)),
+        Value::nullary(name(0, 0)),
+        Value::cell(heap.tuple(&[]).expect("room")),
+        Value::frozen(crate::frozen::Lit::from_bits(1 << 31)),
+    ];
+    for lit in lits {
+        for v in odd {
+            assert!(!equal(&heap, lit, v) && !equal(&heap, v, lit), "{v:?}");
+        }
+    }
+}
+
+/// Two cells of different kinds are two values, whatever words they have. Only
+/// arrays and binaries have more than one kind each.
+#[test]
+fn cells_of_two_kinds_differ() {
+    let mut heap = Heap::default();
+    let kinds = [
+        Kind::String,
+        Kind::BigInt,
+        Kind::Handle,
+        Kind::Tuple,
+        Kind::Closure,
+        Kind::Map,
+        Kind::MapNode,
+        Kind::MapCollision,
+        Kind::Binary,
+    ];
+    let mut cells = Vec::new();
+    for kind in kinds {
+        let mut make = || heap.make(kind, &[0, Value::NIL.bits()]).expect("room");
+        cells.push([make(), make()].map(Value::cell));
+    }
+    for (i, [a, _]) in cells.iter().enumerate() {
+        for (j, [_, b]) in cells.iter().enumerate() {
+            assert_eq!(
+                equal(&heap, *a, *b),
+                i == j,
+                "{:?} {:?}",
+                kinds[i],
+                kinds[j]
+            );
+        }
+    }
+    let handles = [7, 7, 8].map(|n| Value::cell(heap.make(Kind::Handle, &[n]).expect("room")));
+    let [a, same, other] = handles;
+    assert!(equal(&heap, a, same) && !equal(&heap, a, other));
+}
+
+/// Two cells that say they are strings and have not the words of one are not equal
+/// for that.
+#[test]
+fn what_is_no_string_equals_none() {
+    let mut heap = Heap::default();
+    let mut make = |words: &[u64]| Value::cell(heap.make(Kind::String, words).expect("room"));
+    let (short, other, text) = (make(&[9, 1]), make(&[9, 1]), make(&[8, 1]));
+    for (a, b) in [(short, other), (short, text), (text, short)] {
+        assert!(!equal(&heap, a, b));
+    }
+}

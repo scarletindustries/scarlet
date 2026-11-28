@@ -121,7 +121,7 @@ fn a_constructor_is_used_as_it_is_listed() {
 fn a_forms_tag_is_its_values() {
     let types = Types::from([(TypeId(5), a_type(&[0, 2, 0, 2]))]);
     let (forms, ctors) = Forms::new(&types).expect("a few constructors");
-    let mut heap = crate::heap::Heap::new(ctors);
+    let mut heap = crate::heap::Heap::new(ctors, crate::frozen::Frozen::default());
     let tags: Vec<Tag> = [0, 2, 0, 2]
         .into_iter()
         .zip(0..)

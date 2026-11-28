@@ -276,7 +276,7 @@ fn every_instruction_that_updates_a_constructor_sets_its_fields() {
             ran.push(up.ins.op().name());
             for (held, freed) in all.iter().flat_map(|h| [(*h, false), (*h, true)]) {
                 let what = format!("{:?} {:?} {held:?} {freed}", up.ins, up.sets);
-                m.rest.heap = Heap::new(up.code.ctors.clone());
+                m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                 let (cell, fields, registers) = to_update(m, up, held);
                 let space = freed.then(|| a_freed_cell(&mut m.rest.heap, up.n));
                 let before = m.rest.heap.held_by(cell);
@@ -353,7 +353,7 @@ fn a_copy_with_no_room_leaves_everything_as_it_was() {
             } else {
                 Held::Nothing
             };
-            m.rest.heap = Heap::new(up.code.ctors.clone());
+            m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
             to_update(m, up, held);
             let used = m.rest.heap.words_used();
             let needs = words_of(up.n);
@@ -387,7 +387,7 @@ fn only_the_constructor_named_is_updated() {
                 .iter()
                 .flat_map(|at| updaters(n, at, &value_registers(at.len())[0], BASE))
             {
-                m.rest.heap = Heap::new(up.code.ctors.clone());
+                m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                 let (cell, _, registers) = to_update(m, &up, Held::Nothing);
                 let base = usize::from(BASE.0);
                 m.rest.heap.release(cell).expect("live");
@@ -459,7 +459,7 @@ fn a_field_that_is_not_there_is_not_set() {
                 for up in updaters(n, &at, &value_registers(at.len())[0], AWAY) {
                     for held in [Held::Nothing, Held::Global] {
                         let what = format!("{:?} {held:?}", up.ins);
-                        m.rest.heap = Heap::new(up.code.ctors.clone());
+                        m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                         let (cell, _, registers) = to_update(m, &up, held);
                         let stop = run_with(m, up.code, &registers);
                         let want = Stop::broken(Broken::UpdatedOther(Value::cell(cell).view()));
@@ -489,7 +489,7 @@ fn a_freed_value_stops_the_update() {
                 for dead in shared.iter().take(3).chain(shared.last()) {
                     for held in [Held::Nothing, Held::Global] {
                         let what = format!("{:?} {dead:?} {held:?}", up.ins);
-                        m.rest.heap = Heap::new(up.code.ctors.clone());
+                        m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                         let (_, _, mut registers) = to_update(m, &up, held);
                         let slot = &mut registers[usize::from(dead.0)];
                         let old = std::mem::replace(slot, Value::NIL);
@@ -528,7 +528,7 @@ fn a_freed_field_that_a_copy_keeps_stops_it() {
             for (at, size) in each.flat_map(|at| sizes.map(|size| (at, size))) {
                 for held in [Held::Nothing, Held::Global, Held::Everyone] {
                     let what = format!("{:?} {:?} {at} {size} {held:?}", up.ins, up.sets);
-                    m.rest.heap = Heap::new(up.code.ctors.clone());
+                    m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                     let (cell, mut fields, registers) = to_update(m, up, held);
                     let dead = a_freed_cell(&mut m.rest.heap, size);
                     m.rest.heap.data_mut(cell)[at] = Value::cell(dead).bits();
@@ -580,7 +580,7 @@ fn a_copy_keeps_a_field_whose_count_is_at_its_end() {
                 }
                 for (holders, after) in [(i32::MIN, None), (i32::MAX, None), (7, Some(8))] {
                     let what = format!("{:?} {:?} {at} {holders}", up.ins, up.sets);
-                    m.rest.heap = Heap::new(up.code.ctors.clone());
+                    m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                     let (cell, mut fields, registers) = to_update(m, up, Held::Global);
                     let heap = &mut m.rest.heap;
                     let field = heap.make(Kind::Binary, &[9; 12]).expect("room");
@@ -620,7 +620,7 @@ fn a_freed_cell_that_an_update_gives_up_stops_it_at_its_end() {
             let ends = [fields[0], *fields.last().expect("one"), None];
             for at in ends {
                 let what = format!("{:?} {:?} {at:?}", up.ins, up.sets);
-                m.rest.heap = Heap::new(up.code.ctors.clone());
+                m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                 let (cell, fields, mut registers) = to_update(m, up, Held::Nothing);
                 let dead = Value::cell(a_freed_cell(&mut m.rest.heap, 40));
                 match at {
@@ -664,7 +664,7 @@ fn a_handle_in_a_field_that_is_written_over_is_let_go_of() {
             for at in [0, up.n - 1] {
                 for held in [Held::Nothing, Held::Global] {
                     let what = format!("{:?} {:?} {at} {held:?}", up.ins, up.sets);
-                    m.rest.heap = Heap::new(up.code.ctors.clone());
+                    m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                     let (cell, fields, registers) = to_update(m, up, held);
                     let handle = m.rest.heap.make(Kind::Handle, &[41]).expect("room");
                     m.rest.heap.data_mut(cell)[at] = Value::cell(handle).bits();

@@ -39,6 +39,7 @@ mod eq;
 mod exec;
 mod float;
 mod frame;
+mod frozen;
 mod hash;
 mod heap;
 mod host;
@@ -51,6 +52,7 @@ mod ops;
 mod os_host;
 mod show;
 mod stop;
+mod text;
 mod value;
 mod word;
 

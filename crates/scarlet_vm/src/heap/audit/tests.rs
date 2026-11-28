@@ -2,6 +2,7 @@ use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 
 use super::*;
+use crate::frozen::Freezing;
 use crate::heap::{Class, Ctor, Edit, Kind, Opened, STUB_WORDS};
 
 fn tuple(heap: &mut Heap, values: &[Value]) -> Cell {
@@ -100,13 +101,15 @@ fn lens(start: u64, head: u64, tail: u64, shift: u64) -> u64 {
 
 /// A cell of each kind, a long one of each that can be, and a constructor's
 /// narrow and wide, with every word that holds a value holding `held`, whose
-/// count goes up with each, but for an array's root, which holds arrays that do.
+/// count goes up with each, but for an array's root, which holds arrays that do,
+/// and a slice, which holds a binary of its own.
 fn one_of_each(heap: &mut Heap, ctors: [Ctor; 2], held: Cell, n: u64) -> Vec<Cell> {
     let h = Value::cell(held).bits();
     let mut cells = Vec::new();
     for (kind, data) in each_kind(n, h).into_iter().chain(each_long_kind(n, h)) {
         let shares = match kind {
             Kind::ArrayRoot => 41,
+            Kind::BinarySlice => 0,
             _ => data.iter().filter(|w| **w == h).count(),
         };
         for _ in 0..shares {
@@ -114,6 +117,10 @@ fn one_of_each(heap: &mut Heap, ctors: [Ctor; 2], held: Cell, n: u64) -> Vec<Cel
         }
         let data = match kind {
             Kind::ArrayRoot => a_tree(heap, h),
+            Kind::BinarySlice => {
+                let owner = heap.make(Kind::Binary, &[u64::MAX]).expect("room");
+                vec![Value::cell(owner).bits(), n, n]
+            }
             _ => data,
         };
         cells.push(heap.make(kind, &data).expect("room"));
@@ -923,6 +930,115 @@ fn a_table_there_is_no_memory_for_is_refused() {
     assert_eq!(table(usize::MAX, false), Err(AuditFailure::NoRoom));
 }
 
+/// A heap whose program spells the string `abcdefghi` and 11 bits, and the two.
+fn heap_with_literals() -> (Heap, [Value; 2]) {
+    let mut freezing = Freezing::default();
+    let text = freezing.string("abcdefghi").expect("room");
+    let bits = freezing.binary(&[0xFF, 0xFF], 11).expect("room");
+    let heap = Heap::with_literals(freezing.finish());
+    (heap, [text, bits].map(Value::frozen))
+}
+
+/// A slice is of a binary's cell, or of a binary literal, and of no more bits than
+/// that has.
+#[test]
+fn a_slice_of_no_binary_that_has_its_bits_is_found() {
+    let (mut heap, [text, literal]) = heap_with_literals();
+    let owner = heap.make(Kind::Binary, &[16, 0xABCD]).expect("room");
+    let string = heap.string(b"string").expect("room");
+    let pair = tuple(&mut heap, &[Value::NIL; 2]);
+    let slice = heap.make(Kind::BinarySlice, &[literal.bits(), 0, 8]);
+    let slice = slice.expect("room");
+    let missing = Value::frozen(Lit::from_bits(1 << 32 | 99));
+    // What it holds, where it starts and how long it is, and what is found.
+    let (owner_v, whole) = (Value::cell(owner), u64::MAX);
+    for (held, at, len, ok) in [
+        (owner_v, 0, 16, true),
+        (owner_v, 3, 13, true),
+        (owner_v, 16, 0, true),
+        (owner_v, 0, 17, false),
+        (owner_v, 3, 14, false),
+        (owner_v, 17, 0, false),
+        (owner_v, 1, whole, false),
+        (owner_v, whole, 1, false),
+        (literal, 0, 11, true),
+        (literal, 10, 1, true),
+        (literal, 10, 2, false),
+        (literal, 12, 0, false),
+        (text, 0, 0, false),
+        (missing, 0, 0, false),
+        (Value::cell(string), 0, 0, false),
+        (Value::cell(pair), 0, 0, false),
+        (Value::cell(slice), 0, 8, false),
+        (Value::NIL, 0, 0, false),
+        (Value::EMPTY_ARRAY, 0, 0, false),
+    ] {
+        heap.own(held).expect("a live cell");
+        let made = heap.make(Kind::BinarySlice, &[held.bits(), at, len]);
+        let cell = made.expect("room");
+        let want = if ok {
+            Ok(())
+        } else if held.bits() == missing.bits() {
+            let (holder, lit) = (Some(cell.index()), Lit::from_bits(1 << 32 | 99));
+            Err(AuditFault::NoLiteral { holder, lit })
+        } else {
+            let slice = cell.index();
+            Err(AuditFault::NoOwner { slice })
+        };
+        let found = audit(&heap, &[owner, string, pair, slice, cell]);
+        assert_eq!(found, want, "{held:?} {at} {len}");
+        heap.release(cell).expect("a live cell");
+    }
+    assert_eq!(audit(&heap, &[owner, string, pair, slice]), Ok(()));
+    // It has three words, in the arena.
+    for words in [0, 1, 2, 4, 300] {
+        let mut heap = Heap::default();
+        let owner = heap.make(Kind::Binary, &[16, 0xABCD]).expect("room");
+        let mut data = vec![0; words];
+        if let Some(first) = data.first_mut() {
+            *first = Value::cell(owner).bits();
+            heap.share(owner).expect("a live cell");
+        }
+        let cell = heap.make(Kind::BinarySlice, &data).expect("room");
+        let fault = AuditFault::Misshapen { cell: cell.index() };
+        assert_eq!(audit(&heap, &[owner, cell]), Err(fault), "{words}");
+    }
+}
+
+/// A word for a literal that the program does not have is found, in a cell and
+/// outside the heap.
+#[test]
+fn a_literal_the_program_does_not_have_is_found() {
+    let (mut heap, [text, bits]) = heap_with_literals();
+    let held = tuple(&mut heap, &[text, bits]);
+    let roots = [text, bits, Value::cell(held)];
+    let audit = |heap: &Heap, roots: &[Value]| heap.audit(roots.iter().copied());
+    assert_eq!(audit(&heap, &roots), Ok(()));
+    // Past the last word, and from a word that says there are more than there
+    // are.
+    for bits in [99, u64::from(u32::MAX), 1] {
+        for lit in [bits, 1 << 32 | bits].map(Lit::from_bits) {
+            let gone = Value::frozen(lit);
+            let fault = AuditFault::NoLiteral { holder: None, lit };
+            let found = audit(&heap, &[&roots[..], &[gone]].concat());
+            assert_eq!(found, Err(AuditFailure::Found(fault)), "{lit:?}");
+            let cell = tuple(&mut heap, &[text, gone]);
+            let holder = Some(cell.index());
+            let fault = AuditFault::NoLiteral { holder, lit };
+            let found = audit(&heap, &[&roots[..], &[Value::cell(cell)]].concat());
+            assert_eq!(found, Err(AuditFailure::Found(fault)), "{lit:?}");
+            heap.release(cell).expect("a live cell");
+        }
+    }
+    // A heap whose program spells nothing has none of them.
+    for gone in [text, bits] {
+        let lit = gone.as_frozen().expect("a literal");
+        let fault = AuditFault::NoLiteral { holder: None, lit };
+        let found = audit(&Heap::default(), &[gone]);
+        assert_eq!(found, Err(AuditFailure::Found(fault)));
+    }
+}
+
 /// What a person is shown for each.
 #[test]
 fn each_fault_names_the_cell() {
@@ -966,6 +1082,24 @@ fn each_fault_names_the_cell() {
         (
             AuditFault::EmptyArray { cell },
             "the array's cell 12 has no elements",
+        ),
+        (
+            AuditFault::NoOwner { slice: cell },
+            "the slice's cell 12 is of no binary that has its bits",
+        ),
+        (
+            AuditFault::NoLiteral {
+                holder: Some(Index(3)),
+                lit: Lit::from_bits(7),
+            },
+            "cell 3 holds the literal String 7, which the program does not have",
+        ),
+        (
+            AuditFault::NoLiteral {
+                holder: None,
+                lit: Lit::from_bits(1 << 32 | 7),
+            },
+            "the run holds the literal Binary 7, which the program does not have",
         ),
         (
             AuditFault::Dangling {

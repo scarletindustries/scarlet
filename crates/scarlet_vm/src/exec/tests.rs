@@ -2,10 +2,11 @@ use super::*;
 use crate::OsHost;
 use crate::bigint;
 use crate::code::{
-    Args, BinaryId, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeHit, Pc, PlaceList,
-    ReadsClosure, Shared, Shares, Split, SplitWide, Table, TextId, Why, WhyId,
+    Args, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeHit, Pc, PlaceList, ReadsClosure,
+    Shared, Shares, Split, SplitWide, Table, Why, WhyId,
 };
 use crate::frame::FIRST;
+use crate::frozen::{Freezing, Frozen, Lit, LitKind};
 use crate::heap::{AuditFault, Cell, Ctors, Fault, Kind, Numbering};
 use crate::value::{Float, SmallInt, Tag};
 use num_bigint::BigInt;
@@ -939,8 +940,7 @@ fn function_of(
     Box::leak(Box::new(Code {
         ins,
         lists,
-        texts: vec![Box::from(*b"new")],
-        binaries: Vec::new(),
+        frozen: literals().0,
         whys: vec![Why::Broken(Broken::NoArm)],
         funcs,
         toplevels,
@@ -951,6 +951,16 @@ fn function_of(
         names: TiVec::new(),
         abi: empty.abi,
     }))
+}
+
+/// The literals of every program that [`function_of`] makes: the string `new`, the
+/// binary `<<5:size(3)>>` and the string `newt`.
+fn literals() -> (Frozen, [Lit; 3]) {
+    let mut freezing = Freezing::default();
+    let string = freezing.string("new").expect("room");
+    let binary = freezing.binary(&[0b1010_0000], 3).expect("room");
+    let longer = freezing.string("newt").expect("room");
+    (freezing.finish(), [string, binary, longer])
 }
 
 /// Run `body` as a function that holds `values` values and takes nothing,
@@ -1167,7 +1177,7 @@ fn a_value_with_no_name_stops_the_run() {
         let one = heap.ctor(ctors().1[0], &[nil]).expect("room");
         let closure = heap.closure(FuncIdx(0), &[nil]).expect("room");
         heap.data_mut(closure)[0] = nil.bits();
-        let shown = |v| m.rest.show(v, &mut Vec::new());
+        let shown = |v| m.rest.show(v);
         let unlisted = Err(Stop::broken(Broken::NoCtor(SOME_VARIANT)));
         assert_eq!(shown(Value::nullary(SOME_VARIANT)), unlisted);
         assert_eq!(shown(Value::cell(one)), unlisted);
@@ -1175,7 +1185,7 @@ fn a_value_with_no_name_stops_the_run() {
         assert_eq!(shown(Value::cell(closure)), no_function);
         m.rest.heap = Heap::default();
         let unknown = m.rest.heap.ctor(ctors().1[0], &[nil]).expect("room");
-        let got = m.rest.show(Value::cell(unknown), &mut Vec::new());
+        let got = m.rest.show(Value::cell(unknown));
         assert_eq!(got, Err(Stop::broken(Broken::CtorCell)));
         assert_eq!(m.rest.heap.release(unknown), Ok(()));
     });
@@ -1230,7 +1240,7 @@ fn an_arrays_cell_that_is_no_array_cannot_be_shown() {
         for kind in [Kind::ArrayRoot, Kind::Range] {
             let cells = [(); 2].map(|()| m.rest.heap.make(kind, &[1]).expect("room"));
             let [a, b] = cells.map(Value::cell);
-            let shown = m.rest.show(a, &mut Vec::new());
+            let shown = m.rest.show(a);
             assert_eq!(shown, Err(Stop::broken(Broken::ArrayCell)), "{kind:?}");
             assert!(!eq::equal(&m.rest.heap, a, b), "{kind:?}");
             let not_one = Err(Stop::broken(Broken::NotAnArray(a.view())));
@@ -1266,8 +1276,7 @@ fn json_and_headers_are_written_out_of_an_array_of_cells() {
         frame[2] = v;
         let got = m.rest.builtin(i, &frame, &[r(0)]);
         got.map(|v| {
-            let mut out = Vec::new();
-            m.rest.show(v, &mut out).expect("it shows");
+            let out = m.rest.show(v).expect("it shows");
             String::from_utf8(out).expect("UTF-8")
         })
     };
@@ -1799,7 +1808,7 @@ fn what_an_instruction_takes_leaves_its_register() {
             ];
             let code = function_of(ReadsClosure::Nothing, 3, 38, body, lists(), ctors().0);
             for (kind, shared, index) in (0..24).map(|i| (i % 4, i / 4 % 2 == 1, i / 8)) {
-                m.rest.heap = Heap::new(code.ctors.clone());
+                m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                 let heap = &mut m.rest.heap;
                 let mut cell = || Value::cell(heap.tuple(&[Value::NIL]).expect("room"));
                 let (value, third, element) = (cell(), cell(), cell());
@@ -2148,28 +2157,264 @@ fn a_switch_on_a_far_int_goes_on_at_its_place() {
     }
 }
 
-/// An instruction that names a string or a binary the program does not have
-/// stops the run. It does not take the one for empty, or a test of a string for
-/// one that does not match.
+/// A string or a binary that the program does not have stops the run where it is
+/// read. It is not taken for an empty one, nor a test of it for one that does not
+/// match.
 #[test]
 fn a_constant_that_is_not_there_stops_the_run() {
-    let (src, to) = (Src(r(0)), Pc(START));
-    let (text, bits) = (TextId(1), BinaryId(0));
-    let named = [
-        Ins::Str {
-            dst: Dst(r(0)),
-            text,
-        },
-        Ins::BinaryConst {
-            dst: Dst(r(0)),
-            bits,
-        },
-        Ins::JumpUnlessStr { src, text, to },
-    ];
-    for ins in named {
+    let (src, to) = (Src(r(0)), pc(2));
+    let (_, [_, binary, _]) = literals();
+    // A binary, and a string past the last word there is.
+    for text in [binary, Lit::from_bits(1000)] {
+        let ins = Ins::JumpUnlessStr { src, text, to };
         after(5, vec![int(0, 1), ins, ret(0)], |_, got| {
             assert_eq!(got.err(), Some(Stop::broken(Broken::NoPlace)), "{ins:?}");
         });
+    }
+    let (dst, a) = (Dst(r(0)), Src(r(0)));
+    for lit in [1000, 1 << 32 | 1000].map(Lit::from_bits) {
+        let v = Value::frozen(lit);
+        let size = Ins::Bits {
+            dst,
+            op: BitsOp::BitSize,
+            args: crate::code::Looks::new(&[r(0)]).expect("one"),
+        };
+        after(5, vec![constant(0, v), size, ret(0)], |_, got| {
+            let stop = Stop::broken(Broken::NotBinary(v.view()));
+            assert_eq!(got.err(), Some(stop), "{v:?}");
+        });
+        let print = Ins::Print {
+            dst,
+            a,
+            newline: crate::code::Newline(false),
+        };
+        after(5, vec![constant(0, v), print, ret(0)], |_, got| {
+            let stop = match lit.kind() {
+                LitKind::String => Stop::broken(Broken::NotString(v.view())),
+                LitKind::Binary => Stop::broken(Broken::NotBinary(v.view())),
+            };
+            assert_eq!(got.err(), Some(stop), "{v:?}");
+        });
+    }
+}
+
+/// A literal is no cell, and no other kind of value either. An instruction that wants a
+/// value of some kind stops at one, and says so.
+#[test]
+fn a_literal_is_taken_for_nothing_else() {
+    let (dst, src, a) = (Dst(r(1)), Src(r(0)), Src(r(0)));
+    let (_, lits) = literals();
+    for lit in lits {
+        let v = Value::frozen(lit);
+        let view = v.view();
+        assert!(v.as_cell().is_none() && v.as_func().is_none() && v.small_int().is_none());
+        let no_int = || Stop::missing(Missing::IntOperation(view));
+        let no_float = || Stop::broken(Broken::FloatOperation(view));
+        let args = Args::new(&[]).expect("none");
+        let wants = [
+            (Ins::IntAdd { dst, a, b: a }, no_int()),
+            (Ins::IntNeg { dst, a }, no_int()),
+            (Ins::Neg { dst, a }, no_int()),
+            (Ins::FloatAdd { dst, a, b: a }, no_float()),
+            (Ins::FloatNeg { dst, a }, no_float()),
+            (
+                Ins::Not { dst, a },
+                Stop::broken(Broken::NotOnNonBool(view)),
+            ),
+            (
+                Ins::JumpIfFalse { cond: a, to: pc(3) },
+                Stop::missing(Missing::Branch(view)),
+            ),
+            (
+                Ins::Range {
+                    dst,
+                    start: a,
+                    end: a,
+                },
+                Stop::broken(Broken::RangeEnd(view)),
+            ),
+            (
+                Ins::Field { dst, src, index: 0 },
+                Stop::broken(Broken::NoField { index: 0 }),
+            ),
+            (
+                Ins::ArrayLen { dst, src },
+                Stop::broken(Broken::NotAnArray(view)),
+            ),
+            (
+                Ins::MapGet {
+                    dst: MaybeHit::new(Some(r(1))),
+                    map: src,
+                    key: src,
+                    miss: pc(3),
+                },
+                Stop::broken(Broken::NotAMap(view)),
+            ),
+            (
+                Ins::CallValue {
+                    dst,
+                    callee: Shared(r(0)),
+                    own: Room(7),
+                    args,
+                },
+                Stop::broken(Broken::NotAFunction(view)),
+            ),
+        ];
+        for (ins, stop) in wants {
+            let body = vec![constant(0, v), ins, ret(1), ret(1)];
+            after(5, body, |m, got| {
+                assert_eq!(got.err(), Some(stop), "{ins:?}");
+                assert_eq!(m.rest.heap.made(), 0);
+            });
+        }
+        // The top half of its word is no variant's.
+        for tag in [0, 1].map(Tag::of_cell) {
+            let jump = Ins::JumpUnlessTag {
+                src,
+                tag,
+                to: pc(3),
+            };
+            after(
+                5,
+                vec![constant(0, v), jump, ret(0), int(0, 7), ret(0)],
+                |_, got| {
+                    assert_eq!(got.map(|v| v.small_int()), Ok(Some(7)));
+                },
+            );
+        }
+    }
+}
+
+/// The instructions that read strings read one that is a literal, and a literal is moved,
+/// kept and given up with nothing counted.
+#[test]
+fn a_literal_string_is_a_string() {
+    let (_, [string, binary, _]) = literals();
+    let [new, bits] = [string, binary].map(Value::frozen);
+    let joined = |regs: &[Reg]| Ins::Concat {
+        dst: Dst(r(1)),
+        parts: crate::code::Looks::new(regs).expect("a few"),
+    };
+    let shown = |n: u8| Ins::ToString {
+        dst: Dst(r(1)),
+        a: Shared(r(n)),
+    };
+    // A literal joined with itself and with what it was joined to.
+    let twice = vec![
+        constant(0, new),
+        joined(&[r(0), r(0)]),
+        Ins::Audit,
+        joined(&[r(0), r(1), r(0)]),
+        Ins::Audit,
+        ret(1),
+    ];
+    after(5, twice, |m, got| {
+        let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+        assert!(m.rest.heap.string_is(v, b"newnewnewnew"));
+        assert_eq!(m.rest.heap.made(), 2);
+        the_only_cell_left(m, got);
+    });
+    let not_joined = vec![constant(0, bits), joined(&[r(0)]), ret(1)];
+    after(5, not_joined, |_, got| {
+        let stop = Stop::missing(Missing::Join(bits.view()));
+        assert_eq!(got.err(), Some(stop));
+    });
+    // A string shows as itself, and a binary as a new string.
+    after(5, vec![constant(0, new), shown(0), ret(1)], |m, got| {
+        assert_eq!(got.map(Value::bits), Ok(new.bits()));
+        assert_eq!(m.rest.heap.made(), 0);
+    });
+    after(5, vec![constant(0, bits), shown(0), ret(1)], |m, got| {
+        let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+        assert!(m.rest.heap.string_is(v, b"<<5:size(3)>>"));
+        the_only_cell_left(m, got);
+    });
+    // From register to global and back, over itself and dropped.
+    let moved = |n, to, moved| Ins::Move {
+        dst: Dst(r(to)),
+        src: Arg { reg: r(n), moved },
+    };
+    let slot = GlobalSlot(0);
+    let kept = vec![
+        constant(0, new),
+        moved(0, 1, false),
+        moved(1, 2, true),
+        Ins::Audit,
+        Ins::SetGlobal {
+            slot,
+            src: Shared(r(2)),
+        },
+        Ins::SetGlobal {
+            slot,
+            src: Shared(r(0)),
+        },
+        drop_of(0),
+        drop_of(0),
+        drop_of(2),
+        Ins::Audit,
+        Ins::GetGlobal {
+            dst: Dst(r(3)),
+            slot,
+        },
+        Ins::Audit,
+        ret(3),
+    ];
+    after(5, kept, |m, got| {
+        assert_eq!(got.map(Value::bits), Ok(new.bits()));
+        assert_eq!((m.rest.heap.made(), m.rest.heap.live()), (0, 0));
+    });
+}
+
+/// A test of a string goes on for the literal it names and for a cell with the same bytes,
+/// and jumps for everything else.
+#[test]
+fn a_test_of_a_string_passes_for_its_bytes_alone() {
+    let (_, [text, binary, longer]) = literals();
+    let body = vec![
+        Ins::JumpUnlessStr {
+            src: Src(r(0)),
+            text,
+            to: pc(3),
+        },
+        int(1, 1),
+        ret(1),
+        int(1, 2),
+        ret(1),
+    ];
+    let tested = |given: &dyn Fn(&mut Heap) -> Value, want| {
+        after_given(
+            5,
+            body.clone(),
+            |heap| Some(given(heap)),
+            |m, got| {
+                assert_eq!(got.map(|v| v.small_int()), Ok(Some(want)));
+                assert_eq!(m.rest.heap.live(), 0);
+            },
+        );
+    };
+    tested(&|_| Value::frozen(text), 1);
+    for (bytes, want) in [("new", 1), ("", 2), ("newt", 2), ("new\0", 2), ("nex", 2)] {
+        tested(
+            &|heap| Value::cell(heap.string(bytes.as_bytes()).expect("room")),
+            want,
+        );
+    }
+    tested(
+        &|heap| Value::cell(crate::binary::make(heap, b"new", 24).expect("room")),
+        2,
+    );
+    let others = [
+        Value::frozen(longer),
+        Value::frozen(binary),
+        Value::NIL,
+        Value::EMPTY_ARRAY,
+        Value::int(0).expect("small"),
+        Value::float(0.0),
+        Value::func(FuncIdx(0)),
+        Value::nullary(SOME_VARIANT),
+    ];
+    for v in others {
+        tested(&|_| v, 2);
     }
 }
 
@@ -2272,7 +2517,7 @@ fn a_call_of_a_value_that_cannot_be_called_so_stops() {
     assert_eq!(call(Value::bool(true), 1), stop);
 }
 
-/// A function that writes the string `new` into the one-element array
+/// A function that writes a new string, `7`, into the one-element array
 /// in `r1` at `index`. It returns the array the write made, from `r2`.
 /// When the write misses it returns `after_miss` instead, and `r2` then
 /// still holds the 7 it started with.
@@ -2281,9 +2526,9 @@ fn a_write(index: i64, moved: bool, value_moved: bool, after_miss: u8) -> Vec<In
     ins.extend([
         int(2, 7),
         int(3, index),
-        Ins::Str {
+        Ins::ToString {
             dst: Dst(r(4)),
-            text: TextId(0),
+            a: Shared(r(2)),
         },
         write(3, 4, moved, value_moved, 7),
         ret(2),
@@ -2330,7 +2575,7 @@ fn a_write_that_takes_an_array_with_one_holder_makes_no_cell() {
         after(5, a_write(0, true, value_moved, 0), |m, got| {
             assert_eq!(m.rest.heap.made(), 2);
             let v = *got.as_ref().expect("the function returns");
-            assert_eq!(first_text(m, v).as_deref(), Some("new"));
+            assert_eq!(first_text(m, v).as_deref(), Some("7"));
             the_only_cell_left(m, got);
         });
     }
@@ -2343,7 +2588,7 @@ fn a_write_that_shares_its_array_copies_and_leaves_the_old_one_alone() {
     after(5, a_write(0, false, true, 0), |m, got| {
         assert_eq!(m.rest.heap.made(), 3);
         let v = *got.as_ref().expect("the function returns");
-        assert_eq!(first_text(m, v).as_deref(), Some("new"));
+        assert_eq!(first_text(m, v).as_deref(), Some("7"));
         the_only_cell_left(m, got);
     });
     // The same write, with the old array kept to look at afterwards.
@@ -2375,7 +2620,7 @@ fn a_write_that_misses_takes_nothing_and_writes_nothing() {
             });
             after(5, a_write(index, moved, moved, 4), |m, got| {
                 let v = *got.as_ref().expect("the function returns");
-                let is_new = |c| m.rest.heap.string_is(c, b"new");
+                let is_new = |c| m.rest.heap.string_is(c, b"7");
                 assert!(v.as_cell().is_some_and(is_new));
                 the_only_cell_left(m, got);
             });
@@ -3066,7 +3311,8 @@ fn every_operator_instruction_stops_on_an_operand_of_the_wrong_kind() {
             | View::Bool(_)
             | View::EmptyArray
             | View::Func(_)
-            | View::Nullary(_) => false,
+            | View::Nullary(_)
+            | View::Frozen(_) => false,
         };
         let is_float = |_: &Heap, v: Value| matches!(v.view(), View::Float(_));
         let no_int = |v| Stop::missing(Missing::IntOperation(v));
@@ -3967,7 +4213,7 @@ fn makes(m: &mut Machine<'_, '_>, code: &'static Code, maker: &Maker, dst: Reg, 
     let (cells, beside) = at;
     for freed in [false, true] {
         let what = format!("{:?} {cells} {freed} {beside}", maker.ins);
-        m.rest.heap = Heap::new(code.ctors.clone());
+        m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
         m.rest.globals = (0..beside)
             .map(|_| Value::cell(m.rest.heap.tuple(&[]).expect("room")))
             .collect();
@@ -4192,7 +4438,7 @@ fn a_cell_is_given_a_value_whose_count_is_at_its_end() {
                         m.rest.heap = if full {
                             Heap::limited(room.words_used())
                         } else {
-                            Heap::new(code.ctors.clone())
+                            Heap::new(code.ctors.clone(), code.frozen.clone())
                         };
                         let cell = m.rest.heap.tuple(&[Value::NIL]).expect("room");
                         let mut registers = vec![Value::NIL; WINDOW];
@@ -4240,7 +4486,7 @@ fn a_freed_value_among_the_operands_stops_the_instruction() {
                 }
                 for dead in dead {
                     let what = format!("{:?} of {dead:?}", maker.ins);
-                    m.rest.heap = Heap::new(code.ctors.clone());
+                    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                     let mut registers = vec![Value::NIL; WINDOW];
                     for reg in regs {
                         registers[usize::from(reg.0)] = Value::int(5).expect("small");
@@ -4366,7 +4612,7 @@ fn to_open(
     beside: Else,
 ) -> (Cell, Vec<Value>, Vec<Value>) {
     let n = opener.dsts.len();
-    m.rest.heap = Heap::new(opener.code.ctors.clone());
+    m.rest.heap = Heap::new(opener.code.ctors.clone(), opener.code.frozen.clone());
     m.rest.globals = Vec::new();
     let heap = &mut m.rest.heap;
     let mut fields = Vec::new();

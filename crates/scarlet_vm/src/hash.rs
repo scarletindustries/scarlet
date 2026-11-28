@@ -27,9 +27,11 @@ use scarlet_ir::core_ir::VariantRef;
 
 use crate::array::{self, Seq};
 use crate::bigint;
-use crate::binary;
+use crate::binary::{self, Bits};
+use crate::frozen::LitKind;
 use crate::heap::{Cell, Heap, Kind};
 use crate::map;
+use crate::text::{self, Text};
 use crate::value::{Value, View};
 
 /// The key: "scarlet:" and "map-hash", as little-endian words.
@@ -99,6 +101,11 @@ fn one(heap: &Heap, v: Value, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
         View::Nullary(v) => plain(s, PLAIN_NULLARY | variant_word(v)),
         View::EmptyArray => array(heap, Seq::Empty, s, todo),
         View::Cell(cell) => self::cell(heap, cell, s, todo),
+        // As the cell with the same bytes would.
+        View::Frozen(lit) => match lit.kind() {
+            LitKind::String => string(s, text::of(heap, v)),
+            LitKind::Binary => bits(heap, s, binary::bits(heap, v)),
+        },
     }
 }
 
@@ -122,22 +129,13 @@ fn array(heap: &Heap, seq: Seq, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
 /// that is none of the program's or a closure of no function. What such a cell
 /// lacks counts as 0 here or is left out, and an audit is what finds it.
 fn cell(heap: &Heap, cell: Cell, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
-    if let Some(b) = binary::bits(heap, cell) {
-        s.tag(Tag::Binary);
-        s.word(b.len);
-        s.bytes(&binary::bytes(heap, b));
-        return;
-    }
     let Some(kind) = heap.kind(cell) else {
         return;
     };
     match kind {
-        Kind::String => {
-            s.tag(Tag::String);
-            let mut text = Vec::with_capacity(heap.string_len(cell));
-            heap.read_string(cell, &mut text);
-            s.word(text.len() as u64);
-            s.bytes(&text);
+        Kind::String => string(s, text::of(heap, Value::cell(cell))),
+        Kind::Binary | Kind::BinarySlice => {
+            bits(heap, s, binary::bits(heap, Value::cell(cell)));
         }
         Kind::BigInt => big(s, heap.data(cell)),
         Kind::Ctor => {
@@ -188,13 +186,33 @@ fn cell(heap: &Heap, cell: Cell, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
                 array(heap, seq, s, todo);
             }
         }
-        // Handled above, or never a value of its own.
-        Kind::ArrayBranch
-        | Kind::Binary
-        | Kind::BinarySlice
-        | Kind::MapNode
-        | Kind::MapCollision => {}
+        // Never a value of its own.
+        Kind::ArrayBranch | Kind::MapNode | Kind::MapCollision => {}
     }
+}
+
+/// A string, in a cell or not: its length, then its bytes.
+fn string(s: &mut Sip<1, 3>, text: Option<Text<'_>>) {
+    let Some(text) = text else {
+        return;
+    };
+    s.tag(Tag::String);
+    s.word(text.len() as u64);
+    let (whole, last) = text.split();
+    for word in whole {
+        s.word(*word);
+    }
+    s.bytes(last.as_slice());
+}
+
+/// A binary, in cells or not: its length in bits, then its bytes.
+fn bits(heap: &Heap, s: &mut Sip<1, 3>, bits: Option<Bits>) {
+    let Some(b) = bits else {
+        return;
+    };
+    s.tag(Tag::Binary);
+    s.word(b.len);
+    s.bytes(&binary::bytes(heap, b));
 }
 
 /// What kind of plain value a [`Tag::Word`] word is, in its top 16 bits.

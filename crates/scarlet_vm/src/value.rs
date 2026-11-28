@@ -12,7 +12,7 @@
 //! | `0x7FF9`        | a function with no captures, by its `FuncIdx`       |
 //! | `0x7FFC`        | a cell in the process's heap                        |
 //! | `0x7FFD`        | a constructor with no fields: variant and type      |
-//! | `0x7FFE`        | kept for a literal frozen in the loaded program     |
+//! | `0x7FFE`        | a string or a binary literal of the loaded program  |
 //!
 //! This table is the only place a tag is given out, so a new kind of word is
 //! added here first. A cell's word holds the index of the cell's header in the
@@ -20,8 +20,10 @@
 //! which of its type's variants a constructor's cell is, and 0 for any other
 //! cell. A constructor with no fields holds its variant there too, and its type
 //! in bits 0 to 31. So the top half of a word says which variant of its type a
-//! value is ([`Tag`]). A small Int is the 13 top bits set, so two words are both
-//! small Ints when their `&` is at least `0xFFF8` shifted to the top.
+//! value is ([`Tag`]). A literal's word holds where it is in the program's
+//! literals and which kind it is ([`Lit`]). A small Int is the 13 top bits set,
+//! so two words are both small Ints when their `&` is at least `0xFFF8` shifted
+//! to the top.
 //!
 //! Scarlet has no NaN and no infinity (`docs/semantics.md`), and the layout
 //! needs that. The NaN an ARM chip gives for `0.0 / 0.0` is
@@ -36,6 +38,7 @@ use std::fmt;
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 
+use crate::frozen::Lit;
 use crate::heap::Cell;
 use crate::word::{high_u32, low_u16, low_u32};
 
@@ -50,6 +53,7 @@ const TAG_IMMEDIATE: u64 = 0x7FF8_0000_0000_0000;
 const TAG_FUNC: u64 = 0x7FF9_0000_0000_0000;
 const TAG_CELL: u64 = 0x7FFC_0000_0000_0000;
 const TAG_NULLARY: u64 = 0x7FFD_0000_0000_0000;
+const TAG_FROZEN: u64 = 0x7FFE_0000_0000_0000;
 
 /// The bits that tell the tags apart in a word that is a quiet NaN. The sign
 /// is set in a small Int and in nothing else.
@@ -173,6 +177,8 @@ pub(crate) enum View {
     Cell(Cell),
     /// A constructor with no fields, like `None`.
     Nullary(VariantRef),
+    /// A string or a binary that the program spells.
+    Frozen(Lit),
 }
 
 impl Value {
@@ -245,6 +251,12 @@ impl Value {
         Value(TAG_NULLARY | u64::from(v.variant_idx) << 32 | u64::from(v.type_id.0.cast_unsigned()))
     }
 
+    /// A literal of the loaded program. It is no cell, so holding one is no
+    /// reference to count.
+    pub(crate) fn frozen(lit: Lit) -> Value {
+        Value(TAG_FROZEN | lit.bits())
+    }
+
     /// The word itself, for storing in a heap cell.
     pub(crate) fn bits(self) -> u64 {
         self.0
@@ -303,6 +315,11 @@ impl Value {
         (self.0 & TAG == TAG_CELL).then(|| Cell::from_bits(self.0 & PAYLOAD))
     }
 
+    /// The literal this value is, if it is one.
+    pub(crate) fn as_frozen(self) -> Option<Lit> {
+        (self.0 & TAG == TAG_FROZEN).then(|| Lit::from_bits(self.0 & PAYLOAD))
+    }
+
     /// The function this value is, if it is one that captures nothing.
     pub(crate) fn as_func(self) -> Option<FuncIdx> {
         (self.0 & TAG == TAG_FUNC).then(|| FuncIdx(low_u32(self.0)))
@@ -310,8 +327,8 @@ impl Value {
 
     /// What the word holds. Past the Float test this reads one bit at a
     /// time, which costs a test each and lets a caller that wants one kind
-    /// skip the rest: the sign is an Int, bit 50 a cell or a constructor with
-    /// no fields, and bit 48 tells each pair apart.
+    /// skip the rest: the sign is an Int, bit 49 a literal, bit 50 a cell or a
+    /// constructor with no fields, and bit 48 tells each pair apart.
     pub(crate) fn view(self) -> View {
         let bits = self.0;
         if bits & QUIET_NAN != QUIET_NAN {
@@ -321,10 +338,13 @@ impl Value {
             return View::Int(Value::untag_int(bits));
         }
         let payload = bits & PAYLOAD;
-        // No constructor makes a tag with bit 49 set, or an immediate other
-        // than these four.
+        // No constructor makes another tag with bit 49 set, or an immediate
+        // other than these four.
         if bits & TAG_BIT_49 != 0 {
-            return View::Nil;
+            return match self.as_frozen() {
+                Some(lit) => View::Frozen(lit),
+                None => View::Nil,
+            };
         }
         match (bits & TAG_BIT_50 != 0, bits & TAG_BIT_48 != 0) {
             (true, false) => View::Cell(Cell::from_bits(payload)),

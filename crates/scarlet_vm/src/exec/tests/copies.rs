@@ -54,7 +54,7 @@ fn push_copies(m: &mut Machine<'_, '_>) -> Result<Value, Stop> {
 /// A machine that holds nothing.
 fn on_an_empty_machine(check: impl FnOnce(&mut Machine<'_, '_>)) {
     on_a_machine(|m| {
-        m.rest.heap = Heap::new(as_wide_as_you_like().0);
+        m.rest.heap = Heap::new(as_wide_as_you_like().0, Frozen::default());
         m.rest.globals = Vec::new();
         check(m);
     });

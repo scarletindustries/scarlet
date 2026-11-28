@@ -3,6 +3,7 @@ use super::super::tests::{body, copy_of, entries, instructions, named, program, 
 use super::super::{Code, Op, Reg, load};
 use super::*;
 use crate::Audit;
+use crate::frozen::Freezing;
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{CoreBind, Program, TypeNames, VariantNames, VariantRef};
 use scarlet_ir::rty::RTy;
@@ -781,9 +782,9 @@ fn a_type_the_program_does_not_have_is_refused() {
 /// says.
 fn translator<'c>(
     source: &'c Source<'c>,
-    tables: &'c mut Tables,
+    tables: &'c mut Tables<'c>,
     reads: HashMap<LocalId, u32>,
-) -> Translator<'c> {
+) -> Translator<'c, 'c> {
     Translator {
         source,
         this: None,
@@ -812,7 +813,7 @@ fn a_comparison_something_jumps_past_is_kept() {
     let source = Source::new(&program).expect("a whole program");
     let mut tables = Tables::default();
     let mut t = translator(&source, &mut tables, HashMap::from([(LocalId(2), 1)]));
-    let compare = |t: &mut Translator<'_>| {
+    let compare = |t: &mut Translator<'_, '_>| {
         let (a, b) = (src(LocalId(0)), src(LocalId(1)));
         t.push(int_compare(Compare::LT, Dst(VReg(2)), a, b));
     };
@@ -828,7 +829,7 @@ fn a_comparison_something_jumps_past_is_kept() {
     assert_eq!(t.steps.len(), 1);
     // Nor when the label has constants before it, after it or around it, and
     // those are left as they were.
-    let constant = |t: &mut Translator<'_>, n: u32| {
+    let constant = |t: &mut Translator<'_, '_>, n: u32| {
         t.push(Ins::Const {
             dst: Dst(VReg(n)),
             value: Value::NIL,
@@ -1206,16 +1207,62 @@ fn a_switch_on_a_literal_is_tests_or_a_table() {
         let mut tables = Tables::default();
         let draft = translate(&source, &core, None, &mut tables);
         let ops = draft.map(|d| instructions(&d).iter().map(Ins::op).collect::<Vec<_>>());
-        (ops, tables.texts)
+        (ops, tables.frozen.finish())
     };
     let (ops, text) = texts(0);
     assert_eq!(ops, Ok(vec![Op::JumpUnlessStr, Op::Ret, Op::Ret]));
-    assert_eq!(text, [b"a".to_vec().into_boxed_slice()]);
+    let mut again = Freezing::default();
+    let lit = again.string("a").expect("room");
+    assert_eq!(text.onward(lit), [1, u64::from(b'a')]);
     // One that is another kind of constant, and one that is not there.
     let other = Unfit::Broken(Broken::TextCase(ConstId(1)));
     assert_eq!(texts(1).0, Err(other));
     let missing = Unfit::Missing(Missing::NoConst(2));
     assert_eq!(texts(2).0, Err(missing));
+}
+
+/// A string and a binary that a function names are constants, each in the program's
+/// literals once. A binary with fewer bytes than its bits are is none.
+#[test]
+fn a_string_and_a_binary_are_constants() {
+    let binary = |bytes: &[u8], bit_len| Const::Binary {
+        bytes: bytes.to_vec(),
+        bit_len,
+    };
+    let mut program = empty_program();
+    program.consts = vec![
+        Const::String("a".to_string()),
+        binary(b"a", 8),
+        binary(&[0x10], 4),
+        binary(&[0x10], 8),
+        Const::String("a".to_string()),
+        binary(&[0x10], 4),
+        binary(b"", 0),
+        Const::String(String::new()),
+        binary(&[0x10], 9),
+        binary(b"", u64::MAX),
+    ];
+    let source = Source::new(&program).expect("a whole program");
+    let mut tables = Tables::default();
+    let mut made = |id| {
+        let core = function(0, returning(Atom::Const(ConstId(id))));
+        let draft = translate(&source, &core, None, &mut tables)?;
+        match instructions(&draft).first() {
+            Some(Ins::Const { value, .. }) => Ok(value.as_frozen().expect("a literal")),
+            other => panic!("{other:?}"),
+        }
+    };
+    let lits: Vec<_> = (0..8).map(|id| made(id).expect("a literal")).collect();
+    let refused = [8, 9].map(made);
+    let too_few = || Err(Unfit::Broken(Broken::TooFewBytes));
+    assert_eq!(refused, [too_few(), too_few()]);
+    for (i, a) in lits.iter().enumerate() {
+        for (j, b) in lits.iter().enumerate() {
+            let one = [i.min(j), i.max(j)];
+            let same = i == j || one == [0, 4] || one == [2, 5];
+            assert_eq!(a == b, same, "{i} {j}");
+        }
+    }
 }
 
 /// Whatever the numbers a switch on an Int has cases for, each goes to its own and any

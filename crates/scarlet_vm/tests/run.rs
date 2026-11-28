@@ -1922,7 +1922,7 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
             1000,
             "1 b [0] 1.5 1001",
         ),
-        ("O(P(..made(n), a: 7), o.n + 1)", 4000, "7 b [1] 0.5 1001"),
+        ("O(P(..made(n), a: 7), o.n + 1)", 3000, "7 b [1] 0.5 1001"),
         ("O(P(..o.p, a: n), o.n)", 2000, "1 b [0] 0.5 0"),
     ] {
         prints(&src(step), &format!("{cells}\n{shown}\n"));
@@ -4798,7 +4798,7 @@ fn a_string_or_binary_too_long_for_the_arena_reads_the_same() {
          \t\tErr(Nil) -> println(\"no slice\")\n\
          \t}\n\
          }\n",
-        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n591\nSome(1)\nSome(2)\nNone\n\
+        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n295\nSome(1)\nSome(2)\nNone\n\
          10000\n106\n20000\n5000\n106\nOk(abcdefghij)\n",
     );
 }

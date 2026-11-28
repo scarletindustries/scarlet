@@ -2,8 +2,10 @@ use super::ins::{Label, MaybeDst, MaybeHit, VReg};
 use super::translate::{Draft, Step, TailTo};
 use super::*;
 use crate::array::End;
+use crate::frozen::Lit;
 use crate::heap::{Ctor, Numbering};
-use scarlet_ir::core_ir::VariantRef;
+use crate::text;
+use scarlet_ir::core_ir::{Const, VariantRef};
 
 pub(super) mod programs;
 pub(super) mod random;
@@ -382,14 +384,21 @@ fn a_function_that_does_not_load_is_one_instruction() {
     assert!(body(&code, main).len() > 1);
     let lost = Stop::broken(Broken::NoPlace);
     assert_eq!(code.why(WhyId(99)), lost);
-    assert_eq!(code.text(TextId(99)), Err(Stop::broken(Broken::NoPlace)));
-    assert_eq!(code.binary(BinaryId(99)).err(), Some(lost));
 }
 
-/// A function that is taken through a second time leaves nothing of its first
-/// try in the tables.
+/// Every literal that `body` makes a value of, in its order.
+fn literals(body: &[Ins<Reg>]) -> Vec<Lit> {
+    let made = body.iter().filter_map(|i| match i {
+        Ins::Const { value, .. } => value.as_frozen(),
+        _ => None,
+    });
+    made.collect()
+}
+
+/// A function that is taken through a second time names the literals of its
+/// first try, and adds none.
 #[test]
-fn a_string_is_in_the_table_once() {
+fn a_string_is_one_literal() {
     let texts: Vec<String> = (0..300).map(|i| format!(r#""s{i}""#)).collect();
     let src = format!(
         "fn f() Array(String) {{ [{}] }}\npub fn main() {{ println(f()) }}\n",
@@ -400,11 +409,58 @@ fn a_string_is_in_the_table_once() {
         .iter()
         .filter(|i| i.op() == Op::ArrayExtend);
     assert_eq!(wide.count(), 9, "the literal was made in pieces");
-    for n in [0, 150, 299] {
-        let name = format!("s{n}");
-        let same = code.texts.iter().filter(|t| ***t == *name.as_bytes());
-        assert_eq!(same.count(), 1, "{name}");
+    let spelt = literals(body(&code, named(&code, ".f")));
+    assert_eq!(spelt.len(), 300);
+    for (n, lit) in spelt.iter().enumerate() {
+        let text = text::of_literal(&code.frozen, *lit).expect("a string");
+        assert_eq!(text.to_vec(), format!("s{n}").into_bytes());
     }
+    // Each is two words, and they and what the rest of the program spells are
+    // all the words there are.
+    let mut words = std::collections::BTreeMap::new();
+    for lit in literals(&code.ins) {
+        let text = text::of_literal(&code.frozen, lit).expect("a string");
+        words.insert(lit.bits(), 1 + text.len().div_ceil(8));
+    }
+    assert!(words.len() >= 300);
+    let all = code.frozen.onward(Lit::from_bits(0)).len();
+    assert_eq!(all, words.values().sum::<usize>());
+}
+
+/// What the loader says of each reason that a literal cannot be put in.
+#[test]
+fn a_literal_that_cannot_be_put_in_says_why() {
+    let why = |n: NotFrozen| Unfit::from(n);
+    assert_eq!(why(NotFrozen::Full), Unfit::TooLong);
+    let short = Unfit::Broken(Broken::TooFewBytes);
+    assert_eq!(why(NotFrozen::TooFewBytes), short);
+}
+
+/// A function that spells a binary with fewer bytes than its bits stops when it
+/// is called, and the others load as they do.
+#[test]
+fn a_binary_with_too_few_bytes_is_one_functions_stop() {
+    let src = "fn empty() Binary { <<>> }\npub fn main() { println(empty()) }\n";
+    let mut program = program(src);
+    let code = load(&program, Audit::Never).expect("the program loads");
+    assert!(matches!(
+        body(&code, named(&code, ".empty")),
+        [Ins::Const { .. }, ..]
+    ));
+    let mut short = 0;
+    for c in program.consts.iter_mut() {
+        if let Const::Binary { bit_len, .. } = c {
+            *bit_len = 1;
+            short += 1;
+        }
+    }
+    assert_eq!(short, 1);
+    let code = load(&program, Audit::Never).expect("the program loads");
+    let [Ins::Bad { why }] = body(&code, named(&code, ".empty")) else {
+        panic!("one instruction");
+    };
+    assert_eq!(code.why(*why), Stop::broken(Broken::TooFewBytes));
+    assert!(body(&code, named(&code, "main.main")).len() > 1);
 }
 
 /// The program's `main` is run as no closure, so one that reads captures is

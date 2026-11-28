@@ -39,6 +39,7 @@ use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
 
 use crate::Audit;
+use crate::frozen::{Freezing, Frozen, NotFrozen};
 use crate::heap::Ctors;
 use crate::show::Types;
 use crate::stop::{Broken, Limit, Missing, Stop};
@@ -56,10 +57,10 @@ mod translate;
 
 pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
-    Arg, ArgList, Args, Assign, AssignList, BinaryId, BitsOp, BlockId, Dead, DeadList, Dst,
-    DstList, EntryPc, Hands, Hit, HitList, Hits, Ins, IntTable, Last, Length, Lists, LookList,
-    Looks, Makes, MaybeDst, MaybeHit, Near, Newline, Op, Pc, PlaceList, Reg, Room, Sets, ShareList,
-    Shared, Shares, Split, SplitWide, Src, Table, Taken, TextId, WhyId,
+    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
+    Hands, Hit, HitList, Hits, Ins, IntTable, Last, Length, Lists, LookList, Looks, Makes,
+    MaybeDst, MaybeHit, Near, Newline, Op, Pc, PlaceList, Reg, Room, Sets, ShareList, Shared,
+    Shares, Split, SplitWide, Src, Table, Taken, WhyId,
 };
 
 use forms::Forms;
@@ -71,8 +72,8 @@ pub(crate) struct Code {
     /// [`Ins::Halt`] and belongs to none.
     pub(crate) ins: Vec<Ins<Reg>>,
     pub(crate) lists: Lists<Reg>,
-    pub(crate) texts: Vec<Box<[u8]>>,
-    pub(crate) binaries: Vec<BinaryText>,
+    /// The strings and binaries the program spells, for a heap to read.
+    pub(crate) frozen: Frozen,
     pub(crate) whys: Vec<Why>,
     pub(crate) funcs: TiVec<FuncIdx, Entry>,
     /// Each module's toplevel in the order they run, with the entry file's
@@ -96,44 +97,15 @@ impl Code {
         all.find(|e| (e.pc.index()..e.end.index()).contains(&pc))
     }
 
-    /// The string `id` names.
-    #[inline(always)]
-    pub(crate) fn text(&self, id: TextId) -> Result<&[u8], Stop> {
-        match self.texts.get(id.0 as usize) {
-            Some(text) => Ok(text),
-            None => Err(no_place()),
-        }
-    }
-
-    /// The binary `id` names.
-    #[inline(always)]
-    pub(crate) fn binary(&self, id: BinaryId) -> Result<&BinaryText, Stop> {
-        self.binaries.get(id.0 as usize).ok_or_else(no_place)
-    }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn why(&self, why: WhyId) -> Stop {
         match self.whys.get(why.0 as usize) {
             Some(Why::Broken(why)) => Stop::broken(why.clone()),
             Some(Why::Missing(what)) => Stop::missing(what.clone()),
-            None => no_place(),
+            None => Stop::broken(Broken::NoPlace),
         }
     }
-}
-
-/// The stop for an instruction that names something the program does not have.
-#[cold]
-#[inline(never)]
-fn no_place() -> Stop {
-    Stop::broken(Broken::NoPlace)
-}
-
-/// A binary the program spells: the first `len` bits of `bytes`.
-#[derive(Debug)]
-pub(crate) struct BinaryText {
-    pub(crate) bytes: Box<[u8]>,
-    pub(crate) len: u64,
 }
 
 /// Why an [`Ins::Bad`] stops the run.
@@ -238,8 +210,7 @@ fn load_as(program: &Program, extra: emit::Extra<'_>) -> Result<Code, Stop> {
     Ok(Code {
         ins: placed.ins,
         lists: placed.lists,
-        texts: tables.texts,
-        binaries: tables.binaries,
+        frozen: tables.frozen.finish(),
         whys: tables.whys,
         funcs: placed.funcs,
         toplevels: placed.toplevels,
@@ -273,39 +244,17 @@ impl Source<'_> {
     }
 }
 
-/// What the program's instructions name by a number, because an instruction
-/// has no room for it.
+/// What the program's instructions name, because an instruction has no room for
+/// it.
 #[derive(Default)]
-struct Tables {
-    texts: Vec<Box<[u8]>>,
-    binaries: Vec<BinaryText>,
+struct Tables<'p> {
+    frozen: Freezing<'p>,
     whys: Vec<Why>,
 }
 
-impl Tables {
-    fn text(&mut self, text: &[u8]) -> Result<TextId, Unfit> {
-        add(&mut self.texts, text.into()).map(TextId)
-    }
-
-    fn binary(&mut self, bytes: &[u8], len: u64) -> Result<BinaryId, Unfit> {
-        let bytes = bytes.into();
-        add(&mut self.binaries, BinaryText { bytes, len }).map(BinaryId)
-    }
-
+impl Tables<'_> {
     fn why(&mut self, why: Why) -> Result<WhyId, Unfit> {
         add(&mut self.whys, why).map(WhyId)
-    }
-
-    /// How much is in each table.
-    fn lens(&self) -> [usize; 3] {
-        [self.texts.len(), self.binaries.len(), self.whys.len()]
-    }
-
-    /// Take out everything added since [`Self::lens`] gave `lens`.
-    fn cut(&mut self, [texts, binaries, whys]: [usize; 3]) {
-        self.texts.truncate(texts);
-        self.binaries.truncate(binaries);
-        self.whys.truncate(whys);
     }
 }
 
@@ -337,6 +286,15 @@ impl From<Broken> for Unfit {
     }
 }
 
+impl From<NotFrozen> for Unfit {
+    fn from(why: NotFrozen) -> Self {
+        match why {
+            NotFrozen::Full => Unfit::TooLong,
+            NotFrozen::TooFewBytes => Unfit::Broken(Broken::TooFewBytes),
+        }
+    }
+}
+
 impl From<Missing> for Unfit {
     fn from(m: Missing) -> Self {
         Unfit::Missing(m)
@@ -345,22 +303,22 @@ impl From<Missing> for Unfit {
 
 /// Take `f` as far as registers. `this` is the function's own index, which a
 /// call to `self` means. A toplevel has none, and cannot call itself.
-fn fit(
-    source: &Source<'_>,
+fn fit<'p>(
+    source: &Source<'p>,
     f: &LoweredFn,
     this: Option<FuncIdx>,
-    tables: &mut Tables,
+    tables: &mut Tables<'p>,
 ) -> Result<Fitted, Stop> {
     let name = format!("{}.{}", f.module, f.name);
-    let before = tables.lens();
+    let whys = tables.whys.len();
     let mut fitted = fit_core(source, &f.core, this, tables);
     // A long literal is built a piece at a time only here, so that a function
     // with room for its literals makes the cells it always did.
     if fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
         && let Some(core) = literals::in_pieces(&f.core)
     {
-        // Nothing names what the first try put in the tables.
-        tables.cut(before);
+        // Nothing names what the first try gave. Its literals are the second's too.
+        tables.whys.truncate(whys);
         fitted = fit_core(source, &core, this, tables);
     }
     let why = match fitted {
@@ -377,11 +335,11 @@ fn fit(
     Ok(Fitted::bad(name, f.core.params.len(), why))
 }
 
-fn fit_core(
-    source: &Source<'_>,
+fn fit_core<'p>(
+    source: &Source<'p>,
     core: &CoreFn,
     this: Option<FuncIdx>,
-    tables: &mut Tables,
+    tables: &mut Tables<'p>,
 ) -> Result<Body, Unfit> {
     if core.params.len() > MAX_PARAMS {
         return Err(Unfit::TooMany(Limit::Parameters));

@@ -22,6 +22,7 @@ use scarlet_ir::core_ir::{ConstId, FuncIdx, GlobalSlot};
 use scarlet_ir::intrinsic::Intrinsic;
 
 use crate::array::End;
+use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
 use crate::value::{Float, SmallInt, Tag, Value};
@@ -29,11 +30,10 @@ use crate::value::{Float, SmallInt, Tag, Value};
 mod fields;
 
 pub(crate) use fields::{
-    Arg, ArgList, Args, Assign, AssignList, BinaryId, BitsOp, BlockId, Dead, DeadList, Dst,
-    DstList, EntryPc, Hands, Hit, HitList, Hits, IntTable, Last, Length, Lists, LookList, Looks,
-    MaybeDst, MaybeHit, Names, Near, Newline, Part, Pc, Place, PlaceList, Places, Reg, Role, Room,
-    Sets, ShareList, Shared, Shares, Split, SplitWide, Src, Table, Taken, TextId, Unplaced, VReg,
-    WhyId,
+    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
+    Hands, Hit, HitList, Hits, IntTable, Last, Length, Lists, LookList, Looks, MaybeDst, MaybeHit,
+    Names, Near, Newline, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets, ShareList,
+    Shared, Shares, Split, SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, LastReg, OwnEntry, OwnRoom};
 
@@ -163,12 +163,9 @@ instructions! {
     /// audited load has these, after an instruction that writes a value whose
     /// type says something of it, and where a function starts.
     AuditMade { src: Src<R>, may: Makes },
+    /// A value that is no cell of the heap, as the program's strings and binaries
+    /// are not ([`crate::frozen`]).
     Const { dst: Dst<R>, value: Value },
-    /// A new string. It is made each time the instruction runs, until
-    /// constants get a shared area of their own.
-    Str { dst: Dst<R>, text: TextId },
-    /// A new binary, made each time like [`Ins::Str`].
-    BinaryConst { dst: Dst<R>, bits: BinaryId },
     /// A binary operation ([`BitsOp`]).
     Bits { dst: Dst<R>, op: BitsOp, args: Looks<R, 8> },
     BitsWide { dst: Dst<R>, op: BitsOp, args: LookList },
@@ -380,7 +377,7 @@ instructions! {
     /// so the two zeros match each other.
     JumpUnlessFloat { src: Src<R>, x: f64, to: R::To },
     /// Continue at `to` unless `src` is the string `text`.
-    JumpUnlessStr { src: Src<R>, text: TextId, to: R::To },
+    JumpUnlessStr { src: Src<R>, text: Lit, to: R::To },
     /// A new tuple holding `elements`. One with a number at its end has that
     /// many.
     Tuple2 { dst: Dst<R>, elements: [Shared<R>; 2] },

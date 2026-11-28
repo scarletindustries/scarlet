@@ -158,7 +158,7 @@ fn set_up(
     code: &'static Code,
     case: Case,
 ) -> (Vec<Value>, Vec<Result<Value, i64>>) {
-    m.rest.heap = Heap::new(code.ctors.clone());
+    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
     m.rest.globals = Vec::new();
     set_up_in(m, case)
 }
@@ -594,7 +594,7 @@ fn what_is_no_array_is_not_taken_apart() {
         let body = vec![ins, Ins::Bad { why: WhyId(0) }, Ins::Bad { why: WhyId(9) }];
         let code = function_of(ReadsClosure::Nothing, 0, 20, body, lists, ctors().0);
         on_a_machine(|m| {
-            m.rest.heap = Heap::new(code.ctors.clone());
+            m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
             m.rest.globals = Vec::new();
             let (other, item) = (a_cell(&mut m.rest.heap, 1), a_cell(&mut m.rest.heap, 2));
             for wrong in [other, small(7), Value::NIL] {
@@ -769,7 +769,7 @@ fn arrays_are_joined_in_their_order() {
                 let code = asks(join);
                 on_a_machine(|m| {
                     let what = format!("{left:?} {right:?} {join:?} {held:?}");
-                    m.rest.heap = Heap::new(code.ctors.clone());
+                    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                     m.rest.globals = Vec::new();
                     let heap = &mut m.rest.heap;
                     let (a, a_items) = array_of_kind(heap, left);
@@ -829,7 +829,7 @@ fn arrays_are_joined_in_their_order() {
             });
             on_a_machine(|m| {
                 let what = format!("{of:?} {held}");
-                m.rest.heap = Heap::new(code.ctors.clone());
+                m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                 m.rest.globals = Vec::new();
                 let (a, items) = array_of_kind(&mut m.rest.heap, of);
                 m.rest.heap.own(a).expect("live");
@@ -858,7 +858,7 @@ fn an_array_may_be_pushed_onto_itself() {
             end: End::Front,
         });
         on_a_machine(|m| {
-            m.rest.heap = Heap::new(code.ctors.clone());
+            m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
             m.rest.globals = Vec::new();
             let (whole, items) = array_of_kind(&mut m.rest.heap, Of::Both(5));
             let before = registers(&[(FROM, whole)]);
@@ -901,7 +901,7 @@ fn a_freed_element_stops_the_run() {
             let code = asks_with(ins, lists);
             for (how, n) in [(Grown::AsItIs, 9), (Grown::Pushed, 9), (Grown::AsItIs, 40)] {
                 on_a_machine(|m| {
-                    m.rest.heap = Heap::new(code.ctors.clone());
+                    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                     m.rest.globals = Vec::new();
                     let heap = &mut m.rest.heap;
                     let freed = Value::cell(a_freed_cell(heap, 2));
@@ -933,7 +933,7 @@ fn a_freed_element_stops_the_run() {
             ] {
                 let code = asks_with(ins, lists);
                 on_a_machine(|m| {
-                    m.rest.heap = Heap::new(code.ctors.clone());
+                    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                     m.rest.globals = Vec::new();
                     let heap = &mut m.rest.heap;
                     let (whole, _) = array_of_kind(heap, Of::Both(5));
@@ -968,7 +968,7 @@ fn an_element_that_is_counted_and_not_there_stops_the_run() {
         let (ins, lists) = split_of(asked, Arg::shared(FROM), None);
         let code = asks_with(ins, lists);
         on_a_machine(|m| {
-            m.rest.heap = Heap::new(code.ctors.clone());
+            m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
             m.rest.globals = Vec::new();
             let items: Vec<Value> = (0..n).map(|i| small(i as i64)).collect();
             let whole = array::from_values(&mut m.rest.heap, &items).expect("room");
@@ -1118,7 +1118,7 @@ fn a_long_literal_takes_what_its_registers_give_up() {
             let (ins, lists) = literal_of(&items);
             let code = asks_with(ins, lists);
             on_a_machine(|m| {
-                m.rest.heap = Heap::new(code.ctors.clone());
+                m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                 m.rest.globals = Vec::new();
                 let heap = &mut m.rest.heap;
                 let cells = (0..).map(|i| a_cell(heap, i));
@@ -1237,7 +1237,7 @@ fn the_length_of_the_longest_range_is_a_big_int() {
             src: Src(FROM),
         });
         on_a_machine(|m| {
-            m.rest.heap = Heap::new(code.ctors.clone());
+            m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
             m.rest.globals = Vec::new();
             let range = array::range(&mut m.rest.heap, start, end).expect("room");
             run_with(m, code, &registers(&[(FROM, range)]));
@@ -1273,7 +1273,7 @@ fn a_cell_with_no_elements_stops_what_takes_it_apart() {
                 let (ins, lists) = uncons_of(head, src);
                 let code = asks_with(ins, lists);
                 on_a_machine(|m| {
-                    m.rest.heap = Heap::new(code.ctors.clone());
+                    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                     m.rest.globals = Vec::new();
                     let whole = Value::cell(m.rest.heap.make(kind, words).expect("room"));
                     let before = registers(&[(FROM, whole)]);
@@ -1312,7 +1312,7 @@ fn the_empty_array_is_grown_and_joined() {
             for ((ins, lists), n) in pushes {
                 let code = asks_with(ins, lists);
                 on_a_machine(|m| {
-                    m.rest.heap = Heap::new(code.ctors.clone());
+                    m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                     m.rest.globals = Vec::new();
                     let heap = &mut m.rest.heap;
                     let (x, y) = (a_cell(heap, 1), a_cell(heap, 2));
@@ -1339,7 +1339,7 @@ fn the_empty_array_is_grown_and_joined() {
     for of in ARRAYS {
         for first in [false, true] {
             on_a_machine(|m| {
-                m.rest.heap = Heap::new(code.ctors.clone());
+                m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                 m.rest.globals = Vec::new();
                 let (other, items) = array_of_kind(&mut m.rest.heap, of);
                 let made = m.rest.heap.made();
@@ -1389,7 +1389,7 @@ fn an_array_of_no_elements_is_no_cell() {
 fn the_empty_array_is_parts_to_write() {
     on_a_machine(|m| {
         let (ctors, by_width) = as_wide_as_you_like();
-        m.rest.heap = Heap::new(ctors);
+        m.rest.heap = Heap::new(ctors, Frozen::default());
         m.rest.globals = Vec::new();
         let heap = &mut m.rest.heap;
         let handle = Value::cell(heap.make(Kind::Handle, &[41]).expect("room"));
@@ -1411,7 +1411,7 @@ fn the_empty_array_is_parts_to_write() {
 fn what_is_no_array_is_not_written_in_parts() {
     on_a_machine(|m| {
         let (ctors, by_width) = as_wide_as_you_like();
-        m.rest.heap = Heap::new(ctors);
+        m.rest.heap = Heap::new(ctors, Frozen::default());
         m.rest.globals = Vec::new();
         let heap = &mut m.rest.heap;
         let handle = Value::cell(heap.make(Kind::Handle, &[41]).expect("room"));

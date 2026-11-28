@@ -79,7 +79,8 @@ pub(crate) fn read(v: Value) -> Result<f64, Stop> {
         | View::EmptyArray
         | View::Func(_)
         | View::Cell(_)
-        | View::Nullary(_)) => Err(Stop::broken(Broken::FloatOperation(v))),
+        | View::Nullary(_)
+        | View::Frozen(_)) => Err(Stop::broken(Broken::FloatOperation(v))),
     }
 }
 

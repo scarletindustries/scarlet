@@ -13,11 +13,10 @@ use crate::Stop;
 use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
 use crate::binary::{self, Bits};
-use crate::code::{
-    BinaryId, BitsOp, Built, Code, CtorOf, Entry, MaybeHit, Pc, PlaceList, Reg, TextId,
-};
+use crate::code::{BitsOp, Built, Code, CtorOf, Entry, MaybeHit, Pc, PlaceList, Reg};
 use crate::float;
 use crate::frame::WINDOW;
+use crate::frozen::Lit;
 use crate::heap::{Cell, DeadCell, Fault, Heap, Kind, Shape};
 use crate::host::{Host, IoError};
 use crate::http;
@@ -27,6 +26,7 @@ use crate::map;
 use crate::ops::{Arith, Compare, NumOp};
 use crate::show;
 use crate::stop::{Broken, Missing, fault};
+use crate::text;
 use crate::value::{Value, View};
 
 mod net;
@@ -124,11 +124,9 @@ impl<'c> Rest<'c, '_> {
             // The ASCII built-ins read whole bytes only, as the old VM's did.
             // A last byte that is not whole is left out.
             Intrinsic::BinaryByteAt => {
-                let b = self.binary(v)?;
+                let b = binary::open(&self.heap, v).ok_or_else(|| not_binary(v))?;
                 let found = match self.int_of(args.get(1))? {
-                    Int::Small(i) => u64::try_from(i)
-                        .ok()
-                        .and_then(|i| binary::whole_byte(&self.heap, b, i)),
+                    Int::Small(i) => u64::try_from(i).ok().and_then(|i| b.whole_byte(i)),
                     Int::Big(_) => None,
                 };
                 let n = found.map_or(-1, i64::from);
@@ -225,8 +223,7 @@ impl<'c> Rest<'c, '_> {
                 }
             }
             Intrinsic::StringInspect => {
-                let mut text = Vec::new();
-                self.show(v, &mut text)?;
+                let text = self.show(v)?;
                 Ok(Value::cell(self.heap.string(&text).map_err(fault)?))
             }
             // Adjacent delimiters give empty pieces, and an empty `on` gives
@@ -313,12 +310,10 @@ impl<'c> Rest<'c, '_> {
                 bigint::value(&mut self.heap, n).map_err(fault)
             }
             Intrinsic::StringLength => {
-                let Some(cell) = v.as_cell().filter(|_| self.is_string(v)) else {
+                let Some(text) = text::of(&self.heap, v) else {
                     return Err(Stop::broken(Broken::StringLength(v.view())));
                 };
-                let mut bytes = Vec::with_capacity(self.heap.string_len(cell));
-                self.heap.read_string(cell, &mut bytes);
-                let n = match std::str::from_utf8(&bytes) {
+                let n = match std::str::from_utf8(&text.to_vec()) {
                     Ok(s) => s.chars().count(),
                     Err(_) => {
                         return Err(Stop::broken(Broken::NotUtf8));
@@ -927,9 +922,7 @@ impl<'c> Rest<'c, '_> {
 
     /// The binary `v` holds.
     fn binary(&self, v: Value) -> Result<Bits, Stop> {
-        v.as_cell()
-            .and_then(|cell| binary::bits(&self.heap, cell))
-            .ok_or_else(|| Stop::broken(Broken::NotBinary(v.view())))
+        binary::bits(&self.heap, v).ok_or_else(|| not_binary(v))
     }
 
     /// The Int `v` as a width or position in bits. It is 0 below zero, as in
@@ -960,13 +953,9 @@ impl<'c> Rest<'c, '_> {
     /// The bytes of the string `v`.
     #[inline(never)]
     fn text_of(&self, v: Value) -> Result<Vec<u8>, Stop> {
-        match v.as_cell() {
-            Some(cell) if self.is_string(v) => {
-                let mut text = Vec::with_capacity(self.heap.string_len(cell));
-                self.heap.read_string(cell, &mut text);
-                Ok(text)
-            }
-            _ => Err(Stop::broken(Broken::NotString(v.view()))),
+        match text::of(&self.heap, v) {
+            Some(text) => Ok(text.to_vec()),
+            None => Err(Stop::broken(Broken::NotString(v.view()))),
         }
     }
 
@@ -1512,7 +1501,8 @@ impl<'c> Rest<'c, '_> {
             | View::EmptyArray
             | View::Func(_)
             | View::Cell(_)
-            | View::Nullary(_)) => Err(Stop::broken(Broken::RangeEnd(v))),
+            | View::Nullary(_)
+            | View::Frozen(_)) => Err(Stop::broken(Broken::RangeEnd(v))),
         }
     }
 
@@ -1540,7 +1530,8 @@ impl<'c> Rest<'c, '_> {
             | View::EmptyArray
             | View::Func(_)
             | View::Cell(_)
-            | View::Nullary(_)) => Err(Stop::broken(Broken::Position(v))),
+            | View::Nullary(_)
+            | View::Frozen(_)) => Err(Stop::broken(Broken::Position(v))),
         }
     }
 
@@ -1631,7 +1622,7 @@ impl<'c> Rest<'c, '_> {
 
     #[inline]
     pub(super) fn is_string(&self, v: Value) -> bool {
-        v.as_cell().is_some_and(|c| self.heap.is(c, Kind::String))
+        text::is(&self.heap, v)
     }
 
     pub(super) fn is_int(&self, v: Value, n: i64) -> bool {
@@ -1680,13 +1671,12 @@ impl<'c> Rest<'c, '_> {
                 NumOp::Order(op) => Value::bool(float::compare(op, x, y)),
             });
         }
-        if op == NumOp::Arith(Arith::Add) && self.is_string(a) && self.is_string(b) {
-            let mut text = Vec::new();
-            for s in [a, b] {
-                if let Some(cell) = s.as_cell() {
-                    self.heap.read_string(cell, &mut text);
-                }
-            }
+        if op == NumOp::Arith(Arith::Add)
+            && let (Some(a), Some(b)) = (text::of(&self.heap, a), text::of(&self.heap, b))
+        {
+            let mut text = Vec::with_capacity(a.room().saturating_add(b.room()));
+            a.read(&mut text);
+            b.read(&mut text);
             return Ok(Value::cell(self.heap.string(&text).map_err(fault)?));
         }
         match op {
@@ -1709,7 +1699,8 @@ impl<'c> Rest<'c, '_> {
             | View::EmptyArray
             | View::Func(_)
             | View::Cell(_)
-            | View::Nullary(_) => int::neg(&mut self.heap, a),
+            | View::Nullary(_)
+            | View::Frozen(_) => int::neg(&mut self.heap, a),
         }
     }
 
@@ -1719,8 +1710,11 @@ impl<'c> Rest<'c, '_> {
 
     /// How `println` and `${x}` show a value.
     #[inline(never)]
-    pub(super) fn show(&self, v: Value, out: &mut Vec<u8>) -> Result<(), Stop> {
-        show::show(&self.heap, self.code, v, out)
+    pub(super) fn show(&self, v: Value) -> Result<Vec<u8>, Stop> {
+        // Enough for most, so that few move as they grow.
+        let mut out = Vec::with_capacity(64);
+        show::show(&self.heap, self.code, v, &mut out)?;
+        Ok(out)
     }
 
     /// The big Int constant `id`, which is `n`.
@@ -1736,37 +1730,24 @@ impl<'c> Rest<'c, '_> {
         Ok(v)
     }
 
-    /// The string constant `text`, in a new cell.
-    #[inline(always)]
-    pub(super) fn text_const(&mut self, text: TextId) -> Result<Value, Stop> {
-        let text = self.code.text(text)?;
-        Ok(Value::cell(self.heap.string(text).map_err(fault)?))
-    }
-
-    /// The binary constant `bits`, in a new cell.
+    /// Whether `v`, which is not the word of the string `lit`, is that string all
+    /// the same.
     #[inline(never)]
-    pub(super) fn binary_const(&mut self, bits: BinaryId) -> Result<Value, Stop> {
-        let b = self.code.binary(bits)?;
-        let cell = binary::make(&mut self.heap, &b.bytes, b.len).map_err(fault)?;
-        Ok(Value::cell(cell))
-    }
-
-    /// Whether `v` is the string constant `text`.
-    #[inline(never)]
-    pub(super) fn is_text(&self, v: Value, text: TextId) -> Result<bool, Stop> {
-        let text = self.code.text(text)?;
-        Ok(match v.as_cell() {
-            Some(cell) if self.is_string(v) => self.heap.string_is(cell, text),
-            _ => false,
-        })
+    pub(super) fn is_text(&self, v: Value, lit: Lit) -> Result<bool, Stop> {
+        // A string is one literal, so a word for another is another string.
+        if v.as_frozen().is_some() {
+            return Ok(false);
+        }
+        let text = text::of_literal(self.heap.frozen(), lit);
+        let text = text.ok_or_else(|| Stop::broken(Broken::NoPlace))?;
+        Ok(text::of(&self.heap, v) == Some(text))
     }
 
     /// Write what `v` shows to the output, and a newline after it if
     /// `newline`.
     #[inline(never)]
     pub(super) fn print(&mut self, v: Value, newline: bool) -> Result<(), Stop> {
-        let mut text = Vec::new();
-        self.show(v, &mut text)?;
+        let mut text = self.show(v)?;
         if newline {
             text.push(b'\n');
         }
@@ -1785,9 +1766,9 @@ impl<'c> Rest<'c, '_> {
             | View::EmptyArray
             | View::Func(_)
             | View::Cell(_)
-            | View::Nullary(_) => {
-                let mut text = Vec::new();
-                self.show(v, &mut text)?;
+            | View::Nullary(_)
+            | View::Frozen(_) => {
+                let text = self.show(v)?;
                 self.heap.string(&text)
             }
         };
@@ -1797,16 +1778,22 @@ impl<'c> Rest<'c, '_> {
     /// The strings in `parts` of `frame`, joined in order.
     #[inline(always)]
     pub(super) fn concat(&mut self, frame: &[Value; WINDOW], parts: &[Reg]) -> Result<Value, Stop> {
-        let mut text = Vec::new();
-        for r in parts {
-            let v = frame.get(usize::from(r.0));
-            let v = v.copied().unwrap_or(Value::NIL);
-            match v.as_cell() {
-                Some(cell) if self.heap.is(cell, Kind::String) => {
-                    self.heap.read_string(cell, &mut text);
-                }
-                _ => return Err(Stop::missing(Missing::Join(v.view()))),
+        let parts = || {
+            parts.iter().map(|r| {
+                let v = frame.get(usize::from(r.0)).copied();
+                v.unwrap_or(Value::NIL)
+            })
+        };
+        let mut room = 0usize;
+        for v in parts() {
+            match text::of(&self.heap, v) {
+                Some(part) => room = room.saturating_add(part.room()),
+                None => return Err(Stop::missing(Missing::Join(v.view()))),
             }
+        }
+        let mut text = Vec::with_capacity(room);
+        for part in parts().filter_map(|v| text::of(&self.heap, v)) {
+            part.read(&mut text);
         }
         Ok(Value::cell(self.heap.string(&text).map_err(fault)?))
     }
@@ -1827,7 +1814,8 @@ impl<'c> Rest<'c, '_> {
             | View::Nil
             | View::Bool(_)
             | View::EmptyArray
-            | View::Nullary(_)) => {
+            | View::Nullary(_)
+            | View::Frozen(_)) => {
                 return Err(Stop::broken(Broken::NotAFunction(v)));
             }
         };
@@ -1894,6 +1882,13 @@ fn wrong_arity(entry: &Entry, argc: usize) -> Stop {
 #[inline(never)]
 fn no_func(func: FuncIdx) -> Stop {
     Stop::missing(Missing::NoFunc(func))
+}
+
+/// The stop for a binary operation on `v`, which is no binary.
+#[cold]
+#[inline(never)]
+fn not_binary(v: Value) -> Stop {
+    Stop::broken(Broken::NotBinary(v.view()))
 }
 
 /// The stop for an array operation on `v`, which is no array.

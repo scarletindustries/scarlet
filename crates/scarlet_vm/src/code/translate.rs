@@ -125,11 +125,11 @@ pub(super) struct Miss {
 
 /// The instructions for `core`. `this` is the function's own index, when it
 /// has one.
-pub(super) fn translate<'c>(
-    source: &'c Source<'_>,
+pub(super) fn translate<'c, 'p>(
+    source: &'c Source<'p>,
     core: &'c CoreFn,
     this: Option<FuncIdx>,
-    tables: &'c mut Tables,
+    tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
     let survey = survey(core);
     let values = match survey.highest {
@@ -198,10 +198,10 @@ struct Join<'c> {
     params: &'c [CoreBind],
 }
 
-struct Translator<'c> {
-    source: &'c Source<'c>,
+struct Translator<'c, 'p> {
+    source: &'c Source<'p>,
     this: Option<FuncIdx>,
-    tables: &'c mut Tables,
+    tables: &'c mut Tables<'p>,
     /// [`Draft::values`].
     values: u32,
     /// [`Draft::kinds`].
@@ -228,7 +228,7 @@ struct Translator<'c> {
     no_arm: Option<Label>,
 }
 
-impl<'c> Translator<'c> {
+impl<'c, 'p> Translator<'c, 'p> {
     fn small(&self, l: LocalId) -> Option<SmallInt> {
         match self.numbers.get(&l)? {
             Number::Int(n) => Some(*n),
@@ -1181,7 +1181,7 @@ impl<'c> Translator<'c> {
             }
             None => return Err(Missing::NoConst(c.index()).into()),
         };
-        let (src, text) = (src(scrut), self.tables.text(text.as_bytes())?);
+        let (src, text) = (src(scrut), self.tables.frozen.string(text)?);
         self.push(Ins::JumpUnlessStr { src, text, to });
         Ok(to)
     }
@@ -1200,14 +1200,12 @@ impl<'c> Translator<'c> {
                     None => Ins::BigInt { dst, n: *n, id: *c },
                 },
                 Some(Const::Float(x)) => constant(Value::float(*x)),
-                Some(Const::String(text)) => Ins::Str {
-                    dst,
-                    text: self.tables.text(text.as_bytes())?,
-                },
-                Some(Const::Binary { bytes, bit_len }) => Ins::BinaryConst {
-                    dst,
-                    bits: self.tables.binary(bytes, *bit_len)?,
-                },
+                Some(Const::String(text)) => {
+                    constant(Value::frozen(self.tables.frozen.string(text)?))
+                }
+                Some(Const::Binary { bytes, bit_len }) => {
+                    constant(Value::frozen(self.tables.frozen.binary(bytes, *bit_len)?))
+                }
                 None => return Err(Missing::NoConst(c.index()).into()),
             },
             Atom::Nil => constant(Value::NIL),

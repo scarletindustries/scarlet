@@ -13,8 +13,10 @@
 
 use crate::array::{self, Seq};
 use crate::binary;
+use crate::frozen::LitKind;
 use crate::heap::{Cell, Heap, Kind};
 use crate::map;
+use crate::text;
 use crate::value::{Value, View};
 
 /// Whether `a == b`.
@@ -40,13 +42,27 @@ fn pair(heap: &Heap, a: Value, b: Value, todo: &mut Vec<(Value, Value)>) -> bool
     if a.bits() == b.bits() {
         return true;
     }
+    match (a.as_cell(), b.as_cell()) {
+        (Some(x), Some(y)) => cells(heap, x, y, todo),
+        // No cell equals a word that is none, but a string's or a binary's equals
+        // a literal.
+        (Some(_), None) | (None, Some(_)) => literal(heap, a, b),
+        (None, None) => words(heap, a, b),
+    }
+}
+
+/// Two values that are no cells, and not the same word.
+fn words(heap: &Heap, a: Value, b: Value) -> bool {
     match (a.view(), b.view()) {
         (View::Float(x), View::Float(y)) => x == y,
-        (View::Cell(x), View::Cell(y)) => cells(heap, x, y, todo),
-        // Immediates, small Ints and functions with no captures are equal
-        // only when they are the same word, which the check above decided.
-        // A small Int never equals a big one: a number has one form. Neither
-        // does the empty array equal a cell, because no array's cell is empty.
+        // A string is one literal, so two words for strings are two strings.
+        (View::Frozen(x), View::Frozen(y)) => {
+            x.kind() == LitKind::Binary && y.kind() == LitKind::Binary && literal(heap, a, b)
+        }
+        // Immediates, small Ints and functions with no captures are equal only
+        // when they are the same word. A small Int never equals a big one: a
+        // number has one form. Neither does the empty array equal a cell, because
+        // no array's cell is empty.
         (
             View::Float(_)
             | View::Int(_)
@@ -55,59 +71,70 @@ fn pair(heap: &Heap, a: Value, b: Value, todo: &mut Vec<(Value, Value)>) -> bool
             | View::EmptyArray
             | View::Func(_)
             | View::Nullary(_)
-            | View::Cell(_),
+            | View::Cell(_)
+            | View::Frozen(_),
             _,
         ) => false,
     }
 }
 
+/// Two strings or two binaries, one of which is a literal. Two values that are
+/// not both one or the other differ.
+fn literal(heap: &Heap, a: Value, b: Value) -> bool {
+    if let (Some(a), Some(b)) = (text::of(heap, a), text::of(heap, b)) {
+        return a == b;
+    }
+    binaries(heap, a, b)
+}
+
+/// Two binaries. Two values that are not both binaries differ.
+fn binaries(heap: &Heap, a: Value, b: Value) -> bool {
+    match (binary::open(heap, a), binary::open(heap, b)) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, _) | (_, None) => false,
+    }
+}
+
+// Out of line, so that a pair decided without a look at the heap stays short.
+#[inline(never)]
 fn cells(heap: &Heap, x: Cell, y: Cell, todo: &mut Vec<(Value, Value)>) -> bool {
-    let kx = heap.kind(x);
-    if matches!(kx, Some(Kind::ArrayFlat | Kind::ArrayRoot | Kind::Range)) {
-        return arrays(heap, Value::cell(x), Value::cell(y), todo);
-    }
-    // A slice equals a binary holding the same bits.
-    if let (Some(a), Some(b)) = (binary::bits(heap, x), binary::bits(heap, y)) {
-        return binary::equal(heap, a, b);
-    }
-    let (Some(kx), Some(ky)) = (kx, heap.kind(y)) else {
+    let Some(kind) = heap.kind(x) else {
         return false;
     };
-    if kx != ky {
-        return false;
-    }
-    match kx {
+    let same = heap.is(y, kind);
+    match kind {
         Kind::String => {
-            let mut text = Vec::with_capacity(heap.string_len(x));
-            heap.read_string(x, &mut text);
-            heap.string_is(y, &text)
+            let y = text::of(heap, Value::cell(y));
+            y.is_some() && text::of(heap, Value::cell(x)) == y
         }
-        Kind::BigInt => heap.read_big_int(x) == heap.read_big_int(y),
+        // Two cells of different kinds may be one array, or one binary.
+        Kind::ArrayFlat | Kind::ArrayRoot | Kind::Range => {
+            arrays(heap, Value::cell(x), Value::cell(y), todo)
+        }
+        Kind::Binary | Kind::BinarySlice => binaries(heap, Value::cell(x), Value::cell(y)),
+        // A number has one form, and so its cells have the same words.
+        Kind::BigInt => same && heap.data(x) == heap.data(y),
         Kind::Ctor => {
             heap.ctor_of(x) == heap.ctor_of(y)
                 && queue(todo, heap.values(x).collect(), heap.values(y).collect())
         }
         // A closure's first value is its function.
         Kind::Closure | Kind::Tuple => {
-            queue(todo, heap.values(x).collect(), heap.values(y).collect())
+            same && queue(todo, heap.values(x).collect(), heap.values(y).collect())
         }
         // A handle is the same one only when the host's number is.
-        Kind::Handle => heap.data(x) == heap.data(y),
-        Kind::Map | Kind::MapNode | Kind::MapCollision => match map::equal_parts(heap, x, y) {
-            Some(pairs) => {
-                todo.extend(pairs.into_iter().rev());
-                true
+        Kind::Handle => same && heap.data(x) == heap.data(y),
+        Kind::Map | Kind::MapNode | Kind::MapCollision => {
+            match same.then(|| map::equal_parts(heap, x, y)).flatten() {
+                Some(pairs) => {
+                    todo.extend(pairs.into_iter().rev());
+                    true
+                }
+                None => false,
             }
-            None => false,
-        },
-        // Arrays and binaries were compared above; a tree's inner nodes are
-        // never values.
-        Kind::ArrayFlat
-        | Kind::ArrayRoot
-        | Kind::ArrayBranch
-        | Kind::Range
-        | Kind::Binary
-        | Kind::BinarySlice => false,
+        }
+        // It is never a value.
+        Kind::ArrayBranch => false,
     }
 }
 
@@ -172,7 +199,8 @@ fn is_int(heap: &Heap, v: Value, n: i128) -> bool {
         | View::EmptyArray
         | View::Func(_)
         | View::Cell(_)
-        | View::Nullary(_) => false,
+        | View::Nullary(_)
+        | View::Frozen(_) => false,
     }
 }
 

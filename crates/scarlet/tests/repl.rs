@@ -81,6 +81,50 @@ fn an_empty_array_is_kept_between_entries() {
     assert_eq!(out.trim(), "Some(found)\n[]\n[1]\nTrue", "{out}");
 }
 
+/// A string that an entry binds is the same one to a later entry, which spells it again,
+/// makes it or looks it up, whether the entry spelt it or made it. The entries are programs
+/// of their own.
+#[test]
+fn a_string_is_kept_between_entries() {
+    let long = "漢é text ".repeat(300);
+    let out = repl(&format!(
+        "import scarlet/map\n\
+         import scarlet/string\n\
+         s = \"text\"\n\
+         t = \"te${{\"xt\"}}\"\n\
+         unused = \"before the others\"\n\
+         long = \"{long}\"\n\
+         m = map::set(map::set(map::new(), s, [long]), \"other\", [\"x\", s])\n\
+         \"text\"\n\
+         (s, t, s == t, s == \"text\", t == \"text\")\n\
+         map::get(m, \"other\")\n\
+         map::get(m, t) == Some([\"{long}\"])\n\
+         string::length(long)\n\
+         match t {{ \"text\" -> \"found\"\n _ -> \"lost\" }}\n\
+         f = fn() s + t\n\
+         f()\n\
+         <<>> == <<s:utf8>>\n\
+         \"\"\n\
+         s\n",
+    ));
+    let lines: Vec<&str> = out.lines().collect();
+    let want = [
+        "text",
+        "(text, text, True, True, True)",
+        "Some(",
+        "  [x, text]",
+        ")",
+        "True",
+        "2400",
+        "found",
+        "texttext",
+        "False",
+        "",
+        "text",
+    ];
+    assert_eq!(lines, want, "{out}");
+}
+
 /// `"x" + "y"` and `100 + 200` occupy the identical `Span` when each entry is
 /// parsed on its own, so the second must not retype the first.
 #[test]

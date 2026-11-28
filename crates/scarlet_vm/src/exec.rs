@@ -220,7 +220,7 @@ impl<'c, 'h> Machine<'c, 'h> {
                 globals: vec![Value::NIL; code.globals as usize],
                 env: None,
                 ran: Vec::new(),
-                heap: Heap::new(code.ctors.clone()),
+                heap: Heap::new(code.ctors.clone(), code.frozen.clone()),
             },
         }
     }
@@ -322,11 +322,9 @@ impl<'c, 'h> Machine<'c, 'h> {
         if v.bits() == Value::NIL.bits() {
             return Ok(None);
         }
-        let mut text = Vec::new();
-        let shown = self.rest.show(v, &mut text);
+        let shown = self.rest.show(v);
         self.rest.release(v)?;
-        shown?;
-        Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+        Ok(Some(String::from_utf8_lossy(&shown?).into_owned()))
     }
 
     /// Give up everything a finished run still holds: its result, every
@@ -452,14 +450,6 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             }
             Ins::AuditMade { src, may } => check_made(&rest.heap, win.look(src), may)?,
             Ins::Const { dst, value } => win.put(&mut rest.heap, dst, value)?,
-            Ins::Str { dst, text } => {
-                let v = rest.text_const(text)?;
-                win.put(&mut rest.heap, dst, v)?;
-            }
-            Ins::BinaryConst { dst, bits } => {
-                let v = rest.binary_const(bits)?;
-                win.put(&mut rest.heap, dst, v)?;
-            }
             Ins::Bits { dst, op, args } => bits(win.lend(), rest, dst, op, args.regs())?,
             Ins::BitsWide { dst, op, args } => {
                 bits(win.lend(), rest, dst, op, args.regs(&code.lists))?;
@@ -999,7 +989,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 }
             }
             Ins::JumpUnlessStr { src, text, ref to } => {
-                if !rest.is_text(win.look(src), text)? {
+                let v = win.look(src);
+                if v.bits() != Value::frozen(text).bits() && !rest.is_text(v, text)? {
                     pc = to.index();
                 }
             }
@@ -1066,7 +1057,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                     | View::EmptyArray
                     | View::Func(_)
                     | View::Cell(_)
-                    | View::Nullary(_)) => {
+                    | View::Nullary(_)
+                    | View::Frozen(_)) => {
                         return Err(Stop::broken(Broken::NotOnNonBool(v)));
                     }
                 };
@@ -1211,7 +1203,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 | View::EmptyArray
                 | View::Func(_)
                 | View::Cell(_)
-                | View::Nullary(_)) => {
+                | View::Nullary(_)
+                | View::Frozen(_)) => {
                     return Err(Stop::missing(Missing::Branch(v)));
                 }
             },
