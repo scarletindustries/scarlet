@@ -315,6 +315,10 @@ suite! {
         // shared, of one field and of many, set to numbers, to cells and to the
         // record itself, and of a variant that an arm has matched.
         record_updates,
+        // Keys that are strings or binaries or hold them: spelt and made, cut from
+        // any bit on, and alike but for zeros at the end, in maps whose order this
+        // pins.
+        map_keys,
         // The empty array from everything that can make one, and everything that
         // reads one.
         empty_arrays,

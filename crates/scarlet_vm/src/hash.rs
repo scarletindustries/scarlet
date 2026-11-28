@@ -27,7 +27,7 @@ use scarlet_ir::core_ir::VariantRef;
 
 use crate::array::{self, Seq};
 use crate::bigint;
-use crate::binary::{self, Bits};
+use crate::binary::{self, Opened};
 use crate::frozen::LitKind;
 use crate::heap::{Cell, Heap, Kind};
 use crate::map;
@@ -61,14 +61,33 @@ enum Tag {
 
 /// `v`'s hash.
 pub(crate) fn hash(heap: &Heap, v: Value) -> u64 {
-    // Nearly every Int key is small, so that is asked first.
-    let big = || bigint::wide(heap, v).and_then(|n| i64::try_from(n).ok());
-    if let Some(n) = v.small_int().or_else(big) {
-        return permute(n.cast_unsigned() ^ K0);
+    // Nearly every key is a small Int or a string, so those are asked first.
+    if let Some(n) = v.small_int() {
+        return number(n);
+    }
+    if let Some(text) = text::of(heap, v) {
+        let mut s = Sip::<1, 3>::new(K0, K1);
+        string(&mut s, text);
+        return s.finish();
+    }
+    other(heap, v)
+}
+
+/// [`hash`] of an Int of 64 bits.
+#[inline]
+fn number(n: i64) -> u64 {
+    permute(n.cast_unsigned() ^ K0)
+}
+
+/// [`hash`] of what is neither a small Int nor a string.
+#[inline(never)]
+fn other(heap: &Heap, v: Value) -> u64 {
+    if let Some(n) = bigint::wide(heap, v).and_then(|n| i64::try_from(n).ok()) {
+        return number(n);
     }
     let mut s = Sip::<1, 3>::new(K0, K1);
-    // Empty until `v` holds other values, so a key that holds none, like an
-    // Int or a string, hashes without allocating.
+    // Empty until `v` holds other values, so a key that holds none, like a
+    // Float or a binary, hashes without allocating.
     let mut todo = Vec::new();
     one(heap, v, &mut s, &mut todo);
     while let Some(v) = todo.pop() {
@@ -103,8 +122,16 @@ fn one(heap: &Heap, v: Value, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
         View::Cell(cell) => self::cell(heap, cell, s, todo),
         // As the cell with the same bytes would.
         View::Frozen(lit) => match lit.kind() {
-            LitKind::String => string(s, text::of(heap, v)),
-            LitKind::Binary => bits(heap, s, binary::bits(heap, v)),
+            LitKind::String => {
+                if let Some(text) = text::of_literal(heap.frozen(), lit) {
+                    string(s, text);
+                }
+            }
+            LitKind::Binary => {
+                if let Some(b) = binary::open(heap, v) {
+                    bits(s, b);
+                }
+            }
         },
     }
 }
@@ -133,9 +160,15 @@ fn cell(heap: &Heap, cell: Cell, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
         return;
     };
     match kind {
-        Kind::String => string(s, text::of(heap, Value::cell(cell))),
+        Kind::String => {
+            if let Some(text) = text::of_cell(heap, cell) {
+                string(s, text);
+            }
+        }
         Kind::Binary | Kind::BinarySlice => {
-            bits(heap, s, binary::bits(heap, Value::cell(cell)));
+            if let Some(b) = binary::open(heap, Value::cell(cell)) {
+                bits(s, b);
+            }
         }
         Kind::BigInt => big(s, heap.data(cell)),
         Kind::Ctor => {
@@ -191,28 +224,24 @@ fn cell(heap: &Heap, cell: Cell, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
     }
 }
 
-/// A string, in a cell or not: its length, then its bytes.
-fn string(s: &mut Sip<1, 3>, text: Option<Text<'_>>) {
-    let Some(text) = text else {
-        return;
-    };
+/// A string, in a cell or not: its length in bytes, then its words. The length
+/// tells apart two strings whose words are the same.
+#[inline]
+fn string(s: &mut Sip<1, 3>, text: Text<'_>) {
     s.tag(Tag::String);
     s.word(text.len() as u64);
-    let (whole, last) = text.split();
-    for word in whole {
+    for word in text.words() {
         s.word(*word);
     }
-    s.bytes(last.as_slice());
 }
 
-/// A binary, in cells or not: its length in bits, then its bytes.
-fn bits(heap: &Heap, s: &mut Sip<1, 3>, bits: Option<Bits>) {
-    let Some(b) = bits else {
-        return;
-    };
+/// A binary, in cells or not: its length in bits, then its words.
+fn bits(s: &mut Sip<1, 3>, b: Opened<'_>) {
     s.tag(Tag::Binary);
-    s.word(b.len);
-    s.bytes(&binary::bytes(heap, b));
+    s.word(b.len());
+    for word in b.words() {
+        s.word(word);
+    }
 }
 
 /// What kind of plain value a [`Tag::Word`] word is, in its top 16 bits.
@@ -279,13 +308,11 @@ fn queue(todo: &mut Vec<Value>, parts: Vec<Value>) {
     todo.extend(parts.into_iter().rev());
 }
 
-/// SipHash-`C`-`D`, fed a stream of bytes.
+/// SipHash-`C`-`D`, fed whole words, which are its message's bytes eight at a
+/// time.
 struct Sip<const C: usize, const D: usize> {
     v: [u64; 4],
-    /// Bytes not yet a whole word, the first in the low byte.
-    tail: u64,
-    tail_len: usize,
-    /// Bytes fed so far.
+    /// Words fed so far.
     len: u64,
 }
 
@@ -299,8 +326,6 @@ impl<const C: usize, const D: usize> Sip<C, D> {
                 k0 ^ 0x6c79_6765_6e65_7261,
                 k1 ^ 0x7465_6462_7974_6573,
             ],
-            tail: 0,
-            tail_len: 0,
             len: 0,
         }
     }
@@ -312,26 +337,8 @@ impl<const C: usize, const D: usize> Sip<C, D> {
 
     #[inline]
     fn word(&mut self, w: u64) {
-        if self.tail_len == 0 {
-            self.len = self.len.wrapping_add(8);
-            self.compress(w);
-        } else {
-            self.bytes(&w.to_le_bytes());
-        }
-    }
-
-    fn bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.tail |= u64::from(b) << (self.tail_len << 3);
-            self.tail_len = self.tail_len.saturating_add(1);
-            self.len = self.len.wrapping_add(1);
-            if self.tail_len == 8 {
-                let m = self.tail;
-                self.tail = 0;
-                self.tail_len = 0;
-                self.compress(m);
-            }
-        }
+        self.len = self.len.wrapping_add(1);
+        self.compress(w);
     }
 
     #[inline]
@@ -345,8 +352,8 @@ impl<const C: usize, const D: usize> Sip<C, D> {
 
     #[inline]
     fn finish(mut self) -> u64 {
-        let m = (self.len & 0xFF) << 56 | self.tail;
-        self.compress(m);
+        // The message's length in bytes, in the top byte of a last word.
+        self.compress(self.len << 59);
         self.v[2] ^= 0xFF;
         for _ in 0..D {
             self.round();

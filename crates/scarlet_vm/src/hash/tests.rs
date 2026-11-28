@@ -1,19 +1,22 @@
 use super::*;
 
-/// The rounds are right: SipHash-2-4 gives the paper's answers
-/// (Appendix A), with the key `00 01 .. 0f` and the message `00 01 ..`.
+/// The rounds are right: SipHash-2-4 gives the answers of its authors, with the key
+/// `00 01 .. 0f` and the message `00 01 ..`, where that is whole words.
 #[test]
-fn siphash_2_4_matches_the_papers_test_vectors() {
-    let k0 = u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]);
-    let k1 = u64::from_le_bytes([8, 9, 10, 11, 12, 13, 14, 15]);
-    let run = |n: u8| {
-        let mut s = Sip::<2, 4>::new(k0, k1);
-        s.bytes(&(0..n).collect::<Vec<u8>>());
+fn siphash_2_4_matches_the_authors_test_vectors() {
+    let word = |from: u64| from.wrapping_mul(0x0101_0101_0101_0101) + 0x0706_0504_0302_0100;
+    let run = |n: u64| {
+        let mut s = Sip::<2, 4>::new(word(0), word(8));
+        (0..n).for_each(|i| s.word(word(i * 8)));
         s.finish()
     };
     assert_eq!(run(0), 0x726f_db47_dd0e_0e31);
-    assert_eq!(run(1), 0x74f8_39c5_93dc_67fd);
-    assert_eq!(run(15), 0xa129_ca61_49be_45e5);
+    assert_eq!(run(1), 0x93f5_f579_9a93_2462);
+    assert_eq!(run(2), 0x3f2a_cc7f_57c2_9bdb);
+    assert_eq!(run(3), 0xb8ad_50c6_f649_af94);
+    // 256 bytes, which the length byte does not tell from none. The authors give no
+    // answer for so many, so this one was worked out with another SipHash.
+    assert_eq!(run(32), 0x999d_0526_d2a7_bfd7);
 }
 
 /// A map's order comes from these hashes, and a program can see it. So
@@ -137,18 +140,6 @@ fn an_int_hashes_the_same_small_or_big() {
     }
 }
 
-/// A word fed whole hashes as its eight bytes fed one at a time.
-#[test]
-fn a_word_is_its_bytes() {
-    let mut a = Sip::<1, 3>::new(K0, K1);
-    a.bytes(&[9]);
-    a.word(0x0102_0304_0506_0708);
-    let mut b = Sip::<1, 3>::new(K0, K1);
-    b.bytes(&[9]);
-    b.bytes(&0x0102_0304_0506_0708u64.to_le_bytes());
-    assert_eq!(a.finish(), b.finish());
-}
-
 /// An array hashes as its elements do, whatever form it has, so a map finds one by another.
 #[test]
 fn an_array_hashes_the_same_in_every_form() {
@@ -193,8 +184,118 @@ fn the_empty_array_hashes_as_an_array_of_length_0() {
     }
 }
 
-/// A string hashes as its length and its bytes, and a binary as its length in bits and its
-/// bytes, in a cell or as a literal. A map keyed by one keeps the order it always had.
+/// The hash of a string and of a binary, worked out outside this crate. A map's order
+/// comes from them, so they are the same on every machine and no change may move one.
+#[test]
+fn the_hash_of_a_string_or_a_binary_is_fixed() {
+    let mut heap = Heap::default();
+    let strings = [
+        ("", 0x4574_1310_afc0_90ee),
+        ("\0", 0xaa24_1113_1089_bfe4),
+        ("a", 0x302a_4e9f_ac6d_87cd),
+        ("a\0", 0xcdc9_e28f_efb1_5bf7),
+        ("abcdefg", 0x55cc_2d54_6673_a0b6),
+        ("abcdefgh", 0x5533_110d_2c2d_66cf),
+        ("abcdefgh\0", 0x4c03_5f6a_3cfe_265a),
+        ("abcdefghi", 0x665a_a6e7_5373_4ac9),
+        ("漢字 aé", 0x9c44_f24c_37d3_7889),
+    ];
+    for (text, want) in strings {
+        let cell = heap.string(text.as_bytes()).expect("room");
+        assert_eq!(hash(&heap, Value::cell(cell)), want, "{text:?}");
+    }
+    let binaries: [(&[u8], u64, u64); 8] = [
+        (b"", 0, 0xbfc3_4f3a_8042_65f8),
+        (b"\0", 8, 0xaa3b_0dfb_9c6d_b69b),
+        (b"a", 8, 0xb933_ec60_4d9a_1eac),
+        (b"abcdefgh", 64, 0xebd1_3471_c272_6cfb),
+        (b"abcdefghi", 72, 0xccd3_e2a5_baca_22b2),
+        (&[0b1010_0000], 3, 0x2ba0_eb22_bca9_014e),
+        (&[0b1010_0000], 4, 0xd096_40a1_3c66_7641),
+        (
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 0x80],
+            74,
+            0xb92c_7f66_187f_2586,
+        ),
+    ];
+    for (bytes, len, want) in binaries {
+        let cell = crate::binary::make(&mut heap, bytes, len).expect("room");
+        assert_eq!(hash(&heap, Value::cell(cell)), want, "{bytes:?} {len}");
+    }
+}
+
+/// Strings and binaries that are not equal hash apart, though their words are the same:
+/// those that differ only in zero bytes or bits at the end, and a string and the binary
+/// of its bytes. So do they inside other values, where one ends and the next starts.
+#[test]
+fn what_differs_only_in_zeros_at_the_end_hashes_apart() {
+    let mut heap = Heap::default();
+    let mut all = Vec::new();
+    for stem in ["", "a", "abcdefgh"] {
+        for zeros in 0..18 {
+            let text = format!("{stem}{}", "\0".repeat(zeros));
+            let bits = text.len() as u64 * 8;
+            all.push(heap.string(text.as_bytes()).expect("room"));
+            for len in [bits, bits + 1, bits + 7] {
+                let bytes = [text.as_bytes(), &[0]].concat();
+                all.push(crate::binary::make(&mut heap, &bytes, len).expect("room"));
+            }
+        }
+    }
+    let alone = all.len();
+    for [x, y] in [
+        ["", "\0"],
+        ["\0", ""],
+        ["a", "\0"],
+        ["a\0", ""],
+        ["", "a\0"],
+    ] {
+        let held = [x, y].map(|t| Value::cell(heap.string(t.as_bytes()).expect("room")));
+        all.push(heap.tuple(&held).expect("room"));
+    }
+    let hashes: Vec<u64> = all.iter().map(|c| hash(&heap, Value::cell(*c))).collect();
+    let distinct: std::collections::HashSet<u64> = hashes.iter().copied().collect();
+    assert_eq!(distinct.len(), hashes.len());
+    let held = all.iter().take(alone).map(|c| {
+        let held = heap
+            .tuple(&[Value::cell(*c), Value::cell(*c)])
+            .expect("room");
+        hash(&heap, Value::cell(held))
+    });
+    let held: std::collections::HashSet<u64> = held.collect();
+    assert_eq!(held.len(), alone);
+}
+
+/// A slice hashes as the owner of its bits does, from any bit on, whatever its owner has
+/// round them.
+#[test]
+fn a_slice_hashes_as_an_owner_does() {
+    let noise: Vec<u8> = (0..60u32).map(|i| (i * 167 + 89) as u8).collect();
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = freezing.binary(&noise, 480).expect("room");
+    let mut heap = Heap::with_literals(freezing.finish());
+    let cell = crate::binary::make(&mut heap, &noise, 480).expect("room");
+    for owner in [Value::cell(cell), Value::frozen(lit)] {
+        let owner = crate::binary::bits(&heap, owner).expect("a binary");
+        for at in 0..130 {
+            for len in (0..=72).chain([127, 128, 129, 191, 192, 193, 320, 350]) {
+                let slice = crate::binary::slice(&mut heap, owner, at, len).expect("room");
+                let slice = Value::cell(slice);
+                let b = crate::binary::bits(&heap, slice).expect("a slice");
+                let bytes = crate::binary::bytes(&heap, b);
+                let whole = crate::binary::make(&mut heap, &bytes, len).expect("room");
+                let hashes = [slice, Value::cell(whole)].map(|v| hash(&heap, v));
+                assert_eq!(hashes[0], hashes[1], "{len} bits from {at}");
+                for v in [slice, Value::cell(whole)] {
+                    heap.release(v.as_cell().expect("a cell")).expect("live");
+                }
+            }
+        }
+    }
+}
+
+/// A string hashes as its length and its words, and a binary as its length in bits and
+/// its words, in a cell or as a literal.
 #[test]
 fn a_literal_hashes_as_a_cell_does() {
     let lens = (0..=17).chain([2016, 2017, 2031, 5000]);
@@ -212,7 +313,11 @@ fn a_literal_hashes_as_a_cell_does() {
         let mut s = Sip::<1, 3>::new(K0, K1);
         s.tag(tag);
         s.word(len);
-        s.bytes(bytes);
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            s.word(u64::from_le_bytes(word));
+        }
         s.finish()
     };
     for ((text, string), binary) in texts.iter().zip(strings).zip(binaries) {

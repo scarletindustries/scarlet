@@ -34,10 +34,10 @@ fn a_literal_reads_as_a_cell_does() {
             assert!(is(&heap, v));
             assert_eq!(text.len(), want.len());
             assert_eq!(text.to_vec(), want.as_bytes());
-            let (whole, last) = text.split();
-            let mut bytes: Vec<u8> = whole.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert!(last.as_slice().len() < 8);
-            bytes.extend(last.as_slice());
+            let mut bytes: Vec<u8> = text.words().iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(bytes.len(), want.len().next_multiple_of(8));
+            assert!(bytes[want.len()..].iter().all(|b| *b == 0));
+            bytes.truncate(want.len());
             assert_eq!(bytes, want.as_bytes());
         }
     }
@@ -85,6 +85,50 @@ fn only_the_same_bytes_are_equal() {
             let (a, b) = (of(&heap, cell), of_literal(heap.frozen(), lit));
             assert!(a.is_some() && b.is_some());
             assert_eq!(a == b, i == j, "{i} {j}");
+        }
+    }
+}
+
+/// Two strings of one length are not equal when one byte differs, whichever it is, cells or
+/// literals.
+#[test]
+fn one_other_byte_is_another_string() {
+    for len in (1..=33).chain([2015, 2016, 2017, 2500]) {
+        let text = "q".repeat(len);
+        for at in (0..len)
+            .step_by(if len < 100 { 1 } else { 97 })
+            .chain([len - 1])
+        {
+            let mut other = text.clone();
+            other.replace_range(at..=at, "r");
+            let mut freezing = Freezing::default();
+            let lits = [&text, &other].map(|t| freezing.string(t).expect("room"));
+            let mut heap = Heap::with_literals(freezing.finish());
+            let cells = [&text, &other, &text].map(|t| heap.string(t.as_bytes()).expect("room"));
+            let [a, b, again] = cells.map(Value::cell);
+            let [x, y] = lits.map(Value::frozen);
+            for (left, right, want) in [
+                (a, again, true),
+                (a, x, true),
+                (y, b, true),
+                (a, b, false),
+                (a, y, false),
+                (x, b, false),
+                (x, y, false),
+            ] {
+                let same = of(&heap, left) == of(&heap, right);
+                assert_eq!(same, want, "byte {at} of {len}");
+                assert_eq!(
+                    crate::eq::equal(&heap, left, right),
+                    want,
+                    "byte {at} of {len}"
+                );
+                assert_eq!(
+                    crate::eq::equal(&heap, right, left),
+                    want,
+                    "byte {at} of {len}"
+                );
+            }
         }
     }
 }

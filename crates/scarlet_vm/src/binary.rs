@@ -166,8 +166,8 @@ fn data_byte(data: &[u64], i: u64) -> u8 {
 }
 
 /// Some [`Bits`] with their owner's words in hand. Whatever reads more than
-/// one byte reads through this, so that it looks the owner up once and not
-/// once for every byte.
+/// one byte or word reads through this, so that it looks the owner up once and
+/// not each time.
 #[derive(Clone, Copy)]
 pub(crate) struct Opened<'h> {
     data: &'h [u64],
@@ -217,7 +217,13 @@ fn open_other(heap: &Heap, v: Value) -> Option<Opened<'_>> {
     b.map(|b| opened(heap, b))
 }
 
-impl Opened<'_> {
+impl<'h> Opened<'h> {
+    /// How many bits there are.
+    #[inline]
+    pub(crate) fn len(self) -> u64 {
+        self.len
+    }
+
     /// Whole byte `i`, or `None` past the last whole one.
     #[inline]
     pub(crate) fn whole_byte(self, i: u64) -> Option<u8> {
@@ -225,8 +231,78 @@ impl Opened<'_> {
     }
 
     /// Whether the two hold the same bits.
+    // Nearly every two runs that are compared are short or differ in their first
+    // word, as a pattern's prefix does, so that word is asked first.
+    #[inline]
     pub(crate) fn same(self, b: Opened<'_>) -> bool {
-        self.len == b.len && (0..self.len).step_by(8).all(|i| self.byte(i) == b.byte(i))
+        if self.len != b.len {
+            return false;
+        }
+        match self.len {
+            0 => true,
+            n @ 1..=64 => (self.first() ^ b.first()) >> 64u64.abs_diff(n) == 0,
+            65.. => {
+                self.first() == b.first()
+                    && match (self.in_place(), b.in_place()) {
+                        (Some(x), Some(y)) => same_bits(x, y, self.len),
+                        (None, _) | (_, None) => self.same_rest(b),
+                    }
+            }
+        }
+    }
+
+    /// The first 64 bits, the first one highest. Those past the end are whatever
+    /// the owner has there.
+    #[inline]
+    fn first(self) -> u64 {
+        let (i, s) = (self.at / 64, self.at % 64);
+        let hi = self.owner_word(i).swap_bytes();
+        if s == 0 {
+            return hi;
+        }
+        let lo = self.owner_word(i.saturating_add(1)).swap_bytes();
+        hi << s | lo >> 64u64.abs_diff(s)
+    }
+
+    /// [`Self::same`] of two of one length that start with the same word.
+    #[inline(never)]
+    fn same_rest(self, b: Opened<'_>) -> bool {
+        (1..self.len.div_ceil(64)).all(|k| self.word(k) == b.word(k))
+    }
+
+    /// The bits, eight bytes to a word with the first byte lowest, as an owner
+    /// has them, and zeros behind them in the last.
+    pub(crate) fn words(self) -> impl Iterator<Item = u64> {
+        (0..self.len.div_ceil(64)).map(move |k| self.word(k))
+    }
+
+    /// The owner's words that the bits are in, when they start on one. The last may
+    /// have more bits than these.
+    fn in_place(self) -> Option<&'h [u64]> {
+        if !self.at.is_multiple_of(64) {
+            return None;
+        }
+        let words = self.data.get(1..)?.get(to_usize(self.at / 64)..)?;
+        words.get(..to_usize(self.len.div_ceil(64)))
+    }
+
+    /// Word `k` of [`Self::words`].
+    fn word(self, k: u64) -> u64 {
+        let start = k.saturating_mul(64);
+        let at = self.at.saturating_add(start);
+        let (i, s) = (at / 64, at % 64);
+        // The word may straddle two of the owner's. Bits run from a byte's highest
+        // down, so they are in order in a word whose first byte is highest.
+        let hi = self.owner_word(i).swap_bytes();
+        let lo = self.owner_word(i.saturating_add(1)).swap_bytes();
+        let word = (hi << s | (lo >> 1) >> 63u64.abs_diff(s)).swap_bytes();
+        word & first_bits(self.len.saturating_sub(start))
+    }
+
+    /// Word `i` of the owner's bytes, or 0 past its end.
+    fn owner_word(self, i: u64) -> u64 {
+        let words = self.data.get(1..).unwrap_or_default();
+        words.get(to_usize(i)).copied().unwrap_or(0)
     }
 
     /// The 8 bits from bit `i`. Bits past the end read as 0.
@@ -258,6 +334,26 @@ impl Opened<'_> {
     }
 }
 
+/// Whether `x` and `y`, which are as many words as `len` bits are in, have the same
+/// ones.
+fn same_bits(x: &[u64], y: &[u64], len: u64) -> bool {
+    match (x.split_last(), y.split_last()) {
+        (Some((x, xs)), Some((y, ys))) => {
+            let before = (xs.len() as u64).saturating_mul(64);
+            (x ^ y) & first_bits(len.saturating_sub(before)) == 0 && xs == ys
+        }
+        (None, _) | (_, None) => x.len() == y.len(),
+    }
+}
+
+/// The first `n` bits of a word of bytes, which are all of it from 64 on.
+fn first_bits(n: u64) -> u64 {
+    match n {
+        0..64 => (!(u64::MAX >> n)).swap_bytes(),
+        64.. => u64::MAX,
+    }
+}
+
 /// Word `k` of `b`'s bytes, little-endian. That is bytes `8k` to `8k + 7`,
 /// with the first in the lowest bits. It is `None` when it runs past `b`'s
 /// end. When `b` starts on a word of its owner, as a whole binary does, this
@@ -272,13 +368,7 @@ pub(crate) fn word(heap: &Heap, b: Bits, k: u64) -> Option<u64> {
         let at = usize::try_from((b.at / 64).checked_add(k)?).ok()?;
         return data(heap, b.owner).get(1..)?.get(at).copied();
     }
-    let start = k.checked_mul(64)?;
-    let b = opened(heap, b);
-    let mut bytes = [0u8; 8];
-    for (out, i) in bytes.iter_mut().zip((start..end).step_by(8)) {
-        *out = b.byte(i);
-    }
-    Some(u64::from_le_bytes(bytes))
+    Some(opened(heap, b).word(k))
 }
 
 /// Bytes `from` to `from + n` of `b`, or `None` when they run past its end.

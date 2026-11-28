@@ -21,37 +21,62 @@ use crate::value::{Value, View};
 
 /// Whether `a == b`.
 pub(crate) fn equal(heap: &Heap, a: Value, b: Value) -> bool {
-    // Empty until a pair holds other values, so comparing two that hold none,
-    // like two Ints or two strings, does not allocate.
+    match start(heap, a, b) {
+        Pair::Decided(same) => same,
+        Pair::Cells(x, y) => walk(heap, x, y),
+    }
+}
+
+/// What a look at two values says of them.
+enum Pair {
+    Decided(bool),
+    /// They are two cells, and the first is no string.
+    Cells(Cell, Cell),
+}
+
+#[inline(always)]
+fn start(heap: &Heap, a: Value, b: Value) -> Pair {
+    // Every value but a Float has only one form, so the same word means the
+    // same value. A Float compares as a number, so its two zeros are equal.
+    if a.bits() == b.bits() {
+        return Pair::Decided(true);
+    }
+    match (a.as_cell(), b.as_cell()) {
+        (Some(x), Some(y)) => match text::of_cell(heap, x) {
+            Some(x) => Pair::Decided(match text::of_cell(heap, y) {
+                Some(y) => x == y,
+                None => false,
+            }),
+            None => Pair::Cells(x, y),
+        },
+        // No cell equals a word that is none, but a string's or a binary's equals
+        // a literal.
+        (Some(_), None) | (None, Some(_)) => Pair::Decided(literal(heap, a, b)),
+        (None, None) => Pair::Decided(words(heap, a, b)),
+    }
+}
+
+// Out of line, so that a pair decided without it stays short.
+#[inline(never)]
+fn walk(heap: &Heap, x: Cell, y: Cell) -> bool {
     let mut todo = Vec::new();
-    if !pair(heap, a, b, &mut todo) {
+    if !cells(heap, x, y, &mut todo) {
         return false;
     }
     while let Some((a, b)) = todo.pop() {
-        if !pair(heap, a, b, &mut todo) {
+        let same = match start(heap, a, b) {
+            Pair::Decided(same) => same,
+            Pair::Cells(x, y) => cells(heap, x, y, &mut todo),
+        };
+        if !same {
             return false;
         }
     }
     true
 }
 
-/// Compare one pair. Decide it now, or queue the values it holds.
-fn pair(heap: &Heap, a: Value, b: Value, todo: &mut Vec<(Value, Value)>) -> bool {
-    // Every value but a Float has only one form, so the same word means the
-    // same value. A Float compares as a number, so its two zeros are equal.
-    if a.bits() == b.bits() {
-        return true;
-    }
-    match (a.as_cell(), b.as_cell()) {
-        (Some(x), Some(y)) => cells(heap, x, y, todo),
-        // No cell equals a word that is none, but a string's or a binary's equals
-        // a literal.
-        (Some(_), None) | (None, Some(_)) => literal(heap, a, b),
-        (None, None) => words(heap, a, b),
-    }
-}
-
 /// Two values that are no cells, and not the same word.
+#[inline(never)]
 fn words(heap: &Heap, a: Value, b: Value) -> bool {
     match (a.view(), b.view()) {
         (View::Float(x), View::Float(y)) => x == y,
@@ -80,6 +105,7 @@ fn words(heap: &Heap, a: Value, b: Value) -> bool {
 
 /// Two strings or two binaries, one of which is a literal. Two values that are
 /// not both one or the other differ.
+#[inline(never)]
 fn literal(heap: &Heap, a: Value, b: Value) -> bool {
     if let (Some(a), Some(b)) = (text::of(heap, a), text::of(heap, b)) {
         return a == b;
@@ -95,7 +121,7 @@ fn binaries(heap: &Heap, a: Value, b: Value) -> bool {
     }
 }
 
-// Out of line, so that a pair decided without a look at the heap stays short.
+/// Two cells, the first no string: decide it now, or queue the values they hold.
 #[inline(never)]
 fn cells(heap: &Heap, x: Cell, y: Cell, todo: &mut Vec<(Value, Value)>) -> bool {
     let Some(kind) = heap.kind(x) else {
@@ -103,10 +129,6 @@ fn cells(heap: &Heap, x: Cell, y: Cell, todo: &mut Vec<(Value, Value)>) -> bool 
     };
     let same = heap.is(y, kind);
     match kind {
-        Kind::String => {
-            let y = text::of(heap, Value::cell(y));
-            y.is_some() && text::of(heap, Value::cell(x)) == y
-        }
         // Two cells of different kinds may be one array, or one binary.
         Kind::ArrayFlat | Kind::ArrayRoot | Kind::Range => {
             arrays(heap, Value::cell(x), Value::cell(y), todo)
@@ -133,8 +155,8 @@ fn cells(heap: &Heap, x: Cell, y: Cell, todo: &mut Vec<(Value, Value)>) -> bool 
                 None => false,
             }
         }
-        // It is never a value.
-        Kind::ArrayBranch => false,
+        // `start` has compared a string, and a branch is never a value.
+        Kind::String | Kind::ArrayBranch => false,
     }
 }
 

@@ -1,0 +1,131 @@
+// Keys of a map that are strings, binaries or hold them: spelt and made, cut from
+// anywhere, and alike but for zeros at the end. It pins the order they come in.
+
+import scarlet/array
+import scarlet/binary
+import scarlet/map
+import scarlet/string
+
+type Name {
+	first String
+	last String
+}
+
+fn zeros(n Int) String {
+	string::from_code_points(array::repeat(0, n)) or "none"
+}
+
+// `s` again, not as it is spelt.
+fn made(s String) String {
+	binary::to_string(binary::from_string(s)) or "none"
+}
+
+fn stem() String {
+	"abcdefghijklmnopqrstuvwxyz"
+}
+
+fn prefix(n Int) String {
+	binary::to_string(binary::slice_bytes(binary::from_string(stem()), 0, n) or <<>>) or "none"
+}
+
+fn count(keys Array(k)) map::Map(k, Int) {
+	array::fold(keys, map::new(), fn(m, k) map::set(m, k, { map::get(m, k) or 0 } + 1))
+}
+
+fn strings() {
+	spelt = ["", "a", "abcdefg", "abcdefgh", "abcdefghi", "abcdefghijklmnop", "é", "漢字", "😀"]
+	m = count(spelt)
+	println(m)
+	println(array::map(spelt, fn(s) map::get(m, made(s)) or 0))
+	println(
+		count(array::concat(spelt, array::map(spelt, made))) ==
+			map::from_list(array::map(spelt, fn(s) (s, 2))),
+	)
+	// Every length from none to three words and a bit.
+	lengths = map::from_list(array::map(0..26, fn(n) (prefix(n), n)))
+	println(map::values(lengths))
+	println(array::all(0..26, fn(n) { map::get(lengths, prefix(n)) or -1 } == n))
+	// The words of these are the same.
+	padded = map::from_list(array::map(0..12, fn(n) ("a" + zeros(n), n)))
+	println(map::values(padded))
+	println(array::map(0..12, fn(n) map::get(padded, "a" + zeros(n)) or -1))
+	println(map::get(padded, "b" + zeros(3)) or -1)
+	blank = map::from_list(array::map(0..12, fn(n) (zeros(n), n)))
+	println(map::values(blank))
+	println(array::map(0..12, fn(n) map::get(blank, zeros(n)) or -1))
+	println([zeros(8) == zeros(9), zeros(8) == zeros(8), "a" + zeros(1) == "a"])
+}
+
+fn cut(b Binary, at Int, len Int) Binary {
+	binary::slice_bits(b, at, len) or <<>>
+}
+
+// The first `len` bits of `b` from bit `at` on of a binary with other bits round them.
+fn moved(b Binary, at Int, len Int) Binary {
+	noise = <<0x25A5A5A5A5A5A5A5:64, 0x35A5A5A5A5A5A5A5:64>>
+	before = cut(noise, 0, at)
+	inside = cut(b, 0, len)
+	cut(<<before:binary, inside:binary, noise:binary>>, at, len)
+}
+
+fn binaries() {
+	b = binary::from_string(stem())
+	starts = [0, 5, 8, 64, 70]
+	lens = [0, 1, 7, 8, 9, 63, 64, 65, 100, 128, 129]
+	m = map::from_list(array::map(lens, fn(len) (cut(b, 0, len), len)))
+	println(m)
+	// Each is found from each of those starts.
+	println(
+		array::all(
+			starts,
+			fn(at) array::all(lens, fn(len) { map::get(m, moved(b, at, len)) or -1 } == len),
+		),
+	)
+	println(
+		array::all(
+			starts,
+			fn(at) array::all(
+				lens,
+				fn(len) moved(b, at, len) == moved(b, at % 7, len) &&
+					moved(b, at, len) == cut(b, 0, len),
+			),
+		),
+	)
+	println(map::get(m, cut(b, 1, 64)))
+	// A bit more or less is another key, though it is 0.
+	nothing = <<0:70>>
+	same = map::from_list(array::map(0..70, fn(len) (cut(nothing, 0, len), len)))
+	println(map::values(same))
+	println(array::all(0..70, fn(len) { map::get(same, moved(nothing, 5, len)) or -1 } == len))
+	println(<<0:64>> == <<0:65>>)
+}
+
+fn holders() {
+	names = [Name("a", "bc"), Name("ab", "c"), Name("", "abc"), Name("abc", "")]
+	m = count(array::concat(names, array::map(names, fn(n) Name(made(n.first), made(n.last)))))
+	println(m)
+	println(count([("a", ["b"]), ("ab", []), ("", ["a", "b"]), (made("a"), [made("b")])]))
+	println(count([Some("a"), Some(""), None, Some(made("a"))]))
+	println(count([<<"a">>, binary::from_string("a"), <<"b">>]))
+	println(count([map::from_list([("x", "1")]), map::from_list([(made("x"), made("1"))])]))
+	println(Ok("a") == Ok(made("a")))
+}
+
+fn numbers() {
+	println(count([0.0, -0.0, 1.5, 3.0 / 2.0]))
+	println(
+		count([
+			1125899906842624,
+			1125899906842623 + 1,
+			9223372036854775806 + 2,
+			9223372036854775807 + 1,
+		]),
+	)
+}
+
+pub fn main() {
+	strings()
+	binaries()
+	holders()
+	numbers()
+}

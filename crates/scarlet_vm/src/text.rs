@@ -7,26 +7,46 @@
 //! one in hand and no value.
 
 use crate::frozen::{Frozen, Lit, LitKind};
-use crate::heap::{Heap, Kind};
+use crate::heap::{Cell, Heap, Kind};
 use crate::value::Value;
 use crate::word::to_usize;
 
 /// The bytes of a string, where they lie.
-// Two that are equal have the same words, as the last one has zeros behind the
-// bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Text<'h> {
     len: usize,
     words: &'h [u64],
 }
 
+// Two that are equal have the same words, as the last one has zeros behind the
+// bytes.
+impl PartialEq for Text<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && match (self.words, other.words) {
+                // To compare two slices is a call, and most strings are short.
+                ([x], [y]) => x == y,
+                (x, y) => x == y,
+            }
+    }
+}
+
+impl Eq for Text<'_> {}
+
 /// The string `v`, or `None` when it is none.
 #[inline]
 pub(crate) fn of(heap: &Heap, v: Value) -> Option<Text<'_>> {
     match v.as_cell() {
-        Some(cell) => Text::at(heap.data_of(cell, Kind::String)?),
+        Some(cell) => of_cell(heap, cell),
         None => of_literal(heap.frozen(), v.as_frozen()?),
     }
+}
+
+/// The string `cell`.
+#[inline]
+pub(crate) fn of_cell(heap: &Heap, cell: Cell) -> Option<Text<'_>> {
+    Text::at(heap.data_of(cell, Kind::String)?)
 }
 
 /// The string `lit`.
@@ -47,16 +67,6 @@ pub(crate) fn is(heap: &Heap, v: Value) -> bool {
     }
 }
 
-/// Fewer than eight bytes.
-pub(crate) struct Last([u8; 8], usize);
-
-impl Last {
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        self.0.get(..self.1).unwrap_or_default()
-    }
-}
-
 impl<'h> Text<'h> {
     /// The string whose words `words` starts with.
     #[inline]
@@ -73,15 +83,10 @@ impl<'h> Text<'h> {
         self.len
     }
 
-    /// Its bytes: the words that are all bytes of it, and those of the last word
-    /// when that is not.
+    /// Its bytes, eight to a word, with zeros behind them in the last.
     #[inline]
-    pub(crate) fn split(self) -> (&'h [u64], Last) {
-        let left = self.len % 8;
-        match self.words.split_last() {
-            Some((last, whole)) if left > 0 => (whole, Last(last.to_le_bytes(), left)),
-            Some(_) | None => (self.words, Last([0; 8], 0)),
-        }
+    pub(crate) fn words(self) -> &'h [u64] {
+        self.words
     }
 
     /// How many bytes its words are, which is what [`Self::read`] wants room for.

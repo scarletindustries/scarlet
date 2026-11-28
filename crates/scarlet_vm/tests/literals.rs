@@ -124,7 +124,7 @@ fn what_a_spelt_string_answers() {
         &src,
         "a, b\n, \na, b, \na, b, \n(\n  a, b,\n  [, ],\n  Some(a, b)\n)\nFalse False True\n\
          False False False\n4 True [a, b] [a, ,,  , b]\na, b|[,,  ]|a-b\n\
-         {, : 2, a, b: 1} Some(1) True 2 {a, b: 1} None\nNone Some(7)\n9 9 Err(Nil) a, ba, b\n\
+         {a, b: 1, , : 2} Some(1) True 2 {a, b: 1} None\nNone Some(7)\n9 9 Err(Nil) a, ba, b\n\
          R {\n  name: a, b,\n  next: Some(\n    R{ name: , , next: None }\n  )\n} R{ name: , , next: None } False\n\
          {\"a, b\":\", \",\", \":null}\nnull True\n\
          <<97, 44, 32, 98>> 4 Some(1) <<97, 44, 32, 98, 1, 44, 32>>\nFalse Ok(a, b) True\n",

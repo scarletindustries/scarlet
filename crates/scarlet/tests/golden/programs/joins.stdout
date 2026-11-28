@@ -29,7 +29,7 @@ Pair {
   y: []
 }
 [True, True, True, False, True]
-{c: 1, a: 3, b: 2}
+{a: 3, c: 1, b: 2}
 State {
   seen: [8, 6, 4, 2],
   odd: 4,

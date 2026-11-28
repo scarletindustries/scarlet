@@ -47,6 +47,91 @@ fn slices_read_through_to_the_owner() {
     assert!(equal(&heap, s2, want));
 }
 
+/// Two runs of bits are equal wherever each starts, and are not when one bit differs,
+/// whichever it is and whatever is round them.
+#[test]
+fn the_same_bits_are_equal_from_any_bit_on() {
+    const LENS: [u64; 14] = [0, 1, 7, 8, 9, 63, 64, 65, 100, 127, 128, 129, 192, 200];
+    let noise: Vec<u8> = (0..25u32).map(|i| (i * 89 + 61) as u8).collect();
+    let mut heap = Heap::default();
+    let run = owner(&mut heap, &noise, 200);
+    // The run behind `at` bits and in front of some more, which are the noise turned over.
+    let around: Vec<u8> = noise.iter().map(|b| !b).collect();
+    let around = owner(&mut heap, &around, 200);
+    let places = [0, 1, 5, 8, 31, 63, 64, 65, 72, 128, 133];
+    for len in LENS {
+        let part = Bits { len, ..run };
+        let copies = places.map(|at| {
+            let before = Bits { len: at, ..around };
+            // Not the same bits behind each, so that none is read as one of the run's.
+            let after = Bits {
+                at,
+                len: 60,
+                ..around
+            };
+            let all = join(&mut heap, &[before, part, after]).expect("room");
+            let all = bits(&heap, Value::cell(all)).expect("a binary");
+            Bits { at, len, ..all }
+        });
+        let want = bytes(&heap, part);
+        for a in copies {
+            assert_eq!(bytes(&heap, a), want);
+            let words: Vec<u64> = opened(&heap, a).words().collect();
+            assert_eq!(words.len() as u64, len.div_ceil(64));
+            let mut padded = want.clone();
+            padded.resize(words.len() * 8, 0);
+            let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(words, padded);
+            for b in copies {
+                assert!(equal(&heap, a, b), "{len} bits from {} and {}", a.at, b.at);
+            }
+        }
+        for flip in 0..len {
+            let mut other = want.clone();
+            other[to_usize(flip / 8)] ^= 0x80 >> (flip % 8);
+            let other = owner(&mut heap, &other, len);
+            let before = Bits { len: 69, ..around };
+            let moved = join(&mut heap, &[before, other, around]).expect("room");
+            let moved = bits(&heap, Value::cell(moved)).expect("a binary");
+            assert!(has_at(&heap, moved, 69, other));
+            assert!(!has_at(&heap, moved, 69, part), "bit {flip} of {len}");
+            let moved = Bits {
+                at: 69,
+                len,
+                ..moved
+            };
+            assert_eq!(bytes(&heap, moved), bytes(&heap, other));
+            for a in copies {
+                assert!(!equal(&heap, a, other), "bit {flip} of {len} from {}", a.at);
+                assert!(!equal(&heap, moved, a), "bit {flip} of {len} from {}", a.at);
+            }
+        }
+    }
+}
+
+/// Whole words of a slice that starts on none of its owner's are read as its bytes are.
+#[test]
+fn a_word_is_read_from_any_bit_on() {
+    let noise: Vec<u8> = (0..40u32).map(|i| (i * 167 + 89) as u8).collect();
+    let mut heap = Heap::default();
+    let b = owner(&mut heap, &noise, 320);
+    for at in 0..130 {
+        let part = Bits {
+            at,
+            len: 320 - at,
+            ..b
+        };
+        let bytes = bytes(&heap, part);
+        for k in 0..6 {
+            let want = bytes
+                .get(k * 8..k * 8 + 8)
+                .filter(|_| (k as u64 + 1) * 64 <= part.len);
+            let want = want.map(|w| u64::from_le_bytes(w.try_into().expect("eight")));
+            assert_eq!(word(&heap, part, k as u64), want, "word {k} from {at}");
+        }
+    }
+}
+
 #[test]
 fn join_packs_at_any_bit() {
     let mut heap = Heap::default();
