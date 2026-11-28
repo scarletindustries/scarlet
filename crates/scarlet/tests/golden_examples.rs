@@ -323,6 +323,9 @@ suite! {
         // word's edge and of the longest string that lies among other cells, and over
         // characters across the edge of two words.
         string_search,
+        // Interpolations and chains of `+`, in what order their parts are computed and how
+        // many cells they make.
+        string_joins,
         // Ints and Floats as text and back, at every place where the way to do it
         // changes.
         number_text,

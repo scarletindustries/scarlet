@@ -76,3 +76,32 @@ fn dis_instrs_adds_the_loaded_instructions() {
     let (_, toplevel) = stdout.split_once("\n; toplevel\n").expect("a toplevel");
     assert!(toplevel.contains("; loaded: "), "{toplevel}");
 }
+
+/// A chain of `+`, with the interpolations in it, is listed as one join of its parts, a
+/// number among them, and a sum in one is a sum.
+#[test]
+fn dis_lists_a_chain_as_one_join() {
+    let p = Project::new("dis_join");
+    p.write(
+        "join.sca",
+        "fn row(name String, n Int) String { \"<\" + name + \"${n + 1}, ${name}\" + \">\" }\n\
+         pub fn main() {\n\tprintln(row(\"a\", 1))\n}\n",
+    );
+    let out = run_al("dis", &p.dir.join("join.sca"));
+    assert!(out.success, "{}", out.combined());
+    let row = out
+        .stdout
+        .split("\n; fn#")
+        .find(|f| f.contains("fn main.row("))
+        .expect("row is listed");
+    assert_eq!(row.matches("StringConcat").count(), 1, "{row}");
+    assert_eq!(row.matches("IntAdd(%1").count(), 1, "{row}");
+    assert!(!row.contains("ToString"), "{row}");
+    let join = row
+        .split_once("StringConcatMany(")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .expect("a join")
+        .0;
+    let parts: Vec<&str> = join.split(", ").collect();
+    assert_eq!((parts.len(), parts[1], parts[4]), (6, "%0", "%0"), "{row}");
+}

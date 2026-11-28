@@ -1,4 +1,5 @@
 use super::*;
+use crate::testkit::ownership::{Body, Drops};
 use crate::testkit::{
     FIELDS, bind, bound, ctor, field, func, iff, join, jump, local, ownership, probe, ret, switch,
     switch_on, tail_call, variant,
@@ -96,15 +97,16 @@ fn perceus(pool: &ResolvedPool, f: CoreFn) -> CoreFn {
 }
 
 /// The checker finds nothing wrong with `f`.
-fn checked(pool: &ResolvedPool, f: &CoreFn, body: ownership::Body) {
-    ownership::check(pool, &fields, f, body).unwrap_or_else(|why| panic!("{why}\n{f}"));
+fn checked(pool: &ResolvedPool, f: &CoreFn, body: Body) {
+    let needed = Drops::Needed;
+    ownership::check(pool, &fields, f, body, needed).unwrap_or_else(|why| panic!("{why}\n{f}"));
 }
 
 /// What `perceus` makes of `f`, as the lines it prints, without the types. It
 /// has to pass the checker.
 fn lines(pool: &ResolvedPool, f: CoreFn) -> Vec<String> {
     let f = perceus(pool, f);
-    checked(pool, &f, ownership::Body::Function);
+    checked(pool, &f, Body::Function);
     let text = f.body.to_string();
     let untyped = |l: &str| {
         let words = l.split(' ').map(|word| match word.split_once(':') {
@@ -194,7 +196,7 @@ fn a_stored_value_is_dropped_where_the_toplevel_last_reads_it() {
         bound(bind(1, obj), call(&[]), body),
     );
     let f = perceus(&pool, func(Vec::new(), body, obj));
-    checked(&pool, &f, ownership::Body::Toplevel);
+    checked(&pool, &f, Body::Toplevel);
     let text = f.body.to_string();
     let lines: Vec<&str> = text.lines().skip(2).collect();
     assert_eq!(
@@ -485,7 +487,7 @@ fn a_tail_call_argument_is_not_dropped_before_the_call() {
         let body = bound(bind(1, list), ctor(&[0]), tail_call(callee, &[1]));
         let f = func(vec![bind(0, list), bind(2, list)], body, list);
         let f = perceus(&pool, f);
-        checked(&pool, &f, ownership::Body::Function);
+        checked(&pool, &f, Body::Function);
         assert!(!find_drop(&f.body, local(1)), "{}", f.body);
         assert!(find_drop(&f.body, local(0)), "{}", f.body);
         let called = callee == Callee::Local(local(2));
@@ -1421,7 +1423,7 @@ fn every_way_gives_up_each_value_once() {
     let mut seen = [0; 8];
     functions(|seed, p, f| {
         let got = perceus(p, f.clone());
-        let checked = ownership::check(p, &fields, &got, ownership::Body::Function);
+        let checked = ownership::check(p, &fields, &got, Body::Function, Drops::Needed);
         assert_eq!(checked, Ok(()), "{seed}:\n{got}");
         let plain = without_unread(f);
         let plain_got = perceus(p, plain.clone());
@@ -1631,7 +1633,7 @@ fn a_probe_that_is_wrong_is_found() {
     };
     let is_wrong = |body: CoreExpr| {
         let f = func(vec![bind(0, t), bind(1, int)], body, t);
-        ownership::check(&p, &fields, &f, ownership::Body::Function).is_err()
+        ownership::check(&p, &fields, &f, Body::Function, Drops::Needed).is_err()
     };
     let get = |args: &[u32], found: Option<CoreBind>, hit, miss| {
         probe(ProbeOp::ArrayGet, args, found, hit, miss)
@@ -1657,6 +1659,71 @@ fn a_probe_that_is_wrong_is_found() {
         binds.clear();
     }
     assert!(is_wrong(none));
+}
+
+/// The checker that the tests here use finds a join of what may not be joined, and a drop
+/// of what needs none. Only a string that the loader has cut up may be dropped, and once.
+#[test]
+fn a_join_that_is_wrong_is_found() {
+    let mut p = pool();
+    let (t, int, nullary) = (con(&mut p, 1), int_ty(&mut p), word(&mut p, 2));
+    let string = p.prims().string;
+    let string = p.mk_con(string, Repr::Counted, &[]).unwrap();
+    let drop = |local, body| CoreExpr::Drop {
+        local: LocalId(local),
+        body: Box::new(body),
+    };
+    let check = |body: CoreExpr, drops: Drops| {
+        let params = vec![bind(0, t), bind(1, int), bind(2, string), bind(3, nullary)];
+        let f = func(params, drop(0, body), int);
+        ownership::check(&p, &fields, &f, Body::Function, drops)
+    };
+    let is_right = |body: CoreExpr| {
+        let [a, b] = [Drops::Pieces, Drops::Needed].map(|drops| check(body.clone(), drops));
+        assert_eq!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+        a.is_ok()
+    };
+    let joined = |op, args: &[u32], ty| {
+        let args = args.iter().copied().map(LocalId).collect();
+        bound(bind(4, ty), Atom::prim(op, args), ret(1))
+    };
+    let (two, many) = (PrimOp::StringConcat, PrimOp::StringConcatMany);
+    assert!(is_right(joined(two, &[2, 2], string)));
+    assert!(is_right(joined(many, &[2, 1, 3, 2], string)));
+    // A join of two that are not strings, of one, and one that gives no string.
+    assert!(!is_right(joined(two, &[2, 1], string)));
+    assert!(!is_right(joined(two, &[2, 3], string)));
+    assert!(!is_right(joined(two, &[2], string)));
+    assert!(!is_right(joined(two, &[2, 2], int)));
+    assert!(!is_right(joined(many, &[2, 1], int)));
+    // A part that gets a drop.
+    let held = bound(bind(5, t), ctor(&[]), drop(5, ret(1)));
+    assert!(is_right(held));
+    let part = joined(many, &[2, 5], string);
+    let CoreExpr::Let { bind: b, rhs, .. } = part else {
+        panic!("a join")
+    };
+    let held = bound(b, rhs, drop(5, ret(1)));
+    assert!(!is_right(bound(bind(5, t), ctor(&[]), held)));
+
+    // A string, dropped when nothing reads it, is right only where strings are cut up.
+    let piece = |body| check(body, Drops::Pieces).is_ok();
+    let whole = |body| check(body, Drops::Needed).is_ok();
+    assert!(piece(drop(2, ret(1))) && !whole(drop(2, ret(1))));
+    let last = || {
+        bound(
+            bind(4, string),
+            Atom::prim(two, vec![local(2), local(2)]),
+            ret(1),
+        )
+    };
+    assert!(!is_right(drop(2, last())));
+    assert!(!is_right(drop(2, drop(2, ret(1)))));
+    // Nothing else that needs no drop is dropped, nor what is not there.
+    assert!(!is_right(drop(1, ret(1))));
+    assert!(!is_right(drop(3, ret(1))));
+    assert!(check(drop(9, ret(1)), Drops::Pieces).is_err());
+    assert!(!is_right(drop(0, ret(1))));
 }
 
 /// An update reads its base and its values, so each that is read last there is
@@ -1777,7 +1844,7 @@ fn joins_in_joins_take_a_little_stack() {
         }
         let f = func(vec![bind(0, t), bind(2, int)], body, int);
         let got = perceus(&p, f);
-        checked(&p, &got, ownership::Body::Function);
+        checked(&p, &got, Body::Function);
         count_drops(&got.body)
     });
     // It is dropped where it is read, and on each way that does not go there.

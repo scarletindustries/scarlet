@@ -84,6 +84,7 @@ impl Case<'_> {
     /// pass the ownership checker.
     fn lowered(&self, allowance: Allowance) -> [CoreFn; 2] {
         let around = Around {
+            pool: self.pool,
             temps: self.temps,
             ctors: self.ctors,
             shapes: self.shapes,
@@ -106,7 +107,13 @@ impl Case<'_> {
             }
             None => Vec::new(),
         };
-        let checked = ownership::check(self.pool, &fields, &core, ownership::Body::Function);
+        let checked = ownership::check(
+            self.pool,
+            &fields,
+            &core,
+            ownership::Body::Function,
+            ownership::Drops::Needed,
+        );
         assert_eq!(checked, Ok(()), "{core}");
         [first, core]
     }
@@ -413,6 +420,7 @@ impl Write {
     /// What that is lowered to.
     fn tried(&self, arms: Vec<(TypedPat, bool)>) -> Result<Lowered, LinkError> {
         let around = Around {
+            pool: &ResolvedPool::new(PrimIds::default()),
             ctors: ctors(),
             temps: TempTys {
                 int: INT,

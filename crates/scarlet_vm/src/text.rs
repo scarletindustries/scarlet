@@ -19,6 +19,7 @@ use std::str::Utf8Error;
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::digits::Digits;
 use crate::frozen::{Frozen, Lit, LitKind};
 use crate::heap::{Cell, Fault, Heap, Kind};
 use crate::value::Value;
@@ -144,6 +145,31 @@ fn copy_piece(heap: &mut Heap, v: Value, at: Range<usize>, cell: Cell) -> Option
     copy(from, bytemuck::must_cast_slice_mut(to.get_mut(1..)?))
 }
 
+/// Put the string `v` in the string `cell`, from byte `at` on, and give the byte behind it.
+/// It is `None` when there is no room, or either is no string.
+#[inline]
+pub(crate) fn put(heap: &mut Heap, v: Value, cell: Cell, at: usize) -> Option<usize> {
+    let (from, to) = heap.pair(v, cell)?;
+    Text::at(from)?.write(to, at)
+}
+
+/// [`put`] of a number.
+#[inline]
+pub(crate) fn put_digits(heap: &mut Heap, n: &Digits, cell: Cell, at: usize) -> Option<usize> {
+    let text = Text {
+        len: n.bytes().len(),
+        words: n.words(),
+    };
+    text.write(heap.data_mut(cell), at)
+}
+
+/// [`put`] of some bytes.
+pub(crate) fn put_bytes(heap: &mut Heap, text: &[u8], cell: Cell, at: usize) -> Option<usize> {
+    let room: &mut [u8] = bytemuck::must_cast_slice_mut(heap.data_mut(cell).get_mut(1..)?);
+    copy(text, room.get_mut(at..)?)?;
+    Some(at.wrapping_add(text.len()))
+}
+
 /// Put `from` at the start of `to`. It is `None` when there is no room.
 #[inline]
 pub(crate) fn copy(from: &[u8], to: &mut [u8]) -> Option<()> {
@@ -232,6 +258,21 @@ impl<'h> Text<'h> {
         let len = to_usize(*len);
         let words = words.get(..len.div_ceil(8))?;
         Some(Text { len, words })
+    }
+
+    /// Put it in the string whose words are `to`, from byte `at` on. Nothing is behind
+    /// those bytes yet.
+    #[inline]
+    fn write(self, to: &mut [u64], at: usize) -> Option<usize> {
+        let room: &mut [u8] = bytemuck::must_cast_slice_mut(to.get_mut(1..)?);
+        let room = room.get_mut(at..)?;
+        match (self.words, room.first_chunk_mut()) {
+            // To copy exactly the bytes is a call, and costs more than a whole word. The
+            // zeros are written over by what comes next, or are those behind the last byte.
+            ([word], Some(to)) => *to = word.to_le_bytes(),
+            _ => copy(self.bytes(), room)?,
+        }
+        Some(at.wrapping_add(self.len))
     }
 
     /// How many bytes it has.
@@ -368,19 +409,13 @@ impl<'h> Text<'h> {
         }
     }
 
-    /// How many bytes its words are, which is what [`Self::read`] wants room for.
-    #[inline]
-    pub(crate) fn room(self) -> usize {
-        self.words.len().saturating_mul(8)
-    }
-
     /// Put its bytes at the end of `out`.
     #[inline(never)]
     pub(crate) fn read(self, out: &mut Vec<u8>) {
         if self.words.len() > 2 {
             return out.extend_from_slice(self.bytes());
         }
-        out.reserve(self.room());
+        out.reserve(self.words.len().saturating_mul(8));
         let end = out.len().saturating_add(self.len);
         // Copying exactly the bytes is a call, and that costs more than writing one or two
         // whole words and cutting off the zeros.

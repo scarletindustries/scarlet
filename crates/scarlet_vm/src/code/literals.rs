@@ -1,5 +1,5 @@
-//! Long literals made a piece at a time, for a function that has more values
-//! at once than a frame has registers.
+//! Long literals and joins of strings made a piece at a time, for a function that
+//! has more values at once than a frame has registers.
 //!
 //! Core IR works out every element of an array literal and then makes the
 //! array, so each element needs a register until the last is ready. A table
@@ -7,8 +7,11 @@
 //! elements as soon as those are ready, and the rest are put on its end as
 //! they come. That is how Lua builds a long table. The elements after a spread
 //! are put on its end a piece at a time too, and those before one are made into
-//! an array of their own, which is then joined to it. An interpolation and a
-//! binary literal are joined a piece at a time in the same way.
+//! an array of their own, which is then joined to it. An interpolation, a chain
+//! of `+` on strings and a binary literal are joined a piece at a time in the
+//! same way. Joins of strings inside one another can be too much for a frame
+//! when none of them is long, because each holds its parts while the next is
+//! made. [`Cuts`] says how those are cut.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -20,13 +23,33 @@ use scarlet_ir::rty::RTy;
 /// How many elements a piece has. It is what one leaf of an array holds.
 const PIECE: usize = 32;
 
+/// Which literals are made in pieces. The later ones free more registers and make more
+/// cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cuts {
+    /// Those of more than [`PIECE`] elements, in pieces of that many.
+    Long,
+    /// Those, and every string that another string is joined for between two of its parts.
+    /// It is joined up to there first, so it holds one value while the other is made.
+    Nested,
+    /// Those, and every string that is joined of more than two parts, a part at a time. So
+    /// no more is held while a part is computed than the string up to there.
+    EveryJoin,
+}
+
+impl Cuts {
+    /// In the order they are tried.
+    pub(super) const ALL: [Cuts; 3] = [Cuts::Long, Cuts::Nested, Cuts::EveryJoin];
+}
+
 /// `f` with every literal of more than one piece made in pieces, or `None`
 /// when it has none.
-pub(super) fn in_pieces(f: &CoreFn) -> Option<CoreFn> {
+pub(super) fn in_pieces(f: &CoreFn, cuts: Cuts) -> Option<CoreFn> {
     let mut names = Locals::default();
     f.params.iter().for_each(|p| names.name(p.id));
     names.walk(&f.body);
     let mut cut = Cut {
+        cuts,
         names,
         reached: f.body.always_reached(),
         pieces: 0,
@@ -83,7 +106,36 @@ impl<'a> Literal<'a> {
         } else {
             return None;
         };
-        (literal.elements.len() > PIECE).then_some(literal)
+        Some(literal)
+    }
+
+    /// The elements of each piece.
+    fn pieces(&self, cuts: Cuts, places: &Places) -> Vec<&'a [LocalId]> {
+        let mut pieces = Vec::new();
+        let mut rest = self.elements;
+        let mut joins = 0;
+        while !rest.is_empty() {
+            // There is nothing to join to before the first.
+            let least = if pieces.is_empty() { 2 } else { 1 };
+            let mut len: usize = 0;
+            for l in rest.iter().take(PIECE) {
+                let before = joins.max(places.joins_before(*l));
+                let ends = match cuts {
+                    Cuts::Long => false,
+                    Cuts::Nested => before > joins,
+                    Cuts::EveryJoin => true,
+                };
+                if ends && len >= least && self.first == PrimOp::StringConcatMany {
+                    break;
+                }
+                joins = before;
+                len = len.saturating_add(1);
+            }
+            let (piece, more) = rest.split_at_checked(len).unwrap_or((rest, &[]));
+            pieces.push(piece);
+            rest = more;
+        }
+        pieces
     }
 
     /// What makes `piece`, on the end of `so_far`.
@@ -237,7 +289,53 @@ impl Step {
     }
 }
 
+/// Where the values of a straight run are there.
+struct Places {
+    /// The step that gives each local its value.
+    bound: HashMap<LocalId, usize>,
+    /// How many joins of strings there are in the steps up to each, and in it. What a
+    /// branch makes counts as one.
+    joins: Vec<usize>,
+}
+
+impl Places {
+    fn of(steps: &[Step]) -> Places {
+        let mut places = Places {
+            bound: HashMap::new(),
+            joins: Vec::with_capacity(steps.len()),
+        };
+        let mut joins: usize = 0;
+        for (i, step) in steps.iter().enumerate() {
+            let local = step.binds().into_iter().map(|b| (b, i));
+            places.bound.extend(local);
+            let join = match step {
+                Step::Let(_, Atom::PrimOp { op, .. }) => {
+                    *op == PrimOp::StringConcat || *op == PrimOp::StringConcatMany
+                }
+                Step::Let(..) | Step::SetGlobal(..) | Step::Drop(_) | Step::Open(..) => false,
+                Step::Join(..) => true,
+            };
+            joins = joins.saturating_add(usize::from(join));
+            places.joins.push(joins);
+        }
+        places
+    }
+
+    /// The first step that comes when `l` has its value.
+    fn after(&self, l: LocalId) -> usize {
+        let at = self.bound.get(&l);
+        at.map_or(0, |at| at.saturating_add(1))
+    }
+
+    /// How many joins of strings are done when `l` has its value.
+    fn joins_before(&self, l: LocalId) -> usize {
+        let at = self.bound.get(&l).and_then(|at| self.joins.get(*at));
+        at.copied().unwrap_or(0)
+    }
+}
+
 struct Cut {
+    cuts: Cuts,
     names: Locals,
     /// The joins that every way through their body comes to.
     reached: BTreeSet<JoinId>,
@@ -335,11 +433,10 @@ impl Cut {
     /// A straight run of code with its literals in pieces. Each piece goes as
     /// early as it can, straight after the last of its elements.
     fn run(&mut self, steps: Vec<Step>) -> Vec<Step> {
-        // The step that gives each local its value, and the one that drops it.
-        let mut bound = HashMap::new();
+        let places = Places::of(&steps);
+        // The step that drops each local.
         let mut dropped = HashMap::new();
         for (i, step) in steps.iter().enumerate() {
-            bound.extend(step.binds().into_iter().map(|b| (b, i)));
             if let Step::Drop(l) = step {
                 dropped.insert(*l, i);
             }
@@ -355,7 +452,11 @@ impl Cut {
             let Some(literal) = Literal::of(rhs) else {
                 continue;
             };
-            let mut pieces = literal.elements.chunks(PIECE).peekable();
+            let pieces = literal.pieces(self.cuts, &places);
+            if pieces.len() < 2 {
+                continue;
+            }
+            let mut pieces = pieces.into_iter().peekable();
             let mut place = 0;
             let mut so_far = literal.onto;
             // The piece before, which is not needed once it is in this one.
@@ -376,8 +477,7 @@ impl Cut {
                     return steps;
                 };
                 let needed = literal.onto.iter().chain(piece);
-                let ready = needed.filter_map(|l| bound.get(l));
-                place = ready.fold(place, |p, at| p.max(at.saturating_add(1)));
+                place = needed.fold(place, |p, l| p.max(places.after(*l)));
                 let Some(here) = after.get_mut(place) else {
                     return steps;
                 };

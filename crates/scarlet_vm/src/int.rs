@@ -121,7 +121,7 @@ fn big_word(heap: &Heap, x: Value) -> Option<OneWord> {
 
 /// The digits of `x`, when it is an Int of one word.
 #[inline]
-fn digits(heap: &Heap, x: Value) -> Option<Digits> {
+pub(crate) fn digits(heap: &Heap, x: Value) -> Option<Digits> {
     one_word(heap, x).map(Digits::of)
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn binary(heap: &mut Heap, x: Value, base: Base) -> Result<Cell, Stop
 
 /// The Int `x` of any size in `base`.
 #[inline(never)]
-fn long_text(heap: &Heap, x: Value, base: Base) -> Result<String, Stop> {
+pub(crate) fn long_text(heap: &Heap, x: Value, base: Base) -> Result<String, Stop> {
     Ok(read(heap, x)?.big().to_str_radix(base.radix()))
 }
 

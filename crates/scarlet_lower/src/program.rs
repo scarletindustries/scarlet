@@ -699,6 +699,7 @@ impl Typed<'_> {
     /// What the bodies are lowered with, with the constructors of every type.
     pub(crate) fn around<'t>(&'t self, shapes: &'t Shapes) -> Around<'t> {
         Around {
+            pool: self.pool(),
             temps: self.prelude.temps,
             ctors: self.prelude.ctors,
             shapes,

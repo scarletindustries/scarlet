@@ -4,9 +4,9 @@
 use scarlet_ir::core_ir::{CoreFn, FuncIdx, LoweredFn, Program};
 
 use super::super::translate::{Draft, translate};
-use super::super::{Source, Tables, literals};
+use super::super::{Cuts, Source, Tables, literals};
 use super::{SHAPES, program};
-use ownership::Body;
+use ownership::{Body, Drops};
 
 /// The checker that `scarlet_lower`'s tests have.
 #[path = "../../../../scarlet_lower/src/perceus/tests/ownership.rs"]
@@ -24,7 +24,7 @@ fn each_draft(program: &Program, what: &str, check: &mut impl FnMut(Draft, &str)
             return;
         };
         if !check(d, &what) {
-            let pieces = literals::in_pieces(&f.core);
+            let pieces = literals::in_pieces(&f.core, Cuts::Long);
             let core = pieces.unwrap_or_else(|| panic!("{what} does not fit"));
             let d = translate(source, &core, this, &mut tables);
             assert!(check(d.expect("it loads"), &what), "{what} does not fit");
@@ -86,7 +86,7 @@ pub(in super::super) fn every_draft(check: &mut impl FnMut(Draft, &str) -> bool)
 /// takes. The same of its literals in pieces.
 #[test]
 fn every_program_gives_up_each_value_once() {
-    let (mut functions, mut joins, mut cut) = (0, 0, 0);
+    let (mut functions, mut joins, mut cut) = (0, 0, [0; 3]);
     every_program(&mut |program, what| {
         let pool = &program.pool;
         let fields = |ty| {
@@ -94,8 +94,8 @@ fn every_program_gives_up_each_value_once() {
             let variants = names.map_or(&[][..], |names| &names.variants);
             variants.iter().map(|v| v.fields.len()).collect()
         };
-        let check = |f: &CoreFn, body: Body, what: &str| {
-            ownership::check(pool, &fields, f, body)
+        let check = |f: &CoreFn, body: Body, drops: Drops, what: &str| {
+            ownership::check(pool, &fields, f, body, drops)
                 .unwrap_or_else(|why| panic!("{what}: {why}\n{f}"));
         };
         let tops = program.inits.iter().chain([&program.toplevel]);
@@ -103,17 +103,20 @@ fn every_program_gives_up_each_value_once() {
         let all = (&program.fns).into_iter().map(|f| (f, Body::Function));
         for (f, body) in all.chain(tops) {
             let what = format!("{what}: {}.{}", f.module, f.name);
-            check(&f.core, body, &what);
+            check(&f.core, body, Drops::Needed, &what);
             functions += 1;
             joins += f.core.to_string().matches("join j").count();
-            if let Some(pieces) = literals::in_pieces(&f.core) {
-                check(&pieces, body, &format!("{what} in pieces"));
-                cut += 1;
+            for (cuts, times) in Cuts::ALL.into_iter().zip(&mut cut) {
+                if let Some(pieces) = literals::in_pieces(&f.core, cuts) {
+                    let what = format!("{what} cut as {cuts:?}");
+                    check(&pieces, body, Drops::Pieces, &what);
+                    *times += 1;
+                }
             }
         }
     });
     assert!(
-        functions > 3000 && joins > 1000 && cut > 0,
-        "{functions} {joins} {cut}"
+        functions > 3000 && joins > 1000 && cut[0] > 0 && cut[0] < cut[1] && cut[2] > 200,
+        "{functions} {joins} {cut:?}"
     );
 }

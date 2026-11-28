@@ -48,6 +48,8 @@ use crate::typed_ir::{
     BindingId, RTy, Shapes, TempTys, TypedArm, TypedArrayElem, TypedBinSeg, TypedBind, TypedCallee,
     TypedExpr, TypedFn, TypedInterpPart, ValueRef, each_read,
 };
+use scarlet_ir::intrinsic::Intrinsic;
+use scarlet_ir::rty::{Prim, ResolvedPool};
 use scarlet_ir::tivec::TiVec;
 
 mod arms;
@@ -72,6 +74,7 @@ pub(crate) struct Lowered {
 /// What a function's types and constants are, and how its matches are lowered.
 #[derive(Clone, Copy)]
 pub(crate) struct Around<'a> {
+    pub pool: &'a ResolvedPool,
     pub temps: TempTys,
     pub ctors: PreludeCtors,
     pub shapes: &'a Shapes,
@@ -522,6 +525,11 @@ impl<'a> Lower<'a> {
             | TypedExpr::And { .. }
             | TypedExpr::Or { .. }
             | TypedExpr::Probe { .. } => Atom::Local(self.join_operand(e, ty)?),
+            TypedExpr::Binary {
+                op: PrimOp::StringConcat,
+                ..
+            }
+            | TypedExpr::Interp { .. } => self.text(e)?,
             // The elaborator has already specialised `Add` to `IntAdd`, say.
             TypedExpr::Binary { op, lhs, rhs, .. } => {
                 let l = self.operand(lhs)?;
@@ -575,7 +583,6 @@ impl<'a> Lower<'a> {
                 let e = self.operand(end)?;
                 Atom::prim(PrimOp::MakeRange, vec![s, e])
             }
-            TypedExpr::Interp { parts, .. } => self.interp(parts)?,
             TypedExpr::BinLit { segs, .. } => self.bin_lit(segs)?,
             TypedExpr::Closure {
                 func_idx, captures, ..
@@ -713,25 +720,77 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// `"a${b}c"`. Literal pieces are already pooled, and expression pieces are
-    /// turned into strings.
-    fn interp(&mut self, parts: &[TypedInterpPart]) -> R<Atom> {
-        let str_t = self.around.temps.string;
-        let mut args = Vec::with_capacity(parts.len());
-        for part in parts {
-            let a = match part {
-                TypedInterpPart::Str(c) => self.let_(str_t, Atom::Const(*c))?,
-                TypedInterpPart::Expr(ex) => {
-                    let v = self.operand(ex)?;
-                    self.let_(str_t, Atom::prim(PrimOp::ToString, vec![v]))?
-                }
-            };
-            args.push(a);
+    /// `a + b` on two strings, or `"a${b}c"`.
+    fn text(&mut self, e: &TypedExpr) -> R<Atom> {
+        let parts = self.parts(e)?;
+        let mut strings = true;
+        for part in &parts {
+            strings &= self.is_string(*part)?;
         }
-        Ok(match args.as_slice() {
-            [one] => Atom::Local(*one),
-            _ => Atom::prim(PrimOp::StringConcatMany, args),
+        Ok(match parts.as_slice() {
+            [one] if strings => Atom::Local(*one),
+            [_] => Atom::prim(PrimOp::ToString, parts),
+            [_, _] if strings => Atom::prim(PrimOp::StringConcat, parts),
+            _ => Atom::prim(PrimOp::StringConcatMany, parts),
         })
+    }
+
+    /// What the string `e` is a join of, in the order it was written in. Where a part is
+    /// one of these too, its parts are here in its place, so nothing on the way to the
+    /// whole string is made.
+    ///
+    /// A part that is no string is turned into one when the whole is made, unless it gets
+    /// a `Drop`. That has to stay where it is, as dropping it may close a handle.
+    fn parts(&mut self, e: &TypedExpr) -> R<Vec<LocalId>> {
+        enum Part<'e> {
+            Literal(ConstId),
+            Expr(&'e TypedExpr),
+        }
+        let string = self.around.temps.string;
+        let mut parts = Vec::new();
+        // A chain of `+` may be thousands long, so what is left of it is a list. The next
+        // part is last.
+        let mut left = vec![Part::Expr(e)];
+        while let Some(part) = left.pop() {
+            let e = match part {
+                Part::Literal(c) => {
+                    parts.push(self.let_(string, Atom::Const(c))?);
+                    continue;
+                }
+                Part::Expr(e) => self.flattened(e)?,
+            };
+            if let TypedExpr::Binary {
+                op: PrimOp::StringConcat,
+                lhs,
+                rhs,
+                ..
+            } = e
+            {
+                left.extend([Part::Expr(rhs), Part::Expr(lhs)]);
+            } else if let TypedExpr::Interp { parts, .. } = e {
+                left.extend(parts.iter().rev().map(|p| match p {
+                    TypedInterpPart::Str(c) => Part::Literal(*c),
+                    TypedInterpPart::Expr(e) => Part::Expr(e),
+                }));
+            } else if let Some(number) = number_in_text(e) {
+                left.push(Part::Expr(number));
+            } else {
+                let part = self.operand(e)?;
+                let ty = self.bind_ty(part)?;
+                let shown = self.around.pool.gets_drop(ty);
+                parts.push(if shown.map_err(InternalLinkError::from)? {
+                    self.let_(string, Atom::prim(PrimOp::ToString, vec![part]))?
+                } else {
+                    part
+                });
+            }
+        }
+        Ok(parts)
+    }
+
+    fn is_string(&self, l: LocalId) -> R<bool> {
+        let prim = self.around.pool.prim_of(self.bind_ty(l)?);
+        Ok(prim.map_err(InternalLinkError::from)? == Some(Prim::String))
     }
 
     /// `<<..>>` in value position. Every segment evaluates to a `Binary`.
@@ -804,6 +863,24 @@ impl<'a> Lower<'a> {
             }
         }
     }
+}
+
+/// The number that `e` is the text of, when it is one's. An interpolation shows a number
+/// as the built-ins do.
+fn number_in_text(e: &TypedExpr) -> Option<&TypedExpr> {
+    if let TypedExpr::Call {
+        callee:
+            TypedCallee::Builtin {
+                intrinsic: Intrinsic::IntToString | Intrinsic::FloatToString,
+            },
+        args,
+        ..
+    } = e
+        && let [number] = args.as_slice()
+    {
+        return Some(number);
+    }
+    None
 }
 
 /// The two sides of an `&&` or an `||`, and whether it is an `&&`.

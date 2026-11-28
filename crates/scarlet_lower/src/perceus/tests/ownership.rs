@@ -4,7 +4,8 @@
 //! arguments as it has parameters, of the same types. Every value that gets a drop
 //! is given up exactly once, and not read after. And a switch has each case once and
 //! leaves none out, a cell is taken apart only where the case it is in says which
-//! constructor it is, and a probe has its operands and a place for what it finds.
+//! constructor it is, a probe has its operands and a place for what it finds, and what
+//! is joined into a string is a string or gets no drop.
 //!
 //! `scarlet_vm`'s tests run it over every program in the repository, so it reads
 //! `scarlet_ir` and nothing else.
@@ -16,7 +17,7 @@ use scarlet_ir::core_ir::{
     Atom, Cases, CoreBind, CoreExpr, CoreFn, GlobalSlot, JoinId, LocalId, PrimOp, ProbeOp,
     VariantRef,
 };
-use scarlet_ir::rty::{RTy, ResolvedPool};
+use scarlet_ir::rty::{Prim, RTy, ResolvedPool};
 
 type Set = BTreeSet<LocalId>;
 
@@ -25,6 +26,16 @@ type Set = BTreeSet<LocalId>;
 pub(crate) enum Body {
     Function,
     Toplevel,
+}
+
+/// What a function may drop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drops {
+    /// Only what has to be given up.
+    Needed,
+    /// Also a string, once, after its last read. The loader drops a piece of a string when
+    /// it is in the next piece.
+    Pieces,
 }
 
 /// How many fields each constructor of a type has, which is none when the type has
@@ -37,11 +48,13 @@ pub(crate) fn check(
     fields: Fields<'_>,
     f: &CoreFn,
     body: Body,
+    drops: Drops,
 ) -> Result<(), String> {
     let mut walk = Walk {
         pool,
         fields,
         body,
+        drops,
         ret: f.ret_ty,
         types: BTreeMap::new(),
         joins: BTreeMap::new(),
@@ -64,6 +77,8 @@ struct State {
     owned: Set,
     /// Those that were owned and turned out to be a constructor with no fields.
     plain: Set,
+    /// The strings that were dropped.
+    gone: Set,
     /// Those that are this constructor.
     known: BTreeMap<LocalId, VariantRef>,
 }
@@ -75,6 +90,9 @@ impl State {
         }
         if walk.gets_drop(l)? && !self.owned.contains(&l) && !self.plain.contains(&l) {
             return Err(format!("{l} is read after it was given up"));
+        }
+        if self.gone.contains(&l) {
+            return Err(format!("{l} is a string and is read after it was dropped"));
         }
         Ok(())
     }
@@ -93,6 +111,7 @@ struct Walk<'p> {
     pool: &'p ResolvedPool,
     fields: Fields<'p>,
     body: Body,
+    drops: Drops,
     ret: RTy,
     types: BTreeMap<LocalId, RTy>,
     /// The joins in scope.
@@ -139,6 +158,36 @@ impl Walk<'_> {
         Ok(())
     }
 
+    fn is_string(&self, l: LocalId) -> Result<bool, String> {
+        let ty = self.types.get(&l).ok_or(format!("{l} is bound nowhere"))?;
+        let prim = self.pool.prim_of(*ty).map_err(|e| e.to_string())?;
+        Ok(prim == Some(Prim::String))
+    }
+
+    /// Whether `rhs`, when it is a string that is joined, is joined of what it may be.
+    fn joined(&self, bind: &CoreBind, rhs: &Atom) -> Result<(), String> {
+        let Atom::PrimOp { op, args } = rhs else {
+            return Ok(());
+        };
+        let mut fits = self.is_string(bind.id)?;
+        if *op == PrimOp::StringConcat {
+            fits &= args.len() == 2;
+            for l in args {
+                fits &= self.is_string(*l)?;
+            }
+        } else if *op == PrimOp::StringConcatMany {
+            for l in args {
+                fits &= !self.gets_drop(*l)?;
+            }
+        } else {
+            return Ok(());
+        }
+        match fits {
+            true => Ok(()),
+            false => Err(format!("{} is joined of what it may not be", bind.id)),
+        }
+    }
+
     fn expr(&mut self, mut e: &CoreExpr, mut at: State) -> Result<(), String> {
         loop {
             match e {
@@ -148,6 +197,7 @@ impl Walk<'_> {
                     reads.iter().try_for_each(|l| at.read(*l, self))?;
                     self.part(rhs, &at)?;
                     self.bind(bind, &mut at)?;
+                    self.joined(bind, rhs)?;
                     e = body;
                 }
                 CoreExpr::SetGlobal { slot, value, body } => {
@@ -158,7 +208,12 @@ impl Walk<'_> {
                     e = body;
                 }
                 CoreExpr::Drop { local, body } => {
-                    if !at.owned.remove(local) {
+                    let piece = self.drops == Drops::Pieces && self.is_string(*local)?;
+                    let held = match piece {
+                        true => at.scope.contains(local) && at.gone.insert(*local),
+                        false => at.owned.remove(local),
+                    };
+                    if !held {
                         return Err(format!("{local} is dropped and is not owned"));
                     }
                     e = body;

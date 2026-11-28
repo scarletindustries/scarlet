@@ -1,0 +1,149 @@
+// What an interpolation and a chain of `+` join, in what order the parts are worked out,
+// and what each kind of part shows as.
+import scarlet/array
+import scarlet/float
+import scarlet/int
+import scarlet/internal
+import scarlet/string
+
+type Colour {
+	Red
+	Ultramarine
+}
+
+type Point {
+	x Int
+	y Int
+}
+
+// Says that it was asked for, and gives itself.
+fn told(s String) String {
+	println("told ${s}")
+	s
+}
+
+fn count(n Int) Int {
+	println("counted ${n}")
+	n
+}
+
+// The types of these are known when they run.
+fn add(a, b) {
+	a + b
+}
+
+fn add_three(a, b, c) {
+	a + b + c
+}
+
+fn bracket(v) String {
+	"<${v}>"
+}
+
+fn times(s String, n Int) String {
+	if n == 0 {
+		""
+	} else if n % 2 == 0 {
+		half = times(s, n / 2)
+		half + half
+	} else {
+		times(s, n - 1) + s
+	}
+}
+
+fn power(n Int, by Int) Int {
+	if by == 0 {
+		1
+	} else {
+		n * power(n, by - 1)
+	}
+}
+
+fn cells(f fn() String) {
+	before = internal::cells_made()
+	s = f()
+	made = internal::cells_made() - before
+	println("${string::length(s)} long, ${made} made")
+}
+
+fn chains() {
+	a = told("a")
+	println(a + "b" + a + "c")
+	println(a + { "b" + { a + "c" } })
+	println({ a + "b" } + { a + "c" })
+	println(told("1") + told("2") + { told("3") + told("4") } + told("5"))
+	println("${told("x")}${told("y") + told("z")}${"${told("p")}-${told("q")}"}")
+	println("${count(1)}, ${count(2) + count(3)}, " + told("w") + "${count(4)}")
+	println(
+		told("if ") +
+			{
+				if a == "a" {
+					println("in the if")
+					told("then")
+				} else {
+					told("else")
+				}
+			} +
+			told("!"),
+	)
+	b = a + "b"
+	println(b + b + a)
+	c = told("c") + b
+	println("between")
+	println(c + told("d"))
+}
+
+fn kinds() {
+	println("${0} ${-7} ${1125899906842623} ${1125899906842624} ${power(10, 30)}")
+	println("${0.0} ${-1.5} ${1.0 / 3.0} ${0.00001} ${float::from_int(power(10, 22))}")
+	println("${True} ${False} ${Nil} ${Red} ${Ultramarine}")
+	println("${Point(1, 2)} ${[1, 2]} ${(1, "two")} ${Some(3)} ${None} ${<<1, 2>>}")
+	println(int::to_string(12) + float::to_string(1.5) + int::to_string(-3))
+	println("${int::to_string(count(5))}${int::to_string(count(6))}")
+	println("${string::inspect("q")} " + string::inspect("r") + string::inspect(1))
+	println(bracket("s") + bracket(1) + bracket(2.5) + bracket(Red) + bracket([3]))
+	println(add("a", "b") + add_three("c", "d", "e"))
+	println("${add(1, 2)} ${add_three(1, 2, 3)} ${add(0.5, 1.0)}")
+	println("a${""}b" + "" + "c")
+	println("" + "" + "${""}")
+	println("漢${"字"}😀" + "é")
+}
+
+fn lengths() {
+	ns = [0, 1, 7, 8, 9, 15, 16, 17, 63, 127, 128, 129, 511, 512, 513, 2015, 2016, 2017, 5000]
+	array::fold(ns, Nil, fn(_, n) {
+		s = times("x", n)
+		joined = s + "y"
+		thrice = "${s}${n}${s}" + s
+		digits = string::length("${n}")
+		good = string::length(joined) == n + 1 && string::length(thrice) == 3 * n + digits
+		same = joined == times("x", n) + "y" && thrice == s + int::to_string(n) + { s + s }
+		println("${n} ${good} ${same}")
+	})
+	n = 4
+	many = "${n}a${n}b${n}c${n}d${n}e${n}f${n}g${n}h${n}i${n}j${n}k${n}l${n}m${n}n${n}o${n}p${n}q${n}r"
+	println(many + many + "${n}" + many + many)
+}
+
+fn made() {
+	s = times("ab", 3)
+	n = 12345
+	cells(fn() s + "b")
+	cells(fn() s + "b" + s + "c" + s)
+	cells(fn() "${n} and ${s}, ${n + 1}" + "!" + int::to_string(n))
+	cells(fn() "${s}")
+	cells(fn() "" + s + "")
+	cells(fn() {
+		t = s + "b"
+		t + t
+	})
+	cells(fn() times("x", 100) + times("y", 100))
+	println(string::length(s))
+}
+
+pub fn main() {
+	chains()
+	kinds()
+	lengths()
+	made()
+}

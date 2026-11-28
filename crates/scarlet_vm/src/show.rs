@@ -42,6 +42,10 @@ const SMALL_STRING: usize = 20;
 /// The widest a tuple of small values may be and still stay on one line.
 const LINE: usize = 80;
 
+const NIL: &[u8] = b"Nil";
+const TRUE: &[u8] = b"True";
+const FALSE: &[u8] = b"False";
+
 enum Piece<'t> {
     Value(Value, Layout),
     Text(&'t str),
@@ -55,6 +59,22 @@ enum Layout {
     Flat,
     /// Its fields may take a line each, one level past this indent.
     Open(usize),
+}
+
+/// What `v` shows as, when it is no number and shows as one word.
+pub(crate) fn name(types: &Types, v: Value) -> Result<Option<&[u8]>, Stop> {
+    Ok(match v.view() {
+        View::Nil => Some(NIL),
+        View::Bool(true) => Some(TRUE),
+        View::Bool(false) => Some(FALSE),
+        View::Nullary(variant) => Some(names(types, variant)?.1.name.as_bytes()),
+        View::Int(_)
+        | View::Float(_)
+        | View::EmptyArray
+        | View::Func(_)
+        | View::Cell(_)
+        | View::Frozen(_) => None,
+    })
 }
 
 /// Append `v`, shown, to `out`.
@@ -81,9 +101,9 @@ fn value<'t>(
 ) -> Result<(), Stop> {
     match v.view() {
         View::Int(_) => crate::int::write(heap, v, out)?,
-        View::Nil => out.extend_from_slice(b"Nil"),
-        View::Bool(true) => out.extend_from_slice(b"True"),
-        View::Bool(false) => out.extend_from_slice(b"False"),
+        View::Nil => out.extend_from_slice(NIL),
+        View::Bool(true) => out.extend_from_slice(TRUE),
+        View::Bool(false) => out.extend_from_slice(FALSE),
         View::EmptyArray => out.extend_from_slice(b"[]"),
         View::Nullary(variant) => {
             let (_, names) = names(&code.types, variant)?;

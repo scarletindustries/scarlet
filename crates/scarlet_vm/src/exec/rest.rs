@@ -25,6 +25,7 @@ use crate::heap::{Cell, DeadCell, Fault, Heap, Kind, Shape};
 use crate::host::{Host, IoError};
 use crate::http;
 use crate::int;
+use crate::join::join;
 use crate::json;
 use crate::map;
 use crate::ops::{Arith, Compare, NumOp};
@@ -1639,13 +1640,8 @@ impl<'c> Rest<'c, '_> {
                 NumOp::Order(op) => Value::bool(float::compare(op, x, y)),
             });
         }
-        if op == NumOp::Arith(Arith::Add)
-            && let (Some(a), Some(b)) = (text::of(&self.heap, a), text::of(&self.heap, b))
-        {
-            let mut text = Vec::with_capacity(a.room().saturating_add(b.room()));
-            a.read(&mut text);
-            b.read(&mut text);
-            return Ok(Value::cell(self.heap.string(&text).map_err(fault)?));
+        if op == NumOp::Arith(Arith::Add) && text::is(&self.heap, a) && text::is(&self.heap, b) {
+            return join(&mut self.heap, &self.code.types, [a, b].into_iter());
         }
         match op {
             NumOp::Arith(op) => int::op(&mut self.heap, op, a, b),
@@ -1746,27 +1742,11 @@ impl<'c> Rest<'c, '_> {
         Ok(Value::cell(made.map_err(fault)?))
     }
 
-    /// The strings in `parts` of `frame`, joined in order.
+    /// The parts in `regs` of `frame`, joined in order.
     #[inline(always)]
-    pub(super) fn concat(&mut self, frame: &[Value; WINDOW], parts: &[Reg]) -> Result<Value, Stop> {
-        let parts = || {
-            parts.iter().map(|r| {
-                let v = frame.get(usize::from(r.0)).copied();
-                v.unwrap_or(Value::NIL)
-            })
-        };
-        let mut room = 0usize;
-        for v in parts() {
-            match text::of(&self.heap, v) {
-                Some(part) => room = room.saturating_add(part.room()),
-                None => return Err(Stop::missing(Missing::Join(v.view()))),
-            }
-        }
-        let mut text = Vec::with_capacity(room);
-        for part in parts().filter_map(|v| text::of(&self.heap, v)) {
-            part.read(&mut text);
-        }
-        Ok(Value::cell(self.heap.string(&text).map_err(fault)?))
+    pub(super) fn concat(&mut self, frame: &[Value; WINDOW], regs: &[Reg]) -> Result<Value, Stop> {
+        let part = |r: &Reg| frame.get(usize::from(r.0)).copied().unwrap_or(Value::NIL);
+        join(&mut self.heap, &self.code.types, regs.iter().map(part))
     }
 
     /// The function value `f` runs, and what a frame for it has in its closure

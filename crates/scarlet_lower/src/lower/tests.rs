@@ -3,8 +3,17 @@ use crate::testkit::vref;
 use crate::typed_ir::{Gives, TypedPat};
 use crate::{ProbeOp, VariantRef};
 use scarlet_ir::TypeId;
+use scarlet_ir::rty::{PrimIds, Repr, ResolvedPool};
 
+/// A type whose values may be cells.
 const ANY: RTy = RTy(0);
+const STRING: RTy = RTy(1);
+const INT: RTy = RTy(2);
+const FLOAT: RTy = RTy(3);
+/// A type whose constructors have no fields.
+const COLOUR: RTy = RTy(4);
+/// A type variable.
+const UNKNOWN: RTy = RTy(5);
 const OPTION: TypeId = TypeId(1);
 
 fn ctors() -> PreludeCtors {
@@ -19,14 +28,53 @@ fn ctors() -> PreludeCtors {
     }
 }
 
+/// The types above.
+fn pool() -> ResolvedPool {
+    let mut pool = ResolvedPool::new(PrimIds::default());
+    let PrimIds {
+        int, float, string, ..
+    } = pool.prims();
+    let con = [
+        (TypeId(90), Repr::Counted),
+        (string, Repr::Counted),
+        (int, Repr::Counted),
+        (float, Repr::Word),
+        (TypeId(91), Repr::Word),
+    ];
+    let mut made = con
+        .map(|(id, repr)| pool.mk_con(id, repr, &[]).expect("room"))
+        .to_vec();
+    made.push(pool.mk_bound(0).expect("room"));
+    assert_eq!(made, [ANY, STRING, INT, FLOAT, COLOUR, UNKNOWN]);
+    pool
+}
+
 /// A function of one parameter, `BindingId(0)`, that is `body`.
 fn lowered(body: TypedExpr) -> Result<String, InternalLinkError> {
+    match lowered_fn(&function(body)) {
+        Ok(lowered) => Ok(lowered.core.body.to_string()),
+        Err(LinkError::Internal(why)) => Err(why),
+        Err(why) => panic!("{why}"),
+    }
+}
+
+fn function(body: TypedExpr) -> TypedFn {
+    TypedFn {
+        params: vec![named(0)],
+        ret: ANY,
+        body,
+        binds: 10,
+    }
+}
+
+fn lowered_fn(f: &TypedFn) -> R<Lowered> {
     let shapes = Shapes::new([(OPTION, vec![1, 0]), (TypeId(2), vec![1, 1])]);
     let around = Around {
+        pool: &pool(),
         temps: TempTys {
             int: ANY,
             bool: ANY,
-            string: ANY,
+            string: STRING,
             binary: ANY,
             int_pair: ANY,
         },
@@ -35,17 +83,7 @@ fn lowered(body: TypedExpr) -> Result<String, InternalLinkError> {
         consts: &[],
         allowance: Allowance::USUAL,
     };
-    let f = TypedFn {
-        params: vec![named(0)],
-        ret: ANY,
-        body,
-        binds: 10,
-    };
-    match lower_fn(around, &f) {
-        Ok(lowered) => Ok(lowered.core.body.to_string()),
-        Err(LinkError::Internal(why)) => Err(why),
-        Err(why) => panic!("{why}"),
-    }
+    lower_fn(around, f)
 }
 
 fn named(id: usize) -> TypedBind {
@@ -238,5 +276,288 @@ fn a_probes_value_that_something_may_read_is_made() {
             assert_eq!(core.matches("ctor").count(), ctors, "{core}");
             assert!(core.contains("join j0(%"), "{core}");
         }
+    }
+}
+
+/// A value read from global `slot`. Reads are in the order they run in.
+fn global(slot: i32, ty: RTy) -> TypedExpr {
+    TypedExpr::Var {
+        ty,
+        place: ValueRef::Global(crate::GlobalSlot(slot)),
+    }
+}
+
+fn plus(op: PrimOp, ty: RTy, lhs: TypedExpr, rhs: TypedExpr) -> TypedExpr {
+    TypedExpr::Binary {
+        ty,
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
+/// `lhs + rhs` of two strings.
+fn joined(lhs: TypedExpr, rhs: TypedExpr) -> TypedExpr {
+    plus(PrimOp::StringConcat, STRING, lhs, rhs)
+}
+
+fn interp(parts: Vec<TypedInterpPart>) -> TypedExpr {
+    TypedExpr::Interp { ty: STRING, parts }
+}
+
+fn expr(e: TypedExpr) -> TypedInterpPart {
+    TypedInterpPart::Expr(e)
+}
+
+fn literal(c: u32) -> TypedInterpPart {
+    TypedInterpPart::Str(ConstId(c))
+}
+
+fn built_in(intrinsic: Intrinsic, arg: TypedExpr) -> TypedExpr {
+    TypedExpr::Call {
+        ty: STRING,
+        callee: TypedCallee::Builtin { intrinsic },
+        args: vec![arg],
+    }
+}
+
+/// The lines of `e`, lowered, without its locals' types.
+fn lines(e: TypedExpr) -> Vec<String> {
+    untyped(&lowered(e).expect("it is lowered"))
+}
+
+fn untyped(core: &str) -> Vec<String> {
+    let lines = core.lines().map(|line| {
+        let (bind, rhs) = line.trim().split_once(" = ").unwrap_or((line.trim(), ""));
+        let bind = bind.split(':').next().unwrap_or(bind);
+        format!("{bind} = {rhs}")
+            .trim_end_matches(" = ")
+            .to_string()
+    });
+    lines.collect()
+}
+
+/// `a + b + c`, however it is bracketed, and an interpolation of it or in it, are one join
+/// of the parts in the order they were written in.
+#[test]
+fn a_chain_is_one_join() {
+    let s = |slot| global(slot, STRING);
+    let four = [
+        joined(joined(joined(s(0), s(1)), s(2)), s(3)),
+        joined(s(0), joined(s(1), joined(s(2), s(3)))),
+        joined(joined(s(0), s(1)), joined(s(2), s(3))),
+        interp(vec![expr(joined(s(0), s(1))), expr(s(2)), expr(s(3))]),
+        interp(vec![
+            expr(s(0)),
+            expr(interp(vec![expr(s(1)), expr(s(2))])),
+            expr(s(3)),
+        ]),
+        joined(
+            interp(vec![expr(s(0)), expr(s(1))]),
+            interp(vec![expr(joined(s(2), s(3)))]),
+        ),
+    ];
+    for e in four {
+        let want = [
+            "let %1 = global0",
+            "let %2 = global1",
+            "let %3 = global2",
+            "let %4 = global3",
+            "let %5 = StringConcatMany(%1, %2, %3, %4)",
+            "ret %5",
+        ];
+        assert_eq!(lines(e), want);
+    }
+    // Two strings are one `+`, and one is itself.
+    let two = [joined(s(0), s(1)), interp(vec![expr(s(0)), expr(s(1))])];
+    for e in two {
+        assert_eq!(lines(e)[2..], ["let %3 = StringConcat(%1, %2)", "ret %3"]);
+    }
+    let one = interp(vec![expr(interp(vec![expr(s(0))]))]);
+    assert_eq!(lines(one), ["let %1 = global0", "ret %1"]);
+    let with_literals = interp(vec![literal(0), expr(joined(s(0), s(1))), literal(1)]);
+    let want = [
+        "let %1 = c0",
+        "let %2 = global0",
+        "let %3 = global1",
+        "let %4 = c1",
+        "let %5 = StringConcatMany(%1, %2, %3, %4)",
+        "ret %5",
+    ];
+    assert_eq!(lines(with_literals), want);
+}
+
+/// A part that gets no drop is shown by the join, and so is the number that a built-in
+/// would make a string of. One that gets a drop is made a string of where it was, and so is
+/// one of a type that is not known.
+#[test]
+fn a_part_with_no_drop_is_shown_by_its_join() {
+    let parts = [INT, FLOAT, COLOUR, STRING, ANY, UNKNOWN];
+    let parts: Vec<_> = (0..)
+        .zip(parts)
+        .map(|(i, ty)| expr(global(i, ty)))
+        .collect();
+    let want = [
+        "let %1 = global0",
+        "let %2 = global1",
+        "let %3 = global2",
+        "let %4 = global3",
+        "let %5 = global4",
+        "let %6 = ToString(%5)",
+        "let %7 = global5",
+        "let %8 = ToString(%7)",
+        "let %9 = StringConcatMany(%1, %2, %3, %4, %6, %8)",
+        "ret %9",
+    ];
+    assert_eq!(lines(interp(parts)), want);
+    let numbers = joined(
+        built_in(Intrinsic::IntToString, global(0, INT)),
+        joined(
+            built_in(Intrinsic::FloatToString, global(1, FLOAT)),
+            built_in(Intrinsic::StringTrim, global(2, STRING)),
+        ),
+    );
+    let want = [
+        "let %1 = global0",
+        "let %2 = global1",
+        "let %3 = global2",
+        "let %4 = StringTrim(%3)",
+        "let %5 = StringConcatMany(%1, %2, %4)",
+        "ret %5",
+    ];
+    assert_eq!(lines(numbers), want);
+    // One alone is a string of its own.
+    for ty in [INT, FLOAT, COLOUR, ANY, UNKNOWN] {
+        let core = lines(interp(vec![expr(global(0, ty))]));
+        assert_eq!(
+            core,
+            ["let %1 = global0", "let %2 = ToString(%1)", "ret %2"]
+        );
+    }
+    let one = interp(vec![expr(built_in(Intrinsic::IntToString, global(0, INT)))]);
+    assert_eq!(lines(one)[1..], ["let %2 = ToString(%1)", "ret %2"]);
+}
+
+/// Only a `+` of two strings is a join. One whose type is not known may be a sum, so what
+/// is around it joins what it gives, and what is in it stays in it.
+#[test]
+fn a_plus_of_an_unknown_type_is_no_join() {
+    let u = |slot| global(slot, UNKNOWN);
+    let sum = |l, r| plus(PrimOp::Add, UNKNOWN, l, r);
+    let want = [
+        "let %1 = global0",
+        "let %2 = global1",
+        "let %3 = Add(%1, %2)",
+        "let %4 = global2",
+        "let %5 = Add(%3, %4)",
+        "ret %5",
+    ];
+    assert_eq!(lines(sum(sum(u(0), u(1)), u(2))), want);
+    let shown = interp(vec![literal(0), expr(sum(u(0), u(1))), literal(1)]);
+    let want = [
+        "let %1 = c0",
+        "let %2 = global0",
+        "let %3 = global1",
+        "let %4 = Add(%2, %3)",
+        "let %5 = ToString(%4)",
+        "let %6 = c1",
+        "let %7 = StringConcatMany(%1, %5, %6)",
+        "ret %7",
+    ];
+    assert_eq!(lines(shown), want);
+    let int = |slot| global(slot, INT);
+    let ints = interp(vec![
+        literal(0),
+        expr(plus(PrimOp::IntAdd, INT, int(0), int(1))),
+    ]);
+    let want = [
+        "let %1 = c0",
+        "let %2 = global0",
+        "let %3 = global1",
+        "let %4 = IntAdd(%2, %3)",
+        "let %5 = StringConcatMany(%1, %4)",
+        "ret %5",
+    ];
+    assert_eq!(lines(ints), want);
+}
+
+/// A join that has a name is made there, and is one part of what reads it.
+#[test]
+fn a_join_with_a_name_is_made() {
+    let s = |slot| global(slot, STRING);
+    let string = |id| TypedBind {
+        ty: STRING,
+        ..named(id)
+    };
+    let name = |id| TypedExpr::Var {
+        ty: STRING,
+        place: ValueRef::Local(BindingId(id)),
+    };
+    let once = block(string(1), joined(s(0), s(1)), joined(name(1), s(2)));
+    let want = [
+        "let %1 = global0",
+        "let %2 = global1",
+        "let %3 = StringConcat(%1, %2)",
+        "let %4 = global2",
+        "let %5 = StringConcat(%3, %4)",
+        "ret %5",
+    ];
+    assert_eq!(lines(once), want);
+    let twice = block(
+        string(1),
+        joined(s(0), s(1)),
+        joined(name(1), joined(s(2), name(1))),
+    );
+    let want = [
+        "let %1 = global0",
+        "let %2 = global1",
+        "let %3 = StringConcat(%1, %2)",
+        "let %4 = global2",
+        "let %5 = StringConcatMany(%3, %4, %3)",
+        "ret %5",
+    ];
+    assert_eq!(lines(twice), want);
+    // A block in a part does what it does where it is written.
+    let part = block(string(1), s(1), seq(global(2, INT), joined(name(1), s(3))));
+    let want = [
+        "let %1 = global0",
+        "let %2 = global1",
+        "let %3 = global2",
+        "let %4 = global3",
+        "let %5 = StringConcatMany(%1, %2, %4)",
+        "ret %5",
+    ];
+    assert_eq!(lines(joined(s(0), part)), want);
+}
+
+/// A chain of any length is gone along in a loop, and its parts are in order.
+#[test]
+fn a_long_chain_needs_no_stack() {
+    let s = |slot| global(slot, STRING);
+    let n = 20_000;
+    let mut left = s(0);
+    let mut right = s(n - 1);
+    for i in 1..n {
+        left = joined(left, s(i));
+        right = joined(s(n - 1 - i), right);
+    }
+    for e in [left, right] {
+        // Only the lowering has a small stack. A `Box` drops what is in it from inside.
+        let large = std::thread::Builder::new().stack_size(64 << 20);
+        let join = large.spawn(move || {
+            let f = function(e);
+            let lowered = std::thread::scope(|threads| {
+                let small = std::thread::Builder::new().stack_size(512 * 1024);
+                let small = small.spawn_scoped(threads, || lowered_fn(&f).ok());
+                small.expect("a thread").join().expect("it ends")
+            });
+            let core = lowered.expect("it is lowered").core;
+            let lines = untyped(&core.body.to_string());
+            lines[lines.len() - 2].clone()
+        });
+        let join = join.expect("a thread").join().expect("it ends");
+        let parts: Vec<String> = (1..=n).map(|i| format!("%{i}")).collect();
+        let want = format!("let %{} = StringConcatMany({})", n + 1, parts.join(", "));
+        assert_eq!(join, want);
     }
 }

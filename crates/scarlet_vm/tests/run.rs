@@ -2086,6 +2086,7 @@ fn first_connection_ends_before_the_new_field_runs(
          }}\n\
          fn within(h Held) Option(socket::Socket) {{ redial(h.port) }}\n\
          fn kept(v a) a {{ v }}\n\
+         fn shown(v a) String {{ \"${{v}}\" }}\n\
          fn turn(x Option(a), port Int) Option(socket::Socket) {{\n\
          \tmatch x {{\n\
          \t\tNone -> redial(port)\n\
@@ -2123,9 +2124,10 @@ fn first_connection_ends_before_the_new_field_runs(
          \t{update}\n\
          }}\n\
          pub fn main() {{\n\
-         \tmatch swap(start({port})).conn {{\n\
+         \theld = swap(start({port}))\n\
+         \tmatch held.conn {{\n\
          \t\tSome(_) -> println(\"open\")\n\
-         \t\tNone -> println(\"failed\")\n\
+         \t\tNone -> println(if held.port < 0 {{ \"open\" }} else {{ \"failed\" }})\n\
          \t}}\n\
          }}\n"
     );
@@ -2241,6 +2243,33 @@ fn a_call_closes_a_handle_in_a_value_its_caller_is_done_with() {
         "held = Held(h.conn, h.port)\n\tnew = within(held)\n\tHeld(new, 1)",
         std::time::Duration::from_secs(10),
     ));
+}
+
+/// A part of an interpolation that may hold a handle is shown where it is written, and
+/// given up before the next part runs, whether or not it is in a chain of `+`. A part that
+/// is read again after is not.
+#[test]
+fn a_part_that_holds_a_handle_is_given_up_before_the_next_runs() {
+    let ends = |text: &str, after: &str, wait: u64| {
+        first_connection_ends_before_the_new_field_runs(
+            &format!(
+                "held = Held(h.conn, h.port)\n\tport = h.port\n\ttext = {text}\n\
+                 \tn = if text == \"\" {{ 0 }} else {{ 0 - 1 }}\n\
+                 \tHeld({after}, n)"
+            ),
+            std::time::Duration::from_millis(wait),
+        )
+    };
+    for text in [
+        "\"${held}${redial(port)}\"",
+        "\"a\" + \"${held}\" + \"b${port}\" + \"${redial(port)}\"",
+        "\"${port}\" + { \"${held}, \" + { \"${redial(port)}\" + \"c\" } }",
+        "\"${port}${\"${held}\"}\" + shown(redial(port)) + \"c\"",
+    ] {
+        assert!(ends(text, "None", 10_000), "{text}");
+    }
+    let read_again = "\"${held}${redial(port)}\"";
+    assert!(!ends(read_again, "held.conn", 200));
 }
 
 /// A tail call gives up what its turn is done with: a value that a name of its
@@ -3979,6 +4008,126 @@ fn the_listing_says_why_a_function_did_not_load() {
     );
 }
 
+/// A chain of `+` is one join and holds each of its parts until the last is there. Where a
+/// function has no room for that, whatever its parts are computed from, it is joined a part
+/// at a time, as it always could be.
+#[test]
+fn a_chain_may_have_more_parts_than_a_frame_holds() {
+    let calls = each_of(600, |i| format!("g(\"{i}\")")).join(" + ");
+    let shown = each_of(300, |i| format!("\"${{k + {i}}}\" + h(k)")).join(" + ");
+    let mut nested = "\"z\"".to_string();
+    for i in 0..40 {
+        let parts = each_of(8, |k| format!("g(\"{i}{k}\")")).join(" + ");
+        nested = format!("g({parts} + {nested})");
+    }
+    let mut branches = "\"z\"".to_string();
+    for i in 0..9 {
+        let parts = each_of(30, |k| format!("g(\"{i}{k}\")")).join(" + ");
+        branches = format!("g({parts} + {{ if k < {i} {{ {branches} }} else {{ \"no\" }} }})");
+    }
+    let src = format!(
+        "fn g(s String) String {{ s }}\n\
+         fn h(n Int) Int {{ n }}\n\
+         fn calls() String {{ {calls} }}\n\
+         fn shown(k Int) String {{ {} }}\n\
+         fn nested() String {{ {nested} }}\n\
+         fn branches(k Int) String {{ {branches} }}\n\
+         pub fn main() {{\n\
+         \tprintln(calls())\n\
+         \tprintln(shown(7))\n\
+         \tprintln(nested())\n\
+         \tprintln(branches(-1))\n\
+         \tprintln(branches(4))\n\
+         }}\n",
+        shown.replace("h(k)", "\"${h(k)}\"")
+    );
+    let level = |i: usize, n: usize| each_of(n, |k| format!("{i}{k}")).concat();
+    let of = |from: usize, to: usize, n: usize, end: &str| {
+        let all = (from..to).rev().map(|i| level(i, n));
+        all.collect::<String>() + end
+    };
+    let want = [
+        each_of(600, |i| i.to_string()).concat(),
+        each_of(300, |i| format!("{}7", 7 + i)).concat(),
+        of(0, 40, 8, "z"),
+        of(0, 9, 30, "z"),
+        of(4, 9, 30, "no"),
+    ];
+    // The front end goes as deep as an expression nests, and a test has a small stack.
+    let large = std::thread::Builder::new().stack_size(64 << 20);
+    let ran = large.spawn(move || prints(&src, &(want.join("\n") + "\n")));
+    ran.expect("a thread").join().expect("it prints that");
+}
+
+/// Such a chain is joined in as few pieces as fit: 32 parts at a time, then also up to where
+/// another join is made between two parts, and only then a part at a time. A join of names
+/// beside it is cut no finer than 32.
+#[test]
+fn a_join_is_cut_no_finer_than_it_has_to_be() {
+    let nest = |deep: usize| {
+        (0..deep).fold("s".to_string(), |inner, i| {
+            let parts = each_of(8, |k| format!("g(\"{i}{k}\")")).join(" + ");
+            format!("g({parts} + {inner})")
+        })
+    };
+    let names = format!("\"{}\"", vec!["${s}"; 20].join(","));
+    let held = |chain: &str| {
+        let all = each_of(235, |i| format!("\tx{i} = h(s)\n")).concat();
+        let sum = each_of(235, |i| format!("x{i}")).join(" + ");
+        format!("{{\n{all}\tt = {chain}\n\tif {sum} == 235 {{ t }} else {{ \"\" }}\n}}")
+    };
+    let literals = each_of(24, |i| format!("\"{i}\"")).join(" + ");
+    let cells = [
+        // What fits is one join.
+        (vec!["g(s)"; 200].join(" + "), 1),
+        (nest(20), 20),
+        (names.clone(), 1),
+        // What is too long for a frame is ten joins of 32.
+        (vec!["g(s)"; 300].join(" + "), 10),
+        (
+            format!(
+                "\"{}\"",
+                each_of(300, |i| format!("${{h(s) + {i}}}")).concat()
+            ),
+            10,
+        ),
+        // One beside that, with another in it, is not cut.
+        (
+            format!(
+                "if s == \"\" {{ {} }} else {{ \"x\" + s + g(s + \"y\") }}",
+                vec!["g(s)"; 300].join(" + ")
+            ),
+            2,
+        ),
+        // Each nest is joined in front of the one in it and behind it, but for the last.
+        (nest(40), 79),
+        (
+            format!("if s == \"\" {{ {} }} else {{ {names} }}", nest(40)),
+            2,
+        ),
+        // There is room for one part beside what is held.
+        (held(&format!("{literals} + s")), 24),
+        (held("s + \"a\""), 1),
+    ];
+    for (body, cells) in cells {
+        let src = format!(
+            "import scarlet/internal\n\
+             fn g(s String) String {{ s }}\n\
+             fn h(s String) Int {{ if s == \"\" {{ 0 }} else {{ 1 }} }}\n\
+             fn f(s String) String {{ {body} }}\n\
+             pub fn main() {{\n\
+             \tmade = internal::cells_made()\n\
+             \tt = f(\"ab\")\n\
+             \tprintln(internal::cells_made() - made)\n\
+             \tprintln(t != \"\")\n\
+             }}\n"
+        );
+        let large = std::thread::Builder::new().stack_size(64 << 20);
+        let ran = large.spawn(move || prints(&src, &format!("{cells}\nTrue\n")));
+        ran.expect("a thread").join().expect("it makes that many");
+    }
+}
+
 /// Long literals do not need a register for each element: a table of numbers
 /// in a constant and in a function, tuples that hold a string and an array, an
 /// interpolation, a binary, and arrays inside one another. Each has more
@@ -4799,7 +4948,7 @@ fn a_string_or_binary_too_long_for_the_arena_reads_the_same() {
          \t\tErr(Nil) -> println(\"no slice\")\n\
          \t}\n\
          }\n",
-        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n295\nSome(1)\nSome(2)\nNone\n\
+        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n294\nSome(1)\nSome(2)\nNone\n\
          10000\n106\n20000\n5000\n106\nOk(abcdefghij)\n",
     );
 }

@@ -1422,6 +1422,13 @@ impl Heap {
         self.cell(Make::of(Kind::String), first, words.into_iter())
     }
 
+    /// [`Self::string_of`], of as many of `words` as the bytes are in.
+    #[inline(never)]
+    pub(crate) fn string_of_words(&mut self, len: usize, words: &[u64]) -> Result<Cell, Fault> {
+        let words = words.get(..len.div_ceil(8)).unwrap_or(words);
+        self.cell(Make::of(Kind::String), [len as u64], words.iter().copied())
+    }
+
     /// A new string cell of the `len` bytes that `fill` writes. They are whatever was
     /// there before it does, and behind them in the last word are zeros. When `fill` gives
     /// `None` there is no string.

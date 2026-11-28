@@ -2455,6 +2455,93 @@ fn a_shown_number_is_its_text() {
     }
 }
 
+/// A join shows its parts that are numbers, makes one cell, and may be put over one of its
+/// parts. Each part that is held is held as it was.
+#[test]
+fn a_join_makes_one_cell_and_takes_nothing() {
+    let joined = |dst: u8, regs: &[u8]| {
+        let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
+        Ins::Concat {
+            dst: Dst(r(dst)),
+            parts: crate::code::Looks::new(&regs).expect("a few"),
+        }
+    };
+    let a_string = |heap: &mut Heap| Some(Value::cell(heap.string(b"part").expect("room")));
+    let body = |dst| {
+        vec![
+            int(2, -70),
+            constant(3, Value::float(0.5)),
+            joined(dst, &[0, 2, 0, 3]),
+            Ins::Audit,
+            ret(dst),
+        ]
+    };
+    for dst in [0, 1, 2] {
+        after_given(5, body(dst), a_string, |m, got| {
+            let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+            assert!(m.rest.heap.string_is(v, b"part-70part0.5"));
+            assert_eq!(m.rest.heap.made(), 2);
+            the_only_cell_left(m, got);
+        });
+    }
+    // Where one part is all of it, there is no new cell and one more holder.
+    for dst in [0, 1] {
+        let whole = vec![
+            joined(dst, &[0]),
+            Ins::Audit,
+            joined(3, &[dst]),
+            Ins::Audit,
+            ret(3),
+        ];
+        after_given(5, whole, a_string, |m, got| {
+            let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+            assert!(m.rest.heap.string_is(v, b"part"));
+            assert_eq!(m.rest.heap.made(), 1);
+            the_only_cell_left(m, got);
+        });
+    }
+    // Without room nothing is made or taken, short or long.
+    for (len, parts) in [(4, &[0u8, 2, 0][..]), (300, &[0, 2]), (300, &[2, 0, 0])] {
+        let given = |heap: &mut Heap| {
+            let part = heap.string(&vec![b'x'; len]).expect("room");
+            heap.limit_to(0);
+            Some(Value::cell(part))
+        };
+        let body = vec![int(2, 7), joined(1, parts), ret(1)];
+        after_given(5, body, given, |m, got| {
+            assert_eq!(got.err(), Some(Stop::HeapFull));
+            assert_eq!((m.rest.heap.made(), m.rest.heap.live()), (1, 1));
+            let held = m.stack.iter().find_map(|v| v.as_cell());
+            let held = held.expect("the frame holds its part");
+            assert_eq!(m.rest.heap.held_by(held), Some(1));
+        });
+    }
+}
+
+/// A `+` whose type was not known joins two strings, and is no join of a string and a
+/// number, which no program has.
+#[test]
+fn a_plus_of_any_type_joins_two_strings_alone() {
+    let sum = |a: u8, b: u8| {
+        let op = crate::ops::NumOp::Arith(Arith::Add);
+        let (a, b) = (Src(r(a)), Src(r(b)));
+        let dst = Dst(r(1));
+        vec![int(2, 7), Ins::Num { dst, op, a, b }, ret(1)]
+    };
+    let a_string = |heap: &mut Heap| Some(Value::cell(heap.string(b"ab").expect("room")));
+    after_given(5, sum(0, 0), a_string, |m, got| {
+        let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+        assert!(m.rest.heap.string_is(v, b"abab"));
+        the_only_cell_left(m, got);
+    });
+    for (a, b) in [(0, 2), (2, 0)] {
+        after_given(5, sum(a, b), a_string, |m, got| {
+            assert!(matches!(got, Err(Stop::NotBuiltYet(_))), "{got:?}");
+            assert_eq!(m.rest.heap.made(), 1);
+        });
+    }
+}
+
 /// The instructions that read strings read one that is a literal, and a literal is moved,
 /// kept and given up with nothing counted.
 #[test]

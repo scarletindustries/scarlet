@@ -126,6 +126,14 @@ impl Digits {
         }
     }
 
+    /// The words that its bytes are in.
+    #[inline]
+    pub(crate) fn words(&self) -> &[u64] {
+        self.words
+            .get(..self.len.div_ceil(8))
+            .unwrap_or(&self.words)
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         let bytes: &[u8] = bytemuck::must_cast_slice(&self.words);
         bytes.get(..self.len).unwrap_or(bytes)

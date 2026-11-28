@@ -51,6 +51,7 @@ mod heap;
 mod host;
 mod http;
 mod int;
+mod join;
 mod json;
 mod listing;
 mod map;

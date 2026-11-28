@@ -27,7 +27,7 @@
 //!
 //! A function's registers are numbered in a byte, and one that needs more than
 //! there are is taken through again with its long literals made a piece at a
-//! time ([`literals`]).
+//! time, and then with more and more of its joins of strings ([`literals`]).
 //!
 //! The VM is being built one feature at a time. A function that uses
 //! something not built yet still loads, as one instruction that says what it
@@ -64,6 +64,7 @@ pub(crate) use ins::{
 };
 
 use forms::Forms;
+use literals::Cuts;
 use moves::{Body, Fitted};
 
 /// A whole loaded program.
@@ -312,14 +313,16 @@ fn fit<'p>(
     let name = format!("{}.{}", f.module, f.name);
     let whys = tables.whys.len();
     let mut fitted = fit_core(source, &f.core, this, tables);
-    // A long literal is built a piece at a time only here, so that a function
-    // with room for its literals makes the cells it always did.
-    if fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
-        && let Some(core) = literals::in_pieces(&f.core)
-    {
-        // Nothing names what the first try gave. Its literals are the second's too.
-        tables.whys.truncate(whys);
-        fitted = fit_core(source, &core, this, tables);
+    // A literal is built a piece at a time only here, so that a function with room
+    // for its literals makes each at once.
+    for cuts in Cuts::ALL {
+        if fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
+            && let Some(core) = literals::in_pieces(&f.core, cuts)
+        {
+            // Nothing names what the last try gave. Its literals are this one's too.
+            tables.whys.truncate(whys);
+            fitted = fit_core(source, &core, this, tables);
+        }
     }
     let why = match fitted {
         Ok(body) => return Ok(Fitted::new(name, f.core.params.len(), body)),
