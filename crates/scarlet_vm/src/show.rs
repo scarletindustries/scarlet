@@ -25,6 +25,7 @@ use scarlet_ir::core_ir::{FuncIdx, TypeNames, VariantNames, VariantRef};
 use crate::Stop;
 use crate::array::{self, Seq};
 use crate::code::Code;
+use crate::digits::Digits;
 use crate::frozen::LitKind;
 use crate::heap::{Cell, Heap, Kind};
 use crate::stop::{Broken, Missing};
@@ -58,7 +59,8 @@ enum Layout {
 
 /// Append `v`, shown, to `out`.
 pub(crate) fn show(heap: &Heap, code: &Code, v: Value, out: &mut Vec<u8>) -> Result<(), Stop> {
-    let mut todo = vec![Piece::Value(v, Layout::Open(0))];
+    let mut todo = Vec::new();
+    value(heap, code, v, Layout::Open(0), out, &mut todo)?;
     while let Some(piece) = todo.pop() {
         match piece {
             Piece::Text(s) => out.extend_from_slice(s.as_bytes()),
@@ -78,7 +80,7 @@ fn value<'t>(
     todo: &mut Vec<Piece<'t>>,
 ) -> Result<(), Stop> {
     match v.view() {
-        View::Int(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        View::Int(_) => crate::int::write(heap, v, out)?,
         View::Nil => out.extend_from_slice(b"Nil"),
         View::Bool(true) => out.extend_from_slice(b"True"),
         View::Bool(false) => out.extend_from_slice(b"False"),
@@ -89,9 +91,7 @@ fn value<'t>(
         }
         View::Cell(cell) => match heap.kind(cell) {
             Some(Kind::String) => string(heap, v, out)?,
-            Some(Kind::BigInt) => {
-                out.extend_from_slice(heap.read_big_int(cell).to_string().as_bytes());
-            }
+            Some(Kind::BigInt) => crate::int::write(heap, v, out)?,
             // A `Doc` holds a whole document's tape and strings, and shows
             // as what it points at instead.
             Some(Kind::Ctor)
@@ -139,7 +139,7 @@ fn value<'t>(
             LitKind::Binary => binary(heap, v, out)?,
         },
         View::Func(f) => function(code, f, out),
-        View::Float(f) => out.extend_from_slice(crate::float::text(f).as_bytes()),
+        View::Float(f) => out.extend_from_slice(&crate::float::text(f)),
     }
     Ok(())
 }
@@ -353,9 +353,9 @@ fn array<'t>(
 fn range(start: i64, end: i64, layout: Layout, out: &mut Vec<u8>) -> Result<(), Stop> {
     let count = array::range_len(start, end);
     let item = |i: usize, out: &mut Vec<u8>| {
-        // An i128 holds any i64 plus any index, so this is exact.
-        let n = i128::from(start).saturating_add(i as i128);
-        out.extend_from_slice(n.to_string().as_bytes());
+        // Before the range's end, so this is exact.
+        let n = start.saturating_add_unsigned(i as u64);
+        out.extend_from_slice(Digits::of(n.into()).bytes());
         Ok(())
     };
     let count = usize::try_from(count).unwrap_or(usize::MAX);

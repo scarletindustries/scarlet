@@ -26,13 +26,50 @@ pub(crate) enum Int {
     Big(BigInt),
 }
 
-/// The number in decimal, as `int.to_string` writes it.
-impl std::fmt::Display for Int {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Int::Small(n) => n.fmt(f),
-            Int::Big(n) => n.fmt(f),
+/// An Int of one word: how far it is from zero, and whether it is below.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct OneWord {
+    pub(crate) magnitude: u64,
+    pub(crate) negative: bool,
+}
+
+impl From<i64> for OneWord {
+    #[inline]
+    fn from(n: i64) -> OneWord {
+        OneWord {
+            magnitude: n.unsigned_abs(),
+            negative: n < 0,
         }
+    }
+}
+
+impl From<u64> for OneWord {
+    #[inline]
+    fn from(magnitude: u64) -> OneWord {
+        OneWord {
+            magnitude,
+            negative: false,
+        }
+    }
+}
+
+impl From<OneWord> for i128 {
+    #[inline]
+    fn from(n: OneWord) -> i128 {
+        let magnitude = i128::from(n.magnitude);
+        if n.negative {
+            magnitude.wrapping_neg()
+        } else {
+            magnitude
+        }
+    }
+}
+
+impl OneWord {
+    /// The Float nearest it.
+    pub(crate) fn to_float(self) -> f64 {
+        let magnitude = self.magnitude as f64;
+        if self.negative { -magnitude } else { magnitude }
     }
 }
 
@@ -84,11 +121,16 @@ pub(crate) fn neg(heap: &mut Heap, a: Int) -> Result<Value, Fault> {
 pub(crate) fn wide(heap: &Heap, v: Value) -> Option<i128> {
     match v.small_int() {
         Some(n) => Some(i128::from(n)),
-        None => v
-            .as_cell()
-            .filter(|c| heap.is(*c, crate::heap::Kind::BigInt))
-            .and_then(|c| heap.big_int_word(c)),
+        None => big_word(heap, v).map(i128::from),
     }
+}
+
+/// The big Int `v`, when it is one of one word.
+#[inline(always)]
+pub(crate) fn big_word(heap: &Heap, v: Value) -> Option<OneWord> {
+    v.as_cell()
+        .filter(|c| heap.is(*c, crate::heap::Kind::BigInt))
+        .and_then(|c| heap.big_int_word(c))
 }
 
 /// `a op b` on two operands [`wide`] read, or `None` when the answer does
@@ -108,10 +150,16 @@ pub(crate) fn wide_op(
         Arith::Rem if b == 0 => a,
         Arith::Rem => a.checked_rem(b)?,
     };
+    Some(of_wide(heap, n))
+}
+
+/// `n` in its one form.
+#[inline]
+pub(crate) fn of_wide(heap: &mut Heap, n: i128) -> Result<Value, Fault> {
     if let Some(v) = i64::try_from(n).ok().and_then(Value::int) {
-        return Some(Ok(v));
+        return Ok(v);
     }
-    Some(heap.big_int_i128(n).map(Value::cell))
+    heap.big_int_i128(n).map(Value::cell)
 }
 
 /// `n` in its one form: small when it fits, a heap cell when it does not.

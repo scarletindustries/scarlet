@@ -138,9 +138,151 @@ fn an_operator_that_commutes_gives_the_same_float_either_way_round() {
 
 #[test]
 fn a_float_always_shows_a_point() {
-    assert_eq!(text(1.0), "1.0");
-    assert_eq!(text(-0.0), "-0.0");
-    assert_eq!(text(1.5), "1.5");
-    assert_eq!(text(0.1 + 0.2), "0.30000000000000004");
-    assert_eq!(text(1e21), "1000000000000000000000.0");
+    let shown = |f| String::from_utf8(text(f).to_vec()).expect("text");
+    assert_eq!(shown(1.0), "1.0");
+    assert_eq!(shown(-0.0), "-0.0");
+    assert_eq!(shown(1.5), "1.5");
+    assert_eq!(shown(0.1 + 0.2), "0.30000000000000004");
+    assert_eq!(shown(1e21), "1000000000000000000000.0");
+}
+
+/// Every float whose text could be found another way than its neighbour's: each power of two and
+/// of ten and what is next to it, decimals of every length and with a point everywhere,
+/// and those halfway between the two shortest decimals that read back as them.
+fn shown_floats() -> Vec<f64> {
+    let mut all = edges();
+    all.extend((-1074..1024).map(|e| 2f64.powi(e)));
+    all.extend((-324..309).map(|e| format!("1e{e}").parse::<f64>().expect("a Float")));
+    for digits in [
+        "5",
+        "25",
+        "123",
+        "999999999999999",
+        "123456789012345",
+        "9007199254740993",
+    ] {
+        for cut in 1..=digits.len() {
+            for e in -40..40 {
+                all.push(format!("{}e{e}", &digits[..cut]).parse().expect("a Float"));
+            }
+        }
+    }
+    let halfway = (0..200).map(|k| 2f64.powi(49) + 0.125 * f64::from(k));
+    all.extend(halfway);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for k in 0..20_000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        all.push(f64::from_bits(state));
+        all.push((state % 1_000_000) as f64 / POWERS[k % 10]);
+        all.push((state >> 12 | 1) as f64 / f64::from(1 << (k % 12)));
+    }
+    let near = |f: f64| [f, f.next_up(), f.next_down()];
+    let all = all.into_iter().flat_map(near).filter(|f| f.is_finite());
+    all.flat_map(|f| [f, -f]).collect()
+}
+
+/// The text of a Float is the standard library's, to the last byte.
+#[test]
+fn a_float_shows_as_the_standard_library_has_it() {
+    let mut quick = 0u32;
+    for f in shown_floats() {
+        let mut want = f.to_string();
+        if !want.contains('.') {
+            want.push_str(".0");
+        }
+        assert_eq!(text(f).as_slice(), want.as_bytes(), "{f:e}");
+        assert_eq!(debug(f).as_slice(), format!("{f:?}").as_bytes(), "{f:e}");
+        quick += u32::from(short(f).is_some());
+    }
+    assert!(quick > 10_000, "{quick}");
+}
+
+/// A decimal of at most 15 digits with at most 15 of them behind its point is found
+/// without the standard library, as its fewest digits.
+#[test]
+fn a_short_decimal_is_found() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut numbers = vec![
+        1,
+        2,
+        9,
+        10,
+        25,
+        1000,
+        123_456_789_012_345,
+        999_999_999_999_999,
+    ];
+    for k in 0..2000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        numbers.push(state % 10u64.pow(1 + k % 15));
+    }
+    for n in numbers {
+        for (places, power) in POWERS.iter().enumerate().take(16) {
+            let (mut n, mut k) = (n, places);
+            let f = n as f64 / power;
+            while k > 0 && n % 10 == 0 {
+                (n, k) = (n / 10, k - 1);
+            }
+            assert_eq!(short(f), Some((n, k)), "{f:e}");
+            assert_eq!(short(-f), Some((n, k)), "{f:e}");
+        }
+    }
+    // Too large, too small, or too many digits.
+    for f in [
+        1e15,
+        1e15f64.next_up(),
+        f64::MAX,
+        1e-16,
+        1e-15f64.next_down(),
+        5e-324,
+        1.0 / 3.0,
+    ] {
+        assert_eq!(short(f), None, "{f:e}");
+        assert_eq!(short(-f), None, "{f:e}");
+    }
+}
+
+/// A whole Float is the Int it is exactly, at each edge of what an integer of some size
+/// has room for.
+#[test]
+fn a_whole_float_becomes_exactly_its_int() {
+    let mut heap = Heap::default();
+    for f in shown_floats().into_iter().map(f64::trunc) {
+        let want = BigInt::from_f64(f).expect("finite");
+        let got = to_int(&mut heap, f).expect("room");
+        let model = bigint::value(&mut heap, want.clone()).expect("room");
+        match (got.as_cell(), model.as_cell()) {
+            (Some(got), Some(model)) => {
+                assert_eq!(heap.big_int_words(got), heap.big_int_words(model), "{f:e}");
+                for cell in [got, model] {
+                    heap.release(cell).expect("live");
+                }
+            }
+            (None, None) => assert_eq!(got.bits(), model.bits(), "{f:e}"),
+            _ => panic!("{f:e} is {want}"),
+        }
+    }
+    assert_eq!(heap.live(), 0);
+}
+
+/// A decimal that one Float operation gives is the one that rounding once gives.
+#[test]
+fn a_short_decimal_is_rounded_once() {
+    let units = [0, 1, 7, 12_345, 999_999_999_999_999, (1 << 50) - 1];
+    for units in units.into_iter().flat_map(|n: i64| [n, -n]) {
+        for scale in -30..30i64 {
+            let want: f64 = format!("{units}e{}", -scale).parse().expect("a Float");
+            match of_decimal(units, scale) {
+                Some(got) => assert_eq!(got.to_bits(), want.to_bits(), "{units} {scale}"),
+                None => assert!(scale.abs() > 22, "{units} {scale}"),
+            }
+        }
+        for scale in [i64::MIN, i64::MAX, 1 << 32] {
+            assert_eq!(of_decimal(units, scale), None);
+        }
+    }
 }

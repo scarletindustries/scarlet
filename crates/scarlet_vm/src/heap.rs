@@ -61,6 +61,7 @@ use num_bigint::{BigInt, Sign};
 use scarlet_ir::core_ir::{ConstId, FuncIdx, VariantRef};
 use scarlet_ir::tivec::Idx;
 
+use crate::bigint::OneWord;
 use crate::frozen::Frozen;
 use crate::text;
 use crate::value::Value;
@@ -1512,19 +1513,17 @@ impl Heap {
         self.cell(Make::of(Kind::BigInt), first, digits.into_iter())
     }
 
-    /// The Int in big Int cell `cell`, when it is one word long, as an
-    /// `i128`. A wider one is `None`.
-    pub(crate) fn big_int_word(&self, cell: Cell) -> Option<i128> {
+    /// The Int in big Int cell `cell`, when it is one word long. A wider one
+    /// is `None`.
+    pub(crate) fn big_int_word(&self, cell: Cell) -> Option<OneWord> {
         let w = self.word(cell.index(), 1);
         if w & 0xFFFF_FFFF != 1 {
             return None;
         }
-        let d = i128::from(self.word(cell.index(), 2));
-        if w >> 63 == 1 {
-            d.checked_neg()
-        } else {
-            Some(d)
-        }
+        Some(OneWord {
+            magnitude: self.word(cell.index(), 2),
+            negative: w >> 63 == 1,
+        })
     }
 
     /// A big Int cell for `n`, laid out as [`Self::big_int`] lays it out.
@@ -2177,7 +2176,7 @@ fn blank_text(words: &mut [u64], len: usize) -> Option<&mut [u8]> {
 
 /// Up to eight bytes of a string, little-endian, zero-padded to a whole word.
 #[inline]
-fn padded_word(bytes: &[u8]) -> u64 {
+pub(crate) fn padded_word(bytes: &[u8]) -> u64 {
     if let Ok(word) = bytes.try_into() {
         return u64::from_le_bytes(word);
     }

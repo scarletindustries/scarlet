@@ -2407,6 +2407,54 @@ fn a_literal_is_taken_for_nothing_else() {
     }
 }
 
+/// A number that is shown has the text `println` gives it, which for a Float is never with
+/// an exponent, and is one new string.
+#[test]
+fn a_shown_number_is_its_text() {
+    let float = Value::float;
+    let small = |n| Value::int(n).expect("small");
+    let cases = [
+        (small(0), "0"),
+        (small(-12_345), "-12345"),
+        (small((1 << 50) - 1), "1125899906842623"),
+        (float(1.5), "1.5"),
+        (float(-0.0), "-0.0"),
+        (float(1e16), "10000000000000000.0"),
+        (float(-1e-5), "-0.00001"),
+        (float(1.0 / 3.0), "0.3333333333333333"),
+    ];
+    let shown = |moved| {
+        let a = Shared(r(0));
+        let dst = Dst(r(1));
+        vec![Ins::ToString { dst, a }, moved, ret(1)]
+    };
+    for (v, text) in cases {
+        let mut body = shown(Ins::Audit);
+        body.insert(0, constant(0, v));
+        after(5, body, |m, got| {
+            let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+            assert!(m.rest.heap.string_is(v, text.as_bytes()), "{text}");
+            assert_eq!(m.rest.heap.made(), 1);
+            the_only_cell_left(m, got);
+        });
+    }
+    let longs = [
+        BigInt::from(1u64 << 50),
+        -BigInt::from(u64::MAX),
+        BigInt::from(10).pow(60),
+    ];
+    for n in longs {
+        let text = n.to_string();
+        let given = |heap: &mut Heap| bigint::value(heap, n).ok();
+        after_given(5, shown(drop_of(0)), given, |m, got| {
+            let v = got.as_ref().expect("it returns").as_cell().expect("a cell");
+            assert!(m.rest.heap.string_is(v, text.as_bytes()), "{text}");
+            assert_eq!(m.rest.heap.made(), 2);
+            the_only_cell_left(m, got);
+        });
+    }
+}
+
 /// The instructions that read strings read one that is a literal, and a literal is moved,
 /// kept and given up with nothing counted.
 #[test]

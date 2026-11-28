@@ -38,11 +38,11 @@
 //! `parse` makes a tape, but the checks are cheap, and they make a node that
 //! is not there `None` rather than a wrong read.
 
-use num_bigint::BigInt;
 use scarlet_ir::core_ir::ParseReasons;
 use simd_json::StaticNode;
 use simd_json::value::tape::Node;
 
+use crate::bigint::OneWord;
 use crate::binary::{self, Bits};
 use crate::code::Built;
 use crate::heap::{Cell, Heap};
@@ -234,11 +234,11 @@ impl Tape<'_> {
 
     /// The integer at `idx`. An `Int` has no bounds, so every integer the
     /// parser takes is one.
-    pub(crate) fn int(&self, idx: usize) -> Option<BigInt> {
+    pub(crate) fn int(&self, idx: usize) -> Option<OneWord> {
         let n = self.node(idx)?;
         match n.kind {
-            K_INT => Some(BigInt::from(n.payload.cast_signed())),
-            K_UINT_BIG => Some(BigInt::from(n.payload)),
+            K_INT => Some(n.payload.cast_signed().into()),
+            K_UINT_BIG => Some(n.payload.into()),
             _ => None,
         }
     }
@@ -552,7 +552,7 @@ pub(crate) fn write_string(out: &mut Vec<u8>, s: &str) {
 /// but JSON has neither, so one would be `null`, as `JSON.stringify` has it.
 pub(crate) fn write_float(out: &mut Vec<u8>, f: f64) {
     if f.is_finite() {
-        out.extend_from_slice(format!("{f:?}").as_bytes());
+        out.extend_from_slice(&crate::float::debug(f));
     } else {
         out.extend_from_slice(b"null");
     }

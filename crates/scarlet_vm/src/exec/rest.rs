@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use num_bigint::Sign;
-use num_traits::{FromPrimitive, ToPrimitive};
+use num_traits::ToPrimitive;
 use scarlet_ir::core_ir::{ConstId, FuncIdx, HttpTypes, IoErrors, JsonTypes};
 use scarlet_ir::intrinsic::Intrinsic;
 use smallvec::SmallVec;
@@ -17,6 +17,7 @@ use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
 use crate::binary::{self, Bits};
 use crate::code::{BitsOp, Built, Code, CtorOf, Entry, MaybeHit, Pc, PlaceList, Reg};
+use crate::digits::{Base, Digits};
 use crate::float;
 use crate::frame::WINDOW;
 use crate::frozen::Lit;
@@ -162,18 +163,8 @@ impl<'c> Rest<'c, '_> {
             Intrinsic::BinaryParseInt => {
                 let digits = binary::whole_bytes(&self.heap, self.binary(v)?);
                 let base = self.radix(args.get(1))?;
-                let valid =
-                    !digits.is_empty() && digits.iter().all(|c| char::from(*c).is_digit(base));
-                let n = if valid {
-                    num_bigint::BigInt::parse_bytes(&digits, base)
-                } else {
-                    None
-                };
-                match n {
-                    Some(n) => {
-                        let n = bigint::value(&mut self.heap, n).map_err(fault)?;
-                        self.some(n)
-                    }
+                match int::of_digits(&mut self.heap, &digits, base).map_err(fault)? {
+                    Some(n) => self.some(n),
                     None => Ok(self.code.abi.none),
                 }
             }
@@ -192,13 +183,8 @@ impl<'c> Rest<'c, '_> {
             // This writes lowercase hex, with a `-` before a negative
             // number's digits.
             Intrinsic::BinaryFromIntAscii => {
-                let n = match self.int_of(v)? {
-                    Int::Small(n) => num_bigint::BigInt::from(n),
-                    Int::Big(n) => n,
-                };
-                let text = n.to_str_radix(self.radix(args.get(1))?);
-                let cell = binary::from_bytes(&mut self.heap, text.as_bytes());
-                Ok(Value::cell(cell.map_err(fault)?))
+                let base = self.radix(args.get(1))?;
+                Ok(Value::cell(int::binary(&mut self.heap, v, base)?))
             }
             // A negative bound, or one past the end, is `Err(Nil)`, never a
             // short read (`binary.sca`).
@@ -247,26 +233,10 @@ impl<'c> Rest<'c, '_> {
                 text::graphemes(self.utf8(v)?, &mut cuts).map_err(fault)?;
                 self.pieces(v, &cuts)
             }
-            // This takes an optional sign, then one or more ASCII digits, and
-            // nothing else. An Int has no bounds, so no number of digits is
-            // too many.
-            Intrinsic::IntFromString => {
-                let s = self.utf8(v)?;
-                let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-                let valid = !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
-                let n = if valid {
-                    num_bigint::BigInt::parse_bytes(s.as_bytes(), 10)
-                } else {
-                    None
-                };
-                match n {
-                    Some(n) => {
-                        let n = bigint::value(&mut self.heap, n).map_err(fault)?;
-                        self.some(n)
-                    }
-                    None => Ok(self.code.abi.none),
-                }
-            }
+            Intrinsic::IntFromString => match int::parse(&mut self.heap, v)? {
+                Some(n) => self.some(n),
+                None => Ok(self.code.abi.none),
+            },
             // These treat an Int as an endless row of two's-complement bits
             // (`int.sca`).
             Intrinsic::IntBitwiseAnd | Intrinsic::IntBitwiseOr | Intrinsic::IntBitwiseXor => {
@@ -505,19 +475,22 @@ impl<'c> Rest<'c, '_> {
                     None => Ok(self.code.abi.none),
                 }
             }
-            Intrinsic::JsonInt | Intrinsic::JsonIntText => {
+            Intrinsic::JsonInt => {
                 let d = self.doc(v)?;
                 match self.tape(&d)?.int(d.idx) {
                     Some(n) => {
-                        let found = match i {
-                            Intrinsic::JsonInt => {
-                                bigint::value(&mut self.heap, n).map_err(fault)?
-                            }
-                            _ => Value::cell(
-                                self.heap.string(n.to_string().as_bytes()).map_err(fault)?,
-                            ),
-                        };
-                        self.some(found)
+                        let n = bigint::of_wide(&mut self.heap, n.into()).map_err(fault)?;
+                        self.some(n)
+                    }
+                    None => Ok(self.code.abi.none),
+                }
+            }
+            Intrinsic::JsonIntText => {
+                let d = self.doc(v)?;
+                match self.tape(&d)?.int(d.idx) {
+                    Some(n) => {
+                        let text = Digits::of(n).string(&mut self.heap).map_err(fault)?;
+                        self.some(Value::cell(text))
                     }
                     None => Ok(self.code.abi.none),
                 }
@@ -616,12 +589,11 @@ impl<'c> Rest<'c, '_> {
                 Ok(Value::bool(valid))
             }
             Intrinsic::HttpSerializeHead => {
-                let code = self.int_of(v)?.to_string();
                 let reason = self.bytes_of(args.get(1))?;
                 let fields = self.headers(args.get(2))?;
                 let mut out = Vec::new();
                 out.extend_from_slice(b"HTTP/1.1 ");
-                out.extend_from_slice(code.as_bytes());
+                int::write(&self.heap, v, &mut out)?;
                 out.push(b' ');
                 out.extend_from_slice(&reason);
                 out.extend_from_slice(b"\r\n");
@@ -737,24 +709,20 @@ impl<'c> Rest<'c, '_> {
                     Intrinsic::FloatRound => f.round(),
                     _ => f.trunc(),
                 };
-                // A Float is finite, so every whole one is an exact Int.
-                if (i64::MIN as f64..i64::MAX as f64).contains(&whole) {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "`whole` is a whole number inside i64's range, so it converts exactly"
-                    )]
-                    let exact = whole as i64;
-                    return bigint::int(&mut self.heap, exact).map_err(fault);
-                }
-                let n = num_bigint::BigInt::from_f64(whole).unwrap_or_default();
-                bigint::value(&mut self.heap, n).map_err(fault)
+                float::to_int(&mut self.heap, whole).map_err(fault)
             }
             // `units * 10^-scale`, rounded once. Rust's parser rounds to the
             // nearest Float, subnormals included, and `Value::float` stops one
             // too large at the largest Float.
             Intrinsic::FloatFromDecimal => {
+                let scale = args.get(1);
+                if let (Some(units), Some(scale)) = (v.small_int(), scale.small_int())
+                    && let Some(f) = float::of_decimal(units, scale)
+                {
+                    return Ok(Value::float(f));
+                }
                 let units = self.int_of(v)?.big();
-                let scale = self.int_of(args.get(1))?.big();
+                let scale = self.int_of(scale)?.big();
                 #[expect(
                     clippy::arithmetic_side_effects,
                     reason = "an Int grows instead of overflowing"
@@ -768,15 +736,11 @@ impl<'c> Rest<'c, '_> {
             }
             Intrinsic::FloatToString => {
                 let text = float::text(float::read(v)?);
-                Ok(Value::cell(
-                    self.heap.string(text.as_bytes()).map_err(fault)?,
-                ))
+                Ok(Value::cell(self.heap.string(&text).map_err(fault)?))
             }
             Intrinsic::IntToString => {
-                let text = self.int_of(v)?.to_string();
-                Ok(Value::cell(
-                    self.heap.string(text.as_bytes()).map_err(fault)?,
-                ))
+                let cell = int::string(&mut self.heap, v)?;
+                Ok(Value::cell(cell))
             }
             Intrinsic::AddressParse
             | Intrinsic::NetResolve
@@ -962,10 +926,10 @@ impl<'c> Rest<'c, '_> {
     }
 
     /// The base a `scarlet/binary.Radix` stands for.
-    fn radix(&self, v: Value) -> Result<u32, Stop> {
+    fn radix(&self, v: Value) -> Result<Base, Stop> {
         match self.code.abi.radix {
-            Some(radix) if v.bits() == radix.dec.bits() => Ok(10),
-            Some(radix) if v.bits() == radix.hex.bits() => Ok(16),
+            Some(radix) if v.bits() == radix.dec.bits() => Ok(Base::Dec),
+            Some(radix) if v.bits() == radix.hex.bits() => Ok(Base::Hex),
             _ => Err(Stop::broken(Broken::NotRadix(v.view()))),
         }
     }
@@ -1129,8 +1093,7 @@ impl<'c> Rest<'c, '_> {
                 let yes = matches!(inner.view(), View::Bool(true));
                 out.extend_from_slice(if yes { b"true" } else { b"false" });
             } else if variant == types.integer.ctor() {
-                let n = self.int_of(inner)?.to_string();
-                out.extend_from_slice(n.as_bytes());
+                int::write(&self.heap, inner, &mut out)?;
             } else if variant == types.real.ctor() {
                 json::write_float(&mut out, float::read(inner)?);
             } else if variant == types.str.ctor() {
@@ -1651,7 +1614,7 @@ impl<'c> Rest<'c, '_> {
     fn i64_of(&self, v: Value) -> Option<i64> {
         v.small_int().or_else(|| match v.as_cell() {
             Some(cell) if self.heap.is(cell, Kind::BigInt) => {
-                i64::try_from(self.heap.big_int_word(cell)?).ok()
+                i64::try_from(i128::from(self.heap.big_int_word(cell)?)).ok()
             }
             Some(_) | None => None,
         })
@@ -1763,10 +1726,13 @@ impl<'c> Rest<'c, '_> {
     #[inline(always)]
     pub(super) fn text_shown(&mut self, v: Value) -> Result<Value, Stop> {
         let made = match v.view() {
-            // As `show` writes one, without its list of what is left to show.
-            View::Int(n) => self.heap.string(n.to_string().as_bytes()),
-            View::Float(_)
-            | View::Nil
+            // As `show` writes them, without its list of what is left to show.
+            View::Int(n) => Digits::of(n.into()).string(&mut self.heap),
+            View::Float(f) => self.heap.string(&float::text(f)),
+            View::Cell(cell) if self.heap.is(cell, Kind::BigInt) => {
+                return int::string(&mut self.heap, v).map(Value::cell);
+            }
+            View::Nil
             | View::Bool(_)
             | View::EmptyArray
             | View::Func(_)

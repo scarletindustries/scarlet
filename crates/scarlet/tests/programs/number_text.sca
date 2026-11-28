@@ -1,0 +1,172 @@
+// Ints and Floats as text and back, at every place where the way to do it changes: each
+// power of ten, the ends of a small Int and of 64 and 128 bits, numbers longer than
+// that, and Floats with few digits, with many, and with many zeros.
+
+import scarlet/array
+import scarlet/binary
+import scarlet/decimal
+import scarlet/float
+import scarlet/int
+import scarlet/json
+import scarlet/result
+import scarlet/string
+
+fn number(s String) Int {
+	result::unwrap(int::from_string(s), -999)
+}
+
+// `s` in a string that was made as the program ran.
+fn made(s String) String {
+	result::unwrap(binary::to_string(binary::from_string(s)), "none")
+}
+
+fn ascii(n Int, radix binary::Radix) String {
+	result::unwrap(binary::to_string(binary::from_int_ascii(n, radix)), "none")
+}
+
+// `n` in every way there is to write it, and read back from each.
+fn report_int(n Int) Nil {
+	text = int::to_string(n)
+	hex = ascii(n, binary::Hex)
+	println("${n} ${string::length(text)} ${hex} ${float::from_int(n)}")
+	same = [
+		"${n}",
+		string::inspect(n),
+		ascii(n, binary::Dec),
+		json::encode(json::Integer(n)),
+		made(text),
+	]
+	if array::any(same, fn(s) s != text) || number(text) != n {
+		println("not the same: ${same}")
+	} else {
+		Nil
+	}
+	if n >= 0 {
+		read = binary::parse_int(binary::from_string(hex), binary::Hex)
+		zeros = number("+000000000000" + text)
+		if read != Ok(n) || zeros != n {
+			println("not read back: ${read} ${zeros}")
+		} else {
+			Nil
+		}
+	} else {
+		Nil
+	}
+}
+
+fn powers(p Int, e Int) Nil {
+	if e <= 40 {
+		array::each([p - 1, p, 1 - p], report_int)
+		powers(p * 10, e + 1)
+	} else {
+		Nil
+	}
+}
+
+fn report_read(s String) Nil {
+	b = binary::from_string(s)
+	println(
+		"[${s}] ${int::from_string(
+			s,
+		)} ${int::from_string(
+			made(s),
+		)} ${binary::parse_int(b, binary::Dec)} ${binary::parse_int(b, binary::Hex)}",
+	)
+}
+
+// `units` with the point moved `scale` places, which is one Float operation away when both are
+// small.
+fn report_float(units Int, scale Int) Nil {
+	f = decimal::to_float(decimal::new(units, scale))
+	text = float::to_string(f)
+	println("${f} ${json::encode(json::Real(f))}")
+	if "${f}" != text || string::inspect(f) != text {
+		println("not the same: ${text}")
+	} else {
+		Nil
+	}
+	println("${float::truncate(f)} ${float::floor(f)} ${float::ceil(f)} ${float::round(f)}")
+}
+
+type Reading {
+	count Int
+	mean Float
+}
+
+pub fn main() {
+	powers(1, 0)
+	array::each([50, 53, 63, 64, 127, 200], fn(bits) {
+		edge = int::bitwise_shift_left(1, bits)
+		array::each([edge - 1, edge, 0 - edge - 1, 0 - edge], report_int)
+	})
+	// Halfway between two Floats, and to each side of it.
+	half = int::bitwise_shift_left(1, 60) + 128
+	array::each([half - 1, half, half + 1, half + 256, 0 - half], report_int)
+
+	array::each(
+		[
+			"",
+			"0",
+			"-0",
+			"+0",
+			"007",
+			"+",
+			"-",
+			"+-1",
+			"--1",
+			" 1",
+			"1 ",
+			"1_000",
+			"_1",
+			"1.0",
+			"1e3",
+			"0x1f",
+			"ff",
+			"1\n",
+			"１２",
+			"٣",
+			"1234567a",
+			"12345678a",
+			"a2345678",
+			"/",
+			":",
+			"1234567890123456789a",
+			"-00000000000000000000000000000000000000000000000012",
+			"9999999999999999999",
+			"18446744073709551616",
+			"99999999999999999999999999999999999999",
+			"100000000000000000000000000000000000000",
+			"deadbeefDEADBEEFdeadbeefDEADBEEF",
+			"1111111111111111111111111111111111111111_",
+		],
+		report_read,
+	)
+
+	array::each(
+		[0, 1, 2, 5, 6, 14, 15, 16, 17, 22, 23, 30, 310, 323, 324, 400],
+		fn(scale) array::each(
+			[0, 1, -7, 25, 12345, 123456789012345, 1234567890123456, 17976931348623157],
+			fn(units) report_float(units, scale),
+		),
+	)
+	array::each(
+		[0 - 15, 0 - 16, 0 - 21, 0 - 22, 0 - 23, 0 - 100, 0 - 308, 0 - 400],
+		fn(scale) array::each([1, -123], fn(units) report_float(units, scale)),
+	)
+	// As near to one decimal of the fewest digits as to another.
+	println([562949953421312.25, 674775559194864.25, 164323831007278.625])
+	println([0.1 + 0.2, 1.0 / 3.0, 100.0, 0.5, 1000000.0 * 1000000.0, -0.0])
+	println(Reading(3, 2.5))
+	println("${Reading(-12345678, 0.001)} and ${(1, 2.0)}")
+	println([0 - 3, 99999999, 100000000])
+	println({ 0 - 2 }..3)
+	println(json::encode(json::List([json::Integer(5), json::Real(5.0), json::Real(0.00001)])))
+	match json::parse("[0, -1, 1125899906842624, 18446744073709551615, 2.50, 1e2]") {
+		Ok(doc) ->
+			array::each(
+				json::elements(doc),
+				fn(d) println("${json::int(d)} ${json::int_text(d) or "none"} ${json::float(d)}"),
+			)
+		Err(e) -> println(json::parse_error_message(e))
+	}
+}

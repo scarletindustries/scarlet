@@ -69,6 +69,8 @@ A map's order does not depend on any of this. The hash reads a value by what it 
 - **Proposed:** a result that fits in the word is always stored in the word. So each number has exactly one representation, and `==` and map keys can't disagree about it.
 - **Proposed:** use the `num-bigint` crate, behind our own small `BigInt` module, so the choice can change in one place later.
 - **Built:** a small int gets 51 bits, two's complement, so it holds -2^50 to 2^50 - 1. Its word is the one kind with the sign bit set: the 13 top bits are all ones and the number is below them.
+- **Built:** an Int goes to text and back without `num-bigint` when it is short. `digits.rs` writes one of up to 64 bits into the words of the string it will be, eight digits at a time, and reads one of up to 38 digits the same way. In hexadecimal it goes a digit at a time, and reads up to 31. An Int of one word becomes a Float by one conversion, and a Float below 2^127 becomes an Int through an `i128`. What is longer goes through `num-bigint`.
+- **Built:** a Float's text is the standard library's, which has the fewest digits that read back as the Float, and of two such texts as near the one further from zero. The VM finds the text itself when the Float is 0.0 or from 10^-15 up to 10^15 and has at most 15 digits, at most 15 of them behind the point. For each number of places it tries, from none up, that takes one multiplication and one division, and the division checks the digits. A crate that prints the fewest digits may break a tie the other way, as ryu and zmij do, so none stands in for it.
 
 **Decided: floats have no NaN and no infinity.** After each float op:
 

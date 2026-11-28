@@ -3067,6 +3067,7 @@ fn the_json_built_ins_run() {
          \t\t\tprintln(\"${d} ${json::size(d)}\")\n\
          \t\t\tprintln(json::int(json::field(d, \"id\") or d))\n\
          \t\t\tprintln(json::int_text(json::field(d, \"n\") or d))\n\
+         \t\t\tprintln(json::int_text(json::field(d, \"id\") or d) or \"none\")\n\
          \t\t\tprintln(json::float(json::field(d, \"x\") or d))\n\
          \t\t\tprintln(json::string(json::field(d, \"s\") or d))\n\
          \t\t\tt = json::field(d, \"t\") or d\n\
@@ -3085,7 +3086,7 @@ fn the_json_built_ins_run() {
          \t\tErr(_) -> \"refused\"\n\
          \t})\n\
          }\n",
-        "<json object#0> 6\nSome(18446744073709551615)\nSome(-3)\nSome(0.5)\nSome(aé)\n\
+        "<json object#0> 6\nSome(18446744073709551615)\nSome(-3)\n18446744073709551615\nSome(0.5)\nSome(aé)\n\
          Some(True)\nTrue\nNone\nNone\n0\n\
          {\"id\":18446744073709551615,\"n\":-3,\"x\":0.5,\"s\":\"aé\",\"t\":[true,null],\"o\":{}}\n\
          [null,true,-7,1.0,\"a\\\"b\",{\"k\":1e9},null]\nrefused\n",

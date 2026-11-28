@@ -40,6 +40,7 @@ mod binary;
 #[macro_use]
 mod code;
 mod counts;
+mod digits;
 mod eq;
 mod exec;
 mod float;

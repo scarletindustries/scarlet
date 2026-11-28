@@ -36,10 +36,10 @@ fn duplicate_keys_both_survive_and_the_first_wins() {
         arena,
     };
     let first = t.field(0, b"k").expect("a k");
-    assert_eq!(t.int(first), Some(1.into()));
+    assert_eq!(t.int(first), Some(1i64.into()));
     let members = t.members(0).expect("an object");
     assert_eq!(members.len(), 2);
-    assert_eq!(t.int(members[1].1), Some(2.into()));
+    assert_eq!(t.int(members[1].1), Some(2i64.into()));
 }
 
 /// An `Int` has no bounds, so an integer past `i64::MAX` is one too.

@@ -323,6 +323,9 @@ suite! {
         // word's edge and of the longest string that lies among other cells, and over
         // characters across the edge of two words.
         string_search,
+        // Ints and Floats as text and back, at every place where the way to do it
+        // changes.
+        number_text,
         // The empty array from everything that can make one, and everything that
         // reads one.
         empty_arrays,
