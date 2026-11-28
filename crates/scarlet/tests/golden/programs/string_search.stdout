@@ -1,0 +1,160 @@
+0 0 1 True 1
+[False, False, False, True, True, False]
+True
+1 1 1 True 1
+[True, False, False, True, True, False]
+True
+7 7 1 True 1
+[True, False, False, True, True, False]
+True
+8 8 1 True 1
+[True, False, False, True, True, False]
+True
+9 9 2 True 1
+[True, False, False, True, True, False]
+True
+63 63 8 True 1
+[True, True, False, True, True, False]
+True
+64 64 8 True 1
+[True, True, False, True, True, False]
+True
+65 65 9 True 1
+[True, True, False, True, True, False]
+True
+2015 2015 252 True 1
+[True, True, False, True, True, False]
+True
+2016 2016 252 True 1
+[True, True, False, True, True, False]
+True
+2017 2017 253 True 1
+[True, True, False, True, True, False]
+True
+2024 2024 253 True 1
+[True, True, False, True, True, False]
+True
+4100 4100 513 True 1
+[True, True, False, True, True, False]
+True
+3 [é, 😀] [é, 漢, 😀]
+False False [é, 漢, 😀]
+True
+5 [aé, b😀] [a, é, 漢, b, 😀]
+True True [a, é, 漢, b, 😀]
+True
+7 [aaé, bb😀] [a, a, é, 漢, b, b, 😀]
+True True [a, a, é, 漢, b, b, 😀]
+True
+9 [aaaé, bbb😀] [a, a, a, é, 漢, b, b, b, 😀]
+True True [a, a, a, é, 漢, b, b, b, 😀]
+True
+11 [aaaaé, bbbb😀] [a, a, a, a, é, 漢, b, b, b, b, 😀]
+True True [a, a, a, a, é, 漢, b, b, b, b, 😀]
+True
+13 [aaaaaé, bbbbb😀] [a, a, a, a, a, é, 漢, b, b, b, b, b, 😀]
+True True [a, a, a, a, a, é, 漢, b, b, b, b, b, 😀]
+True
+15 [aaaaaaé, bbbbbb😀] [a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, 😀]
+True True [a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, 😀]
+True
+17 [aaaaaaaé, bbbbbbb😀] [a, a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, b, 😀]
+True True [a, a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, b, 😀]
+True
+19 [aaaaaaaaé, bbbbbbbb😀] [a, a, a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, b, b, 😀]
+True True [a, a, a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, b, b, 😀]
+True
+21 [aaaaaaaaaé, bbbbbbbbb😀] [a, a, a, a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, b, b, b, 😀]
+True True [a, a, a, a, a, a, a, a, a, é, 漢, b, b, b, b, b, b, b, b, b, 😀]
+True
+[] 0 True True True
+[] 1 False True True
+[] 1 False True True
+[] 1 False True True
+[] 1 False True True
+[] 1 False True True
+[] []
+[a] 1 True True True
+[a] 1 False True True
+[a] 1 False True True
+[a] 1 False True True
+[a] 1 False True True
+[a] 1 False True True
+[a] [a]
+[a, ,, b] 3 True True True
+[a, b] 2 True True True
+[a,b] 1 False True True
+[a,b] 1 False True True
+[a,b] 1 False True True
+[a,, ] 2 True True True
+[a,b] [a,b]
+[,] 1 True True True
+[, ] 2 True True True
+[,] 1 False True True
+[,] 1 False True True
+[,] 1 False True True
+[,] 1 False True True
+[,] [,]
+[,, ,] 2 True True True
+[, , ] 3 True True True
+[,,] 1 False True True
+[,,] 1 False True True
+[,,] 1 False True True
+[,,] 1 False True True
+[,,] [,,]
+[a, ,,  , b, ,,  , c] 7 True True True
+[a,  b,  c] 3 True True True
+[a, b, c] 3 True True True
+[a, b, c] 1 False True True
+[a, b, c] 1 False True True
+[a, , , c] 2 True True True
+[a, b, c] [a, b, c]
+[ , x,  ] 3 True True True
+[ x ] 1 False True True
+[ x ] 1 False True True
+[ x ] 1 False True True
+[ x ] 1 False True True
+[ x ] 1 False True True
+[x] [x]
+[	] 1 True True True
+[	] 1 False True True
+[	] 1 False True True
+[	] 1 False True True
+[	] 1 False True True
+[	] 1 False True True
+[] []
+[é] 1 True True True
+[é] 1 False True True
+[é] 1 False True True
+[é] 1 False True True
+[é] 1 False True True
+[é] 1 False True True
+[é] [é]
+[a, a, a, a] 4 True True True
+[aaaa] 1 False True True
+[aaaa] 1 False True True
+[, , ] 3 True True True
+[aaaa] 1 False True True
+[aaaa] 1 False True True
+[aaaa] [aaaa]
+[s, e, v, e, n,  , b] 7 True True True
+[seven b] 1 False True True
+[seven b] 1 False True True
+[seven b] 1 False True True
+[seven b] 1 False True True
+[seven , ] 2 True True True
+[seven b] [seven b]
+[e, i, g, h, t,  , b, y] 8 True True True
+[eight by] 1 False True True
+[eight by] 1 False True True
+[eight by] 1 False True True
+[eight by] 1 False True True
+[eight , y] 2 True True True
+[eight by] [eight by]
+[n, i, n, e,  , b, y, t, e] 9 True True True
+[nine byte] 1 False True True
+[nine byte] 1 False True True
+[nine byte] 1 False True True
+[nine byte] 1 False True True
+[nine , yte] 2 True True True
+[nine byte] [nine byte]

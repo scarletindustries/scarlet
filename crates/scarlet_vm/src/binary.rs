@@ -7,7 +7,8 @@
 //! A binary is one of two kinds of cell:
 //!
 //! - An **owner** holds the bits. It has a word with its length in bits, then
-//!   its bytes, eight to a word, with the first byte in the lowest bits.
+//!   its bytes, eight to a word, with the first byte in the lowest bits. The words
+//!   behind those are spare and may hold anything (`rounded` in `heap.rs`).
 //! - A **slice** holds the owner's value, a bit offset and a length in bits.
 //!   `binary.slice_bits` and a pattern's `rest:binary` make one, so they copy
 //!   nothing, as their docs promise. A slice of a slice points at the owner, so
@@ -114,12 +115,17 @@ pub(crate) fn make(heap: &mut Heap, bytes: &[u8], len: u64) -> Result<Cell, Faul
     if len > MAX_BITS {
         return Err(Fault::Full);
     }
-    heap.make(Kind::Binary, &words(bytes, len))
+    owner(heap, &words(bytes, len))
+}
+
+/// A new owner with the words that [`words`] gave.
+pub(crate) fn owner(heap: &mut Heap, words: &[u64]) -> Result<Cell, Fault> {
+    heap.make(Kind::Binary, words)
 }
 
 /// The words of an owner that holds the first `len` bits of `bytes`, and zeros for
-/// what `bytes` does not have. The caller has tested that `len` is no more than a
-/// binary may have.
+/// what `bytes` does not have. `len` is no more than a binary may have, or than there
+/// are bits in `bytes`, so this never asks for much more room than the caller has.
 pub(crate) fn words(bytes: &[u8], len: u64) -> Vec<u64> {
     let n = to_usize(len.div_ceil(8));
     let count = n.div_ceil(8).saturating_add(1);

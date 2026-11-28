@@ -19,7 +19,8 @@
 //! | 0 to 31  | the cell's count                                            |
 //! | 32 to 39 | its scan: how many of the words after the header are values |
 //! | 40 to 47 | its size in words, the header's among them, or 0 for a cell |
-//! |          | whose words are in a box                                    |
+//! |          | whose words are in a box. Some of a string's, a big Int's   |
+//! |          | or a binary's may be spare ([`rounded`])                    |
 //! | 48 to 63 | its class: one of the kinds ([`Kind`]), or one of the       |
 //! |          | program's constructors ([`Ctors`])                          |
 //!
@@ -61,6 +62,7 @@ use scarlet_ir::core_ir::{ConstId, FuncIdx, VariantRef};
 use scarlet_ir::tivec::Idx;
 
 use crate::frozen::Frozen;
+use crate::text;
 use crate::value::Value;
 use crate::word::{high_u32, low_byte, low_u16, low_u32};
 
@@ -88,6 +90,9 @@ const STUB_WORDS: usize = 2;
 /// The fewest words a cell takes in the arena, whatever its size: room for a
 /// header and, once it is freed, the index of the next free cell.
 const LEAST_WORDS: usize = 2;
+
+/// The fewest words after a header that may be rounded up ([`rounded`]).
+const LEAST_WORDS_ROUNDED: usize = 8;
 
 /// How many words of a cell that is freed or taken apart are looked up at once,
 /// when there are that many.
@@ -279,6 +284,9 @@ struct Make {
     scan: Scan,
     /// The variant its name carries.
     variant: u16,
+    /// Whether its size is rounded up ([`rounded`]), as it is of a cell whose words
+    /// say how many of them it uses.
+    rounds: bool,
 }
 
 impl Make {
@@ -288,7 +296,15 @@ impl Make {
             class: Class::of(kind),
             scan: kind.scan(),
             variant: 0,
+            rounds: matches!(kind, Kind::String | Kind::BigInt | Kind::Binary),
         }
+    }
+
+    /// How many words a cell that is to have `n` after its header gets there, with the
+    /// spare ones.
+    #[inline(always)]
+    fn fit(self, n: usize) -> usize {
+        if self.rounds { rounded(n) } else { n }
     }
 
     /// The header of a new cell, whose count is 1, with `n` words after it in
@@ -351,6 +367,7 @@ impl<const N: usize> Shape<N> {
             class: self.class,
             scan: Scan::All,
             variant: self.variant,
+            rounds: false,
         }
     }
 
@@ -419,6 +436,13 @@ impl From<DeadCell> for Fault {
     fn from(_: DeadCell) -> Fault {
         Fault::DeadCell
     }
+}
+
+/// Where the words of a cell after its header are.
+enum Place {
+    Arena(std::ops::Range<usize>),
+    /// The box with this number.
+    Box(usize),
 }
 
 /// A place in the table of boxes that nothing is in and no one else is given.
@@ -506,10 +530,11 @@ impl Heap {
     }
 
     /// The space of a freed cell for a new one with `n` words after its header,
-    /// when there is one: the new cell, and those words for the caller to
-    /// write.
+    /// when there is one: the new cell, and its words for the caller to write. There
+    /// may be more of them than `n` ([`rounded`]), which are then spare.
     #[inline(always)]
     fn freed(&mut self, make: Make, n: usize) -> Option<(Cell, &mut [u64])> {
+        let n = make.fit(n);
         let space = space(n.saturating_add(1));
         let (index, words) = pop(&mut self.free, &mut self.arena, space)?;
         let (h, words) = words.split_first_mut()?;
@@ -578,12 +603,14 @@ impl Heap {
         if size > ARENA_CELL_WORDS {
             return self.long(make, first, rest);
         }
+        let n = make.fit(n);
+        let size = n.saturating_add(1);
         let at = self.room(space(size))?;
         let index = Index::new(at).ok_or(Fault::Full)?;
         let words = std::iter::once(make.header(n)).chain(first);
         self.arena.extend(words.chain(rest));
-        if size < LEAST_WORDS {
-            self.arena.push(0);
+        if make.rounds || size < LEAST_WORDS {
+            self.arena.resize(at.wrapping_add(space(size)), 0);
         }
         self.made = self.made.wrapping_add(1);
         Ok(Cell::new(index, make.variant))
@@ -1363,9 +1390,112 @@ impl Heap {
     }
 
     /// A new string cell holding `text`.
+    #[inline]
     pub(crate) fn string(&mut self, text: &[u8]) -> Result<Cell, Fault> {
-        let first = [text.len() as u64];
-        self.cell(Make::of(Kind::String), first, text_words(text))
+        match text.len() {
+            len @ 1..=8 => self.string_of(len, [padded_word(text)]),
+            _ => self.string_of_any(text),
+        }
+    }
+
+    /// [`Self::string`], of any length.
+    #[inline(never)]
+    fn string_of_any(&mut self, text: &[u8]) -> Result<Cell, Fault> {
+        let len = text.len();
+        match text.split_at_checked(8) {
+            Some((first, rest)) if rest.len() <= 8 => {
+                self.string_of(len, [padded_word(first), padded_word(rest)])
+            }
+            _ => self.write_string(len, |bytes| text::copy(text, bytes)),
+        }
+    }
+
+    /// A new string cell of the first `len` bytes of `words`, which has zeros behind them.
+    #[inline]
+    pub(crate) fn string_of<const N: usize>(
+        &mut self,
+        len: usize,
+        words: [u64; N],
+    ) -> Result<Cell, Fault> {
+        let first = [len as u64];
+        self.cell(Make::of(Kind::String), first, words.into_iter())
+    }
+
+    /// A new string cell of the `len` bytes that `fill` writes. They are whatever was
+    /// there before it does, and behind them in the last word are zeros. When `fill` gives
+    /// `None` there is no string.
+    #[inline(always)]
+    pub(crate) fn write_string(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Result<Cell, Fault> {
+        let make = Make::of(Kind::String);
+        let n = len.div_ceil(8).saturating_add(1);
+        let (cell, written) = match self.freed(make, n) {
+            Some((cell, words)) => (cell, blank_text(words, len).and_then(fill)),
+            None => {
+                let cell = self.append(make, [], std::iter::repeat_n(0, n))?;
+                let words = self.data_mut(cell);
+                (cell, blank_text(words, len).and_then(fill))
+            }
+        };
+        match written {
+            Some(()) => Ok(cell),
+            None => Err(self.unwritten(cell)),
+        }
+    }
+
+    /// Why there is no string `cell`, whose bytes were not written. Its maker gives it up.
+    #[cold]
+    pub(crate) fn unwritten(&mut self, cell: Cell) -> Fault {
+        match self.release(cell) {
+            Ok(()) | Err(DeadCell) => Fault::DeadCell,
+        }
+    }
+
+    /// The words of the string `from`, its length first, and those of the cell `to`
+    /// to write. It is `None` when the two are one cell, or either is none.
+    pub(crate) fn pair(&mut self, from: Value, to: Cell) -> Option<(&[u64], &mut [u64])> {
+        let to = self.place(to)?;
+        let Some(cell) = from.as_cell() else {
+            let from = self.frozen.onward(from.as_frozen()?);
+            let to = match to {
+                Place::Arena(to) => self.arena.get_mut(to)?,
+                Place::Box(to) => self.outside.get_mut(to)?.as_deref_mut()?,
+            };
+            return Some((from, to));
+        };
+        Some(match (self.place(cell)?, to) {
+            (Place::Box(from), Place::Arena(to)) => {
+                (self.outside.get(from)?.as_deref()?, self.arena.get_mut(to)?)
+            }
+            (Place::Arena(from), Place::Box(to)) => {
+                let to = self.outside.get_mut(to)?.as_deref_mut()?;
+                (self.arena.get(from)?, to)
+            }
+            (Place::Arena(from), Place::Arena(to)) => {
+                let [from, to] = self.arena.get_disjoint_mut([from, to]).ok()?;
+                (from, to)
+            }
+            (Place::Box(from), Place::Box(to)) => {
+                let [from, to] = self.outside.get_disjoint_mut([from, to]).ok()?;
+                (from.as_deref()?, to.as_deref_mut()?)
+            }
+        })
+    }
+
+    /// Where the words of `cell` after its header are.
+    fn place(&self, cell: Cell) -> Option<Place> {
+        let index = cell.index();
+        let h = self.header(index);
+        match size(h) {
+            0 => self.slot(index, h).map(|slot| Place::Box(slot as usize)),
+            size => {
+                let at = index.at();
+                Some(Place::Arena(at.wrapping_add(1)..at.wrapping_add(size)))
+            }
+        }
     }
 
     /// The program's literals.
@@ -1407,6 +1537,14 @@ impl Heap {
         let negative = u64::from(n < 0) << 63;
         let first = [negative | digits.len() as u64];
         self.cell(Make::of(Kind::BigInt), first, digits.iter().copied())
+    }
+
+    /// The words of big Int cell `cell` that say which Int it is, and none of its spare
+    /// ones.
+    pub(crate) fn big_int_words(&self, cell: Cell) -> &[u64] {
+        let words = self.data(cell);
+        let digits = words.first().map_or(0, |w| low_u32(*w) as usize);
+        words.get(..=digits).unwrap_or(words)
     }
 
     pub(crate) fn read_big_int(&self, cell: Cell) -> BigInt {
@@ -1911,6 +2049,22 @@ fn space(size: usize) -> usize {
     size.max(LEAST_WORDS)
 }
 
+/// How many words come after the header of a string, a big Int or a binary that needs
+/// `n`. Its size is rounded up to one of a few: any up to 8 words, then four to each
+/// doubling, and the most that a cell in the arena has. So what is freed of one length
+/// serves others near it. What is left over is spare, and may hold anything. A longer
+/// cell is in a box, and has none.
+#[inline(always)]
+fn rounded(n: usize) -> usize {
+    if n < LEAST_WORDS_ROUNDED {
+        return n;
+    }
+    // The size is one more than `n`, so a size that is a multiple of `step` stays.
+    let step = (1usize << 61) >> n.leading_zeros();
+    let last = n | step.wrapping_sub(1);
+    last.min(ARENA_CELL_WORDS - 1).max(n)
+}
+
 /// The second word of a free cell of `space` words, when `next` is the next
 /// one of that size. Nothing but an audit reads the size.
 fn free_link(space: usize, next: u32) -> u64 {
@@ -2009,16 +2163,36 @@ pub(crate) fn text_words(text: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_
     text.chunks(8).map(padded_word)
 }
 
+/// The `len` bytes of a string, for its maker to write in the words its cell has after its
+/// header. Their length is there already, and so are the zeros behind them in the last word.
+/// It is `None` when the cell has too few words.
+#[inline(always)]
+fn blank_text(words: &mut [u64], len: usize) -> Option<&mut [u8]> {
+    *words.get_mut(len.div_ceil(8))? = 0;
+    let (first, words) = words.split_first_mut()?;
+    *first = len as u64;
+    let bytes: &mut [u8] = bytemuck::must_cast_slice_mut(words);
+    bytes.get_mut(..len)
+}
+
 /// Up to eight bytes of a string, little-endian, zero-padded to a whole word.
+#[inline]
 fn padded_word(bytes: &[u8]) -> u64 {
     if let Ok(word) = bytes.try_into() {
         return u64::from_le_bytes(word);
     }
-    let mut word = [0u8; 8];
-    for (w, b) in word.iter_mut().zip(bytes) {
-        *w = *b;
+    // Four to seven are the first four and the last four, some of them twice.
+    if let (Some(first), Some(last)) = (bytes.first_chunk(), bytes.last_chunk()) {
+        let shift = bytes.len().wrapping_sub(4) << 3;
+        let last = u64::from(u32::from_le_bytes(*last)) << (shift & 63);
+        return last | u64::from(u32::from_le_bytes(*first));
     }
-    u64::from_le_bytes(word)
+    match *bytes {
+        [a] => u64::from(a),
+        [a, b] => u64::from(u16::from_le_bytes([a, b])),
+        [a, b, c] => u64::from(u32::from_le_bytes([a, b, c, 0])),
+        _ => 0,
+    }
 }
 
 /// A change to a run of words: `cut` taken out, then `put` placed before

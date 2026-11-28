@@ -1,3 +1,4 @@
+use num_bigint::BigInt;
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 
@@ -32,10 +33,11 @@ fn heap() -> (Heap, [Ctor; 2]) {
 /// that is a plain number and `h` in each that holds a value.
 fn each_kind(n: u64, h: u64) -> [(Kind, Vec<u64>); 14] {
     [
-        (Kind::String, vec![n, n]),
-        (Kind::BigInt, vec![n, n]),
+        // As many bytes, digits and bits as there are words for.
+        (Kind::String, vec![8, n]),
+        (Kind::BigInt, vec![1, n]),
         (Kind::Range, vec![n.wrapping_sub(1), n]),
-        (Kind::Binary, vec![n, n]),
+        (Kind::Binary, vec![64, n]),
         (Kind::Handle, vec![n]),
         // The binary it is a slice of, then where it starts and its length.
         (Kind::BinarySlice, vec![h, n, n]),
@@ -75,9 +77,9 @@ fn each_kind_is_every_kind() {
 fn each_long_kind(n: u64, h: u64) -> [(Kind, Vec<u64>); 6] {
     let after = |first: u64, rest: u64| [vec![first], vec![rest; 299]].concat();
     [
-        (Kind::String, vec![n; 300]),
-        (Kind::BigInt, vec![n; 300]),
-        (Kind::Binary, vec![n; 300]),
+        (Kind::String, after(8 * 299, n)),
+        (Kind::BigInt, after(299, n)),
+        (Kind::Binary, after(64 * 299, n)),
         (Kind::Tuple, vec![h; 300]),
         (Kind::Closure, after(Value::func(FuncIdx(1)).bits(), h)),
         (Kind::MapCollision, after(n, h)),
@@ -118,8 +120,8 @@ fn one_of_each(heap: &mut Heap, ctors: [Ctor; 2], held: Cell, n: u64) -> Vec<Cel
         let data = match kind {
             Kind::ArrayRoot => a_tree(heap, h),
             Kind::BinarySlice => {
-                let owner = heap.make(Kind::Binary, &[u64::MAX]).expect("room");
-                vec![Value::cell(owner).bits(), n, n]
+                let owner = heap.owner(2, n);
+                vec![Value::cell(owner).bits(), n % 32, n % 32]
             }
             _ => data,
         };
@@ -267,7 +269,7 @@ fn a_size_the_cell_does_not_have_is_found() {
     }
     // A cell longer than one in the arena may be, with all its words there.
     let mut heap = Heap::default();
-    let cell = heap.make(Kind::Binary, &[9; 253]).expect("room");
+    let cell = heap.owner(253, 9);
     assert_eq!(audit(&heap, &[cell]), Ok(()));
     heap.arena.push(9);
     heap.arena[1] += 1 << 40;
@@ -280,13 +282,17 @@ fn a_size_the_cell_does_not_have_is_found() {
     let boxed = audit(&heap, &[cell]);
     assert_eq!(boxed, Err(AuditFault::NoBox { cell: cell.index() }));
     let mut heap = Heap::default();
-    let long = heap.make(Kind::Binary, &[9; 300]).expect("room");
-    heap.outside[0] = Some(Box::new([9; 253]));
+    let long = heap.owner(300, 9);
+    let mut words = [9; 253];
+    words[0] = 252 * 64;
+    heap.outside[0] = Some(Box::new(words));
     heap.boxed = 253;
     let short = audit(&heap, &[long]);
     let cell = long.index();
     assert_eq!(short, Err(AuditFault::Misshapen { cell }));
-    heap.outside[0] = Some(Box::new([9; 254]));
+    let mut words = [9; 254];
+    words[0] = 253 * 64;
+    heap.outside[0] = Some(Box::new(words));
     heap.boxed = 254;
     assert_eq!(audit(&heap, &[long]), Ok(()));
     // A box with nothing in it is too short as well, and no missing box.
@@ -841,7 +847,7 @@ fn an_arena_that_is_not_made_of_cells_is_found() {
 
 #[test]
 fn boxes_and_stubs_that_do_not_match_are_found() {
-    let long = |heap: &mut Heap| heap.make(Kind::Binary, &[9; 300]).expect("room");
+    let long = |heap: &mut Heap| heap.owner(300, 9);
     let two = || {
         let mut heap = Heap::default();
         let (a, b) = (long(&mut heap), long(&mut heap));
@@ -1160,7 +1166,7 @@ fn a_heap_stays_whole_through_a_long_run_of_everything() {
     for step in 0..2000 {
         match below(10) {
             0 => held.push(heap.string(&vec![b's'; below(60)]).expect("room")),
-            1 => held.push(heap.make(Kind::Binary, &vec![1; below(600)]).expect("room")),
+            1 => held.push(heap.owner(1 + below(600), 1)),
             // A cell that takes over some of what is held.
             2 | 3 => {
                 let n = [0, 1, 2, 3, 8, 32, 260][below(7)];
@@ -1246,4 +1252,86 @@ fn a_heap_stays_whole_through_a_long_run_of_everything() {
     }
     assert_eq!(audit(&heap, &[]), Ok(()));
     assert_eq!((heap.live(), heap.boxed), (0, 0));
+}
+
+/// A string, a big Int or a binary that says it has more than its cell does is found, and
+/// so is one that says it has less than its box does. So is a string that has no zeros
+/// behind its bytes. What is behind its last word is not looked at.
+#[test]
+fn a_length_the_cell_has_no_words_for_is_found() {
+    for len in [1, 7, 8, 9, 60, 65, 2016, 2017, 3000] {
+        let mut heap = Heap::default();
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        heap.spoil(&[cell]);
+        assert_eq!(audit(&heap, &[cell]), Ok(()), "{len}");
+        let misshapen = Err(AuditFault::Misshapen { cell: cell.index() });
+        let has = 8 * (heap.data(cell).len() - 1);
+        if len % 8 != 0 {
+            let last = len / 8;
+            heap.data_mut(cell)[1 + last] |= 1 << 63;
+            assert_eq!(audit(&heap, &[cell]), misshapen, "{len}");
+            heap.data_mut(cell)[1 + last] &= !(1 << 63);
+            assert_eq!(audit(&heap, &[cell]), Ok(()), "{len}");
+        }
+        for wrong in [has as u64 + 1, u64::MAX] {
+            heap.data_mut(cell)[0] = wrong;
+            assert_eq!(audit(&heap, &[cell]), misshapen, "{len}");
+        }
+        heap.data_mut(cell)[0] = 0;
+        let want = if len > 2016 { misshapen } else { Ok(()) };
+        assert_eq!(audit(&heap, &[cell]), want, "{len}");
+    }
+    for bits in [64, 600, 20_000] {
+        let mut heap = Heap::default();
+        let cell = heap.big_int(&(BigInt::from(1) << bits)).expect("room");
+        heap.spoil(&[cell]);
+        assert_eq!(audit(&heap, &[cell]), Ok(()), "{bits}");
+        let has = heap.data(cell).len() as u64;
+        heap.data_mut(cell)[0] = has;
+        let misshapen = Err(AuditFault::Misshapen { cell: cell.index() });
+        assert_eq!(audit(&heap, &[cell]), misshapen, "{bits}");
+        heap.data_mut(cell)[0] = has - 1;
+        assert_eq!(audit(&heap, &[cell]), Ok(()), "{bits}");
+        heap.data_mut(cell)[0] = 1;
+        let want = if bits > 2016 * 8 { misshapen } else { Ok(()) };
+        assert_eq!(audit(&heap, &[cell]), want, "{bits}");
+    }
+    for len in [1, 7, 8, 9, 60, 65, 2015, 2016, 2017, 3000] {
+        let mut heap = Heap::default();
+        let cell = binary::from_bytes(&mut heap, &vec![7; len]).expect("room");
+        heap.spoil(&[cell]);
+        assert_eq!(audit(&heap, &[cell]), Ok(()), "{len}");
+        let misshapen = Err(AuditFault::Misshapen { cell: cell.index() });
+        let has = 64 * (heap.data(cell).len() as u64 - 1);
+        for (says, want) in [
+            (has, Ok(())),
+            (has + 1, misshapen),
+            (u64::MAX, misshapen),
+            (has - 63, Ok(())),
+            (has - 64, if len > 2016 { misshapen } else { Ok(()) }),
+        ] {
+            heap.data_mut(cell)[0] = says;
+            assert_eq!(audit(&heap, &[cell]), want, "{len} {says}");
+        }
+    }
+}
+
+/// A string, a big Int or a binary of a size that none is rounded to is found.
+#[test]
+fn a_size_that_none_is_rounded_to_is_found() {
+    for kind in [Kind::String, Kind::BigInt, Kind::Binary] {
+        for n in 1..=30 {
+            let mut heap = Heap::default();
+            let cell = heap.make(Kind::MapNode, &vec![0; n]).expect("room");
+            let at = cell.index();
+            heap.arena[at.at()] = Make::of(kind).header(n);
+            let found = !matches!(n + 1, 2..=8 | 10 | 12 | 14 | 16 | 20 | 24 | 28);
+            let want = if found {
+                Err(AuditFault::Misshapen { cell: at })
+            } else {
+                Ok(())
+            };
+            assert_eq!(audit(&heap, &[cell]), want, "{kind:?} {n}");
+        }
+    }
 }

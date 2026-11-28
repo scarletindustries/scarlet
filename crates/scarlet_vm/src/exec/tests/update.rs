@@ -159,7 +159,7 @@ fn to_update(m: &mut Machine<'_, '_>, up: &Updater, held: Held) -> (Cell, Vec<Va
         fields.push(if i % 3 == 2 {
             Value::int(5000 + i as i64).expect("small")
         } else {
-            let field = Value::cell(heap.make(Kind::Binary, &[i as u64; 12]).expect("room"));
+            let field = Value::cell(heap.owner(12, i as u64));
             if i % 3 == 1 {
                 m.rest.globals.push(heap.own(field).expect("live"));
             }
@@ -174,10 +174,7 @@ fn to_update(m: &mut Machine<'_, '_>, up: &Updater, held: Held) -> (Cell, Vec<Va
         let slot = &mut registers[usize::from(reg.0)];
         if slot.bits() == Value::NIL.bits() {
             *slot = if i % 2 == 0 {
-                Value::cell(
-                    heap.make(Kind::Binary, &[100 + i as u64; 12])
-                        .expect("room"),
-                )
+                Value::cell(heap.owner(12, 100 + i as u64))
             } else {
                 Value::int(i as i64).expect("small")
             };
@@ -583,7 +580,7 @@ fn a_copy_keeps_a_field_whose_count_is_at_its_end() {
                     m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                     let (cell, mut fields, registers) = to_update(m, up, Held::Global);
                     let heap = &mut m.rest.heap;
-                    let field = heap.make(Kind::Binary, &[9; 12]).expect("room");
+                    let field = heap.owner(12, 9);
                     heap.data_mut(cell)[at] = Value::cell(field).bits();
                     let old = std::mem::replace(&mut fields[at], Value::cell(field));
                     m.rest.release(old).expect("live");

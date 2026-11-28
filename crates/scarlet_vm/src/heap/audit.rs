@@ -9,8 +9,8 @@
 use std::fmt;
 
 use super::{
-    ARENA_CELL_WORDS, Cell, FREED, Heap, Index, Kind, LEAST_WORDS, UNCOUNTED, class, count, freed,
-    held, scan, size, space,
+    ARENA_CELL_WORDS, Cell, FREED, Heap, Index, Kind, LEAST_WORDS, Make, UNCOUNTED, class, count,
+    freed, held, scan, size, space,
 };
 use crate::array::flat::{self, Wrong};
 use crate::array::{self, Malformed};
@@ -39,7 +39,10 @@ pub(crate) enum AuditFault {
     /// A cell's class is none, or the rest of its header does not go with its
     /// class: its scan, how many fields its constructor has, or whether its
     /// words are in a box. Or it is an array's or a slice's and has not the words
-    /// of one, or is a root that does not say what is under it.
+    /// of one, or is a root that does not say what is under it. Or it is a string's, a
+    /// big Int's or a binary's and has fewer words than it says that it uses, or more than
+    /// that in a box. Or it is a string's that has no zeros behind its bytes. Or it has a
+    /// size that its kind is never rounded to.
     Misshapen { cell: Index },
     /// A closure's cell does not start with a function.
     NoFunction { cell: Index },
@@ -91,6 +94,30 @@ impl From<AuditFault> for AuditFailure {
     fn from(fault: AuditFault) -> AuditFailure {
         AuditFailure::Found(fault)
     }
+}
+
+/// How many of the `words` after the header of a cell of kind `kind` are in use. The first
+/// word of a string, a big Int or a binary says so, and may say more than there are.
+fn used(kind: Kind, words: &[u64]) -> usize {
+    let first = words.first().copied().unwrap_or(0);
+    let behind = match kind {
+        Kind::String => to_usize(first.div_ceil(8)),
+        Kind::BigInt => low_u32(first) as usize,
+        Kind::Binary => to_usize(first.div_ceil(64)),
+        Kind::Range
+        | Kind::Handle
+        | Kind::BinarySlice
+        | Kind::Tuple
+        | Kind::Closure
+        | Kind::ArrayFlat
+        | Kind::ArrayRoot
+        | Kind::ArrayBranch
+        | Kind::Map
+        | Kind::MapNode
+        | Kind::MapCollision
+        | Kind::Ctor => return words.len(),
+    };
+    behind.saturating_add(1)
 }
 
 /// What an audit has found at a word of the arena: no cell's header, a free
@@ -189,10 +216,14 @@ impl Heap {
         let misshapen = AuditFault::Misshapen { cell };
         let kind = class(h).kind().ok_or(misshapen)?;
         let words = self.words(cell, 1);
+        let n = words.len();
         let fits = match self.slot(cell, h) {
-            None => scan(h) == kind.scan().of(words.len()),
+            None => {
+                let whole = scan(h) == kind.scan().of(n) && Make::of(kind).fit(n) == n;
+                whole && used(kind, words) <= n
+            }
             Some(number) if !self.has_box(number) => return Ok(()),
-            Some(_) => scan(h) == 0 && words.len() >= ARENA_CELL_WORDS,
+            Some(_) => scan(h) == 0 && n >= ARENA_CELL_WORDS && used(kind, words) == n,
         };
         let fields = match kind {
             Kind::Ctor => self.ctors.shape(class(h)).map(|(fields, _)| fields),
@@ -230,6 +261,7 @@ impl Heap {
                 Err(Wrong::Empty) => true,
             },
             Kind::BinarySlice if words.len() != binary::SLICE => return Err(misshapen),
+            Kind::String if !text::audit(self, Cell::new(cell, 0)) => return Err(misshapen),
             Kind::Range => match words {
                 [start, end] => start.cast_signed() >= end.cast_signed(),
                 _ => return Err(misshapen),

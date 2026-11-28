@@ -170,7 +170,7 @@ fn cell(heap: &Heap, cell: Cell, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
                 bits(s, b);
             }
         }
-        Kind::BigInt => big(s, heap.data(cell)),
+        Kind::BigInt => big(s, heap.big_int_words(cell)),
         Kind::Ctor => {
             s.tag(Tag::Ctor);
             s.word(heap.variant(cell).map_or(0, variant_word));

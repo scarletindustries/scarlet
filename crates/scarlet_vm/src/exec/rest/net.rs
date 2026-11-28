@@ -22,7 +22,7 @@ impl Rest<'_, '_> {
         self.let_go_of_handles();
         let v = args.get(0);
         match i {
-            Intrinsic::AddressParse => match self.utf8_of(v)?.parse::<IpAddr>() {
+            Intrinsic::AddressParse => match self.utf8(v)?.parse::<IpAddr>() {
                 Ok(ip) => {
                     let ip = self.ip_value(ip)?;
                     self.some(ip)
@@ -292,7 +292,7 @@ impl Rest<'_, '_> {
     fn socket_addr(&self, v: Value) -> Result<Option<SocketAddr>, Stop> {
         let not_an_address = || Stop::broken(Broken::NotASocketAddress(v.view()));
         let ip = self.field_of(v, 0).map_err(|_| not_an_address())?;
-        let text = self.utf8_of(self.field_of(ip, 0).map_err(|_| not_an_address())?)?;
+        let text = self.utf8(self.field_of(ip, 0).map_err(|_| not_an_address())?)?;
         let ip = text.parse::<IpAddr>().map_err(|_| not_an_address())?;
         let port = match self.int_of(self.field_of(v, 1).map_err(|_| not_an_address())?)? {
             Int::Small(n) => u16::try_from(n).ok(),

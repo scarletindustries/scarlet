@@ -29,6 +29,11 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("the Scarlet VM needs a 64-bit target");
 
+// A string's bytes are in its words first byte lowest, and are read there as
+// bytes (`text::Text::bytes`).
+#[cfg(not(target_endian = "little"))]
+compile_error!("the Scarlet VM needs a little-endian target");
+
 mod array;
 mod bigint;
 mod binary;

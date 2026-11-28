@@ -556,8 +556,7 @@ fn an_audit_finds_a_freed_cell_handed_out_again() {
     after_running(HOLDS_A_CELL, |m, ended| {
         let cell = held_by_a_global(m);
         m.rest.heap.release(cell).expect("the global's reference");
-        let data = vec![Value::NIL.bits(); 5];
-        let again = m.rest.heap.make(Kind::Binary, &data).expect("room");
+        let again = m.rest.heap.owner(5, 0);
         assert_eq!(again, cell);
         assert_eq!(m.rest.heap.audit(m.rest.globals.iter().copied()), Ok(()));
         m.rest.globals.push(Value::cell(again));
@@ -1230,6 +1229,129 @@ fn a_json_built_in_on_another_constructor_stops_the_run() {
     }
     let (_, got) = call(Intrinsic::JsonEncode, None, json.null);
     assert!(got.is_ok());
+}
+
+/// What built-in `i` gives for `values`.
+fn built_in(m: &mut Machine<'_, '_>, i: Intrinsic, values: &[Value]) -> Result<Value, Stop> {
+    let mut frame = [Value::NIL; WINDOW];
+    frame[2..2 + values.len()].copy_from_slice(values);
+    let regs: Vec<Reg> = (0..values.len() as u8).map(r).collect();
+    m.rest.builtin(i, &frame, &regs)
+}
+
+/// A built-in of strings stops the run on what is none, wherever it is given.
+#[test]
+fn a_string_built_in_on_no_string_stops_the_run() {
+    on_a_machine(|m| {
+        let text = Value::cell(m.rest.heap.string(b"a text").expect("room"));
+        let owner = crate::binary::from_bytes(&mut m.rest.heap, b"bytes").expect("room");
+        for v in [
+            Value::NIL,
+            Value::float(3.0),
+            Value::EMPTY_ARRAY,
+            Value::cell(owner),
+        ] {
+            let wrong = Err(Stop::broken(Broken::NotString(v.view())));
+            for i in [
+                Intrinsic::StringLength,
+                Intrinsic::StringTrim,
+                Intrinsic::StringToGraphemes,
+                Intrinsic::IntFromString,
+                Intrinsic::BinaryFromString,
+            ] {
+                let got = built_in(m, i, &[v]).map(Value::bits);
+                assert_eq!(got, wrong, "{i:?} {v:?}");
+            }
+            for i in [Intrinsic::StringContains, Intrinsic::StringSplit] {
+                for args in [[v, text], [text, v]] as [[Value; 2]; 2] {
+                    let got = built_in(m, i, &args).map(Value::bits);
+                    assert_eq!(got, wrong, "{i:?} {v:?}");
+                }
+            }
+        }
+    });
+}
+
+/// A string that is not UTF-8, which no program makes, stops the run where its characters
+/// are asked for.
+#[test]
+fn a_string_that_is_not_utf8_stops_the_run() {
+    on_a_machine(|m| {
+        for bytes in [
+            &b"\xFF"[..],
+            b" \xC3 ",
+            b"a\xE2\x80",
+            b"\x80aaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let v = Value::cell(m.rest.heap.string(bytes).expect("room"));
+            for i in [
+                Intrinsic::StringTrim,
+                Intrinsic::StringToGraphemes,
+                Intrinsic::IntFromString,
+            ] {
+                let got = built_in(m, i, &[v]).map(Value::bits);
+                let wrong = Err(Stop::broken(Broken::NotUtf8));
+                assert_eq!(got, wrong, "{i:?} {bytes:?}");
+            }
+        }
+    });
+}
+
+/// A built-in that has no room for what it makes stops the run, and has given back what it
+/// had made.
+#[test]
+fn a_string_built_in_with_no_room_leaves_nothing() {
+    on_a_machine(|m| {
+        let heap = &mut m.rest.heap;
+        let text = heap.string("a,bb,a longer piece of it,,é".repeat(20).as_bytes());
+        let [text, on] = [text, heap.string(b",")].map(|s| Value::cell(s.expect("room")));
+        let (before, held) = (m.rest.heap.words_carved(), m.rest.heap.live());
+        let mut refused = 0;
+        for room in 0..2000 {
+            for (i, args) in [
+                (Intrinsic::StringSplit, &[text, on][..]),
+                (Intrinsic::StringToGraphemes, &[text]),
+                (Intrinsic::BinaryFromString, &[text]),
+            ] {
+                m.rest.heap.limit_to(before + room);
+                match built_in(m, i, args) {
+                    Ok(made) => m.rest.release(made).expect("live"),
+                    Err(stop) => {
+                        assert_eq!(stop, Stop::HeapFull, "{i:?} {room}");
+                        refused += 1;
+                    }
+                }
+                assert_eq!(m.rest.heap.live(), held, "{i:?} {room}");
+            }
+            let roots = [text, on].into_iter();
+            m.rest.heap.audit(roots).expect("a whole heap");
+        }
+        assert!(refused > 300, "{refused}");
+    });
+}
+
+/// A string that loses nothing to a trim is the string it was, and so is the one piece of a
+/// text that is not cut.
+#[test]
+fn a_string_that_stays_whole_is_not_copied() {
+    on_a_machine(|m| {
+        for text in ["a", "é", "a text of several words", ""] {
+            let v = Value::cell(m.rest.heap.string(text.as_bytes()).expect("room"));
+            let on = Value::cell(m.rest.heap.string(b"none of it").expect("room"));
+            let made = m.rest.heap.made();
+            let trimmed = built_in(m, Intrinsic::StringTrim, &[v]).expect("a string");
+            assert_eq!(trimmed.bits(), v.bits(), "{text}");
+            assert_eq!(m.rest.heap.made(), made, "{text}");
+            let pieces = built_in(m, Intrinsic::StringSplit, &[v, on]).expect("an array");
+            assert_eq!(m.rest.heap.made(), made + 1, "{text}");
+            let roots = [v, on, trimmed, pieces];
+            m.rest.heap.audit(roots.into_iter()).expect("a whole heap");
+            for v in roots {
+                m.rest.release(v).expect("live");
+            }
+            assert_eq!(m.rest.heap.live(), 0, "{text}");
+        }
+    });
 }
 
 /// A cell of an array's kind that is laid out as no array is cannot be shown, compared or
@@ -4169,14 +4291,14 @@ fn hold(m: &mut Machine<'_, '_>, regs: &[Reg], dst: Reg, cells: bool) -> Vec<Val
         let held = &mut registers[usize::from(reg.0)];
         if held.bits() == Value::NIL.bits() {
             *held = if cells && i % 2 == 0 {
-                Value::cell(heap.make(Kind::Binary, &[i; 12]).expect("room"))
+                Value::cell(heap.owner(12, i))
             } else {
                 Value::int(1000 + i64::from(reg.0)).expect("small")
             };
         }
     }
     if cells && !regs.contains(&dst) {
-        let old = heap.make(Kind::Binary, &[77; 12]).expect("room");
+        let old = heap.owner(12, 77);
         registers[usize::from(dst.0)] = Value::cell(old);
     }
     registers
@@ -4620,7 +4742,7 @@ fn to_open(
         fields.push(if i % 3 == 2 {
             Value::int(5000 + i as i64).expect("small")
         } else {
-            let field = Value::cell(heap.make(Kind::Binary, &[i as u64; 12]).expect("room"));
+            let field = Value::cell(heap.owner(12, i as u64));
             if i % 3 == 1 {
                 m.rest.globals.push(heap.own(field).expect("a live cell"));
             }
@@ -4635,7 +4757,7 @@ fn to_open(
             let held = &mut registers[usize::from(dst.0)];
             if held.bits() == Value::NIL.bits() && *dst != OPENED {
                 *held = if i % 2 == 0 {
-                    Value::cell(heap.make(Kind::Binary, &[77; 12]).expect("room"))
+                    Value::cell(heap.owner(12, 77))
                 } else {
                     Value::int(9).expect("small")
                 };

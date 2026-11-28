@@ -289,3 +289,52 @@ fn nothing_else_is_a_binary() {
         );
     }
 }
+
+/// Nothing that reads a binary reads the spare words behind it.
+#[test]
+fn spare_words_are_no_part_of_a_binary() {
+    let noise: Vec<u8> = (0..2100u32).map(|i| (i * 89 + 61) as u8).collect();
+    for len in (440..730).chain([1000, 1025, 16_000, 16_127, 16_128, 16_129]) {
+        let mut heap = Heap::default();
+        heap.spoil_all_sizes();
+        let [x, y] = [(); 2].map(|()| make(&mut heap, &noise, len).expect("room"));
+        heap.spoil(&[x]);
+        let [vx, vy] = [x, y].map(Value::cell);
+        let [a, b] = [vx, vy].map(|v| bits(&heap, v).expect("a binary"));
+        let mut want = noise[..to_usize(len.div_ceil(8))].to_vec();
+        if len % 8 != 0 {
+            *want.last_mut().expect("some") &= !(0xFF >> (len % 8));
+        }
+        assert_eq!(bytes(&heap, a), want, "{len}");
+        assert_eq!(whole_bytes(&heap, a), want[..to_usize(len / 8)], "{len}");
+        assert_eq!(bytes_from(&heap, a, 3, 9000), want[3..to_usize(len / 8)]);
+        assert_eq!(byte_range(&heap, a, 0, len / 8 + 1), None, "{len}");
+        assert_eq!(text(&heap, a), text(&heap, b), "{len}");
+        assert!(crate::eq::equal(&heap, vx, vy) && crate::eq::equal(&heap, vy, vx));
+        assert_eq!(crate::hash::hash(&heap, vx), crate::hash::hash(&heap, vy));
+        assert_eq!(word(&heap, a, len / 64), None, "{len}");
+        assert_eq!(opened(&heap, a).whole_byte(len / 8), None, "{len}");
+        assert_eq!(
+            read_uint(&heap, a, len - 5, 70),
+            read_uint(&heap, b, len - 5, 70)
+        );
+        assert_eq!(read_utf8(&heap, a, len), None);
+        let mut held = vec![vx, vy];
+        for from in [0, 1, 8, 64, 65, len - 70, len - 64, len - 1, len] {
+            let [p, q] = [a, b].map(|of| slice(&mut heap, of, from, len - from).expect("room"));
+            let [vp, vq] = [p, q].map(Value::cell);
+            assert!(crate::eq::equal(&heap, vp, vq), "{len} from {from}");
+            assert_eq!(crate::hash::hash(&heap, vp), crate::hash::hash(&heap, vq));
+            let p = bits(&heap, vp).expect("a slice");
+            let copy = join(&mut heap, &[p]).expect("room");
+            heap.spoil(&[copy]);
+            assert!(
+                crate::eq::equal(&heap, Value::cell(copy), vq),
+                "{len} from {from}"
+            );
+            assert!(has_at(&heap, a, from, p), "{len} from {from}");
+            held.extend([vp, vq, Value::cell(copy)]);
+        }
+        heap.audit(held.into_iter()).expect("a whole heap");
+    }
+}

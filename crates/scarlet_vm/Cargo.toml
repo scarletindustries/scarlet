@@ -30,8 +30,13 @@ libc = "0.2"
 simd-json = { version = "0.17", default-features = false, features = ["runtime-detection", "swar-number-parsing"] }
 # Asks the terminal its size for `os.terminal_size`, without `unsafe`.
 rustix = { version = "1", features = ["termios"] }
-# Finds the next backslash, for the lone-surrogate check in `json.rs`.
+# Searches strings for strings (`text.rs`), and finds the next backslash for the
+# lone-surrogate check in `json.rs`.
 memchr = "2"
+# Gives the words of a string as the bytes they are (`text.rs`), so that they are
+# searched where they lie. bytemuck has the `unsafe` code this needs, so this crate has
+# none. `must_cast` has the casts that are checked when the crate is compiled.
+bytemuck = { version = "1", default-features = false, features = ["must_cast"] }
 # Parses HTTP heads for `scarlet/http/h1`. It's `hyper`'s parser, uses SIMD and
 # doesn't allocate.
 httparse = "1"

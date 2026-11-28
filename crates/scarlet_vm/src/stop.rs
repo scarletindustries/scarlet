@@ -241,7 +241,6 @@ pub(crate) enum Broken {
         index: usize,
     },
     NotOnNonBool(View),
-    StringLength(View),
     NotUtf8,
     /// The program spells a binary with fewer bytes than its bits are.
     TooFewBytes,
@@ -397,7 +396,6 @@ impl fmt::Display for BadProgram {
                 write!(f, "element {index} read from an array with no such element")
             }
             Broken::NotOnNonBool(v) => write!(f, "`!` on {v:?}, not a Bool"),
-            Broken::StringLength(v) => write!(f, "`string.length` of {v:?}"),
             Broken::NotUtf8 => f.write_str("a string that is not UTF-8"),
             Broken::TooFewBytes => {
                 f.write_str("a binary in the program with fewer bytes than it has bits")

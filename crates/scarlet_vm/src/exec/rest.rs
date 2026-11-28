@@ -4,10 +4,13 @@
 //!
 //! The interpreter's loop reaches it through one reference ([`Rest`]).
 
+use std::ops::Range;
+
 use num_bigint::Sign;
 use num_traits::{FromPrimitive, ToPrimitive};
 use scarlet_ir::core_ir::{ConstId, FuncIdx, HttpTypes, IoErrors, JsonTypes};
 use scarlet_ir::intrinsic::Intrinsic;
+use smallvec::SmallVec;
 
 use crate::Stop;
 use crate::array::{self, End, Root, Seq, Stored, flat};
@@ -26,7 +29,7 @@ use crate::map;
 use crate::ops::{Arith, Compare, NumOp};
 use crate::show;
 use crate::stop::{Broken, Missing, fault};
-use crate::text;
+use crate::text::{self, Cuts, Text};
 use crate::value::{Value, View};
 
 mod net;
@@ -92,11 +95,7 @@ impl<'c> Rest<'c, '_> {
                 let n = self.heap.made();
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
-            Intrinsic::BinaryFromString => {
-                let text = self.text_of(v)?;
-                let cell = binary::from_bytes(&mut self.heap, &text);
-                Ok(Value::cell(cell.map_err(fault)?))
-            }
+            Intrinsic::BinaryFromString => self.binary_of(v),
             Intrinsic::BinaryToString => {
                 let b = self.binary(v)?;
                 let text = binary::bytes(&self.heap, b);
@@ -229,39 +228,31 @@ impl<'c> Rest<'c, '_> {
             // Adjacent delimiters give empty pieces, and an empty `on` gives
             // one piece per Unicode scalar value (`string.sca`).
             Intrinsic::StringSplit => {
-                let s = self.utf8_of(v)?;
-                let on = self.utf8_of(args.get(1))?;
-                let pieces: Vec<String> = if on.is_empty() {
-                    s.chars().map(String::from).collect()
-                } else {
-                    s.split(on.as_str()).map(String::from).collect()
-                };
-                self.strings(&pieces)
+                let mut cuts = Cuts::new();
+                let (s, on) = (self.text(v)?, self.text(args.get(1))?);
+                s.split(on, &mut cuts).map_err(fault)?;
+                self.pieces(v, &cuts)
             }
             Intrinsic::StringContains => {
-                let (s, needle) = (self.utf8_of(v)?, self.utf8_of(args.get(1))?);
-                Ok(Value::bool(s.contains(needle.as_str())))
+                let found = self.text(v)?.contains(self.text(args.get(1))?);
+                Ok(Value::bool(found))
             }
             Intrinsic::StringTrim => {
-                let s = self.utf8_of(v)?;
-                Ok(Value::cell(
-                    self.heap.string(s.trim().as_bytes()).map_err(fault)?,
-                ))
+                let kept = self.text(v)?.trimmed();
+                let kept = kept.map_err(|_| Stop::broken(Broken::NotUtf8))?;
+                text::piece(&mut self.heap, v, kept).map_err(fault)
             }
             Intrinsic::StringToGraphemes => {
-                let s = self.utf8_of(v)?;
-                let pieces: Vec<String> =
-                    unicode_segmentation::UnicodeSegmentation::graphemes(s.as_str(), true)
-                        .map(String::from)
-                        .collect();
-                self.strings(&pieces)
+                let mut cuts = Cuts::new();
+                text::graphemes(self.utf8(v)?, &mut cuts).map_err(fault)?;
+                self.pieces(v, &cuts)
             }
             // This takes an optional sign, then one or more ASCII digits, and
             // nothing else. An Int has no bounds, so no number of digits is
             // too many.
             Intrinsic::IntFromString => {
-                let s = self.utf8_of(v)?;
-                let digits = s.strip_prefix(['+', '-']).unwrap_or(&s);
+                let s = self.utf8(v)?;
+                let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
                 let valid = !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
                 let n = if valid {
                     num_bigint::BigInt::parse_bytes(s.as_bytes(), 10)
@@ -310,15 +301,7 @@ impl<'c> Rest<'c, '_> {
                 bigint::value(&mut self.heap, n).map_err(fault)
             }
             Intrinsic::StringLength => {
-                let Some(text) = text::of(&self.heap, v) else {
-                    return Err(Stop::broken(Broken::StringLength(v.view())));
-                };
-                let n = match std::str::from_utf8(&text.to_vec()) {
-                    Ok(s) => s.chars().count(),
-                    Err(_) => {
-                        return Err(Stop::broken(Broken::NotUtf8));
-                    }
-                };
+                let n = self.text(v)?.scalars();
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
             Intrinsic::ArrayLength => {
@@ -471,8 +454,8 @@ impl<'c> Rest<'c, '_> {
                 let key = args.get(1);
                 let found = match i {
                     Intrinsic::JsonField => {
-                        let name = self.text_of(key)?;
-                        self.tape(&d)?.field(d.idx, &name)
+                        let name = self.text(key)?.bytes();
+                        self.tape(&d)?.field(d.idx, name)
                     }
                     _ => match self.int_of(key)? {
                         Int::Small(n) => usize::try_from(n)
@@ -852,11 +835,7 @@ impl<'c> Rest<'c, '_> {
                     binary::slice(&mut self.heap, b, 0, take).map_err(fault)?,
                 ))
             }
-            BitsOp::FromString => {
-                let text = self.text_of(args.get(0))?;
-                let cell = binary::from_bytes(&mut self.heap, &text);
-                Ok(Value::cell(cell.map_err(fault)?))
-            }
+            BitsOp::FromString => self.binary_of(args.get(0)),
             BitsOp::Concat => {
                 let parts = args
                     .iter()
@@ -936,27 +915,50 @@ impl<'c> Rest<'c, '_> {
         })
     }
 
-    /// The string `v`, as text. Every string the VM makes is UTF-8.
-    fn utf8_of(&self, v: Value) -> Result<String, Stop> {
-        String::from_utf8(self.text_of(v)?).map_err(|_| Stop::broken(Broken::NotUtf8))
+    /// The string `v`.
+    #[inline]
+    fn text(&self, v: Value) -> Result<Text<'_>, Stop> {
+        text::of(&self.heap, v).ok_or_else(|| Stop::broken(Broken::NotString(v.view())))
     }
 
-    /// A new array of new strings holding `pieces`.
-    fn strings(&mut self, pieces: &[String]) -> Result<Value, Stop> {
-        let mut items = Vec::with_capacity(pieces.len());
-        for p in pieces {
-            items.push(Value::cell(self.heap.string(p.as_bytes()).map_err(fault)?));
-        }
-        array::from_values(&mut self.heap, &items).map_err(fault)
+    /// The string `v`, as Rust has one. Every string the VM makes is UTF-8.
+    fn utf8(&self, v: Value) -> Result<&str, Stop> {
+        std::str::from_utf8(self.text(v)?.bytes()).map_err(|_| Stop::broken(Broken::NotUtf8))
+    }
+
+    /// [`Self::utf8`] for what the host is given.
+    fn utf8_of(&self, v: Value) -> Result<String, Stop> {
+        self.utf8(v).map(String::from)
     }
 
     /// The bytes of the string `v`.
     #[inline(never)]
     fn text_of(&self, v: Value) -> Result<Vec<u8>, Stop> {
-        match text::of(&self.heap, v) {
-            Some(text) => Ok(text.to_vec()),
-            None => Err(Stop::broken(Broken::NotString(v.view()))),
+        self.text(v).map(Text::to_vec)
+    }
+
+    /// The bytes of the string `v`, as a binary.
+    fn binary_of(&mut self, v: Value) -> Result<Value, Stop> {
+        let text = self.text(v)?;
+        let bits = binary::bit_len(text.len()).ok_or(Stop::HeapFull)?;
+        let words = binary::words(text.bytes(), bits);
+        let cell = binary::owner(&mut self.heap, &words).map_err(fault)?;
+        Ok(Value::cell(cell))
+    }
+
+    /// A new array of the pieces `cuts` of the string `v`.
+    fn pieces(&mut self, v: Value, cuts: &[Range<usize>]) -> Result<Value, Stop> {
+        let mut items: SmallVec<[Value; 16]> = SmallVec::new();
+        if items.try_reserve_exact(cuts.len()).is_err() {
+            return Err(fault(Fault::Full));
         }
+        for at in cuts {
+            match text::piece(&mut self.heap, v, at.clone()) {
+                Ok(piece) => items.push(piece),
+                Err(why) => return Err(self.give_back(items, fault(why))),
+            }
+        }
+        array::from_values(&mut self.heap, &items).map_err(fault)
     }
 
     /// The base a `scarlet/binary.Radix` stands for.
@@ -1110,7 +1112,7 @@ impl<'c> Rest<'c, '_> {
                     continue;
                 }
                 Step::Key(k) => {
-                    json::write_string(&mut out, &String::from_utf8_lossy(&self.text_of(k)?));
+                    json::write_string(&mut out, &String::from_utf8_lossy(self.text(k)?.bytes()));
                     continue;
                 }
                 Step::Value(v) => v,
@@ -1132,13 +1134,16 @@ impl<'c> Rest<'c, '_> {
             } else if variant == types.real.ctor() {
                 json::write_float(&mut out, float::read(inner)?);
             } else if variant == types.str.ctor() {
-                json::write_string(&mut out, &String::from_utf8_lossy(&self.text_of(inner)?));
+                json::write_string(
+                    &mut out,
+                    &String::from_utf8_lossy(self.text(inner)?.bytes()),
+                );
             } else if variant == types.number.ctor() {
                 // Text that is not a JSON number becomes `null`, instead of
                 // bytes that stop the whole document parsing at the far end.
-                let digits = self.text_of(inner)?;
-                if json::is_number(&digits) {
-                    out.extend_from_slice(&digits);
+                let digits = self.text(inner)?.bytes();
+                if json::is_number(digits) {
+                    out.extend_from_slice(digits);
                 } else {
                     out.extend_from_slice(b"null");
                 }

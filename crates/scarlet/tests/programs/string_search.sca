@@ -1,0 +1,98 @@
+// The built-ins that search and cut strings, over lengths that end inside a word, at
+// its edge and just past it, on both sides of the longest string that the heap keeps
+// among its other cells, and over characters that lie across the edge of two words.
+
+import scarlet/array
+import scarlet/binary
+import scarlet/int
+import scarlet/map
+import scarlet/result
+import scarlet/string
+
+fn repeat(s String, n Int) String {
+	if n == 0 {
+		""
+	} else {
+		half = repeat(s, n / 2)
+		half + half + { if n % 2 == 0 { "" } else { s } }
+	}
+}
+
+// The bytes of `s` in a string that was made as the program ran.
+fn made(s String) String {
+	result::unwrap(binary::to_string(binary::from_string(s)), "none")
+}
+
+// `n` bytes, the last of them a `z`.
+fn bytes(n Int) String {
+	if n == 0 {
+		""
+	} else {
+		repeat("abcdefgh", { n - 1 } / 8) +
+			array::fold(1..{ { n - 1 } % 8 + 1 }, "", fn(acc, i) acc + int::to_string(i)) +
+			"z"
+	}
+}
+
+fn report(s String) Nil {
+	pieces = string::split(s, "c")
+	trimmed = string::trim(" \t" + s + "\n ")
+	m = map::set(map::set(map::new(), s, 1), trimmed, 2)
+	size = binary::byte_size(binary::from_string(s))
+	println("${string::length(s)} ${size} ${array::length(pieces)} ${trimmed == s} ${map::size(m)}")
+	println(array::map(["z", "hab", "zz", "", s, s + "!"], fn(needle) string::contains(s, needle)))
+	println(string::replace(string::replace(s, "c", "<>"), "<>", "c") == s)
+}
+
+pub fn main() {
+	wide = string::from_code_points([160, 32, 8195]) or "none"
+	array::each([0, 1, 7, 8, 9, 63, 64, 65, 2015, 2016, 2017, 2024, 4100], fn(n) report(bytes(n)))
+
+	// A character across the edge of two words, and each needle at every place.
+	array::each(0..10, fn(n) {
+		s = repeat("a", n) + "é漢" + repeat("b", n) + "😀"
+		println("${string::length(s)} ${string::split(s, "漢")} ${string::to_graphemes(s)}")
+		println(
+			"${string::contains(s, "é漢b")} ${string::contains(s, "b😀")} ${string::split(s, "")}",
+		)
+		println(string::trim(wide + s + wide) == s)
+	})
+
+	// What was spelt and what was made answer alike.
+	array::each(
+		[
+			"",
+			"a",
+			"a,b",
+			",",
+			",,",
+			"a, b, c",
+			" x ",
+			"\t",
+			"é",
+			"aaaa",
+			"seven b",
+			"eight by",
+			"nine byte",
+		],
+		fn(s) {
+			array::each(["", ",", ", ", "aa", "a much longer needle than that", "b"], fn(on) {
+				all = [
+					string::split(s, on),
+					string::split(made(s), on),
+					string::split(s, made(on)),
+					string::split(made(s), made(on)),
+				]
+				first = all[0] or []
+				alike = array::all(all, fn(a) a == first)
+				has = string::contains(s, on)
+				println(
+					"${first} ${array::length(
+						first,
+					)} ${has} ${has == string::contains(made(s), made(on))} ${alike}",
+				)
+			})
+			println("[${string::trim(s)}] [${string::trim(made(s))}]")
+		},
+	)
+}

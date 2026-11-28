@@ -37,7 +37,7 @@ pub(super) fn small(n: i64) -> Value {
 }
 
 pub(super) fn a_cell(heap: &mut Heap, n: u64) -> Value {
-    Value::cell(heap.make(Kind::Binary, &[n; 12]).expect("room"))
+    Value::cell(heap.owner(12, n))
 }
 
 fn big(heap: &mut Heap, n: &BigInt) -> Value {

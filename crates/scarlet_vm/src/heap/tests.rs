@@ -116,6 +116,330 @@ impl Heap {
     }
 }
 
+/// What the spare words and the free cells of a spoilt heap hold.
+const JUNK: u64 = 0xA5C3_F00D_DEAD_BEEF;
+
+impl Heap {
+    /// A new binary of as many bits as `n` words after its header have room for, with `w`
+    /// in each word of them.
+    pub(crate) fn owner(&mut self, n: usize, w: u64) -> Cell {
+        let mut words = vec![w; n];
+        words[0] = 64 * (n as u64 - 1);
+        self.make(Kind::Binary, &words).expect("room")
+    }
+
+    /// Write junk over every word that nothing may read: those of the free cells behind
+    /// their links, and the spare ones of `cells`, which are strings, big Ints and binaries.
+    pub(crate) fn spoil(&mut self, cells: &[Cell]) {
+        for space in 0..self.free.len() {
+            let mut at = self.free[space] as usize;
+            while at != 0 {
+                self.arena[at + LEAST_WORDS..at + space].fill(JUNK);
+                at = low_u32(self.arena[at + 1]) as usize;
+            }
+        }
+        for cell in cells {
+            let kind = self.kind(*cell);
+            let words = self.data_mut(*cell);
+            let first = words[0];
+            let used = match kind {
+                Some(Kind::String) => first.div_ceil(8),
+                Some(Kind::BigInt) => u64::from(low_u32(first)),
+                Some(Kind::Binary) => first.div_ceil(64),
+                _ => panic!("{kind:?} has no spare words"),
+            };
+            words[1 + usize::try_from(used).expect("small")..].fill(JUNK);
+        }
+    }
+
+    /// Make and free a cell of each size, so that the next of any size is made in space
+    /// that held something else, and spoil that.
+    pub(crate) fn spoil_all_sizes(&mut self) {
+        let cells: Vec<Cell> = (1..ARENA_CELL_WORDS)
+            .map(|n| self.make(Kind::ArrayBranch, &vec![JUNK; n]).expect("room"))
+            .collect();
+        for cell in cells {
+            self.discard(cell).expect("a live cell");
+        }
+        self.spoil(&[]);
+    }
+}
+
+/// The words after the header that a cell gets is as many as it needs, or a few more.
+#[test]
+fn a_size_is_rounded_up_to_one_of_a_few() {
+    let sizes: Vec<usize> = (1..=253).map(|n| rounded(n) + 1).collect();
+    let mut few = sizes.clone();
+    few.dedup();
+    assert_eq!(
+        few,
+        [
+            2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128,
+            160, 192, 224, 254
+        ]
+    );
+    for (n, size) in (1..).zip(sizes) {
+        assert!(size > n && 4 * (size - n - 1) <= n, "{n} {size}");
+        assert_eq!(rounded(size - 1), size - 1);
+    }
+    // A longer one is in a box of its own size.
+    for n in (254..600).chain([1 << 20, MAX_CELL_WORDS, usize::MAX]) {
+        assert_eq!(rounded(n), n);
+    }
+    assert_eq!(rounded(0), 0);
+}
+
+/// Only a cell that says itself how many of its words it uses is rounded up.
+#[test]
+fn only_what_says_its_length_is_rounded_up() {
+    let mut heap = Heap::default();
+    for n in (1..30).chain([100, 241, 253, 254, 300]) {
+        for kind in [
+            Kind::String,
+            Kind::BigInt,
+            Kind::Range,
+            Kind::Binary,
+            Kind::Handle,
+            Kind::BinarySlice,
+            Kind::Tuple,
+            Kind::ArrayBranch,
+            Kind::ArrayFlat,
+            Kind::Map,
+            Kind::MapNode,
+            Kind::MapCollision,
+        ] {
+            let rounds = matches!(kind, Kind::String | Kind::BigInt | Kind::Binary);
+            for _ in 0..2 {
+                let cell = heap.make(kind, &vec![7; n]).expect("room");
+                let has = heap.data(cell).len();
+                assert_eq!(has, if rounds { rounded(n) } else { n }, "{kind:?} {n}");
+                assert_eq!(heap.data(cell)[..n], vec![7; n], "{kind:?} {n}");
+                heap.discard(cell).expect("a live cell");
+            }
+        }
+    }
+}
+
+/// A string takes the space of a freed one of another length that has the same size.
+#[test]
+fn strings_of_near_lengths_share_space() {
+    for (short, long) in [
+        (65, 80),
+        (81, 96),
+        (113, 144),
+        (1777, 2016),
+        (1, 8),
+        (497, 624),
+    ] {
+        let mut heap = Heap::default();
+        let first = heap.string(&vec![b'a'; short]).expect("room");
+        let carved = heap.words_carved();
+        heap.release(first).expect("a live cell");
+        let next = heap.string(&vec![b'b'; long]).expect("room");
+        assert_eq!(
+            (next, heap.words_carved()),
+            (first, carved),
+            "{short} {long}"
+        );
+        assert!(heap.string_is(next, &vec![b'b'; long]));
+    }
+}
+
+/// A string and a binary are in the arena up to 254 words and in a box from there on, with
+/// as many words there as they need, whatever size they round up to.
+#[test]
+fn the_line_to_a_box_is_drawn_before_rounding() {
+    for (len, boxed) in [
+        (2000, false),
+        (2015, false),
+        (2016, false),
+        (2017, true),
+        (2024, true),
+        (2025, true),
+        (4000, true),
+    ] {
+        let mut heap = Heap::default();
+        heap.spoil_all_sizes();
+        let text: Vec<u8> = (b'a'..=b'z').cycle().take(len).collect();
+        let cell = heap.string(&text).expect("room");
+        assert_eq!(heap.boxed > 0, boxed, "{len}");
+        let words = if boxed { 1 + len.div_ceil(8) } else { 253 };
+        assert_eq!(heap.data(cell).len(), words, "{len}");
+        assert_eq!(heap.header(cell.index()) >> 40 & 0xFF == 0, boxed, "{len}");
+        assert!(heap.string_is(cell, &text), "{len}");
+        heap.audit([Value::cell(cell)].into_iter())
+            .expect("a whole heap");
+        heap.release(cell).expect("a live cell");
+        assert_eq!((heap.boxed, heap.live()), (0, 0), "{len}");
+    }
+    for bytes in [2015, 2016, 2017] {
+        let mut heap = Heap::default();
+        crate::binary::from_bytes(&mut heap, &vec![3; bytes]).expect("room");
+        assert_eq!(heap.boxed > 0, bytes > 2016, "{bytes}");
+    }
+}
+
+/// A grown string leaves behind it no more space than a few strings take.
+#[test]
+fn a_string_that_grows_leaves_little_behind() {
+    let mut heap = Heap::default();
+    let mut held = heap.string(b"").expect("room");
+    let mut text = Vec::new();
+    while text.len() < 2000 {
+        text.extend(*b"some");
+        let next = heap.string(&text).expect("room");
+        heap.release(held).expect("a live cell");
+        held = next;
+    }
+    assert!(heap.words_carved() < 3500, "{}", heap.words_carved());
+}
+
+/// Every string cell has zeros behind its bytes in their last word, whatever was in its
+/// space, and nothing of what its maker did not write.
+#[test]
+fn a_string_is_padded_whatever_was_there() {
+    for len in (0..=72).chain(2000..=2030) {
+        let text: Vec<u8> = (0..=255).cycle().skip(1).take(len).collect();
+        let mut heap = Heap::default();
+        for spoilt in [false, true] {
+            if spoilt {
+                heap.spoil_all_sizes();
+            }
+            let filled = heap.write_string(len, |bytes| {
+                bytes.copy_from_slice(&text);
+                Some(())
+            });
+            for cell in [heap.string(&text), filled] {
+                let cell = cell.expect("room");
+                heap.spoil(&[cell]);
+                let words = text::of_cell(&heap, cell).expect("a string").words();
+                let mut want: Vec<u64> = text.chunks_exact(8).map(padded_word).collect();
+                let rest = text.chunks_exact(8).remainder();
+                if !rest.is_empty() {
+                    let mut last = [0; 8];
+                    last[..rest.len()].copy_from_slice(rest);
+                    want.push(u64::from_le_bytes(last));
+                }
+                assert_eq!(words, want, "{len}");
+            }
+        }
+    }
+}
+
+/// A string whose bytes could not be written is none, and its cell has gone.
+#[test]
+fn a_string_that_is_not_written_is_refused() {
+    for len in [0, 1, 17, 100, 2016, 2017, 5000] {
+        let mut heap = Heap::default();
+        for spoilt in [false, true] {
+            if spoilt {
+                heap.spoil_all_sizes();
+            }
+            let refused = heap.write_string(len, |bytes| {
+                assert_eq!(bytes.len(), len);
+                None
+            });
+            assert_eq!(refused, Err(Fault::DeadCell), "{len}");
+            assert_eq!((heap.live(), heap.boxed), (0, 0), "{len}");
+            heap.audit([].into_iter()).expect("a whole heap");
+        }
+    }
+    // A cell with too few words for the bytes is given none to write.
+    for (words, len) in [(0, 0), (1, 1), (2, 9), (3, 17), (3, usize::MAX)] {
+        assert!(blank_text(&mut vec![JUNK; words], len).is_none());
+    }
+}
+
+/// A string with no bytes takes two words, however it is made.
+#[test]
+fn an_empty_string_is_two_words() {
+    let mut heap = Heap::default();
+    let some = Value::cell(heap.string(b"some").expect("room"));
+    let empty = heap.string(b"").expect("room");
+    let cut = text::piece(&mut heap, some, 2..2).expect("room");
+    let cut = cut.as_cell().expect("a cell");
+    let written = heap.write_string(0, |_| Some(())).expect("room");
+    for cell in [empty, cut, written] {
+        assert_eq!(heap.data(cell), [0]);
+        assert!(heap.string_is(cell, b""));
+    }
+}
+
+/// Up to eight bytes as a word, with zeros behind them.
+#[test]
+fn a_word_of_few_bytes_is_padded() {
+    let bytes = [0xF1, 2, 0xF3, 4, 0xF5, 6, 0xF7, 0xF8];
+    for len in 0..=8 {
+        let mut want = [0; 8];
+        want[..len].copy_from_slice(&bytes[..len]);
+        assert_eq!(
+            padded_word(&bytes[..len]),
+            u64::from_le_bytes(want),
+            "{len}"
+        );
+    }
+}
+
+/// Two cells' words are given to read and to write wherever each is, and nothing when they
+/// are one cell.
+#[test]
+fn the_words_of_two_cells_are_had_together() {
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = Value::frozen(freezing.string("frozen text").expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    let mut make = |n: usize, w: u64| heap.make(Kind::Binary, &vec![w; n]).expect("room");
+    let (a, long, b, longer) = (make(3, 1), make(300, 2), make(5, 3), make(400, 4));
+    let gone = make(3, 5);
+    heap.discard(gone).expect("a live cell");
+    let cells = [(a, 3, 1), (long, 300, 2), (b, 5, 3), (longer, 400, 4)];
+    for (from, n, w) in cells {
+        for (to, m, _) in cells {
+            let pair = heap.pair(Value::cell(from), to);
+            if from == to {
+                assert!(pair.is_none());
+                continue;
+            }
+            let (read, write) = pair.expect("two cells");
+            assert_eq!(read, vec![w; n]);
+            assert_eq!(write.len(), m);
+            let was = write.to_vec();
+            write.fill(99);
+            assert_eq!(heap.data(to), vec![99; m]);
+            assert_eq!(heap.data(from), vec![w; n]);
+            heap.data_mut(to).copy_from_slice(&was);
+        }
+        let (read, write) = heap.pair(lit, from).expect("a literal and a cell");
+        assert_eq!((read[0], write), (11, vec![w; n].as_mut_slice()));
+        assert!(heap.pair(Value::cell(gone), from).is_none());
+        assert!(heap.pair(Value::cell(from), gone).is_none());
+        for v in [Value::NIL, Value::float(1.0), Value::EMPTY_ARRAY] {
+            assert!(heap.pair(v, from).is_none(), "{v:?}");
+        }
+    }
+    assert!(heap.pair(lit, gone).is_none());
+}
+
+/// Two big Ints are one number by their digits, whatever is in the spare words behind.
+#[test]
+fn spare_words_are_no_part_of_a_big_int() {
+    for bits in [60, 64, 300, 449, 513, 577, 600, 1000, 16_000, 20_000] {
+        for n in [BigInt::from(3), BigInt::from(-5)] {
+            let n: BigInt = n << bits;
+            let mut heap = Heap::default();
+            let [a, b, other] =
+                [n.clone(), n.clone(), &n + 1].map(|n| heap.big_int(&n).expect("room"));
+            heap.spoil(&[a]);
+            let [x, y, z] = [a, b, other].map(Value::cell);
+            assert_eq!(heap.read_big_int(a), n, "{bits}");
+            assert!(crate::eq::equal(&heap, x, y), "{bits}");
+            assert!(crate::eq::equal(&heap, y, x), "{bits}");
+            assert!(!crate::eq::equal(&heap, x, z), "{bits}");
+            assert_eq!(crate::hash::hash(&heap, x), crate::hash::hash(&heap, y));
+            heap.audit([x, y, z].into_iter()).expect("a whole heap");
+        }
+    }
+}
+
 impl Cell {
     /// Where its header is.
     pub(crate) fn place(self) -> Index {
@@ -596,7 +920,7 @@ fn a_long_cell_refused_at_its_stub_gives_its_box_number_back() {
 #[test]
 fn a_refused_long_cell_leaves_the_spare_places_in_order() {
     let mut heap = Heap::limited(1000);
-    let cells = [1, 2, 3].map(|w| heap.make(Kind::Binary, &[w; 300]).expect("room"));
+    let cells = [1, 2, 3].map(|w| heap.owner(300, w));
     heap.release(cells[2]).expect("a live cell");
     heap.release(cells[0]).expect("a live cell");
     assert_eq!(heap.spare, [2, 0]);
@@ -608,12 +932,12 @@ fn a_refused_long_cell_leaves_the_spare_places_in_order() {
     assert_eq!((&heap.spare[..], heap.outside.len()), (&[2, 0][..], 3));
     let held = [cells[1], small[0], small[1]].map(Value::cell);
     assert_eq!(heap.audit(held.into_iter()), Ok(()));
-    let fourth = heap.make(Kind::Binary, &[4; 300]).expect("room");
-    let fifth = heap.make(Kind::Binary, &[5; 300]).expect("room");
+    let fourth = heap.owner(300, 4);
+    let fifth = heap.owner(300, 5);
     assert_eq!((heap.spare.len(), heap.outside.len()), (0, 3));
     for (cell, w, place) in [(cells[1], 2, 1), (fourth, 4, 0), (fifth, 5, 2)] {
-        assert_eq!(heap.data(cell), &[w; 300]);
-        assert_eq!(heap.outside[place].as_deref(), Some(&[w; 300][..]));
+        assert_eq!(heap.data(cell)[1..], [w; 299]);
+        assert_eq!(heap.outside[place].as_deref(), Some(heap.data(cell)));
     }
     let held = [cells[1], small[0], small[1], fourth, fifth].map(Value::cell);
     assert_eq!(heap.audit(held.into_iter()), Ok(()));

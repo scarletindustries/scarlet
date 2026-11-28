@@ -152,6 +152,7 @@ impl Layout {
             class: self.class(),
             scan: Scan::All,
             variant,
+            rounds: false,
         }
     }
 }

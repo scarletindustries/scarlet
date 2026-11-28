@@ -5,9 +5,22 @@
 //! its bytes, eight to a word with the first lowest, and zeros after them in the
 //! last word. [`of`] gives either, and [`of_literal`] gives a literal to what has
 //! one in hand and no value.
+//!
+//! A cell may have more words than its string has bytes for (`rounded` in
+//! `heap.rs`). Those are spare and may hold anything, so a reader goes by the length
+//! and never by the cell's size. [`Text`] has only the words that the bytes are in.
+//!
+//! The heap makes every string: [`Heap::string`] from bytes that are somewhere else,
+//! and [`piece`] from those of another string.
+
+use std::ops::Range;
+use std::str::Utf8Error;
+
+use smallvec::SmallVec;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::frozen::{Frozen, Lit, LitKind};
-use crate::heap::{Cell, Heap, Kind};
+use crate::heap::{Cell, Fault, Heap, Kind};
 use crate::value::Value;
 use crate::word::to_usize;
 
@@ -67,6 +80,150 @@ pub(crate) fn is(heap: &Heap, v: Value) -> bool {
     }
 }
 
+/// Whether the string `cell` has the words its bytes are in, with zeros behind them in the
+/// last.
+pub(crate) fn audit(heap: &Heap, cell: Cell) -> bool {
+    of_cell(heap, cell).is_some_and(|text| {
+        let last = text.words.last().copied().unwrap_or(0);
+        let used = text.len % 8;
+        used == 0 || last >> (used << 3) == 0
+    })
+}
+
+/// Where pieces of a string are in it, in bytes.
+pub(crate) type Cuts = SmallVec<[Range<usize>; 16]>;
+
+/// Put `piece` behind `cuts`. When the system has no room for it the heap is full.
+#[inline]
+fn cut(cuts: &mut Cuts, piece: Range<usize>) -> Result<(), Fault> {
+    if cuts.len() == cuts.capacity() {
+        cuts.try_reserve(1).map_err(|_| Fault::Full)?;
+    }
+    cuts.push(piece);
+    Ok(())
+}
+
+/// The bytes `at` of the string `v`, as a string that the caller has a reference to.
+/// All of them are `v`.
+#[inline]
+pub(crate) fn piece(heap: &mut Heap, v: Value, at: Range<usize>) -> Result<Value, Fault> {
+    // The caller cut `at` from `v`. If `v` has no such bytes now, its cell was freed since.
+    let text = of(heap, v).ok_or(Fault::DeadCell)?;
+    if at.end > text.len {
+        return Err(Fault::DeadCell);
+    }
+    let len = at.len();
+    let made = match len {
+        _ if len == text.len => return Ok(heap.own(v)?),
+        0 => heap.string_of(0, []),
+        1..=8 => heap.string_of(len, [text.word(at.start, len)]),
+        9..=16 => {
+            let rest = text.word(at.start.wrapping_add(8), len.wrapping_sub(8));
+            heap.string_of(len, [text.word(at.start, 8), rest])
+        }
+        17.. => long_piece(heap, v, at),
+    };
+    made.map(Value::cell)
+}
+
+/// [`piece`] of more than two words.
+#[inline(never)]
+fn long_piece(heap: &mut Heap, v: Value, at: Range<usize>) -> Result<Cell, Fault> {
+    let cell = heap.write_string(at.len(), |_| Some(()))?;
+    match copy_piece(heap, v, at, cell) {
+        Some(()) => Ok(cell),
+        None => Err(heap.unwritten(cell)),
+    }
+}
+
+/// Put the bytes `at` of the string `v` at the start of the string `cell`.
+#[inline]
+fn copy_piece(heap: &mut Heap, v: Value, at: Range<usize>, cell: Cell) -> Option<()> {
+    let (from, to) = heap.pair(v, cell)?;
+    let from = Text::at(from)?.bytes().get(at)?;
+    copy(from, bytemuck::must_cast_slice_mut(to.get_mut(1..)?))
+}
+
+/// Put `from` at the start of `to`. It is `None` when there is no room.
+#[inline]
+pub(crate) fn copy(from: &[u8], to: &mut [u8]) -> Option<()> {
+    to.get_mut(..from.len())?.copy_from_slice(from);
+    Some(())
+}
+
+/// Whether `b` is a byte of white space. White space of several bytes has none that is.
+fn is_space(b: u8) -> bool {
+    matches!(b, b'\t'..=b'\r' | b' ')
+}
+
+/// Whether `b` is a byte of a character and not its first.
+fn is_later(b: u8) -> bool {
+    b & 0xC0 == 0x80
+}
+
+/// The extended grapheme clusters of `text`.
+pub(crate) fn graphemes(text: &str, cuts: &mut Cuts) -> Result<(), Fault> {
+    for (at, piece) in text.grapheme_indices(true) {
+        cut(cuts, at..at.saturating_add(piece.len()))?;
+    }
+    Ok(())
+}
+
+/// The most places where a needle is tried one by one.
+const MOST_TRIES: usize = 96;
+
+/// A search that tries a needle at each place where it could start. `memmem` first works
+/// out a search for a needle of more than 32 bytes, at about 75 instructions a byte. When
+/// there are fewer places than the needle has bytes, and only a few, trying them all costs
+/// less, even when the needle nearly matches at each.
+#[derive(Clone, Copy)]
+struct Tries<'t> {
+    text: &'t [u8],
+    needle: &'t [u8],
+    first: u8,
+    /// The bytes of `text` that `needle` could start on.
+    starts: &'t [u8],
+}
+
+impl<'t> Tries<'t> {
+    /// The search for `needle` in `text`, when it is the cheaper one.
+    #[inline]
+    fn of(text: &'t [u8], needle: &'t [u8]) -> Option<Tries<'t>> {
+        let last = text.len().checked_sub(needle.len())?;
+        if last >= needle.len().min(MOST_TRIES) {
+            return None;
+        }
+        Some(Tries {
+            text,
+            needle,
+            first: *needle.first()?,
+            starts: text.get(..=last)?,
+        })
+    }
+
+    /// The places to try, which have the needle's first byte.
+    #[inline]
+    fn places(self) -> impl Iterator<Item = usize> {
+        memchr::memchr_iter(self.first, self.starts)
+    }
+
+    /// Whether the needle is at place `at`.
+    #[inline]
+    fn is_at(self, at: usize) -> bool {
+        let rest = self.text.get(at..);
+        rest.is_some_and(|rest| rest.starts_with(self.needle))
+    }
+}
+
+/// Whether `needle`, which has two bytes or more, is somewhere in `text`, which is longer.
+#[inline(never)]
+fn has(text: &[u8], needle: &[u8]) -> bool {
+    match Tries::of(text, needle) {
+        Some(tries) => tries.places().any(|at| tries.is_at(at)),
+        None => memchr::memmem::find(text, needle).is_some(),
+    }
+}
+
 impl<'h> Text<'h> {
     /// The string whose words `words` starts with.
     #[inline]
@@ -89,6 +246,128 @@ impl<'h> Text<'h> {
         self.words
     }
 
+    /// Its bytes, where they lie.
+    #[inline]
+    pub(crate) fn bytes(self) -> &'h [u8] {
+        let bytes: &[u8] = bytemuck::must_cast_slice(self.words);
+        // Its words have them all, or `at` would have found no string.
+        bytes.get(..self.len).unwrap_or(bytes)
+    }
+
+    /// How many Unicode scalar values it has.
+    pub(crate) fn scalars(self) -> usize {
+        // Every byte that is not the first of its character is `10xxxxxx`, and the
+        // zeros behind the last are not.
+        let later = |w: &u64| ((w & !(w << 1) & 0x8080_8080_8080_8080).count_ones()) as usize;
+        let later: usize = self.words.iter().map(later).sum();
+        self.len.saturating_sub(later)
+    }
+
+    /// Whether `needle` is somewhere in it. One with no bytes is.
+    pub(crate) fn contains(self, needle: Text<'_>) -> bool {
+        match needle.bytes() {
+            [] => true,
+            [b] => memchr::memchr(*b, self.bytes()).is_some(),
+            needle if needle.len() >= self.len => needle == self.bytes(),
+            needle => has(self.bytes(), needle),
+        }
+    }
+
+    /// Its pieces between one `on` and the next. When `on` has no bytes they are its
+    /// scalar values.
+    pub(crate) fn split(self, on: Text<'_>, cuts: &mut Cuts) -> Result<(), Fault> {
+        let mut start = 0;
+        match on.bytes() {
+            [] => {
+                for (at, b) in self.bytes().iter().enumerate().skip(1) {
+                    if !is_later(*b) {
+                        cut(cuts, start..at)?;
+                        start = at;
+                    }
+                }
+                if self.len == 0 {
+                    return Ok(());
+                }
+            }
+            [b] => {
+                for at in memchr::memchr_iter(*b, self.bytes()) {
+                    cut(cuts, start..at)?;
+                    start = at.saturating_add(1);
+                }
+            }
+            on if on.len() >= self.len => {
+                if on == self.bytes() {
+                    cut(cuts, 0..0)?;
+                    start = self.len;
+                }
+            }
+            // A search of less than this asks for nothing to be worked out first.
+            on if self.len < 64 => {
+                let find = |from: usize| {
+                    let rest = self.bytes().get(from..)?;
+                    Some(memchr::memmem::find(rest, on)?.saturating_add(from))
+                };
+                while let Some(at) = find(start) {
+                    cut(cuts, start..at)?;
+                    start = at.saturating_add(on.len());
+                }
+            }
+            on => match Tries::of(self.bytes(), on) {
+                Some(tries) => {
+                    for at in tries.places() {
+                        // A place inside the one found before it does not count.
+                        if at >= start && tries.is_at(at) {
+                            cut(cuts, start..at)?;
+                            start = at.saturating_add(on.len());
+                        }
+                    }
+                }
+                None => {
+                    for at in memchr::memmem::find_iter(self.bytes(), on) {
+                        cut(cuts, start..at)?;
+                        start = at.saturating_add(on.len());
+                    }
+                }
+            },
+        }
+        cut(cuts, start..self.len)
+    }
+
+    /// Where it is without the white space at its ends.
+    pub(crate) fn trimmed(self) -> Result<Range<usize>, Utf8Error> {
+        let bytes = self.bytes();
+        let start = bytes.iter().position(|b| !is_space(*b));
+        let start = start.unwrap_or(bytes.len());
+        let last = bytes.iter().rposition(|b| !is_space(*b));
+        let end = last.map_or(start, |last| last.saturating_add(1));
+        let inside = bytes.get(start..end).unwrap_or_default();
+        match inside {
+            [first, .., last] if !(first.is_ascii() && last.is_ascii()) => {}
+            [one] if !one.is_ascii() => {}
+            _ => return Ok(start..end),
+        }
+        // White space may be one of several bytes there.
+        let inside = std::str::from_utf8(inside)?;
+        let rest = inside.trim_start();
+        let start = end.saturating_sub(rest.len());
+        Ok(start..start.saturating_add(rest.trim_end().len()))
+    }
+
+    /// The `len` bytes from byte `at` on, which are no more than 8, as a word with
+    /// zeros behind them.
+    #[inline]
+    fn word(self, at: usize, len: usize) -> u64 {
+        let (i, s) = (at / 8, (at % 8) << 3);
+        let word = |i: usize| self.words.get(i).copied().unwrap_or(0);
+        let hi = word(i.wrapping_add(1));
+        let word = word(i) >> s | (hi << 1) << (63 ^ s);
+        if len < 8 {
+            word & !(u64::MAX << (len << 3))
+        } else {
+            word
+        }
+    }
+
     /// How many bytes its words are, which is what [`Self::read`] wants room for.
     #[inline]
     pub(crate) fn room(self) -> usize {
@@ -96,11 +375,15 @@ impl<'h> Text<'h> {
     }
 
     /// Put its bytes at the end of `out`.
+    #[inline(never)]
     pub(crate) fn read(self, out: &mut Vec<u8>) {
+        if self.words.len() > 2 {
+            return out.extend_from_slice(self.bytes());
+        }
         out.reserve(self.room());
         let end = out.len().saturating_add(self.len);
-        // A copy of as many bytes as the last word has left would be a call, so
-        // all of that word goes in.
+        // Copying exactly the bytes is a call, and that costs more than writing one or two
+        // whole words and cutting off the zeros.
         for word in self.words {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -108,9 +391,7 @@ impl<'h> Text<'h> {
     }
 
     pub(crate) fn to_vec(self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.room());
-        self.read(&mut bytes);
-        bytes
+        self.bytes().to_vec()
     }
 }
 

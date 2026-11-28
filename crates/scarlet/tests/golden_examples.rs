@@ -319,6 +319,10 @@ suite! {
         // any bit on, and alike but for zeros at the end, in maps whose order this
         // pins.
         map_keys,
+        // The built-ins that search and cut strings, over lengths on both sides of a
+        // word's edge and of the longest string that lies among other cells, and over
+        // characters across the edge of two words.
+        string_search,
         // The empty array from everything that can make one, and everything that
         // reads one.
         empty_arrays,

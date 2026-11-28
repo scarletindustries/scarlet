@@ -135,7 +135,7 @@ fn cells(heap: &Heap, x: Cell, y: Cell, todo: &mut Vec<(Value, Value)>) -> bool 
         }
         Kind::Binary | Kind::BinarySlice => binaries(heap, Value::cell(x), Value::cell(y)),
         // A number has one form, and so its cells have the same words.
-        Kind::BigInt => same && heap.data(x) == heap.data(y),
+        Kind::BigInt => same && heap.big_int_words(x) == heap.big_int_words(y),
         Kind::Ctor => {
             heap.ctor_of(x) == heap.ctor_of(y)
                 && queue(todo, heap.values(x).collect(), heap.values(y).collect())
