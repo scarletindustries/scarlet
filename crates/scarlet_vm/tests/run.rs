@@ -2232,6 +2232,45 @@ fn a_map_that_nothing_else_holds_is_edited_in_place() {
     );
 }
 
+/// A map is set while something holds it, and what that gives is edited back, many times over.
+/// That leaves spare room in its node each time, which is not to add up.
+#[test]
+fn a_map_that_is_edited_and_edited_back_for_long_stays_what_it_is() {
+    prints(
+        "import scarlet/map\n\
+         fn go(m map::Map(Int, Int), k Int, n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 {\n\
+         \t\tm\n\
+         \t} else {\n\
+         \t\tnext = map::set(m, k, n)\n\
+         \t\tkept = if map::size(next) > map::size(m) { next } else { m }\n\
+         \t\tgo(map::delete(kept, k), k, n - 1)\n\
+         \t}\n\
+         }\n\
+         fn after(n Int) Nil {\n\
+         \tm = map::set(map::set(map::set(map::new(), 1, 10), 2, 20), 3, 30)\n\
+         \tr = go(m, 99, n)\n\
+         \tprintln(\"${n} ${r} ${map::size(r)} ${r == m}\")\n\
+         \ts = map::set(map::set(r, 5, 50), 6, 60)\n\
+         \tprintln(\"${s} ${map::get(s, 1)} ${map::delete(s, 1)}\")\n\
+         }\n\
+         pub fn main() {\n\
+         \tafter(1)\n\
+         \tafter(123)\n\
+         \tafter(124)\n\
+         \tafter(1000)\n\
+         }\n",
+        &[1, 123, 124, 1000]
+            .map(|n| {
+                format!(
+                    "{n} {{3: 30, 1: 10, 2: 20}} 3 True\n\
+                     {{5: 50, 3: 30, 6: 60, 1: 10, 2: 20}} Some(10) {{5: 50, 3: 30, 6: 60, 2: 20}}\n"
+                )
+            })
+            .concat(),
+    );
+}
+
 /// A record that nothing else holds is updated where it is, whatever the new
 /// field is. So each turn here makes one cell, and the heap grows by none.
 #[test]

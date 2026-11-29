@@ -30,6 +30,14 @@
 //! it is, or its words move to a bigger one. From the first node on the way that
 //! something else holds, the path is copied.
 //!
+//! So an edit first goes down such a map by itself ([`down_alone`]). When every cell on
+//! the way has one holder it is done at the last, which is most edits. Otherwise it goes
+//! down again and keeps the path ([`Path`]), changes or copies the last cell, and goes up
+//! to the first cell that is its own, which takes what was made below. Where words move,
+//! [`reshape`] moves them inside a cell and changes no count, [`moved`] takes them to
+//! another and frees the first, and [`copied`] and [`with_word`] add a reference to each
+//! value that is in both then.
+//!
 //! An edit that finds no room in the heap has given up what it was handed and
 //! freed what it made. A map it was to change in place may then lack an entry that
 //! was to move to another node.
@@ -51,14 +59,20 @@
 use crate::eq;
 use crate::frame::Given;
 use crate::hash;
-use crate::heap::{Cell, DeadCell, Edit, Fault, Heap, Kind};
+use crate::heap::{Cell, DeadCell, Fault, Heap, Kind};
 use crate::value::Value;
-use crate::word::{high_u32, low_u32};
+use crate::word::{high_u32, low_byte, low_u32};
 
-/// A node's or collision's words, for building a new cell from. A node has
-/// at most 32 slots of up to two words each, after its mask, so it never
-/// spills to the heap. A long collision can.
-type Words = smallvec::SmallVec<[u64; 65]>;
+/// A node's or collision's words, for building a new cell from. A node's
+/// never spill to the heap. A long collision's can.
+type Words = smallvec::SmallVec<[u64; NODE_MAX]>;
+
+/// The most words a node can use: its mask and 32 slots of two words. No node's
+/// cell is bigger, so none is ever a long cell.
+const NODE_MAX: usize = 65;
+/// The most spare words a new node is given, so the next few entries fit where it
+/// is. Two entries' worth.
+const ROOM: usize = 4;
 
 /// What places a key. It is always [`hash::hash`], except in tests, which
 /// pass a poor one to reach the paths a good one almost never takes.
@@ -68,6 +82,8 @@ type Hasher = fn(&Heap, Value) -> u64;
 const BITS: u32 = 5;
 /// The first shift with none of a 64-bit hash left.
 const END: u32 = 64;
+/// The shift of what is below the last node, which is a collision cell.
+const LAST: u32 = 65;
 
 /// A new empty map.
 pub(crate) fn empty(heap: &mut Heap) -> Result<Cell, Fault> {
@@ -103,8 +119,7 @@ fn index(mask: u32, bit: u32) -> usize {
     (mask & bit.saturating_sub(1)).count_ones() as usize
 }
 
-/// The shift one level down. A shift past [`END`] has no hash left to read,
-/// which [`slot`] reads as slot 0 and [`pair`] turns into a collision first.
+/// The shift one level down.
 fn deeper(shift: u32) -> u32 {
     shift.saturating_add(BITS)
 }
@@ -190,28 +205,6 @@ fn refused(heap: &mut Heap, words: &[u64], why: Fault) -> Fault {
     }
 }
 
-/// A new node. The references in `entries` and `children` pass to it.
-fn make_node(
-    heap: &mut Heap,
-    used: Used,
-    entries: &[(Value, Value)],
-    children: &[Value],
-) -> Result<Value, Fault> {
-    let words: Words = std::iter::once(used.word())
-        .chain(entries.iter().flat_map(|(k, v)| [k.bits(), v.bits()]))
-        .chain(children.iter().map(|c| c.bits()))
-        .collect();
-    below(heap, Kind::MapNode, &words)
-}
-
-/// A new collision cell. The references in `entries` pass to it.
-fn make_collision(heap: &mut Heap, hash: u64, entries: &[(Value, Value)]) -> Result<Value, Fault> {
-    let words: Words = std::iter::once(hash)
-        .chain(entries.iter().flat_map(|(k, v)| [k.bits(), v.bits()]))
-        .collect();
-    below(heap, Kind::MapCollision, &words)
-}
-
 /// Whether two keys are `==`. Two small Ints are when they are the same word, so
 /// for those the words alone decide, without a walk.
 fn same_key(heap: &Heap, a: Value, b: Value) -> bool {
@@ -225,45 +218,21 @@ fn release(heap: &mut Heap, w: u64) -> Result<(), DeadCell> {
     }
 }
 
-/// The words of node or collision `at`, for a new cell to start from. Each
-/// value in them gets one more reference, which the copy holds. An edit that
-/// takes a word out gives its reference back.
-fn copy(heap: &mut Heap, at: Cell) -> Result<Words, DeadCell> {
-    let words = Words::from_slice(heap.data(at));
-    for &w in words.iter().skip(1) {
-        heap.own(Value::from_bits(w))?;
-    }
-    Ok(words)
+/// Entry `i` of the words of a node or a collision cell.
+#[inline(always)]
+fn entry_of(d: &[u64], i: usize) -> (Value, Value) {
+    (word(d, key_at(i)), word(d, value_at(i)))
 }
 
-/// Take words `range` out of `words`, giving back their references.
-fn cut(heap: &mut Heap, words: &mut Words, range: std::ops::Range<usize>) -> Result<(), DeadCell> {
-    let end = range.end.min(words.len());
-    for w in words.drain(range.start.min(end)..end) {
-        release(heap, w)?;
-    }
-    Ok(())
+/// Which entry of collision cell `cell` is `key`'s.
+fn entry_in(heap: &Heap, cell: Cell, key: Value) -> Option<usize> {
+    let d = heap.data(cell);
+    (0..d.len() / 2).find(|&i| same_key(heap, word(d, key_at(i)), key))
 }
 
-/// Put `new` into `words` before word `at`, whose references pass in.
-fn place(words: &mut Words, at: usize, new: &[u64]) {
-    let at = at.min(words.len());
-    words.insert_from_slice(at, new);
-}
-
-/// Say which slots `words` now uses.
-fn set_used(words: &mut [u64], used: Used) {
-    if let Some(w) = words.first_mut() {
-        *w = used.word();
-    }
-}
-
-/// Put `w` at `i` in `words`, giving back the reference the word there held.
-fn swap_in(heap: &mut Heap, words: &mut [u64], i: usize, w: u64) -> Result<(), DeadCell> {
-    match words.get_mut(i) {
-        Some(slot) => release(heap, std::mem::replace(slot, w)),
-        None => Ok(()),
-    }
+fn release_entry(heap: &mut Heap, (k, v): (Value, Value)) -> Result<(), DeadCell> {
+    release(heap, k.bits())?;
+    release(heap, v.bits())
 }
 
 /// Which of a node's 32 slots hold an entry and which hold a child, with one
@@ -277,7 +246,11 @@ struct Used {
 impl Used {
     /// The slots node words `d` use.
     fn of(d: &[u64]) -> Used {
-        let m = d.first().copied().unwrap_or(0);
+        Used::of_word(d.first().copied().unwrap_or(0))
+    }
+
+    /// The slots that a node's first word `m` says.
+    fn of_word(m: u64) -> Used {
         Used {
             entries: low_u32(m),
             children: high_u32(m),
@@ -290,6 +263,50 @@ impl Used {
         let e = self.entries.count_ones() as usize;
         let c = self.children.count_ones() as usize;
         e.saturating_mul(2).saturating_add(c).saturating_add(1)
+    }
+
+    /// How many words a new node using these slots has: what it needs and `spare` more, or
+    /// as many of those as it may have.
+    fn len_with(self, spare: usize) -> usize {
+        let room = spare.min(ROOM);
+        self.len().saturating_add(room).min(NODE_MAX)
+    }
+
+    /// Which word of the node names the child in slot `bit`, or would.
+    #[inline(always)]
+    fn child_at(self, bit: u32) -> usize {
+        let entries = self.entries.count_ones() as usize;
+        child_at(entries, index(self.children, bit))
+    }
+
+    fn with_entry(self, bit: u32) -> Used {
+        Used {
+            entries: self.entries | bit,
+            ..self
+        }
+    }
+
+    fn without_entry(self, bit: u32) -> Used {
+        Used {
+            entries: self.entries & !bit,
+            ..self
+        }
+    }
+
+    /// The slots when `child` takes the place of entry `i`, which is in slot `bit`, and what
+    /// that does to the words.
+    #[inline(always)]
+    fn entry_down(self, bit: u32, i: usize, child: Value) -> (Used, Edit<1>) {
+        let after = Used {
+            entries: self.entries & !bit,
+            children: self.children | bit,
+        };
+        let edit = Edit {
+            cut: entry_words(i),
+            at: self.child_at(bit),
+            put: [child.bits()],
+        };
+        (after, edit)
     }
 
     /// As a node's first word.
@@ -305,8 +322,15 @@ pub(crate) fn get(heap: &Heap, map: Cell, key: Value) -> Option<Value> {
 }
 
 fn get_by(heap: &Heap, map: Cell, key: Value, hash: Hasher) -> Option<Value> {
-    let mut at = top(heap, map).as_cell()?;
+    let top = top(heap, map).as_cell()?;
     let h = hash(heap, key);
+    find(heap, top, key, h)
+}
+
+/// [`get`] from the top node of a map, of a key whose hash is `h`.
+#[inline(always)]
+fn find(heap: &Heap, top: Cell, key: Value, h: u64) -> Option<Value> {
+    let mut at = top;
     let mut shift = 0;
     loop {
         let (collision, d) = heap.is_with_data(at, Kind::MapCollision);
@@ -340,16 +364,25 @@ struct Put {
 }
 
 impl Put {
-    /// The words of the entry.
-    fn entry(&self) -> [u64; 2] {
-        [self.key.bits(), self.value.bits()]
+    /// The entry, placed before word `at`.
+    #[inline(always)]
+    fn at(&self, at: usize) -> Edit<2> {
+        Edit {
+            cut: at..at,
+            at,
+            put: [self.key.bits(), self.value.bits()],
+        }
     }
 
-    /// The word of the value, for an entry that has an equal key, so that this one is
-    /// given up.
-    fn over(&self, heap: &mut Heap) -> Result<u64, DeadCell> {
-        release(heap, self.key.bits())?;
-        Ok(self.value.bits())
+    /// Put it in `map`, which is empty.
+    #[inline(never)]
+    fn first(&self, heap: &mut Heap, map: Sole) -> Result<(), Fault> {
+        let top = self.alone(heap)?;
+        if let Some(slot) = heap.data_mut(map.0).get_mut(usize::from(TOP)) {
+            *slot = top.bits();
+        }
+        resized(heap, map.0, 1);
+        Ok(())
     }
 
     /// The top node of a map with nothing else in it.
@@ -358,7 +391,8 @@ impl Put {
             entries: bit(self.hash, 0),
             children: 0,
         };
-        make_node(heap, used, &[(self.key, self.value)], &[])
+        let words = [used.word(), self.key.bits(), self.value.bits()];
+        below(heap, Kind::MapNode, &words)
     }
 }
 
@@ -392,14 +426,13 @@ impl Sole {
             key,
             value,
         };
-        // The map's reference to its top node passes to `insert_owned`, and the
-        // node that comes back takes its place.
-        let (top, added) = match top(heap, self.0).as_cell() {
-            Some(t) => insert_owned(heap, t, &put, 0, hash)?,
-            None => (put.alone(heap)?, true),
+        let Some(top) = top(heap, self.0).as_cell() else {
+            return put.first(heap, self);
         };
-        self.say(heap, added.into(), 0, top);
-        Ok(())
+        match down_alone(heap, self.0, top, key, put.hash) {
+            Some((spot, end)) => set_in_place(heap, self, spot, end, &put, hash),
+            None => set_copying(heap, Of::Sole(self), &put, hash).map(drop),
+        }
     }
 
     /// Take `key` out of it.
@@ -410,23 +443,38 @@ impl Sole {
 
     #[inline(always)]
     fn delete_by(self, heap: &mut Heap, key: Value, hash: Hasher) -> Result<(), Fault> {
-        let Some(t) = top(heap, self.0).as_cell() else {
+        let Some(top) = top(heap, self.0).as_cell() else {
             return Ok(());
         };
         let h = hash(heap, key);
-        if let Some(top) = remove_owned(heap, t, key, h, 0)?.top(heap, h)? {
-            self.say(heap, 0, 1, top);
+        let found = down_alone(heap, self.0, top, key, h);
+        let known = found.is_some();
+        if let Some((spot, end)) = found {
+            match end {
+                Found::Free { .. } | Found::Entry { same: false, .. } | Found::Collision(None) => {
+                    return Ok(());
+                }
+                Found::Entry {
+                    used,
+                    bit,
+                    i,
+                    same: true,
+                } => {
+                    let after = used.without_entry(bit);
+                    // It stays a node, which is with one entry at the top alone.
+                    let least = if spot.shift == 0 { 1 } else { 2 };
+                    if after.children != 0 || after.entries.count_ones() >= least {
+                        let cell = spot.cell;
+                        let entry = entry_of(heap.data(cell), i);
+                        reshape_to(heap.data_mut(cell), used, after, &Edit::cut_entry(i));
+                        resized(heap, self.0, -1);
+                        return Ok(release_entry(heap, entry)?);
+                    }
+                }
+                Found::Collision(Some(_)) => {}
+            }
         }
-        Ok(())
-    }
-
-    /// Say what it holds now: entries that came and went, and the top node.
-    #[inline(always)]
-    fn say(self, heap: &mut Heap, came: u64, went: u64, top: Value) {
-        if let [size, t, ..] = heap.data_mut(self.0) {
-            *size = size.saturating_add(came).saturating_sub(went);
-            *t = top.bits();
-        }
+        delete_on(heap, Of::Sole(self), (key, known), h).map(drop)
     }
 }
 
@@ -448,125 +496,729 @@ fn set_by(
         key,
         value,
     };
-    let (top, added) = match top(heap, map).as_cell() {
-        Some(t) => insert(heap, t, &put, 0, hash)?,
-        None => (put.alone(heap)?, true),
-    };
-    let size = size(heap, map).saturating_add(added.into());
-    made(heap, Kind::Map, &[size, top.bits()])
+    set_copying(heap, Of::Held(map), &put, hash)
 }
 
-/// [`insert`] for a caller that gives up its reference to `at`, unless the insert fails.
-/// A node nothing else holds is changed where it is, or, when it has to grow, its
-/// words move to a bigger cell without the references in them changing.
-fn insert_owned(
-    heap: &mut Heap,
-    at: Cell,
-    put: &Put,
-    shift: u32,
-    hash: Hasher,
-) -> Result<(Value, bool), Fault> {
-    if !heap.unique(at)? {
-        let made = insert(heap, at, put, shift, hash)?;
-        heap.release(at)?;
-        return Ok(made);
+/// `map` without `key`, or `None` when that is not in it. Both are borrowed, as the map
+/// is in [`set`].
+pub(crate) fn delete(heap: &mut Heap, map: Cell, key: Value) -> Result<Option<Cell>, Fault> {
+    delete_by(heap, map, key, hash::hash)
+}
+
+fn delete_by(heap: &mut Heap, map: Cell, key: Value, hash: Hasher) -> Result<Option<Cell>, Fault> {
+    let Some(top) = top(heap, map).as_cell() else {
+        return Ok(None);
+    };
+    let h = hash(heap, key);
+    // A key that is not there is told without a path.
+    if find(heap, top, key, h).is_none() {
+        return Ok(None);
     }
-    let d = heap.data(at);
-    if is_collision(heap, at) {
-        let found = (0..d.len() / 2).find(|&i| same_key(heap, word(d, key_at(i)), put.key));
-        return match found {
-            Some(i) => {
-                let v = put.over(heap)?;
-                put_in(heap, at, value_at(i), v)?;
-                Ok((Value::cell(at), false))
+    delete_on(heap, Of::Held(map), (key, true), h)
+}
+
+/// What a path starts at.
+enum Of {
+    Sole(Sole),
+    Held(Cell),
+}
+
+/// The most cells on a path: a map, a node for each five bits of a hash, and a
+/// collision cell.
+const DEEPEST: usize = 15;
+
+/// The word of a map that names its top node.
+const TOP: u8 = 1;
+
+/// The cells from a map down to where a key is, or would be.
+struct Path {
+    cells: [Cell; DEEPEST],
+    /// Which word of the cell above names each.
+    words: [u8; DEEPEST],
+    len: usize,
+    /// How many of them, from the map on, are the edit's alone. Each of those has one
+    /// holder, which is the one above it, and the map is the instruction's. So nothing
+    /// else can see what is done to them.
+    alone: usize,
+}
+
+impl Path {
+    #[inline(always)]
+    fn of(of: Of) -> Path {
+        let (map, alone) = match of {
+            Of::Sole(Sole(map)) => (map, 1),
+            Of::Held(map) => (map, 0),
+        };
+        Path {
+            cells: [map; DEEPEST],
+            words: [TOP; DEEPEST],
+            len: 1,
+            alone,
+        }
+    }
+
+    /// Cell `i` of it is `cell`, which word `word` of the one above names.
+    #[inline(always)]
+    fn put(&mut self, i: usize, cell: Cell, word: u8) {
+        if let (Some(c), Some(w)) = (self.cells.get_mut(i), self.words.get_mut(i)) {
+            (*c, *w) = (cell, word);
+        }
+    }
+
+    fn map(&self) -> Cell {
+        let [map, ..] = self.cells;
+        map
+    }
+
+    /// Cell `i` of it, and the word of the cell above that names it.
+    #[inline(always)]
+    fn step(&self, i: usize) -> Result<(Cell, usize), DeadCell> {
+        match (self.cells.get(i), self.words.get(i)) {
+            (Some(cell), Some(word)) => Ok((*cell, usize::from(*word))),
+            _ => Err(DeadCell),
+        }
+    }
+
+    /// Which cell is the last.
+    fn last(&self) -> usize {
+        self.len.wrapping_sub(1)
+    }
+
+    fn is_alone(&self, i: usize) -> bool {
+        i < self.alone
+    }
+}
+
+/// What is where a key is, or would be.
+enum Found {
+    /// The key's slot in the node holds nothing.
+    Free { used: Used, bit: u32 },
+    /// Entry `i` of the node is in the key's slot, and `same` is whether it is the key's.
+    Entry {
+        used: Used,
+        bit: u32,
+        i: usize,
+        same: bool,
+    },
+    /// A collision cell, and which of its entries is the key's.
+    Collision(Option<usize>),
+}
+
+/// Go from the map of `path`, whose top node is `top`, down to where `key` is, or would be. A key
+/// that is `known` to be there is not asked for where only it can be.
+#[inline(always)]
+fn down(
+    heap: &Heap,
+    path: &mut Path,
+    top: Cell,
+    (key, known): (Value, bool),
+    hash: u64,
+) -> Result<Found, DeadCell> {
+    let mut cell = top;
+    // The path's two numbers are kept out of it on the way, where they cost nothing.
+    let (mut len, mut alone) = (path.len, path.alone);
+    let mut from = TOP;
+    let mut shift = 0;
+    while shift < END {
+        let (one_holder, d) = heap.is_alone_with_data(cell, Kind::MapNode);
+        path.put(len, cell, from);
+        if one_holder && alone == len {
+            alone = alone.wrapping_add(1);
+        }
+        len = len.wrapping_add(1);
+        // A freed cell has no words.
+        let Some(masks) = d.first() else {
+            return Err(DeadCell);
+        };
+        let used = Used::of_word(*masks);
+        let bit = bit(hash, shift);
+        if used.entries & bit != 0 {
+            let i = index(used.entries, bit);
+            let same = known || same_key(heap, word(d, key_at(i)), key);
+            (path.len, path.alone) = (len, alone);
+            return Ok(Found::Entry { used, bit, i, same });
+        }
+        if used.children & bit == 0 {
+            (path.len, path.alone) = (len, alone);
+            return Ok(Found::Free { used, bit });
+        }
+        let child = used.child_at(bit);
+        cell = word(d, child).as_cell().ok_or(DeadCell)?;
+        from = low_byte(child as u64);
+        shift = deeper(shift);
+    }
+    path.put(len, cell, from);
+    if heap.unique(cell)? && alone == len {
+        alone = alone.wrapping_add(1);
+    }
+    (path.len, path.alone) = (len.wrapping_add(1), alone);
+    Ok(Found::Collision(entry_in(heap, cell, key)))
+}
+
+/// Where a key is, or would be, in a map that nothing else holds any of the way down to.
+struct Spot {
+    cell: Cell,
+    /// The cell above, and which word of it names `cell`.
+    above: Cell,
+    word: usize,
+    /// What places keys in `cell`.
+    shift: u32,
+}
+
+/// Go from `map`, which is the edit's alone and whose top node is `top`, down to where `key` is,
+/// or would be. It is `None` when something else holds a cell on the way.
+#[inline(always)]
+fn down_alone(heap: &Heap, map: Cell, top: Cell, key: Value, hash: u64) -> Option<(Spot, Found)> {
+    let mut spot = Spot {
+        cell: top,
+        above: map,
+        word: usize::from(TOP),
+        shift: 0,
+    };
+    while spot.shift < END {
+        let (alone, d) = heap.is_alone_with_data(spot.cell, Kind::MapNode);
+        if !alone {
+            return None;
+        }
+        let used = Used::of_word(*d.first()?);
+        let bit = bit(hash, spot.shift);
+        if used.entries & bit != 0 {
+            let i = index(used.entries, bit);
+            let same = same_key(heap, word(d, key_at(i)), key);
+            return Some((spot, Found::Entry { used, bit, i, same }));
+        }
+        if used.children & bit == 0 {
+            return Some((spot, Found::Free { used, bit }));
+        }
+        let child = used.child_at(bit);
+        spot = Spot {
+            cell: word(d, child).as_cell()?,
+            above: spot.cell,
+            word: child,
+            shift: deeper(spot.shift),
+        };
+    }
+    if !heap.is_alone(spot.cell, Kind::MapCollision) {
+        return None;
+    }
+    let found = entry_in(heap, spot.cell, key);
+    Some((spot, Found::Collision(found)))
+}
+
+/// Put `put` at `spot` of `map`, all of which is the edit's alone.
+#[inline(always)]
+fn set_in_place(
+    heap: &mut Heap,
+    map: Sole,
+    spot: Spot,
+    end: Found,
+    put: &Put,
+    hash: Hasher,
+) -> Result<(), Fault> {
+    let cell = spot.cell;
+    let made = match end {
+        Found::Entry { i, same: true, .. } | Found::Collision(Some(i)) => {
+            // The map keeps the key that it has.
+            release(heap, put.key.bits())?;
+            return Ok(put_in(heap, cell, value_at(i), put.value)?);
+        }
+        Found::Free { used, bit } => {
+            let after = used.with_entry(bit);
+            let edit = put.at(key_at(index(used.entries, bit)));
+            if after.len() <= heap.data(cell).len() {
+                reshape_to(heap.data_mut(cell), used, after, &edit);
+                resized(heap, map.0, 1);
+                return Ok(());
             }
-            None => {
-                let n = d.len();
-                let entry = put.entry();
-                let edit = Edit {
-                    cut: n..n,
-                    at: n,
-                    put: &entry,
-                };
-                match heap.splice(Kind::MapCollision, at, n, edit, 0) {
-                    Ok(made) => Ok((Value::cell(made), true)),
-                    Err(why) => Err(refused(heap, &entry, why)),
+            grown(heap, cell, used, after, &edit)?
+        }
+        Found::Entry { used, bit, i, .. } => {
+            let (k, v) = entry_of(heap.data(cell), i);
+            let theirs = Put {
+                key: k,
+                value: v,
+                hash: hash(heap, k),
+            };
+            // The entry that is here goes down into a new child with ours, and its references
+            // with it. The node needs a word fewer.
+            match pair(heap, &theirs, put, deeper(spot.shift)) {
+                Ok(child) => {
+                    let (after, edit) = used.entry_down(bit, i, child);
+                    reshape_to(heap.data_mut(cell), used, after, &edit);
+                    resized(heap, map.0, 1);
+                    return Ok(());
+                }
+                Err(why) => {
+                    vacate(heap, cell, entry_words(i));
+                    return Err(why);
+                }
+            }
+        }
+        Found::Collision(None) => {
+            let n = heap.data(cell).len();
+            let len = (n, n.saturating_add(2));
+            moved(heap, Kind::MapCollision, cell, len, put.hash, &put.at(n))?
+        }
+    };
+    if let Some(slot) = heap.data_mut(spot.above).get_mut(spot.word) {
+        *slot = made.bits();
+    }
+    resized(heap, map.0, 1);
+    Ok(())
+}
+
+/// The map, or a new one when it is held, with what is `put` in it.
+/// Something else holds the last cell of the path or one above it, so that is copied.
+#[inline(never)]
+fn set_copying(heap: &mut Heap, of: Of, put: &Put, hash: Hasher) -> Result<Cell, Fault> {
+    let path = &mut Path::of(of);
+    let Some(top) = top(heap, path.map()).as_cell() else {
+        let top = put.alone(heap)?;
+        return rise(heap, path, 1, top, 1);
+    };
+    let end = down(heap, path, top, (put.key, false), put.hash)?;
+    let at = path.last();
+    let (cell, _) = path.step(at)?;
+    let (made, more) = match end {
+        Found::Entry { i, same: true, .. } | Found::Collision(Some(i)) => {
+            // The map keeps the key that it has.
+            release(heap, put.key.bits())?;
+            (with_word(heap, cell, value_at(i), put.value)?, 0)
+        }
+        Found::Free { used, bit } => {
+            let after = used.with_entry(bit);
+            let edit = put.at(key_at(index(used.entries, bit)));
+            let len = copy_len(heap.data(cell), used, after);
+            (
+                copied(heap, Kind::MapNode, cell, len, after.word(), &edit)?,
+                1,
+            )
+        }
+        Found::Entry { used, bit, i, .. } => {
+            let (k, v) = entry_of(heap.data(cell), i);
+            let theirs = Put {
+                key: heap.own(k)?,
+                value: heap.own(v)?,
+                hash: hash(heap, k),
+            };
+            let child = pair(heap, &theirs, put, deeper(shift_at(at)))?;
+            let (after, edit) = used.entry_down(bit, i, child);
+            let len = copy_len(heap.data(cell), used, after);
+            (
+                copied(heap, Kind::MapNode, cell, len, after.word(), &edit)?,
+                1,
+            )
+        }
+        Found::Collision(None) => {
+            let size = heap.data(cell).len();
+            let len = (size, size.saturating_add(2));
+            let edit = put.at(size);
+            (
+                copied(heap, Kind::MapCollision, cell, len, put.hash, &edit)?,
+                1,
+            )
+        }
+    };
+    rise(heap, path, at, made, more)
+}
+
+/// The shift that places keys in cell `at` of a path, which is the map's when it is 0 and its
+/// top node's when it is 1.
+fn shift_at(at: usize) -> u32 {
+    u32::from(low_byte(at.saturating_sub(1) as u64)).saturating_mul(BITS)
+}
+
+/// The map, or a new one when it is held, without `key`, whose hash is `h`. It is `None` when
+/// `key` is not there. The key comes with whether it is known to be.
+#[inline(never)]
+fn delete_on(heap: &mut Heap, of: Of, key: (Value, bool), h: u64) -> Result<Option<Cell>, Fault> {
+    let path = &mut Path::of(of);
+    let Some(top) = top(heap, path.map()).as_cell() else {
+        return Ok(None);
+    };
+    let end = down(heap, path, top, key, h)?;
+    let at = path.last();
+    let (cell, _) = path.step(at)?;
+    let alone = path.is_alone(at);
+    let d = heap.data(cell);
+    let size = d.len();
+    let (i, kind, len, first) = match end {
+        Found::Free { .. } | Found::Entry { same: false, .. } | Found::Collision(None) => {
+            return Ok(None);
+        }
+        Found::Entry { used, bit, i, .. } => {
+            let after = used.without_entry(bit);
+            match (after.entries.count_ones(), after.children) {
+                (0, 0) => {
+                    let gone = entry_of(d, i);
+                    if alone {
+                        heap.discard(cell)?;
+                        release_entry(heap, gone)?;
+                    }
+                    return rise(heap, path, at, Value::NIL, -1).map(Some);
+                }
+                (1, 0) if at > 1 => return lone_left(heap, path, h, i).map(Some),
+                _ => {
+                    let len = copy_len(d, used, after);
+                    (i, Kind::MapNode, len, after.word())
+                }
+            }
+        }
+        // Its hash and two entries.
+        Found::Collision(Some(i)) if size <= 5 => return lone_left(heap, path, h, i).map(Some),
+        Found::Collision(Some(i)) => {
+            let len = (size, size.saturating_sub(2));
+            (i, Kind::MapCollision, len, h)
+        }
+    };
+    let edit = Edit::cut_entry(i);
+    let made = if alone {
+        // Only a collision cell: a node that is the edit's alone and stays one is cut in place.
+        let gone = entry_of(d, i);
+        let made = moved(heap, kind, cell, len, first, &edit)?;
+        release_entry(heap, gone)?;
+        made
+    } else {
+        copied(heap, kind, cell, len, first, &edit)?
+    };
+    rise(heap, path, at, made, -1).map(Some)
+}
+
+/// The map of `path` when the last cell of it had two entries, and entry `i` goes and the other is
+/// left. That moves up into the node above, which holds it where an insert would have put it.
+/// A node above that held the cell alone is gone too.
+#[inline(never)]
+fn lone_left(heap: &mut Heap, path: &Path, hash: u64, i: usize) -> Result<Cell, Fault> {
+    let mut at = path.last();
+    let (cell, _) = path.step(at)?;
+    let d = heap.data(cell);
+    let (gone, lone) = (entry_of(d, i), entry_of(d, 1usize.saturating_sub(i)));
+    if path.is_alone(at) {
+        heap.discard(cell)?;
+        release_entry(heap, gone)?;
+    } else {
+        heap.own(lone.0)?;
+        heap.own(lone.1)?;
+    }
+    loop {
+        let (child, j) = path.step(at)?;
+        let holder = at.wrapping_sub(1);
+        let (node, _) = path.step(holder)?;
+        let alone = path.is_alone(holder);
+        let used = Used::of(heap.data(node));
+        let bit = bit(hash, shift_at(holder));
+        if holder > 1 && used.entries == 0 && used.children & !bit == 0 {
+            if alone {
+                heap.discard(node)?;
+                if !path.is_alone(at) {
+                    heap.release(child)?;
+                }
+            }
+            at = holder;
+            continue;
+        }
+        let edit = Edit {
+            cut: j..j.saturating_add(1),
+            at: key_at(index(used.entries, bit)),
+            put: [lone.0.bits(), lone.1.bits()],
+        };
+        let after = Used {
+            entries: used.entries | bit,
+            children: used.children & !bit,
+        };
+        if !alone {
+            let len = copy_len(heap.data(node), used, after);
+            let made = copied(heap, Kind::MapNode, node, len, after.word(), &edit)?;
+            return rise(heap, path, holder, made, -1);
+        }
+        let kept = if after.len() <= heap.data(node).len() {
+            reshape_to(heap.data_mut(node), used, after, &edit);
+            None
+        } else {
+            match grown(heap, node, used, after, &edit) {
+                Ok(made) => Some(made),
+                // The entry takes a word more than the child did. When there is no room for
+                // that the child may be gone all the same, and the entry is with it.
+                Err(why) => {
+                    if path.is_alone(at) {
+                        vacate(heap, node, j..j.saturating_add(1));
+                    }
+                    return Err(why);
                 }
             }
         };
-    }
-    let used = Used::of(d);
-    let n = used.entries.count_ones() as usize;
-    let b = bit(put.hash, shift);
-    if used.entries & b != 0 {
-        let i = index(used.entries, b);
-        let (k, v) = (word(d, key_at(i)), word(d, value_at(i)));
-        if same_key(heap, k, put.key) {
-            let v = put.over(heap)?;
-            put_in(heap, at, value_at(i), v)?;
-            return Ok((Value::cell(at), false));
+        if !path.is_alone(at) {
+            heap.release(child)?;
         }
-        // The entry already here moves down into the new child with ours,
-        // taking its references with it.
-        let theirs = Put {
-            key: k,
-            value: v,
-            hash: hash(heap, k),
+        return match kept {
+            Some(made) => rise(heap, path, holder, made, -1),
+            None => Ok(resized(heap, path.map(), -1)),
         };
-        let child = match pair(heap, &theirs, put, deeper(shift)) {
-            Ok(child) => child,
-            Err(why) => {
-                vacate(heap, at, entry_words(i));
-                return Err(why);
+    }
+}
+
+/// `map`, which is the edit's alone, with `more` entries.
+#[inline(always)]
+fn resized(heap: &mut Heap, map: Cell, more: i64) -> Cell {
+    if let Some(size) = heap.data_mut(map).first_mut() {
+        *size = size.saturating_add_signed(more);
+    }
+    map
+}
+
+/// The map of `path` with `made`, whose reference passes to it, in place of cell `at` of the
+/// path, and `more` entries. A cell above that is the edit's alone holds it and is the last to
+/// change. One that something else holds is copied with it, and the copy goes up in turn.
+#[inline(never)]
+fn rise(heap: &mut Heap, path: &Path, at: usize, made: Value, more: i64) -> Result<Cell, Fault> {
+    let (mut at, mut made) = (at, made);
+    loop {
+        let (old, word) = path.step(at)?;
+        let holder = at.wrapping_sub(1);
+        let (cell, _) = path.step(holder)?;
+        if path.is_alone(holder) {
+            if let Some(slot) = heap.data_mut(cell).get_mut(word) {
+                *slot = made.bits();
             }
-        };
-        let to = child_at(n.saturating_sub(1), index(used.children, b));
-        let after = Used {
-            entries: used.entries & !b,
-            children: used.children | b,
-        };
-        // The node needs a word fewer, so this makes no cell.
-        let made = reshape(
-            heap,
-            at,
-            used,
-            after,
-            Edit {
-                cut: entry_words(i),
-                at: to,
-                put: &[child.bits()],
-            },
-        )?;
-        return Ok((Value::cell(made), true));
-    }
-    if used.children & b != 0 {
-        let j = child_at(n, index(used.children, b));
-        let Some(child) = word(d, j).as_cell() else {
-            return Ok((Value::cell(at), false));
-        };
-        // The node's reference to the child passes down, and what comes back
-        // takes its place, so nothing is released here.
-        let (child, added) = insert_owned(heap, child, put, deeper(shift), hash)?;
-        if let Some(slot) = heap.data_mut(at).get_mut(j) {
-            *slot = child.bits();
+            // One that was the edit's alone is in what was made of it.
+            if !path.is_alone(at) {
+                heap.release(old)?;
+            }
+            return Ok(resized(heap, path.map(), more));
         }
-        return Ok((Value::cell(at), added));
+        if holder == 0 {
+            let size = size(heap, cell).saturating_add_signed(more);
+            return match heap.make(Kind::Map, &[size, made.bits()]) {
+                Ok(map) => Ok(map),
+                Err(why) => Err(refused(heap, &[made.bits()], why)),
+            };
+        }
+        made = with_word(heap, cell, word, made)?;
+        at = holder;
     }
-    let i = key_at(index(used.entries, b));
-    let entry = put.entry();
-    let after = Used {
-        entries: used.entries | b,
-        ..used
+}
+
+/// A copy of `cell`, a node or a collision cell, with `w` at word `i`, whose reference passes to
+/// it and is given up when there is no room for it.
+fn with_word(heap: &mut Heap, cell: Cell, i: usize, w: Value) -> Result<Value, Fault> {
+    let (collision, d) = heap.is_with_data(cell, Kind::MapCollision);
+    let (kind, len) = match collision {
+        true => (Kind::MapCollision, d.len()),
+        false => {
+            let used = Used::of(d);
+            (Kind::MapNode, copy_len(d, used, used).1)
+        }
     };
-    let edit = Edit {
-        cut: i..i,
-        at: i,
-        put: &entry,
-    };
-    match reshape(heap, at, used, after, edit) {
-        Ok(made) => Ok((Value::cell(made), true)),
-        Err(why) => Err(refused(heap, &entry, why)),
+    let mut words = Words::from_slice(d.get(..len).unwrap_or(d));
+    if let Some(old) = words.get_mut(i) {
+        *old = Value::NIL.bits();
     }
+    // This comes before there is a cell, so that the space of a freed value is not the one
+    // it gets.
+    if let Err(dead) = heap.own_all(words.get(1..).unwrap_or_default()) {
+        return Err(refused(heap, &[w.bits()], dead.into()));
+    }
+    if let Some(new) = words.get_mut(i) {
+        *new = w.bits();
+    }
+    below(heap, kind, &words)
+}
+
+/// A copy of `cell` as a cell of `kind` and `len` words: the first `n` of `cell` with `edit`
+/// made to them and the first of all now `first`, and `Nil`. Each value that is kept has one
+/// more reference. Those in what `edit` puts pass to the copy, and are given up when there is no
+/// room for it.
+fn copied<const N: usize>(
+    heap: &mut Heap,
+    kind: Kind,
+    cell: Cell,
+    (n, len): (usize, usize),
+    first: u64,
+    edit: &Edit<N>,
+) -> Result<Value, Fault> {
+    let d = heap.data(cell);
+    let mut words = Words::from_slice(d.get(..n).unwrap_or(d));
+    if let Some(cut) = words.get_mut(edit.cut.clone()) {
+        cut.fill(Value::NIL.bits());
+    }
+    if let Err(dead) = heap.own_all(words.get(1..).unwrap_or_default()) {
+        return Err(refused(heap, &edit.put, dead.into()));
+    }
+    edited(&mut words, n, len, first, edit);
+    below(heap, kind, &words)
+}
+
+/// How many of the node words `d`, which use the slots `before`, are in use, and how many words a
+/// copy has that is to use `after`. It has as many to spare as `d`, up to what a new node may
+/// have. With no bound, a node would get two words bigger each time that a map is set while
+/// something holds it and what that gives is edited back.
+#[inline(always)]
+fn copy_len(d: &[u64], before: Used, after: Used) -> (usize, usize) {
+    let n = before.len();
+    (n, after.len_with(d.len().saturating_sub(n)))
+}
+
+/// [`copied`] of a cell that is the edit's alone and is freed, so that what it holds moves. With
+/// no room it is as it was.
+fn moved<const N: usize>(
+    heap: &mut Heap,
+    kind: Kind,
+    cell: Cell,
+    (n, len): (usize, usize),
+    first: u64,
+    edit: &Edit<N>,
+) -> Result<Value, Fault> {
+    let d = heap.data(cell);
+    let mut words = Words::from_slice(d.get(..n).unwrap_or(d));
+    edited(&mut words, n, len, first, edit);
+    match heap.make(kind, &words) {
+        Ok(made) => {
+            heap.discard(cell)?;
+            Ok(Value::cell(made))
+        }
+        Err(why) => Err(refused(heap, &edit.put, why)),
+    }
+}
+
+/// [`moved`] of a node that has too few words for `edit`, to one with some to spare.
+fn grown<const N: usize>(
+    heap: &mut Heap,
+    cell: Cell,
+    before: Used,
+    after: Used,
+    edit: &Edit<N>,
+) -> Result<Value, Fault> {
+    let len = (before.len(), after.len_with(ROOM));
+    moved(heap, Kind::MapNode, cell, len, after.word(), edit)
+}
+
+/// Make `edit` to `words`, which are `n`, and make them `len`, the first of them `first`.
+fn edited<const N: usize>(words: &mut Words, n: usize, len: usize, first: u64, edit: &Edit<N>) {
+    words.resize(len.max(n), Value::NIL.bits());
+    reshape(words, n, edit);
+    words.truncate(len);
+    if let Some(w) = words.first_mut() {
+        *w = first;
+    }
+}
+
+/// A change to the words of a cell: `cut` taken out, and `put` placed before word `at`, which
+/// is a word of the cell as it was and none that is cut but the first.
+struct Edit<const N: usize> {
+    cut: std::ops::Range<usize>,
+    at: usize,
+    put: [u64; N],
+}
+
+impl Edit<0> {
+    /// Entry `i` taken out.
+    fn cut_entry(i: usize) -> Edit<0> {
+        Edit {
+            cut: entry_words(i),
+            at: key_at(i),
+            put: [],
+        }
+    }
+}
+
+/// Make `edit` to the node words `d`, which the edit has alone, so that they use the slots
+/// `after` instead of `before` and have the words for it. No count changes.
+#[inline(always)]
+fn reshape_to<const N: usize>(d: &mut [u64], before: Used, after: Used, edit: &Edit<N>) {
+    reshape(d, before.len(), edit);
+    if let Some(w) = d.first_mut() {
+        *w = after.word();
+    }
+}
+
+/// Make `edit` to the first `n` words of `d`, which has as many as that comes to. Those it no
+/// longer needs go back to `Nil`.
+#[inline(always)]
+fn reshape<const N: usize>(d: &mut [u64], n: usize, edit: &Edit<N>) {
+    let Edit { cut, at, put } = edit;
+    let (at, c) = (*at, cut.len());
+    let to = n.saturating_sub(c).saturating_add(N);
+    if cut.end > n || at > n || to > d.len() {
+        return;
+    }
+    // Which words move, and where to. What goes right goes first, from the far end.
+    let (near, near_to, far, far_to) = if at <= cut.start {
+        (at..cut.start, at.saturating_add(N), cut.end..n, cut.end)
+    } else {
+        (cut.end..at, cut.start, at..n, at)
+    };
+    let far_to = far_to.saturating_sub(c).saturating_add(N);
+    if N > c {
+        shift(d, far, far_to);
+        shift(d, near, near_to);
+    } else {
+        shift(d, near, near_to);
+        shift(d, far, far_to);
+    }
+    let put_at = if at <= cut.start {
+        at
+    } else {
+        at.saturating_sub(c)
+    };
+    if let Some(slots) = d.get_mut(put_at..put_at.saturating_add(N)) {
+        slots.copy_from_slice(put);
+    }
+    if let Some(spare) = d.get_mut(to..n) {
+        spare.fill(Value::NIL.bits());
+    }
+}
+
+/// Move the words `from` of `d` to those from `to` on.
+#[inline(always)]
+fn shift(d: &mut [u64], from: std::ops::Range<usize>, to: usize) {
+    let end = to.saturating_add(from.len());
+    if !from.is_empty() && from.end <= d.len() && end <= d.len() {
+        d.copy_within(from, to);
+    }
+}
+
+/// A node at `top` with two entries whose keys differ and whose hashes agree below it, as deep
+/// down as they agree. Their references pass to it.
+fn pair(heap: &mut Heap, a: &Put, b: &Put, top: u32) -> Result<Value, Fault> {
+    let differ = a.hash ^ b.hash;
+    let mut shift;
+    let mut made = if differ == 0 {
+        shift = LAST;
+        let words = [
+            a.hash,
+            a.key.bits(),
+            a.value.bits(),
+            b.key.bits(),
+            b.value.bits(),
+        ];
+        below(heap, Kind::MapCollision, &words)?
+    } else {
+        shift = (differ.trailing_zeros() / BITS).saturating_mul(BITS);
+        let (sa, sb) = (bit(a.hash, shift), bit(b.hash, shift));
+        let (x, y) = if sa < sb { (a, b) } else { (b, a) };
+        let used = Used {
+            entries: sa | sb,
+            children: 0,
+        };
+        let words = [
+            used.word(),
+            x.key.bits(),
+            x.value.bits(),
+            y.key.bits(),
+            y.value.bits(),
+        ];
+        below(heap, Kind::MapNode, &words)?
+    };
+    // One node a level for the bits that are the same.
+    while shift > top {
+        shift = shift.saturating_sub(BITS);
+        let used = Used {
+            entries: 0,
+            children: bit(a.hash, shift),
+        };
+        made = below(heap, Kind::MapNode, &[used.word(), made.bits()])?;
+    }
+    Ok(made)
 }
 
 /// Put `Nil` in `words` of `cell`, which the caller alone holds, because what they held
@@ -581,475 +1233,15 @@ fn vacate(heap: &mut Heap, cell: Cell, words: std::ops::Range<usize>) {
 
 /// Put `w` at word `i` of `cell`, which the caller alone holds, giving back
 /// the reference the word there held.
-fn put_in(heap: &mut Heap, cell: Cell, i: usize, w: u64) -> Result<(), DeadCell> {
+fn put_in(heap: &mut Heap, cell: Cell, i: usize, w: Value) -> Result<(), DeadCell> {
     let old = heap
         .data_mut(cell)
         .get_mut(i)
-        .map(|slot| std::mem::replace(slot, w));
+        .map(|slot| std::mem::replace(slot, w.bits()));
     match old {
         Some(old) => release(heap, old),
         None => Ok(()),
     }
-}
-
-/// The node `at`, at `shift`, with what is `put` in it, and whether its key is new.
-/// The node is borrowed, and the one made is owned.
-fn insert(
-    heap: &mut Heap,
-    at: Cell,
-    put: &Put,
-    shift: u32,
-    hash: Hasher,
-) -> Result<(Value, bool), Fault> {
-    let d = heap.data(at);
-    if is_collision(heap, at) {
-        let found = (0..d.len() / 2).find(|&i| same_key(heap, word(d, key_at(i)), put.key));
-        let mut words = copy(heap, at)?;
-        match found {
-            Some(i) => {
-                let v = put.over(heap)?;
-                swap_in(heap, &mut words, value_at(i), v)?;
-            }
-            None => words.extend(put.entry()),
-        }
-        return Ok((below(heap, Kind::MapCollision, &words)?, found.is_none()));
-    }
-    let used = Used::of(d);
-    let n = used.entries.count_ones() as usize;
-    let b = bit(put.hash, shift);
-    if used.entries & b != 0 {
-        let i = index(used.entries, b);
-        let (k, v) = (word(d, key_at(i)), word(d, value_at(i)));
-        if same_key(heap, k, put.key) {
-            let mut words = copy(heap, at)?;
-            let v = put.over(heap)?;
-            swap_in(heap, &mut words, value_at(i), v)?;
-            return Ok((below(heap, Kind::MapNode, &words)?, false));
-        }
-        // Two keys want one slot, so both go one level down into a node of
-        // their own, and the slot holds that node instead.
-        let theirs = Put {
-            key: heap.own(k)?,
-            value: heap.own(v)?,
-            hash: hash(heap, k),
-        };
-        let child = pair(heap, &theirs, put, deeper(shift))?;
-        let mut words = copy(heap, at)?;
-        cut(heap, &mut words, entry_words(i))?;
-        place(
-            &mut words,
-            child_at(n.saturating_sub(1), index(used.children, b)),
-            &[child.bits()],
-        );
-        set_used(
-            &mut words,
-            Used {
-                entries: used.entries & !b,
-                children: used.children | b,
-            },
-        );
-        return Ok((below(heap, Kind::MapNode, &words)?, true));
-    }
-    if used.children & b != 0 {
-        let j = child_at(n, index(used.children, b));
-        let Some(child) = word(d, j).as_cell() else {
-            return Ok((Value::NIL, false));
-        };
-        let (child, added) = insert(heap, child, put, deeper(shift), hash)?;
-        let mut words = copy(heap, at)?;
-        swap_in(heap, &mut words, j, child.bits())?;
-        return Ok((below(heap, Kind::MapNode, &words)?, added));
-    }
-    let i = key_at(index(used.entries, b));
-    let mut words = copy(heap, at)?;
-    let entry = put.entry();
-    place(&mut words, i, &entry);
-    set_used(
-        &mut words,
-        Used {
-            entries: used.entries | b,
-            ..used
-        },
-    );
-    Ok((below(heap, Kind::MapNode, &words)?, true))
-}
-
-/// A node holding two entries whose keys differ and whose hashes agree below
-/// `shift`. Their references pass to it.
-fn pair(heap: &mut Heap, a: &Put, b: &Put, shift: u32) -> Result<Value, Fault> {
-    if shift >= END {
-        return make_collision(heap, a.hash, &[(a.key, a.value), (b.key, b.value)]);
-    }
-    let (sa, sb) = (slot(a.hash, shift), slot(b.hash, shift));
-    if sa == sb {
-        let child = pair(heap, a, b, deeper(shift))?;
-        let used = Used {
-            entries: 0,
-            children: 1 << sa,
-        };
-        return make_node(heap, used, &[], &[child]);
-    }
-    let (first, second) = if sa < sb { (a, b) } else { (b, a) };
-    let entries = [(first.key, first.value), (second.key, second.value)];
-    let used = Used {
-        entries: 1 << sa | 1 << sb,
-        children: 0,
-    };
-    make_node(heap, used, &entries, &[])
-}
-
-/// What a delete leaves of a node.
-enum Gone {
-    /// The key was not there.
-    Missing,
-    /// A node, owned.
-    Node(Value),
-    /// One entry and no children, owned, for the node above to hold in the
-    /// slot the node was in. A node may only be this small at the top.
-    Lone(Value, Value),
-    /// Nothing at all. Only the top node can be emptied.
-    Empty,
-}
-
-impl Gone {
-    /// The map's top node when this is left of it, where `h` is the hash of the key
-    /// that went, or `None` when the key was not there.
-    fn top(self, heap: &mut Heap, h: u64) -> Result<Option<Value>, Fault> {
-        Ok(match self {
-            Gone::Missing => None,
-            Gone::Node(n) => Some(n),
-            // `settle` never leaves the top node lone.
-            Gone::Lone(k, v) => {
-                let used = Used {
-                    entries: bit(h, 0),
-                    children: 0,
-                };
-                Some(make_node(heap, used, &[(k, v)], &[])?)
-            }
-            Gone::Empty => Some(Value::NIL),
-        })
-    }
-}
-
-/// `map` without `key`, or `None` when that is not in it. Both are borrowed, as the map
-/// is in [`set`].
-pub(crate) fn delete(heap: &mut Heap, map: Cell, key: Value) -> Result<Option<Cell>, Fault> {
-    delete_by(heap, map, key, hash::hash)
-}
-
-fn delete_by(heap: &mut Heap, map: Cell, key: Value, hash: Hasher) -> Result<Option<Cell>, Fault> {
-    let Some(t) = top(heap, map).as_cell() else {
-        return Ok(None);
-    };
-    let h = hash(heap, key);
-    let Some(top) = remove(heap, t, key, h, 0)?.top(heap, h)? else {
-        return Ok(None);
-    };
-    let size = size(heap, map).saturating_sub(1);
-    made(heap, Kind::Map, &[size, top.bits()]).map(Some)
-}
-
-/// [`remove`] on a node whose holder's slot will take what comes back. When
-/// that is [`Gone::Missing`], nothing changed and the slot keeps `at`.
-/// Otherwise the slot's reference to `at` has been given up, and a node that
-/// nothing else held was changed in place or had its words moved on.
-fn remove_owned(heap: &mut Heap, at: Cell, key: Value, h: u64, shift: u32) -> Result<Gone, Fault> {
-    if !heap.unique(at)? {
-        let gone = remove(heap, at, key, h, shift)?;
-        if !matches!(gone, Gone::Missing) {
-            heap.release(at)?;
-        }
-        return Ok(gone);
-    }
-    let d = heap.data(at);
-    if is_collision(heap, at) {
-        let Some(i) = (0..d.len() / 2).find(|&i| same_key(heap, word(d, key_at(i)), key)) else {
-            return Ok(Gone::Missing);
-        };
-        let (k, v) = (word(d, key_at(i)), word(d, value_at(i)));
-        let mut words = Words::from_slice(d);
-        let end = entry_words(i).end.min(words.len());
-        words.drain(key_at(i).min(end)..end);
-        // Until the new one is made, this one holds what is in both.
-        let gone = match words.len() {
-            0 | 1 => Gone::Empty,
-            3 => Gone::Lone(word(&words, 1), word(&words, 2)),
-            _ => Gone::Node(Value::cell(heap.make(Kind::MapCollision, &words)?)),
-        };
-        heap.discard(at)?;
-        release(heap, k.bits())?;
-        release(heap, v.bits())?;
-        return Ok(gone);
-    }
-    let used = Used::of(d);
-    let n = used.entries.count_ones() as usize;
-    let b = bit(h, shift);
-    if used.entries & b != 0 {
-        let i = index(used.entries, b);
-        if !same_key(heap, word(d, key_at(i)), key) {
-            return Ok(Gone::Missing);
-        }
-        let (k, v) = (word(d, key_at(i)), word(d, value_at(i)));
-        let after = Used {
-            entries: used.entries & !b,
-            ..used
-        };
-        let gone = settle_cut(
-            heap,
-            at,
-            shift,
-            after,
-            Edit {
-                cut: entry_words(i),
-                at: 0,
-                put: &[],
-            },
-        )?;
-        release(heap, k.bits())?;
-        release(heap, v.bits())?;
-        return Ok(gone);
-    }
-    if used.children & b == 0 {
-        return Ok(Gone::Missing);
-    }
-    let j = child_at(n, index(used.children, b));
-    let Some(child) = word(d, j).as_cell() else {
-        return Ok(Gone::Missing);
-    };
-    // The child's slot is the holder `remove_owned` speaks of, so what comes
-    // back goes there, and the child's own reference was given up already.
-    match remove_owned(heap, child, key, h, deeper(shift))? {
-        Gone::Missing => Ok(Gone::Missing),
-        Gone::Node(c) => {
-            if let Some(slot) = heap.data_mut(at).get_mut(j) {
-                *slot = c.bits();
-            }
-            Ok(Gone::Node(Value::cell(at)))
-        }
-        // The child is down to one entry, which moves up into its slot here.
-        Gone::Lone(k, v) => {
-            let after = Used {
-                entries: used.entries | b,
-                children: used.children & !b,
-            };
-            let i = key_at(index(used.entries, b));
-            let put = [k.bits(), v.bits()];
-            let edit = Edit {
-                cut: j..j.saturating_add(1),
-                at: i,
-                put: &put,
-            };
-            // The entry takes a word more than the child did. When there is no room for
-            // that the child is gone all the same, and the entry with it.
-            match settle_cut(heap, at, shift, after, edit) {
-                Ok(gone) => Ok(gone),
-                Err(why) => {
-                    vacate(heap, at, j..j.saturating_add(1));
-                    Err(refused(heap, &put, why))
-                }
-            }
-        }
-        Gone::Empty => {
-            let after = Used {
-                children: used.children & !b,
-                ..used
-            };
-            settle_cut(
-                heap,
-                at,
-                shift,
-                after,
-                Edit {
-                    cut: j..j.saturating_add(1),
-                    at: 0,
-                    put: &[],
-                },
-            )
-        }
-    }
-}
-
-/// Spare words a node is given when it has to move to a bigger cell, so the
-/// next few entries fit where it is. Two entries' worth.
-const ROOM: usize = 4;
-
-/// The most words a node can hold: its mask and 32 slots of two words.
-const NODE_MAX: usize = 65;
-
-/// Node `at`, which its one holder gives up, now using slots `after` instead
-/// of `before`, with `edit` made to its words. When that fits the cell, it changes in place, and any words
-/// it no longer needs go back to `Nil`. Otherwise its words move to a cell
-/// with some room. Either way the references move without changing.
-fn reshape(
-    heap: &mut Heap,
-    at: Cell,
-    before: Used,
-    after: Used,
-    edit: Edit<'_>,
-) -> Result<Cell, Fault> {
-    let (old, new) = (before.len(), after.len());
-    let Edit {
-        cut,
-        at: put_at,
-        put,
-    } = edit;
-    let d = heap.data_mut(at);
-    // Both bounds hold for any node this module made, and they keep every
-    // shift below inside the cell.
-    if new <= d.len() && old <= d.len() {
-        // Close the gap `cut` leaves, then open one for `put`. Both are
-        // shifts inside the cell, of the words after the change.
-        let end = cut.end.min(old);
-        let start = cut.start.min(end);
-        d.copy_within(end..old, start);
-        let left = old.saturating_sub(end.saturating_sub(start));
-        let put_at = put_at.min(left);
-        let to = put_at.saturating_add(put.len());
-        if to <= d.len() && left <= d.len() && new <= d.len() {
-            d.copy_within(put_at..left, to);
-        }
-        if let Some(slot) = d.get_mut(put_at..to) {
-            slot.copy_from_slice(put);
-        }
-        if let Some(spare) = d.get_mut(new..old) {
-            spare.fill(Value::NIL.bits());
-        }
-        set_used(d, after);
-        return Ok(at);
-    }
-    let room = ROOM.min(NODE_MAX.saturating_sub(new));
-    let edit = Edit {
-        cut,
-        at: put_at,
-        put,
-    };
-    let made = heap.splice(Kind::MapNode, at, old, edit, room)?;
-    set_used(heap.data_mut(made), after);
-    Ok(made)
-}
-
-/// [`settle`] for node `at`, which its one holder gives up, once `edit` is
-/// made to its words, so that it uses the slots `after` says. The words move on without
-/// their references changing, and `at` is freed. Whatever `cut` takes, the
-/// caller sees to.
-fn settle_cut(
-    heap: &mut Heap,
-    at: Cell,
-    shift: u32,
-    after: Used,
-    edit: Edit<'_>,
-) -> Result<Gone, Fault> {
-    match (after.entries.count_ones(), after.children.count_ones()) {
-        (0, 0) => {
-            heap.discard(at)?;
-            Ok(Gone::Empty)
-        }
-        // One entry is left, which moves up into the node above. The node is
-        // three words then, so building them here costs next to nothing.
-        (1, 0) if shift > 0 => {
-            let mut words = Words::from_slice(heap.data(at));
-            let end = edit.cut.end.min(words.len());
-            words.drain(edit.cut.start.min(end)..end);
-            place(&mut words, edit.at, edit.put);
-            let gone = Gone::Lone(word(&words, 1), word(&words, 2));
-            heap.discard(at)?;
-            Ok(gone)
-        }
-        _ => {
-            let before = Used::of(heap.data(at));
-            let made = reshape(heap, at, before, after, edit)?;
-            Ok(Gone::Node(Value::cell(made)))
-        }
-    }
-}
-/// The node `at`, at `shift`, without `key`, whose hash is `h`. Everything
-/// passed is borrowed.
-fn remove(heap: &mut Heap, at: Cell, key: Value, h: u64, shift: u32) -> Result<Gone, Fault> {
-    let d = heap.data(at);
-    if is_collision(heap, at) {
-        let Some(i) = (0..d.len() / 2).find(|&i| same_key(heap, word(d, key_at(i)), key)) else {
-            return Ok(Gone::Missing);
-        };
-        let mut words = copy(heap, at)?;
-        cut(heap, &mut words, entry_words(i))?;
-        return Ok(match words.len() {
-            0 | 1 => Gone::Empty,
-            3 => Gone::Lone(word(&words, 1), word(&words, 2)),
-            _ => Gone::Node(below(heap, Kind::MapCollision, &words)?),
-        });
-    }
-    let used = Used::of(d);
-    let n = used.entries.count_ones() as usize;
-    let b = bit(h, shift);
-    if used.entries & b != 0 {
-        let i = index(used.entries, b);
-        if !same_key(heap, word(d, key_at(i)), key) {
-            return Ok(Gone::Missing);
-        }
-        let mut words = copy(heap, at)?;
-        cut(heap, &mut words, entry_words(i))?;
-        set_used(
-            &mut words,
-            Used {
-                entries: used.entries & !b,
-                ..used
-            },
-        );
-        return settle(heap, shift, words);
-    }
-    if used.children & b == 0 {
-        return Ok(Gone::Missing);
-    }
-    let j = child_at(n, index(used.children, b));
-    let Some(child) = word(d, j).as_cell() else {
-        return Ok(Gone::Missing);
-    };
-    let gone = remove(heap, child, key, h, deeper(shift))?;
-    let mut words = match gone {
-        Gone::Missing => return Ok(Gone::Missing),
-        Gone::Node(_) | Gone::Lone(..) | Gone::Empty => copy(heap, at)?,
-    };
-    match gone {
-        Gone::Missing => {}
-        Gone::Node(c) => swap_in(heap, &mut words, j, c.bits())?,
-        // The child is down to one entry, which moves up into its slot here.
-        Gone::Lone(k, v) => {
-            cut(heap, &mut words, j..j.saturating_add(1))?;
-            let i = key_at(index(used.entries, b));
-            place(&mut words, i, &[k.bits(), v.bits()]);
-            set_used(
-                &mut words,
-                Used {
-                    entries: used.entries | b,
-                    children: used.children & !b,
-                },
-            );
-        }
-        Gone::Empty => {
-            cut(heap, &mut words, j..j.saturating_add(1))?;
-            set_used(
-                &mut words,
-                Used {
-                    children: used.children & !b,
-                    ..used
-                },
-            );
-        }
-    }
-    settle(heap, shift, words)
-}
-
-/// A node at `shift` holding `words`, whose references pass on, unless that
-/// is too little for a node to hold there.
-fn settle(heap: &mut Heap, shift: u32, words: Words) -> Result<Gone, Fault> {
-    let used = Used::of(&words);
-    Ok(
-        match (used.entries.count_ones(), used.children.count_ones()) {
-            (0, 0) => Gone::Empty,
-            (1, 0) if shift > 0 => Gone::Lone(word(&words, 1), word(&words, 2)),
-            _ => Gone::Node(below(heap, Kind::MapNode, &words)?),
-        },
-    )
 }
 
 /// A piece of a map, in the map's order.

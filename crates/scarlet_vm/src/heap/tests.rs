@@ -772,53 +772,61 @@ fn binary_data_is_data() {
     assert!(heap.binary_data(gone).is_empty());
 }
 
-/// A splice moves words between a short cell and a long one, either
-/// way, and between two long ones.
+/// Every value of some words gets one more reference, or at a freed cell none of them does.
 #[test]
-fn a_splice_moves_words_into_and_out_of_a_box() {
+fn all_of_some_words_are_owned_or_none() {
+    for n in [1, 3, 7, 8, 9, 15, 16, 17, 40] {
+        for freed in (0..n).map(Some).chain([None]) {
+            let mut heap = Heap::default();
+            let cells: Vec<Cell> = (0..n)
+                .map(|_| heap.tuple(&[Value::NIL]).expect("room"))
+                .collect();
+            // Every third is no cell, but for the freed one.
+            let word = |i: usize| match i % 3 == 1 && freed != Some(i) {
+                true => Value::int(i as i64).expect("small").bits(),
+                false => Value::cell(cells[i]).bits(),
+            };
+            let words: Vec<u64> = (0..n).map(word).collect();
+            if let Some(i) = freed {
+                heap.release(cells[i]).expect("live");
+            }
+            let owned = heap.own_all(&words);
+            assert_eq!(owned.is_ok(), freed.is_none(), "{n} {freed:?}");
+            for (i, cell) in cells.iter().enumerate() {
+                let want = match freed {
+                    Some(f) if f == i => Err(DeadCell),
+                    Some(_) => Ok(true),
+                    None => Ok(i % 3 == 1),
+                };
+                assert_eq!(heap.unique(*cell), want, "{n} {freed:?} {i}");
+            }
+        }
+    }
+}
+
+/// What one look at a header says is what the questions by themselves do, of a long cell too.
+#[test]
+fn a_cell_alone_is_told_with_its_words() {
     let mut heap = Heap::default();
-    let words: Vec<u64> = (0..600).map(|i| int(i).bits()).collect();
-    let put = [int(7000).bits(), int(7001).bits()];
-    // Short to long: 200 words, two put in at 100, and 300 spare.
-    let short = heap.make(Kind::MapNode, &words[..200]).expect("room");
-    let edit = Edit {
-        cut: 0..0,
-        at: 100,
-        put: &put,
+    let node = heap.make(Kind::MapNode, &[0, 1, 2]).expect("room");
+    let look = |heap: &Heap, kind| {
+        let (alone, words) = heap.is_alone_with_data(node, kind);
+        assert_eq!(alone, heap.is_alone(node, kind));
+        (alone, words.to_vec())
     };
-    let long = heap
-        .splice(Kind::MapNode, short, 200, edit, 300)
-        .expect("room");
-    let mut want = words[..100].to_vec();
-    want.extend(put);
-    want.extend(&words[100..200]);
-    want.resize(502, Value::NIL.bits());
-    assert_eq!(heap.data(long), want.as_slice());
-    assert_eq!((heap.live(), heap.outside.len()), (1, 1));
-    // Long to long: the first 202 words, less two cut from the middle.
-    let edit = Edit {
-        cut: 100..102,
-        at: 0,
-        put: &[],
-    };
-    let longer = heap
-        .splice(Kind::MapNode, long, 202, edit, 400)
-        .expect("room");
-    let mut want = words[..200].to_vec();
-    want.resize(600, Value::NIL.bits());
-    assert_eq!(heap.data(longer), want.as_slice());
-    assert_eq!((heap.live(), heap.boxed), (1, 600));
-    // Long to short: its first 50 words.
-    let edit = Edit {
-        cut: 50..200,
-        at: 0,
-        put: &[],
-    };
-    let back = heap
-        .splice(Kind::MapNode, longer, 200, edit, 0)
-        .expect("room");
-    assert_eq!(heap.data(back), &words[..50]);
-    assert_eq!((heap.live(), heap.boxed), (1, 0));
+    assert_eq!(look(&heap, Kind::MapNode), (true, vec![0, 1, 2]));
+    assert_eq!(look(&heap, Kind::Map), (false, vec![0, 1, 2]));
+    heap.share(node).expect("live");
+    assert_eq!(look(&heap, Kind::MapNode), (false, vec![0, 1, 2]));
+    heap.release(node).expect("live");
+    heap.release(node).expect("live");
+    assert_eq!(look(&heap, Kind::MapNode), (false, vec![]));
+    let long = heap.make(Kind::MapCollision, &[7; 400]).expect("room");
+    let got = heap.is_alone_with_data(long, Kind::MapCollision);
+    assert_eq!(got, (true, [7; 400].as_slice()));
+    heap.share(long).expect("live");
+    let got = heap.is_alone_with_data(long, Kind::MapCollision);
+    assert_eq!(got, (false, [7; 400].as_slice()));
 }
 
 /// Freeing a long cell gives up the cells it holds, long ones among
@@ -1627,24 +1635,6 @@ fn discarding_a_freed_cell_is_a_dead_cell() {
     assert_eq!(heap.live(), 0);
     assert_eq!(heap.discard(cell), Err(DeadCell));
     assert_eq!(heap.live(), 0);
-}
-
-/// A splice frees the cell it moves the words out of, so one of a freed
-/// cell is refused, and it reports that instead of a full heap.
-#[test]
-fn splicing_a_freed_cell_is_a_dead_cell() {
-    let mut heap = Heap::default();
-    let old = heap.make(Kind::MapNode, &[0, 1, 2]).expect("room");
-    heap.release(old).expect("a live cell");
-    let edit = Edit {
-        cut: 0..0,
-        at: 0,
-        put: &[],
-    };
-    assert_eq!(
-        heap.splice(Kind::MapNode, old, 3, edit, 0),
-        Err(Fault::DeadCell)
-    );
 }
 
 /// Every index the arena can have fits in the 31 bits a value word keeps for

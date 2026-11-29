@@ -1304,6 +1304,24 @@ impl Heap {
         Ok(Cell::new(index, make.variant))
     }
 
+    /// Add a reference to each value in `words`, for keeping them somewhere new too, or at a
+    /// freed cell to none of them.
+    #[inline]
+    pub(crate) fn own_all(&mut self, words: &[u64]) -> Result<(), DeadCell> {
+        // A stride of a length that is known is counted with no loop.
+        let (strides, rest) = words.as_chunks::<STRIDE>();
+        for (i, stride) in strides.iter().enumerate() {
+            if let Err(dead) = self.count_all(stride) {
+                self.count_down(words.get(..i.wrapping_mul(STRIDE)).unwrap_or_default());
+                return Err(dead);
+            }
+        }
+        self.count_all(rest).inspect_err(|_| {
+            let counted = strides.len().wrapping_mul(STRIDE);
+            self.count_down(words.get(..counted).unwrap_or_default());
+        })
+    }
+
     /// Add a reference to each of `words`, or at a freed cell to none of them.
     #[inline(always)]
     fn count_all(&mut self, words: &[u64]) -> Result<(), DeadCell> {
@@ -1481,6 +1499,20 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn is_with_data(&self, cell: Cell, kind: Kind) -> (bool, &[u64]) {
         (self.is(cell, kind), self.data(cell))
+    }
+
+    /// [`Self::is_alone`] and [`Self::data`], with one look at the header.
+    #[inline(always)]
+    pub(crate) fn is_alone_with_data(&self, cell: Cell, kind: Kind) -> (bool, &[u64]) {
+        let index = cell.index();
+        let onward = self.arena.get(index.at()..).unwrap_or(&[]);
+        let h = onward.first().copied().unwrap_or(FREED);
+        let alone = h & CLASS_AND_COUNT == with_class(1, Class::of(kind));
+        let words = match onward.get(1..size(h)) {
+            Some(words) => words,
+            None => self.long_words(index, h, 1),
+        };
+        (alone, words)
     }
 
     /// A new string cell holding `text`.
@@ -1901,106 +1933,15 @@ impl Heap {
         self.words_mut(cell.index(), 1)
     }
 
-    /// A new cell of `kind` made from the first `n` words after `old`'s
-    /// header with `edit` made to them, and `room` spare words after, holding
-    /// `Nil`. The words move straight from one cell to the other. `old`'s
-    /// one holder gives it up, and it is freed without anything it held
-    /// being released: that is in the new cell now, apart from what the edit
-    /// cut, which the caller has seen to.
-    pub(crate) fn splice(
-        &mut self,
-        kind: Kind,
-        old: Cell,
-        n: usize,
-        edit: Edit<'_>,
-        room: usize,
-    ) -> Result<Cell, Fault> {
-        let Edit { cut, at, put } = edit;
-        let n = n.min(self.data(old).len());
-        let cut = cut.start.min(n)..cut.end.min(n).max(cut.start.min(n));
-        let kept = n.saturating_sub(cut.len());
-        let at = at.min(kept);
-        let len = kept.saturating_add(put.len());
-        let new = self.blank(Make::of(kind), len.saturating_add(room))?;
-        if let Some(spare) = self.data_mut(new).get_mut(len..) {
-            spare.fill(Value::NIL.bits());
-        }
-        // What is kept is `old[..cut.start]` then `old[cut.end..]`. Copy it
-        // in runs, leaving a gap for `put` at `at`.
-        let mut done = 0;
-        for run in [0..cut.start, cut.end..n] {
-            let mut run = run;
-            while !run.is_empty() {
-                let gap = if done < at { at } else { usize::MAX };
-                let take = run.len().min(gap.saturating_sub(done));
-                let dst = if done < at {
-                    done
-                } else {
-                    done.saturating_add(put.len())
-                };
-                let piece = run.start..run.start.saturating_add(take);
-                self.copy_words(old, piece, new, dst);
-                done = done.saturating_add(take);
-                run = run.start.saturating_add(take)..run.end;
-                if take == 0 {
-                    break;
-                }
-            }
-        }
-        if let Some(slot) = self.data_mut(new).get_mut(at..at.saturating_add(put.len())) {
-            slot.copy_from_slice(put);
-        }
-        self.discard(old)?;
-        Ok(new)
-    }
-
     /// Copy words `src` after `from`'s header to the words from `dst` after
-    /// `to`'s, two different cells.
+    /// `to`'s, two different cells in the arena.
     fn copy_words(&mut self, from: Cell, src: std::ops::Range<usize>, to: Cell, dst: usize) {
         let (from, to) = (from.index(), to.index());
-        if size(self.header(from)) == 0 || size(self.header(to)) == 0 {
-            return self.copy_long_words(from, src, to, dst);
-        }
         let len = src.len();
         let s = from.at().saturating_add(1).saturating_add(src.start);
         let d = to.at().saturating_add(1).saturating_add(dst);
         if s.saturating_add(len) <= self.arena.len() && d.saturating_add(len) <= self.arena.len() {
             self.arena.copy_within(s..s.saturating_add(len), d);
-        }
-    }
-
-    /// [`Self::copy_words`] when one of the cells is long, or both are. A
-    /// long cell's box is taken out of its place while it is read or
-    /// written, so that the other cell can be reached wherever it is.
-    #[cold]
-    #[inline(never)]
-    fn copy_long_words(&mut self, from: Index, src: std::ops::Range<usize>, to: Index, dst: usize) {
-        let len = src.len();
-        if let Some(slot) = self.slot(to, self.header(to)) {
-            let Some(mut target) = self.outside.get_mut(slot as usize).and_then(Option::take)
-            else {
-                return;
-            };
-            if let Some(source) = self.words(from, 1).get(src)
-                && let Some(room) = target.get_mut(dst..dst.saturating_add(len))
-            {
-                room.copy_from_slice(source);
-            }
-            if let Some(place) = self.outside.get_mut(slot as usize) {
-                *place = Some(target);
-            }
-        } else if let Some(slot) = self.slot(from, self.header(from)) {
-            let Some(source) = self.outside.get_mut(slot as usize).and_then(Option::take) else {
-                return;
-            };
-            if let Some(source) = source.get(src)
-                && let Some(room) = self.words_mut(to, 1).get_mut(dst..dst.saturating_add(len))
-            {
-                room.copy_from_slice(source);
-            }
-            if let Some(place) = self.outside.get_mut(slot as usize) {
-                *place = Some(source);
-            }
         }
     }
 
@@ -2329,14 +2270,6 @@ pub(crate) fn padded_word(bytes: &[u8]) -> u64 {
         [a, b, c] => u64::from(u32::from_le_bytes([a, b, c, 0])),
         _ => 0,
     }
-}
-
-/// A change to a run of words: `cut` taken out, then `put` placed before
-/// word `at` of what is left.
-pub(crate) struct Edit<'a> {
-    pub(crate) cut: std::ops::Range<usize>,
-    pub(crate) at: usize,
-    pub(crate) put: &'a [u64],
 }
 
 #[cfg(test)]

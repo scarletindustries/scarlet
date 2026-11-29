@@ -4,7 +4,7 @@ use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 
 use super::*;
 use crate::frozen::Freezing;
-use crate::heap::{Class, Ctor, Edit, Kind, Opened, STUB_WORDS};
+use crate::heap::{Class, Ctor, Kind, Opened, STUB_WORDS};
 
 fn tuple(heap: &mut Heap, values: &[Value]) -> Cell {
     heap.tuple(values).expect("room")
@@ -1148,7 +1148,7 @@ fn each_fault_names_the_cell() {
     }
 }
 
-/// Make, share, copy, splice, discard and give up cells of every size in an
+/// Make, share, copy, move, discard and give up cells of every size in an
 /// order that looks random and is the same every time, auditing the heap
 /// after each step. At the end everything is given up and nothing is left.
 #[test]
@@ -1216,21 +1216,14 @@ fn a_heap_stays_whole_through_a_long_run_of_everything() {
                     None => held.push(cell),
                 }
             }
-            // A node that grows or shrinks by moving to another cell.
+            // Words that move to another cell.
             6 => {
                 let old = heap
                     .make(Kind::MapNode, &vec![Value::NIL.bits(); 1 + below(300)])
                     .expect("room");
-                let n = heap.data(old).len();
-                let cut = below(n);
-                let edit = Edit {
-                    cut: cut..n.min(cut + below(5)),
-                    at: 0,
-                    put: &[Value::NIL.bits(); 2],
-                };
-                let new = heap
-                    .splice(Kind::MapNode, old, n, edit, below(5))
-                    .expect("room");
+                let words = heap.data(old).to_vec();
+                let new = heap.make(Kind::MapNode, &words).expect("room");
+                heap.discard(old).expect("a live cell");
                 assert_eq!(audit(&heap, &[held.as_slice(), &[new]].concat()), Ok(()));
                 heap.discard(new).expect("a live cell");
             }

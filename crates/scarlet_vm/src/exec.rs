@@ -2862,10 +2862,11 @@ fn map_set(
     key: Arg<Reg>,
     value: Arg<Reg>,
 ) -> Result<(), Stop> {
+    let m = rest.map(win.get(map.reg))?;
+    let (k, v) = entry(&mut win, rest, key, value)?;
     let held = match map.moved.then(|| win.given(Taken(map.reg))) {
         Some(given) => match map::sole(&rest.heap, &given) {
             Some(sole) => {
-                let (k, v) = entry(&mut win, rest, key, value)?;
                 sole.set(&mut rest.heap, k, v).map_err(fault)?;
                 return put_map(win, rest, dst, given);
             }
@@ -2873,8 +2874,6 @@ fn map_set(
         },
         None => None,
     };
-    let m = rest.map(win.get(map.reg))?;
-    let (k, v) = entry(&mut win, rest, key, value)?;
     let next = map::set(&mut rest.heap, m, k, v).map_err(fault)?;
     put_new_map(win, rest, dst, held, next)
 }
