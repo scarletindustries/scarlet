@@ -625,8 +625,8 @@ impl<const N: usize> Place for Args<VReg, N> {
     }
 }
 
-/// Up to `N` registers that the instruction joins, held in the instruction. It may hand the
-/// first on, and only looks at the others.
+/// Up to `N` registers, held in the instruction, which puts them together or reads them. It
+/// may hand the first on, and only looks at the others.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Joins<R, const N: usize> {
     regs: Few<R, N>,
@@ -1237,8 +1237,8 @@ pub(crate) struct WhyId(pub(crate) u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockId(pub(crate) u32);
 
-/// A binary operation, one per Core IR binary `PrimOp`, with its arguments
-/// in the `PrimOp`'s order.
+/// A binary operation, one per Core IR binary `PrimOp` and [`BitsOp::Append`], with its
+/// arguments in the `PrimOp`'s order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BitsOp {
     /// `<<v:size(b)>>` of an Int, which is its low `b` bits.
@@ -1249,6 +1249,9 @@ pub(crate) enum BitsOp {
     FromString,
     /// A literal's segments, joined.
     Concat,
+    /// The same of two. It is the only one that may take its first, and then the other goes
+    /// behind that in its cell if nothing else holds it and there is room.
+    Append,
     BitSize,
     /// `len` bits from bit `at`, shared, for a pattern.
     View,

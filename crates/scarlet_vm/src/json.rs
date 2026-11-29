@@ -38,6 +38,8 @@
 //! `parse` makes a tape, but the checks are cheap, and they make a node that
 //! is not there `None` rather than a wrong read.
 
+use std::borrow::Cow;
+
 use scarlet_ir::core_ir::ParseReasons;
 use simd_json::StaticNode;
 use simd_json::value::tape::Node;
@@ -94,7 +96,7 @@ pub(crate) struct Tape<'h> {
     pub(crate) arena: Bits,
 }
 
-impl Tape<'_> {
+impl<'h> Tape<'h> {
     /// Node `i`, or `None` past the tape's end.
     fn node(&self, i: usize) -> Option<TapeNode> {
         let k = u64::try_from(i).ok()?.checked_mul(2)?;
@@ -113,7 +115,7 @@ impl Tape<'_> {
     }
 
     /// A `K_STR`'s bytes, or `None` when they run past the arena.
-    fn text(&self, n: TapeNode) -> Option<Vec<u8>> {
+    fn text(&self, n: TapeNode) -> Option<Cow<'h, [u8]>> {
         let (at, len) = n.span();
         binary::byte_range(self.heap, self.arena, at, len)
     }
@@ -156,8 +158,8 @@ impl Tape<'_> {
             // Read before the key is compared, so a matching key cannot hand
             // back a value the walk past it would have refused.
             let value = self.node(value_at)?;
-            let (from, len) = key.span();
-            if len == name.len() as u64 && binary::bytes_are(self.heap, self.arena, from, name) {
+            let (_, len) = key.span();
+            if len == name.len() as u64 && self.text(key).is_some_and(|t| *t == *name) {
                 return Some(value_at);
             }
             at = value_at.checked_add(value.skip)?;
@@ -217,14 +219,14 @@ impl Tape<'_> {
             }
             let value_at = at.checked_add(key.skip)?;
             let value = self.node(value_at)?;
-            out.push((self.text(key)?, value_at));
+            out.push((self.text(key)?.into_owned(), value_at));
             at = value_at.checked_add(value.skip)?;
         }
         Some(out)
     }
 
     /// The string at `idx`, unescaped.
-    pub(crate) fn string(&self, idx: usize) -> Option<Vec<u8>> {
+    pub(crate) fn string(&self, idx: usize) -> Option<Cow<'h, [u8]>> {
         let n = self.node(idx)?;
         if n.kind != K_STR {
             return None;

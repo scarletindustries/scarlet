@@ -17,6 +17,7 @@ use scarlet_ir::tivec::TiVec;
 
 mod appends;
 mod arrays;
+mod bits;
 mod copies;
 mod probes;
 mod texts;
@@ -2310,7 +2311,7 @@ fn a_constant_that_is_not_there_stops_the_run() {
         let size = Ins::Bits {
             dst,
             op: BitsOp::BitSize,
-            args: crate::code::Looks::new(&[r(0)]).expect("one"),
+            args: Joins::looking(&[r(0)]).expect("one"),
         };
         after(5, vec![constant(0, v), size, ret(0)], |_, got| {
             let stop = Stop::broken(Broken::NotBinary(v.view()));

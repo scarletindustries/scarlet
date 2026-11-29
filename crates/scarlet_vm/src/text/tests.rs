@@ -300,6 +300,10 @@ fn a_needle_is_found_wherever_it_is() {
                     assert_eq!(s.contains(n), text.contains(&needle), "{text:?} {needle:?}");
                 }
             }
+            if !needle.is_empty() {
+                let at = find(text.as_bytes(), needle.as_bytes());
+                assert_eq!(at, text.find(&needle), "{text:?} {needle:?}");
+            }
         }
     }
 }
@@ -359,6 +363,8 @@ fn a_needle_nearly_as_long_as_the_text_is_found() {
             let want: Vec<&str> = text.split(&needle).collect();
             assert_eq!(got, want, "{text:?} {needle:?}");
         }
+        let at = find(text.as_bytes(), needle.as_bytes());
+        assert_eq!(at, text.find(&needle), "{text:?} {needle:?}");
         match Tries::of(text.as_bytes(), needle.as_bytes()) {
             Some(tries) => {
                 few += 1;
@@ -371,6 +377,46 @@ fn a_needle_nearly_as_long_as_the_text_is_found() {
         }
     }
     assert!(few > 500 && many > 500, "{few} {many}");
+}
+
+/// Where a needle first is, in texts of two letters, where much of it may match before it does.
+/// It is there, is there but for one letter, or is longer than the text.
+#[test]
+fn a_needle_is_found_where_it_first_is() {
+    let letters = |of: u64, len: usize| -> Vec<u8> {
+        let bit = |i: usize| of.rotate_right(i as u32 * 7 % 61) & 1 == 1;
+        (0..len).map(|i| if bit(i) { b'b' } else { b'a' }).collect()
+    };
+    let (mut tried, mut found, mut late) = (0, 0, 0);
+    for of in [0, 1, 1 << 40, 0x5555_5555_5555_5555, 0x9E37_79B9_7F4A_7C15] {
+        for len in (0..=20).chain([31, 32, 33, 63, 64, 65, 97, 98, 110, 130]) {
+            let text = letters(of, len);
+            for n in (1..=20).chain([31, 32, 33, 34, 63, 64, 65, 96, 97, 110]) {
+                for from in (0..=len).step_by((len / 12).max(1)) {
+                    let mut needle: Vec<u8> = text.iter().skip(from).take(n).copied().collect();
+                    needle.resize(n, b'a');
+                    for other in [None, Some(0), Some(n / 2), Some(n - 1)] {
+                        let mut needle = needle.clone();
+                        if let Some(other) = other {
+                            needle[other] ^= b'a' ^ b'b';
+                        }
+                        let want = text.windows(n).position(|w| w == needle);
+                        assert_eq!(find(&text, &needle), want, "{needle:?} in {text:?}");
+                        if let Some(tries) = Tries::of(&text, &needle) {
+                            tried += 1;
+                            found += i32::from(want.is_some());
+                            late +=
+                                i32::from(want.is_some_and(|at| tries.places().any(|p| p < at)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        tried > 1000 && found > 300 && late > 100,
+        "{tried} {found} {late}"
+    );
 }
 
 /// A needle is tried at each place only when there are fewer places than it has bytes, and

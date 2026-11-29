@@ -180,23 +180,24 @@ pub(crate) struct Sole(Cell);
 #[inline(always)]
 pub(crate) fn sole(heap: &Heap, given: &Given) -> Option<Sole> {
     let cell = given.value().as_cell()?;
-    heap.is_string_alone(cell).then_some(Sole(cell))
+    heap.is_alone(cell, Kind::String).then_some(Sole(cell))
 }
 
-/// What came of a [`Sole::push`].
-pub(crate) enum Behind {
+/// What came of a [`Sole::push`], and of a [`crate::binary::Sole::push`].
+pub(crate) enum Behind<S> {
     Put,
-    /// Nothing has changed, because there is no room or it is no string.
+    /// Nothing has changed, because there is no room or what was to go there is of another
+    /// kind.
     Not,
     /// Nothing has changed. A [`Sole::append`] may put it there.
-    More(Sole),
+    More(S),
 }
 
 impl Sole {
     /// Put the string `more` behind it, when that has no more than a word, this one is in the
     /// arena and there is room.
     #[inline(always)]
-    pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind {
+    pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind<Sole> {
         let Some(Text { len, words }) = of(heap, more) else {
             return Behind::Not;
         };
@@ -419,12 +420,21 @@ impl<'t> Tries<'t> {
     }
 }
 
-/// Whether `needle`, which has two bytes or more, is somewhere in `text`, which is longer.
+/// Where `needle`, which has two bytes or more, first is in `text`, which is no shorter.
 #[inline(never)]
-fn has(text: &[u8], needle: &[u8]) -> bool {
+fn search(text: &[u8], needle: &[u8]) -> Option<usize> {
     match Tries::of(text, needle) {
-        Some(tries) => tries.places().any(|at| tries.is_at(at)),
-        None => memchr::memmem::find(text, needle).is_some(),
+        Some(tries) => tries.places().find(|at| tries.is_at(*at)),
+        None => memchr::memmem::find(text, needle),
+    }
+}
+
+/// Where `needle`, which has bytes, first is in `text`.
+pub(crate) fn find(text: &[u8], needle: &[u8]) -> Option<usize> {
+    match needle {
+        [b] => memchr::memchr(*b, text),
+        _ if needle.len() > text.len() => None,
+        _ => search(text, needle),
     }
 }
 
@@ -488,7 +498,7 @@ impl<'h> Text<'h> {
             [] => true,
             [b] => memchr::memchr(*b, self.bytes()).is_some(),
             needle if needle.len() >= self.len => needle == self.bytes(),
-            needle => has(self.bytes(), needle),
+            needle => search(self.bytes(), needle).is_some(),
         }
     }
 

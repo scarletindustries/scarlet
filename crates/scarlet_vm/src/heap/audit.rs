@@ -262,6 +262,9 @@ impl Heap {
             },
             Kind::BinarySlice if words.len() != binary::SLICE => return Err(misshapen),
             Kind::String if !text::audit(self, Cell::new(cell, 0)) => return Err(misshapen),
+            Kind::Binary if !binary::audit_owner(self, Cell::new(cell, 0)) => {
+                return Err(misshapen);
+            }
             Kind::Range => match words {
                 [start, end] => start.cast_signed() >= end.cast_signed(),
                 _ => return Err(misshapen),

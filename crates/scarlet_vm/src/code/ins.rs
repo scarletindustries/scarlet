@@ -167,7 +167,7 @@ instructions! {
     /// are not ([`crate::frozen`]).
     Const { dst: Dst<R>, value: Value },
     /// A binary operation ([`BitsOp`]).
-    Bits { dst: Dst<R>, op: BitsOp, args: Looks<R, 8> },
+    Bits { dst: Dst<R>, op: BitsOp, args: Joins<R, 8> },
     BitsWide { dst: Dst<R>, op: BitsOp, args: LookList },
     /// The big int `n`, for a constant past a small Int's range. Its cell is
     /// made the first time the constant is asked for and kept.
@@ -387,6 +387,8 @@ instructions! {
     TupleWide { dst: Dst<R>, elements: ShareList },
     /// A call to a `@vm` built-in the VM runs ([`super::built`]).
     Builtin { dst: Dst<R>, intrinsic: Intrinsic, args: Looks<R, 3> },
+    /// Byte `index` of the binary in `bin`, or -1 when it has no such whole byte.
+    ByteAt { dst: Dst<R>, bin: Src<R>, index: Src<R> },
     /// How many frames there are. A tail call reuses its frame, so a million
     /// of them still count one.
     StackDepth { dst: Dst<R> },
@@ -583,6 +585,7 @@ impl<R: Names> Ins<R> {
                 | Ins::Const { .. }
                 | Ins::FloatNeg { .. }
                 | Ins::FloatFromInt { .. }
+                | Ins::ByteAt { .. }
                 | Ins::Print { .. }
                 | Ins::Equal { .. }
                 | Ins::NotEqual { .. }

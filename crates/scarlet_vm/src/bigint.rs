@@ -9,7 +9,7 @@
 //! more room is worked out in `i128` when both operands fit one word, and by
 //! `num-bigint` when not.
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 use num_traits::{ToPrimitive, Zero};
 
 use crate::heap::{Fault, Heap};
@@ -177,6 +177,16 @@ where
         return Ok(v);
     }
     big(heap, n.into())
+}
+
+/// The low 64 bits of `n`'s two's complement.
+pub(crate) fn low_word(n: &BigInt) -> i64 {
+    let low = n.iter_u64_digits().next().unwrap_or(0).cast_signed();
+    if n.sign() == Sign::Minus {
+        low.wrapping_neg()
+    } else {
+        low
+    }
 }
 
 #[inline(never)]

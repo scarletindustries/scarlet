@@ -945,3 +945,42 @@ fn a_turn_of_a_loop_takes_the_string_it_goes_on_with() {
     assert!(!turn([5, 1, 2, 0]));
     assert!(turn([5, 5, 5, 5]));
 }
+
+/// An append takes its first binary as a join takes its first string. A binary gets a `Drop`,
+/// which is no read, and one of what was taken does nothing.
+#[test]
+fn an_append_takes_a_binary_that_is_read_for_the_last_time() {
+    let takes = |ins: Vec<Ins<VReg>>| {
+        let mut d = draft(10, 4, ins, &[]);
+        let held = settle(&mut d).expect("a function that loads");
+        let taken = d.steps.iter().find_map(|step| match step {
+            Step::Ins(Ins::Bits { args, .. }) => Some(args.taken().is_some()),
+            _ => None,
+        });
+        (taken.expect("an append"), held.idle)
+    };
+    let dropped = |first: u32, second: u32| {
+        takes(vec![
+            of::append(5, 0, 1),
+            of::drop(first),
+            of::drop(second),
+            of::len(6, 5),
+            of::ret(6),
+        ])
+    };
+    assert_eq!(
+        dropped(0, 1),
+        (true, vec![false, true, false, false, false])
+    );
+    assert_eq!(
+        dropped(1, 0),
+        (true, vec![false, false, true, false, false])
+    );
+    let twice = vec![of::append(5, 0, 0), of::drop(0), of::ret(5)];
+    assert!(!takes(twice).0);
+    for read in [of::len(6, 0), of::mv(6, 0), of::append(6, 1, 0)] {
+        let ins = vec![of::append(5, 0, 1), read, of::drop(0), of::ret(5)];
+        assert!(!takes(ins).0, "{read:?}");
+    }
+    assert!(!takes(vec![of::append(5, 0, 1), of::ret(0)]).0);
+}

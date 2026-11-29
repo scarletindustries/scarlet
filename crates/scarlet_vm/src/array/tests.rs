@@ -1180,7 +1180,7 @@ fn what_is_plain_is_lost_where_it_is() {
                 let big = num_bigint::BigInt::from(1) << 90;
                 Value::cell(heap.big_int(&big).expect("room"))
             }
-            4 => Value::cell(heap.make(Kind::Binary, &[7; 3]).expect("room")),
+            4 => Value::cell(heap.make(Kind::Binary, &[128, 7, 7]).expect("room")),
             5 => {
                 let held = string(heap, "held");
                 tuple(heap, held)

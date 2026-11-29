@@ -1255,8 +1255,8 @@ fn a_heap_stays_whole_through_a_long_run_of_everything() {
 }
 
 /// A string, a big Int or a binary that says it has more than its cell does is found, and
-/// so is one that says it has less than its box does. So is a string that has no zeros
-/// behind its bytes. What is behind its last word is not looked at.
+/// so is one that says it has less than its box does. So is a string or a binary that has no
+/// zeros behind it in its last word. What is behind its last word is not looked at.
 #[test]
 fn a_length_the_cell_has_no_words_for_is_found() {
     for len in [1, 7, 8, 9, 60, 65, 2016, 2017, 3000] {
@@ -1307,11 +1307,27 @@ fn a_length_the_cell_has_no_words_for_is_found() {
             (has, Ok(())),
             (has + 1, misshapen),
             (u64::MAX, misshapen),
-            (has - 63, Ok(())),
             (has - 64, if len > 2016 { misshapen } else { Ok(()) }),
         ] {
             heap.data_mut(cell)[0] = says;
             assert_eq!(audit(&heap, &[cell]), want, "{len} {says}");
+        }
+        // What is in the last word, of which it has so many bits.
+        for (bits, word, want) in [
+            (1, 0x80, Ok(())),
+            (1, 0, Ok(())),
+            (1, 0x40, misshapen),
+            (1, 0x81 << 56, misshapen),
+            (9, 0x80FF, Ok(())),
+            (9, 0xC0FF, misshapen),
+            (63, !(1 << 56), Ok(())),
+            (63, 1 << 56, misshapen),
+            (64, u64::MAX, Ok(())),
+        ] {
+            let words = heap.data_mut(cell);
+            words[0] = has - 64 + bits;
+            *words.last_mut().expect("some") = word;
+            assert_eq!(audit(&heap, &[cell]), want, "{len} {bits} {word:x}");
         }
     }
 }

@@ -165,7 +165,7 @@ pub(crate) fn long_text(heap: &Heap, x: Value, base: Base) -> Result<String, Sto
 }
 
 /// A number that was read from digits.
-enum Number {
+pub(crate) enum Number {
     Wide(i128),
     Big(BigInt),
 }
@@ -201,7 +201,7 @@ impl Number {
     }
 
     #[inline(always)]
-    fn value(self, heap: &mut Heap) -> Result<Value, Fault> {
+    pub(crate) fn value(self, heap: &mut Heap) -> Result<Value, Fault> {
         match self {
             Number::Wide(n) => bigint::of_wide(heap, n),
             Number::Big(n) => bigint::value(heap, n),
@@ -228,15 +228,8 @@ pub(crate) fn parse(heap: &mut Heap, v: Value) -> Result<Option<Value>, Stop> {
 
 /// The Int that `digits` are in `base`, or `None` when they are none. No sign is one.
 #[inline]
-pub(crate) fn of_digits(
-    heap: &mut Heap,
-    digits: &[u8],
-    base: Base,
-) -> Result<Option<Value>, Fault> {
-    match Number::of(digits, base, false) {
-        Some(n) => n.value(heap).map(Some),
-        None => Ok(None),
-    }
+pub(crate) fn of_digits(digits: &[u8], base: Base) -> Option<Number> {
+    Number::of(digits, base, false)
 }
 
 #[cfg(test)]

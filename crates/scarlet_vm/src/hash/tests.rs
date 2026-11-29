@@ -282,7 +282,7 @@ fn a_slice_hashes_as_an_owner_does() {
                 let slice = crate::binary::slice(&mut heap, owner, at, len).expect("room");
                 let slice = Value::cell(slice);
                 let b = crate::binary::bits(&heap, slice).expect("a slice");
-                let bytes = crate::binary::bytes(&heap, b);
+                let bytes = crate::binary::bytes(&heap, b).into_owned();
                 let whole = crate::binary::make(&mut heap, &bytes, len).expect("room");
                 let hashes = [slice, Value::cell(whole)].map(|v| hash(&heap, v));
                 assert_eq!(hashes[0], hashes[1], "{len} bits from {at}");
@@ -334,7 +334,7 @@ fn a_literal_hashes_as_a_cell_does() {
 
         let lit = Value::frozen(binary.expect("room"));
         let b = crate::binary::bits(&heap, lit).expect("a binary");
-        let bytes = crate::binary::bytes(&heap, b);
+        let bytes = crate::binary::bytes(&heap, b).into_owned();
         let want = sip(Tag::Binary, b.len, &bytes);
         let cell = crate::binary::make(&mut heap, text.as_bytes(), b.len).expect("room");
         let slice = crate::binary::slice(&mut heap, b, 0, b.len).expect("room");

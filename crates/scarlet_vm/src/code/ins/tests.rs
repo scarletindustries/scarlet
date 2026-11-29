@@ -232,6 +232,14 @@ fn an_instruction_says_when_it_makes_no_cell() {
         (one, Makes::NoCell),
         (Ins::FloatNeg { dst, a }, Makes::NoCell),
         (Ins::FloatFromInt { dst, a }, Makes::NoCell),
+        (
+            Ins::ByteAt {
+                dst,
+                bin: a,
+                index: a,
+            },
+            Makes::NoCell,
+        ),
         (Ins::Print { dst, a, newline }, Makes::NoCell),
         (Ins::Equal { dst, a, b }, Makes::NoCell),
         (Ins::NotEqual { dst, a, b }, Makes::NoCell),

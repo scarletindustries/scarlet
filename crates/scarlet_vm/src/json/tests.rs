@@ -22,7 +22,7 @@ fn a_field_is_found_past_a_nested_object() {
         arena,
     };
     let b = t.field(0, b"b").expect("a b");
-    assert_eq!(t.string(b), Some(b"found".to_vec()));
+    assert_eq!(t.string(b), Some(b"found".into()));
     assert_eq!(t.field(0, b"c"), None);
     assert_eq!(t.len(0), Some(2));
 }
@@ -90,7 +90,10 @@ fn strings_are_unescaped() {
         arena,
     };
     let s = t.string(t.element(0, 0).expect("one")).expect("a string");
-    assert_eq!(String::from_utf8(s).expect("UTF-8"), "a\"b\\c\né😀");
+    assert_eq!(
+        String::from_utf8(s.into_owned()).expect("UTF-8"),
+        "a\"b\\c\né😀"
+    );
 }
 
 #[test]

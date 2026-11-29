@@ -257,6 +257,91 @@ fn the_loader_hands_a_join_its_first_string() {
     assert_eq!(joins(&code, ".generic"), []);
 }
 
+/// An append of two binaries takes the first when nothing reads it again and it is no
+/// literal. A binary that is spelt of three parts takes nothing.
+#[test]
+fn the_loader_hands_an_append_its_first_binary() {
+    let code = code(
+        "import scarlet/binary\n\
+         type R {\n\
+         \tR(body Binary, n Int)\n\
+         }\n\
+         fn two(a Binary, b Binary) Binary { binary::append(a, b) }\n\
+         fn spelt(a Binary, n Int) Binary { <<a:binary, n:8>> }\n\
+         fn ints(n Int) Binary { <<n:8, n:16>> }\n\
+         fn turn(b Binary, n Int) Binary {\n\
+         \tif n == 0 { b } else { turn(binary::append(b, <<n:8>>), n - 1) }\n\
+         }\n\
+         fn matched(r R) Binary {\n\
+         \tmatch r {\n\
+         \t\tR(body, n) -> binary::append(body, <<n:8>>)\n\
+         \t}\n\
+         }\n\
+         fn value() fn(Binary, Binary) Binary { binary::append }\n\
+         fn literal(b Binary) Binary { binary::append(<<>>, b) }\n\
+         fn named_literal(b Binary) Binary {\n\
+         \tnone = <<>>\n\
+         \tbinary::append(none, b)\n\
+         }\n\
+         fn same(a Binary) Binary { binary::append(a, a) }\n\
+         fn kept(a Binary) (Binary, Binary) {\n\
+         \tb = binary::append(a, <<1>>)\n\
+         \t(a, b)\n\
+         }\n\
+         fn cut(a Binary) Binary {\n\
+         \tmatch a {\n\
+         \t\t<<_x:8, ..rest>> -> binary::append(a, rest)\n\
+         \t\t_ -> a\n\
+         \t}\n\
+         }\n\
+         fn three(a Binary, n Int) Binary { <<a:binary, n:8, n:8>> }\n\
+         fn one(a Binary) Binary { <<a:binary>> }\n\
+         pub fn main() { Nil }\n",
+    );
+    let appends = |name: &str| -> Vec<bool> {
+        let append = |i: &Ins<Reg>| match i {
+            Ins::Bits {
+                op: BitsOp::Append,
+                args,
+                ..
+            } => Some(args.taken().is_some()),
+            _ => None,
+        };
+        let all = body(&code, named(&code, name));
+        all.iter().filter_map(append).collect()
+    };
+    for name in [
+        ".two", ".spelt", ".ints", ".turn", ".matched",
+        // The cell is taken. Its slice holds it too, so that is seen when it runs.
+        ".cut",
+    ] {
+        assert_eq!(appends(name), [true], "{name}");
+    }
+    for name in [".literal", ".named_literal", ".same", ".kept"] {
+        assert_eq!(appends(name), [false], "{name}");
+    }
+    for name in [".three", ".one", ".value"] {
+        assert_eq!(appends(name), [], "{name}");
+    }
+}
+
+/// A byte that is read by its place is an instruction of its own, wherever the binary and the
+/// place come from, and nothing is dropped of it.
+#[test]
+fn the_loader_reads_a_byte_with_one_instruction() {
+    let code = code(
+        "import scarlet/binary\n\
+         fn two(b Binary, i Int) Int { binary::byte_at(b, i) + binary::byte_at(b, i + 1) }\n\
+         pub fn main() { Nil }\n",
+    );
+    let ops: Vec<Op> = body(&code, named(&code, ".two"))
+        .iter()
+        .map(Ins::op)
+        .collect();
+    let want = [Op::ByteAt, Op::IntAddK, Op::ByteAt, Op::IntAdd, Op::Ret];
+    assert_eq!(ops, want);
+}
+
 /// A map that is given up behind a set or a delete gives its reference to it,
 /// wherever its drop is among those there: the key's and the value's may come
 /// first, and do in generic code and for a map that is no parameter.

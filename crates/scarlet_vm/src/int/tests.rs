@@ -350,7 +350,7 @@ fn a_string_that_is_no_int_reads_as_none() {
         assert_eq!(heap.made(), made);
         if !text.starts_with(['+', '-']) {
             for base in [Base::Dec, Base::Hex] {
-                let read = of_digits(&mut heap, text.as_bytes(), base).expect("room");
+                let read = of_digits(text.as_bytes(), base);
                 let digits = !text.is_empty() && text.chars().all(|c| c.is_digit(base.radix()));
                 assert_eq!(read.is_some(), digits, "{text:?}");
             }
@@ -359,16 +359,15 @@ fn a_string_that_is_no_int_reads_as_none() {
     }
     for sign in ["+7", "-7"] {
         for base in [Base::Dec, Base::Hex] {
-            let read = of_digits(&mut heap, sign.as_bytes(), base).expect("room");
+            let read = of_digits(sign.as_bytes(), base);
             assert!(read.is_none(), "{sign}");
         }
     }
     for len in [1, 8, 31, 32, 38, 39, 60] {
         let text = "9f".repeat(len).split_off(len);
-        let read = of_digits(&mut heap, text.as_bytes(), Base::Hex).expect("room");
-        let read = super::read(&heap, read.expect("a number"))
-            .expect("an Int")
-            .big();
+        let read = of_digits(text.as_bytes(), Base::Hex).expect("a number");
+        let read = read.value(&mut heap).expect("room");
+        let read = super::read(&heap, read).expect("an Int").big();
         assert_eq!(
             Some(read),
             BigInt::parse_bytes(text.as_bytes(), 16),

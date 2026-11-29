@@ -21,6 +21,7 @@ use scarlet_ir::core_ir::{GlobalSlot, MAX_PARAMS};
 
 use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
 use crate::bigint;
+use crate::binary;
 use crate::code::{
     Arg, AssignList, BitsOp, Code, Counted, Dead, Dst, Entry, Hands, Hit, Hits, Ins, Joins, Makes,
     MaybeDst, MaybeHit, Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
@@ -451,9 +452,9 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             }
             Ins::AuditMade { src, may } => check_made(&rest.heap, win.look(src), may)?,
             Ins::Const { dst, value } => win.put(&mut rest.heap, dst, value)?,
-            Ins::Bits { dst, op, args } => bits(win.lend(), rest, dst, op, args.regs())?,
+            Ins::Bits { dst, op, ref args } => bits(win.lend(), rest, dst, op, args)?,
             Ins::BitsWide { dst, op, args } => {
-                bits(win.lend(), rest, dst, op, args.regs(&code.lists))?;
+                bits_wide(win.lend(), rest, dst, op, args.regs(&code.lists))?;
             }
             Ins::BigInt { dst, n, id } => {
                 let v = rest.big_const(id, n)?;
@@ -1033,6 +1034,14 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             } => {
                 let v = rest.builtin(intrinsic, win.regs(), args.regs())?;
                 win.put(&mut rest.heap, dst, v)?;
+            }
+            Ins::ByteAt { dst, bin, index } => {
+                let at = win.look(index).small_int();
+                let byte = at.and_then(|at| binary::near_byte(&rest.heap, win.look(bin), at));
+                match byte {
+                    Some(byte) => win.put(&mut rest.heap, dst, Value::byte(byte))?,
+                    None => byte_at(win.lend(), rest, dst, bin, index)?,
+                }
             }
             Ins::StackDepth { dst } => {
                 let v = stack_depth(stack, rest, base)?;
@@ -1883,9 +1892,80 @@ fn bits(
     rest: &mut Rest<'_, '_>,
     dst: Dst<Reg>,
     op: BitsOp,
+    args: &Joins<Reg, 8>,
+) -> Result<(), Stop> {
+    if let (BitsOp::Append, [a, b]) = (op, args.regs()) {
+        return append_bits(win, rest, dst, args.taken(), *a, *b);
+    }
+    let v = rest.bits_op(op, win.regs(), args.regs())?;
+    Ok(win.put(&mut rest.heap, dst, v)?)
+}
+
+#[inline(never)]
+fn bits_wide(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    op: BitsOp,
     regs: &[Reg],
 ) -> Result<(), Stop> {
     let v = rest.bits_op(op, win.regs(), regs)?;
+    Ok(win.put(&mut rest.heap, dst, v)?)
+}
+
+/// The binaries in `a` and `b` joined. When `a` is taken and nothing else holds it, `b` goes
+/// behind it in its cell if it has room there.
+#[inline(never)]
+fn append_bits(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    taken: Option<Taken<Reg>>,
+    a: Reg,
+    b: Reg,
+) -> Result<(), Stop> {
+    let left = match taken.map(|first| win.given(first)) {
+        Some(given) if put_bits(&mut rest.heap, &given, win.get(b)) => {
+            return match given.is_in(dst) {
+                true => Ok(()),
+                false => put_given(win, rest, dst, given),
+            };
+        }
+        // The new binary goes over it.
+        Some(given) if given.is_in(dst) => None,
+        given => given,
+    };
+    let v = rest.append(win.get(a), win.get(b))?;
+    if let Some(given) = left {
+        win.drop_given(&mut rest.heap, given)?;
+    }
+    Ok(win.put(&mut rest.heap, dst, v)?)
+}
+
+/// Put the bits `more` behind `given` in its cell, when nothing else holds it and there is room,
+/// and say whether they are there.
+#[inline(always)]
+fn put_bits(heap: &mut Heap, given: &Given, more: Value) -> bool {
+    let Some(sole) = binary::sole(heap, given) else {
+        return false;
+    };
+    match sole.push(heap, more) {
+        Behind::Put => true,
+        Behind::Not => false,
+        Behind::More(sole) => sole.append(heap, more),
+    }
+}
+
+/// [`Ins::ByteAt`] of a slice or a literal, and of a place where there is no byte.
+#[inline(never)]
+fn byte_at(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    bin: Src<Reg>,
+    index: Src<Reg>,
+) -> Result<(), Stop> {
+    let v = rest.byte_at(win.look(bin), win.look(index))?;
     Ok(win.put(&mut rest.heap, dst, v)?)
 }
 
@@ -1971,7 +2051,7 @@ fn new_string_for(
     Ok(win.put(&mut rest.heap, dst, v)?)
 }
 
-/// The string `given`, with the other parts of the join behind it now, in `dst`.
+/// The string or binary `given`, with the other part of the join behind it now, in `dst`.
 #[inline(never)]
 fn put_given(
     mut win: Window<'_>,

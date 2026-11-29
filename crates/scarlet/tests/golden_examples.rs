@@ -330,6 +330,10 @@ suite! {
         // shape of array, on both sides of a word's edge and of the longest string that
         // lies among other cells, and how many cells they make.
         string_builders,
+        // Binaries read by place, by pattern and by slice from every bit on and at every
+        // width, what is made of them, and binaries that grow while something else holds
+        // them and while nothing does, and how many cells they make.
+        binary_bytes,
         // Ints and Floats as text and back, at every place where the way to do it
         // changes.
         number_text,

@@ -1,0 +1,205 @@
+// How a binary is read and grown: from every bit of its first two words on, at every width
+// up to past 64 bits, and at lengths on both sides of what one cell of the heap holds.
+
+import scarlet/array
+import scarlet/binary
+import scarlet/internal
+import scarlet/string
+
+fn noise(n Int) Binary {
+	binary::concat(array::map(0..n, fn(i) <<{ i * 167 + i / 7 * 31 + 89 }:8>>))
+}
+
+fn cut(b Binary, at Int, len Int) Binary {
+	binary::slice_bits(b, at, len) or <<>>
+}
+
+fn read(b Binary, skip Int, width Int) Int {
+	match b {
+		<<_before:size(skip), n:size(width), .._rest>> -> n
+		_ -> -1
+	}
+}
+
+// The same read a bit at a time.
+fn slow(b Binary, at Int, width Int, acc Int) Int {
+	if width == 0 {
+		acc
+	} else {
+		slow(b, at + 1, width - 1, acc * 2 + read(b, at, 1))
+	}
+}
+
+fn reads(b Binary) Bool {
+	array::all([0, 3, 61, 64], fn(at) array::all([0, 1, 8, 50, 51, 64, 65, 130], fn(width) {
+		part = cut(b, at, 200)
+		read(part, 3, width) == slow(part, 3, width, 0)
+	}))
+}
+
+// The same bytes by place, by pattern and by slice.
+fn sum_by_place(b Binary, i Int, acc Int) Int {
+	byte = binary::byte_at(b, i)
+	if byte < 0 {
+		acc
+	} else {
+		sum_by_place(b, i + 1, acc * 3 + byte)
+	}
+}
+
+fn sum_by_pattern(b Binary, acc Int) Int {
+	match b {
+		<<byte:8, ..rest>> -> sum_by_pattern(rest, acc * 3 + byte)
+		_ -> acc
+	}
+}
+
+fn grown(b Binary, part Binary, n Int) Binary {
+	if n == 0 {
+		b
+	} else {
+		grown(binary::append(b, part), part, n - 1)
+	}
+}
+
+fn spelt(b Binary, n Int) Binary {
+	if n == 0 {
+		b
+	} else {
+		spelt(<<b:binary, n:5>>, n - 1)
+	}
+}
+
+fn keeping(b Binary, n Int, old Array(Binary)) Array(Binary) {
+	if n == 0 {
+		[..old, b]
+	} else {
+		keeping(binary::append(b, <<n:3>>), n - 1, [..old, b])
+	}
+}
+
+fn cells_for(f fn() Binary) (Int, Int) {
+	before = internal::cells_made()
+	made = f()
+	after = internal::cells_made()
+	(after - before, binary::bit_size(made))
+}
+
+fn places(b Binary) String {
+	big = 9000000000000000000 * 3
+	places = [0 - big, -1, 0, 1, 2, 3, big]
+	string::inspect(array::map(places, fn(i) binary::byte_at(b, i)))
+}
+
+pub fn main() {
+	big = 9000000000000000000 * 3
+	b = noise(64)
+	println("reads: ${reads(b)}")
+	println(
+		"huge: ${read(
+			cut(b, 5, 300),
+			8,
+			64,
+		)} ${read(b, 1, 65)} ${read(b, 999, 8)} ${read(b, 0, 641)}",
+	)
+	println(
+		"places: ${places(<<
+			1,
+			2,
+			3,
+		>>)} ${places(<<1, 2, 3:7>>)} ${places(cut(b, 3, 16))} ${places(<<>>)}",
+	)
+	println(
+		"sums: ${array::all([0, 1, 8, 13], fn(at) {
+			part = cut(b, at, 133)
+			sum_by_place(part, 0, 0) == sum_by_pattern(part, 0)
+		})}",
+	)
+	println(
+		"text: ${binary::to_string(<<
+			"aé漢😀",
+		>>)} ${binary::to_string(<<255>>)} ${binary::to_string(<<97, 1:1>>)}",
+	)
+	println(
+		"shifted text: ${array::map(
+			[1, 7, 8, 9, 64],
+			fn(at) binary::to_string(cut(<<0:size(at), "aé漢😀, and more of it", 1:3>>, at, 208)),
+		)}",
+	)
+	println(
+		"search: ${binary::index_of(
+			b,
+			cut(b, 400, 24),
+			0,
+		)} ${binary::index_of(
+			b,
+			cut(b, 400, 24),
+			51,
+		)} ${binary::index_of(
+			b,
+			<<>>,
+			99,
+		)} ${binary::index_of(
+			cut(b, 3, 400),
+			cut(b, 163, 16),
+			-1,
+		)} ${binary::index_of(<<"ab">>, <<"abc">>, 0)}",
+	)
+	println(
+		"numbers: ${binary::parse_int(
+			<<"123456789012345678901234567890">>,
+			binary::Dec,
+		)} ${binary::parse_int(
+			cut(<<1:3, "fF0">>, 3, 24),
+			binary::Hex,
+		)} ${binary::parse_int(
+			<<"12", 1:1>>,
+			binary::Dec,
+		)} ${binary::parse_int(<<"+1">>, binary::Dec)}",
+	)
+	println(
+		"case: ${binary::to_ascii_lower(<<
+			"AbZ[é",
+			200,
+			1:2,
+		>>)} ${binary::eq_ignore_ascii_case(
+			<<"Content">>,
+			cut(<<1:5, "cONTENT">>, 5, 56),
+		)} ${binary::eq_ignore_ascii_case(<<"a">>, <<"b">>)}",
+	)
+	println("spelt: ${<<-1:12, 5:3, 1000:8, 0 - big:64, big:70, -3:70, 7:0>>}")
+	println("kept: ${keeping(<<1:1>>, 12, [])}")
+	one = <<120>>
+	println(
+		"cells: ${cells_for(
+			fn() grown(<<0>>, one, 7),
+		)} ${cells_for(
+			fn() grown(<<0>>, one, 70),
+		)} ${cells_for(
+			fn() grown(binary::concat(array::repeat(one, 1990)), one, 60),
+		)} ${cells_for(fn() grown(<<0>>, <<1:3>>, 60))}",
+	)
+	whole = array::fold(0..70, <<>>, fn(acc, i) <<acc:binary, i:8>>)
+	println(
+		"grown: ${grown(<<>>, cut(b, 3, 13), 20) ==
+			binary::concat(array::repeat(cut(b, 3, 13), 20))} ${spelt(<<>>, 30)}",
+	)
+	println(
+		"whole: ${binary::byte_size(
+			whole,
+		)} ${sum_by_place(whole, 60, 0) == sum_by_pattern(cut(whole, 480, 80), 0)}",
+	)
+	println(
+		"long: ${array::map([2014, 2015, 2016, 2017, 2024, 2025], fn(n) {
+			c = grown(binary::concat(array::repeat(one, n - 9)), one, 9)
+			d = binary::append(c, <<1, 2, 3>>)
+			e = binary::append(c, <<4:4>>)
+			(
+				binary::byte_size(c),
+				binary::byte_at(d, n + 2),
+				binary::bit_size(e),
+				binary::byte_at(c, n),
+			)
+		})}",
+	)
+}

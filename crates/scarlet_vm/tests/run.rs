@@ -553,6 +553,157 @@ fn a_join_never_changes_a_string_that_something_else_holds() {
     );
 }
 
+/// An append puts the other binary behind the first in its cell when nothing else holds that
+/// and it has room. A program cannot see it but by the cells that are made: whatever still
+/// holds the first, and each slice of it, sees what it held.
+#[test]
+fn an_append_never_changes_a_binary_that_something_else_holds() {
+    prints(
+        "import scarlet/array\n\
+         import scarlet/binary\n\
+         import scarlet/internal\n\
+         import scarlet/map\n\
+         type R {\n\
+         \tR(body Binary, n Int)\n\
+         }\n\
+         fn counted(what String, f fn() String) {\n\
+         \tmade = internal::cells_made()\n\
+         \ts = f()\n\
+         \tm = internal::cells_made() - made\n\
+         \tprintln(\"${what}: ${s} ${m}\")\n\
+         }\n\
+         fn mk(n Int) Binary { <<n:16>> }\n\
+         fn cut(b Binary, at Int, n Int) Binary { binary::slice_bits(b, at, n) or <<>> }\n\
+         fn loud(r R, t Binary) (R, Binary) {\n\
+         \tmatch r {\n\
+         \t\tR(body, _) -> (r, binary::append(body, t))\n\
+         \t}\n\
+         }\n\
+         fn taken(r R) Binary {\n\
+         \tmatch r {\n\
+         \t\tR(body, _) -> binary::append(body, <<9>>)\n\
+         \t}\n\
+         }\n\
+         fn turns(b Binary, n Int, old Array(Binary)) (Binary, Array(Binary)) {\n\
+         \tif n == 0 { (b, old) } else { turns(binary::append(b, <<n:8>>), n - 1, [..old, b]) }\n\
+         }\n\
+         fn turn(b Binary, p Binary, n Int) Binary {\n\
+         \tif n == 0 { b } else { turn(binary::append(b, p), p, n - 1) }\n\
+         }\n\
+         fn both(f fn(Binary, Binary) Binary, a Binary, b Binary) Binary { f(a, b) }\n\
+         fn swapped(a t, b t, f fn(t, t) t) t { f(b, a) }\n\
+         pub fn main() {\n\
+         \tone = <<9>>\n\
+         \tcounted(\"alone\", fn() \"${binary::append(mk(1), one)}\")\n\
+         \tcounted(\"turn\", fn() \"${turn(mk(1), one, 6)}\")\n\
+         \tcounted(\"full\", fn() \"${turn(mk(1), one, 7)}\")\n\
+         \tcounted(\"bits\", fn() \"${turn(<<1:3>>, <<1:7>>, 6)}\")\n\
+         \tcounted(\"named\", fn() {\n\
+         \t\ts = mk(2)\n\
+         \t\tt = binary::append(s, one)\n\
+         \t\tu = <<s:binary, 7:8>>\n\
+         \t\t\"${s} ${t} ${u}\"\n\
+         \t})\n\
+         \tcounted(\"turns\", fn() {\n\
+         \t\tt = turns(mk(3), 3, [])\n\
+         \t\t\"${t.1} ${t.0}\"\n\
+         \t})\n\
+         \tcounted(\"record\", fn() {\n\
+         \t\tl = loud(R(mk(4), 1), one)\n\
+         \t\tr = l.0\n\
+         \t\t\"${r.body} ${l.1}\"\n\
+         \t})\n\
+         \tcounted(\"taken apart\", fn() \"${taken(R(mk(5), 1))}\")\n\
+         \tcounted(\"closure\", fn() {\n\
+         \t\ts = mk(6)\n\
+         \t\tf = fn() s\n\
+         \t\tt = binary::append(s, one)\n\
+         \t\tu = f()\n\
+         \t\t\"${u} ${t}\"\n\
+         \t})\n\
+         \tcounted(\"key\", fn() {\n\
+         \t\ts = mk(7)\n\
+         \t\tm = map::set(map::new(), s, s)\n\
+         \t\tt = binary::append(s, one)\n\
+         \t\tu = map::get(m, mk(7)) or <<>>\n\
+         \t\t\"${u} ${t} ${map::size(m)}\"\n\
+         \t})\n\
+         \tcounted(\"sliced\", fn() {\n\
+         \t\ts = mk(258)\n\
+         \t\tc = cut(s, 4, 8)\n\
+         \t\tt = binary::append(s, one)\n\
+         \t\t\"${c} ${t}\"\n\
+         \t})\n\
+         \tcounted(\"slice\", fn() {\n\
+         \t\tc = cut(mk(258), 0, 8)\n\
+         \t\t\"${binary::append(c, one)}\"\n\
+         \t})\n\
+         \tcounted(\"slice of it\", fn() {\n\
+         \t\ts = mk(258)\n\
+         \t\t\"${binary::append(s, cut(s, 8, 8))}\"\n\
+         \t})\n\
+         \tcounted(\"itself\", fn() {\n\
+         \t\ts = mk(9)\n\
+         \t\t\"${binary::append(s, s)}\"\n\
+         \t})\n\
+         \tcounted(\"value\", fn() \"${both(binary::append, mk(1), one)}\")\n\
+         \tcounted(\"generic\", fn() \"${swapped(one, mk(1), binary::append)}\")\n\
+         \tcounted(\"literal\", fn() \"${turn(<<>>, one, 3)}\")\n\
+         \tcounted(\"nothing\", fn() \"${binary::append(mk(1), <<>>)}\")\n\
+         \tcounted(\"spelt\", fn() \"${<<1, 2>>} ${<<1, 2, 3>>}\")\n\
+         }\n",
+        "alone: <<0, 1, 9>> 2\n\
+         turn: <<0, 1, 9, 9, 9, 9, 9, 9>> 2\n\
+         full: <<0, 1, 9, 9, 9, 9, 9, 9, 9>> 3\n\
+         bits: <<32, 64, 129, 2, 4, 1:size(5)>> 3\n\
+         named: <<0, 2>> <<0, 2, 9>> <<0, 2, 7>> 8\n\
+         turns: [<<0, 3>>, <<0, 3, 3>>, <<0, 3, 3, 2>>] <<0, 3, 3, 2, 1>> 12\n\
+         record: <<0, 4>> <<0, 4, 9>> 7\n\
+         taken apart: <<0, 5, 9>> 4\n\
+         closure: <<0, 6>> <<0, 6, 9>> 6\n\
+         key: <<0, 7>> <<0, 7, 9>> 1 8\n\
+         sliced: <<16>> <<1, 2, 9>> 7\n\
+         slice: <<1, 9>> 5\n\
+         slice of it: <<1, 2, 2>> 5\n\
+         itself: <<0, 9, 0, 9>> 3\n\
+         value: <<0, 1, 9>> 2\n\
+         generic: <<0, 1, 9>> 2\n\
+         literal: <<9, 9, 9>> 2\n\
+         nothing: <<0, 1>> 2\n\
+         spelt: <<1, 2>> <<1, 2, 3>> 9\n",
+    );
+}
+
+/// A binary that grows past the arena's longest cell goes on in boxes, and the old ones are as
+/// they were.
+#[test]
+fn a_binary_grows_in_place_across_the_end_of_the_arena() {
+    prints(
+        "import scarlet/binary\n\
+         import scarlet/internal\n\
+         fn grow(b Binary, p Binary, n Int) Binary {\n\
+         \tif n == 0 { b } else { grow(binary::append(b, p), p, n - 1) }\n\
+         }\n\
+         fn both(b Binary) (Binary, Binary) { (grow(b, <<1>>, 1), grow(b, <<1>>, 2)) }\n\
+         pub fn main() {\n\
+         \tb = grow(<<0>>, <<120>>, 2005)\n\
+         \tmade = internal::cells_made()\n\
+         \tt = grow(binary::append(b, <<98>>), <<120>>, 30)\n\
+         \tprintln(internal::cells_made() - made)\n\
+         \tprintln(\"${binary::byte_size(b)} ${binary::byte_size(t)}\")\n\
+         \tprintln(\"${binary::byte_at(b, 2006)} ${binary::byte_at(t, 2006)}\")\n\
+         \tu = both(t)\n\
+         \tprintln(\"${binary::byte_size(t)} ${binary::byte_size(u.0)} ${binary::byte_size(u.1)}\")\n\
+         \tprintln(binary::append(u.0, <<1>>) == u.1)\n\
+         }\n",
+        "6\n\
+         2006 2037\n\
+         -1 98\n\
+         2037 2038 2039\n\
+         True\n",
+    );
+}
+
 /// A string that grows past the arena's longest cell goes on in boxes, and the old ones are as
 /// they were.
 #[test]
@@ -2859,6 +3010,8 @@ fn the_rest_of_the_binary_module_runs() {
          \tprintln(binary::index_of(b, <<\"z\":utf8>>, 0))\n\
          \tprintln(binary::index_of(b, <<>>, 2))\n\
          \tprintln(binary::index_of(b, <<\"h\":utf8>>, 99))\n\
+         \tprintln(binary::index_of(<<\"aab\":utf8>>, <<\"ab\":utf8>>, 0))\n\
+         \tprintln(binary::index_of(<<\"aaab\":utf8>>, <<\"aab\":utf8>>, 0))\n\
          \tprintln(binary::parse_int(<<\"1234\":utf8>>, binary::Dec))\n\
          \tprintln(binary::parse_int(<<\"ff\":utf8>>, binary::Hex))\n\
          \tprintln(binary::parse_int(<<\"FF\":utf8>>, binary::Hex))\n\
@@ -2872,7 +3025,7 @@ fn the_rest_of_the_binary_module_runs() {
          \tprintln(binary::from_int_ascii(255, binary::Hex) == <<\"ff\":utf8>>)\n\
          \tprintln(binary::from_int_ascii(-42, binary::Dec) == <<\"-42\":utf8>>)\n\
          }\n",
-        "104\n111\n-1\n-1\n-1\nSome(2)\nSome(3)\nNone\nSome(2)\nNone\n\
+        "104\n111\n-1\n-1\n-1\nSome(2)\nSome(3)\nNone\nSome(2)\nNone\nSome(1)\nSome(1)\n\
          Ok(1234)\nOk(255)\nOk(255)\nErr(Nil)\nErr(Nil)\nErr(Nil)\nOk(99999999999999999999)\n\
          True\nFalse\nTrue\nTrue\nTrue\n",
     );

@@ -1880,11 +1880,11 @@ impl Heap {
         Ok(c == 1)
     }
 
-    /// Whether `cell` is a string that has one holder.
+    /// Whether `cell` is of `kind` and has one holder.
     #[inline(always)]
-    pub(crate) fn is_string_alone(&self, cell: Cell) -> bool {
+    pub(crate) fn is_alone(&self, cell: Cell, kind: Kind) -> bool {
         let h = self.header(cell.index());
-        h & CLASS_AND_COUNT == with_class(1, Class::of(Kind::String))
+        h & CLASS_AND_COUNT == with_class(1, Class::of(kind))
     }
 
     /// [`Self::data_mut`] of a cell whose words are in the arena. A long cell has none.

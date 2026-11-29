@@ -4,6 +4,7 @@
 //!
 //! The interpreter's loop reaches it through one reference ([`Rest`]).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use num_bigint::Sign;
@@ -15,7 +16,7 @@ use smallvec::SmallVec;
 use crate::Stop;
 use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
-use crate::binary::{self, Bits};
+use crate::binary::{self, Bits, Opened, Uint};
 use crate::code::{BitsOp, Built, Code, CtorOf, Entry, MaybeHit, Pc, PlaceList, Reg};
 use crate::concat::concat;
 use crate::digits::{Base, Digits};
@@ -104,17 +105,10 @@ impl<'c> Rest<'c, '_> {
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
             Intrinsic::BinaryFromString => self.binary_of(v),
-            Intrinsic::BinaryToString => {
-                let b = self.binary(v)?;
-                let text = binary::bytes(&self.heap, b);
-                match std::str::from_utf8(&text) {
-                    Ok(_) if b.len % 8 == 0 => {
-                        let s = Value::cell(self.heap.string(&text).map_err(fault)?);
-                        self.ok(s)
-                    }
-                    _ => self.err_nil(),
-                }
-            }
+            Intrinsic::BinaryToString => match binary::to_string(&mut self.heap, v)? {
+                Some(text) => self.ok(Value::cell(text)),
+                None => self.err_nil(),
+            },
             Intrinsic::BinaryBitSize => {
                 let n = self.binary(v)?.len;
                 bigint::int(&mut self.heap, n).map_err(fault)
@@ -123,27 +117,12 @@ impl<'c> Rest<'c, '_> {
                 let n = self.binary(v)?.len.div_ceil(8);
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
-            Intrinsic::BinaryAppend => {
-                let (a, b) = (self.binary(v)?, self.binary(args.get(1))?);
-                let cell = binary::join(&mut self.heap, &[a, b]).map_err(fault)?;
-                Ok(Value::cell(cell))
-            }
             // The ASCII built-ins read whole bytes only, as the old VM's did.
-            // A last byte that is not whole is left out.
-            Intrinsic::BinaryByteAt => {
-                let b = binary::open(&self.heap, v).ok_or_else(|| not_binary(v))?;
-                let found = match self.int_of(args.get(1))? {
-                    Int::Small(i) => u64::try_from(i).ok().and_then(|i| b.whole_byte(i)),
-                    Int::Big(_) => None,
-                };
-                let n = found.map_or(-1, i64::from);
-                bigint::int(&mut self.heap, n).map_err(fault)
-            }
-            // The search starts at `from`, clamped to the binary. An empty
-            // needle is found where the search starts.
+            // A last byte that is not whole is left out. The search starts at
+            // `from`, clamped to the binary. An empty needle is found there.
             Intrinsic::BinaryIndexOf => {
-                let hay = binary::whole_bytes(&self.heap, self.binary(v)?);
-                let needle = binary::whole_bytes(&self.heap, self.binary(args.get(1))?);
+                let hay = self.opened(v)?.whole().bytes();
+                let needle = self.opened(args.get(1))?.whole().bytes();
                 let from = match self.int_of(args.get(2))? {
                     Int::Small(n) => usize::try_from(n).unwrap_or(0).min(hay.len()),
                     Int::Big(n) if n.sign() == num_bigint::Sign::Minus => 0,
@@ -152,9 +131,8 @@ impl<'c> Rest<'c, '_> {
                 let found = if needle.is_empty() {
                     Some(from)
                 } else {
-                    hay.get(from..)
-                        .and_then(|rest| rest.windows(needle.len()).position(|w| w == needle))
-                        .map(|at| from.saturating_add(at))
+                    let found = hay.get(from..).and_then(|rest| text::find(rest, &needle));
+                    found.map(|at| from.saturating_add(at))
                 };
                 match found {
                     Some(at) => {
@@ -168,24 +146,23 @@ impl<'c> Rest<'c, '_> {
             // byte gives `None`. An Int has no bounds, so no number is too
             // large.
             Intrinsic::BinaryParseInt => {
-                let digits = binary::whole_bytes(&self.heap, self.binary(v)?);
+                let digits = self.opened(v)?.whole().bytes();
                 let base = self.radix(args.get(1))?;
-                match int::of_digits(&mut self.heap, &digits, base).map_err(fault)? {
-                    Some(n) => self.some(n),
+                match int::of_digits(&digits, base) {
+                    Some(n) => {
+                        let n = n.value(&mut self.heap).map_err(fault)?;
+                        self.some(n)
+                    }
                     None => Ok(self.code.abi.none),
                 }
             }
             Intrinsic::BinaryEqIgnoreAsciiCase => {
-                let a = binary::whole_bytes(&self.heap, self.binary(v)?);
-                let b = binary::whole_bytes(&self.heap, self.binary(args.get(1))?);
+                let a = self.opened(v)?.whole().bytes();
+                let b = self.opened(args.get(1))?.whole().bytes();
                 Ok(Value::bool(a.eq_ignore_ascii_case(&b)))
             }
             Intrinsic::BinaryToAsciiLower => {
-                let mut bytes = binary::whole_bytes(&self.heap, self.binary(v)?);
-                bytes.make_ascii_lowercase();
-                Ok(Value::cell(
-                    binary::from_bytes(&mut self.heap, &bytes).map_err(fault)?,
-                ))
+                Ok(Value::cell(binary::to_ascii_lower(&mut self.heap, v)?))
             }
             // This writes lowercase hex, with a `-` before a negative
             // number's digits.
@@ -486,7 +463,8 @@ impl<'c> Rest<'c, '_> {
             Intrinsic::JsonString => {
                 let d = self.doc(v)?;
                 let text = self.tape(&d)?.string(d.idx);
-                match text.filter(|t| std::str::from_utf8(t).is_ok()) {
+                let text = text.filter(|t| std::str::from_utf8(t).is_ok());
+                match text.map(Cow::into_owned) {
                     Some(t) => {
                         let s = Value::cell(self.heap.string(&t).map_err(fault)?);
                         self.some(s)
@@ -539,6 +517,7 @@ impl<'c> Rest<'c, '_> {
                 // and its empty lines.
                 const WINDOW: u64 = http::MAX_HEAD as u64 + 16;
                 let window = binary::bytes_from(&self.heap, buf, off as u64, WINDOW);
+                let window = window.into_owned();
                 match i {
                     Intrinsic::HttpParseHead => self.parsed_request(buf, off, &window),
                     _ => self.parsed_response(buf, off, &window),
@@ -553,6 +532,7 @@ impl<'c> Rest<'c, '_> {
                     Int::Big(_) => u64::MAX,
                 };
                 let bytes = binary::bytes_from(&self.heap, buf, off as u64, u64::MAX);
+                let bytes = bytes.into_owned();
                 self.chunk_body(buf, off, &bytes, max)
             }
             Intrinsic::HttpFraming => {
@@ -566,8 +546,8 @@ impl<'c> Rest<'c, '_> {
                         cl.push(self.bytes_of(value)?);
                     }
                 }
-                let te: Vec<&[u8]> = te.iter().map(Vec::as_slice).collect();
-                let cl: Vec<&[u8]> = cl.iter().map(Vec::as_slice).collect();
+                let te: Vec<&[u8]> = te.iter().map(AsRef::as_ref).collect();
+                let cl: Vec<&[u8]> = cl.iter().map(AsRef::as_ref).collect();
                 match http::framing(&te, &cl) {
                     http::Framing::NoBody => Ok(types.no_body),
                     http::Framing::Chunked => Ok(types.chunked),
@@ -788,7 +768,9 @@ impl<'c> Rest<'c, '_> {
     /// A binary operation, with its arguments in the `PrimOp`'s order. A width
     /// or position below zero counts as 0, and a segment wider than the binary
     /// it takes from takes all of it, as in the old VM.
-    #[inline(never)]
+    // Each is a function of its own but what a pattern does for each Int it reads, so that
+    // what they need of the stack is not asked for by those.
+    #[inline(always)]
     pub(super) fn bits_op(
         &mut self,
         op: BitsOp,
@@ -797,89 +779,134 @@ impl<'c> Rest<'c, '_> {
     ) -> Result<Value, Stop> {
         let args = Operands { frame, regs };
         match op {
-            BitsOp::FromInt => {
-                let n = match self.int_of(args.get(0))? {
-                    Int::Small(n) => num_bigint::BigInt::from(n),
-                    Int::Big(n) => n,
-                };
-                let width = self.width(args.get(1))?;
-                if width > binary::MAX_BITS {
-                    return Err(Stop::HeapFull);
-                }
-                let bytes = binary::from_int(&n, width);
-                Ok(Value::cell(
-                    binary::make(&mut self.heap, &bytes, width).map_err(fault)?,
-                ))
-            }
-            BitsOp::Take => {
-                let b = self.binary(args.get(0))?;
-                let take = self.width(args.get(1))?.min(b.len);
-                Ok(Value::cell(
-                    binary::slice(&mut self.heap, b, 0, take).map_err(fault)?,
-                ))
-            }
+            BitsOp::FromInt => self.bits_of_int(args),
+            BitsOp::Take => self.take_bits(args),
             BitsOp::FromString => self.binary_of(args.get(0)),
-            BitsOp::Concat => {
-                let parts = args
-                    .iter()
-                    .map(|v| self.binary(v))
-                    .collect::<Result<Vec<Bits>, Stop>>()?;
-                Ok(Value::cell(
-                    binary::join(&mut self.heap, &parts).map_err(fault)?,
-                ))
-            }
+            BitsOp::Concat | BitsOp::Append => self.join_bits(args),
             BitsOp::BitSize => {
                 let n = self.binary(args.get(0))?.len;
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
-            BitsOp::View => {
-                let b = self.binary(args.get(0))?;
-                let (at, len) = (self.width(args.get(1))?, self.width(args.get(2))?);
-                if at.checked_add(len).is_none_or(|end| end > b.len) {
-                    return Err(Stop::broken(Broken::ReadPastEnd {
-                        at,
-                        len,
-                        bits: b.len,
-                    }));
-                }
-                Ok(Value::cell(
-                    binary::slice(&mut self.heap, b, at, len).map_err(fault)?,
-                ))
-            }
-            BitsOp::MatchPrefix => {
-                let b = self.binary(args.get(0))?;
-                let at = self.width(args.get(1))?;
-                let prefix = self.binary(args.get(2))?;
-                Ok(Value::bool(binary::has_at(&self.heap, b, at, prefix)))
-            }
-            BitsOp::ReadUtf8 => {
-                let b = self.binary(args.get(0))?;
-                let at = self.width(args.get(1))?;
-                let (cp, took) = binary::read_utf8(&self.heap, b, at).unwrap_or((0, 0));
-                let cp = Value::int(i64::from(cp));
-                let took = i64::try_from(took).ok().and_then(Value::int);
-                let pair = [cp, took];
-                let [Some(cp), Some(took)] = pair else {
-                    return Err(Stop::broken(Broken::CodePointTooBig));
-                };
-                Ok(Value::cell(
-                    self.heap.holding(Shape::TUPLE, [cp, took]).map_err(fault)?,
-                ))
-            }
+            BitsOp::View => self.view_bits(args),
+            BitsOp::MatchPrefix => self.has_bits(args),
+            BitsOp::ReadUtf8 => self.read_utf8(args),
             BitsOp::ReadInt => {
-                let b = self.binary(args.get(0))?;
-                let (at, width) = (self.width(args.get(1))?, self.width(args.get(2))?);
-                if at.checked_add(width).is_none_or(|end| end > b.len) {
-                    return Err(Stop::broken(Broken::ReadPastEnd {
-                        at,
-                        len: width,
-                        bits: b.len,
-                    }));
+                match binary::small_uint(&self.heap, args.get(0), args.get(1), args.get(2)) {
+                    Some(n) => Ok(n),
+                    None => self.read_int(args),
                 }
-                let n = binary::read_uint(&self.heap, b, at, width);
-                bigint::value(&mut self.heap, n).map_err(fault)
             }
         }
+    }
+
+    #[inline(never)]
+    fn bits_of_int(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let n = self.int_of(args.get(0))?;
+        let width = self.width(args.get(1))?;
+        if width > binary::MAX_BITS {
+            return Err(Stop::HeapFull);
+        }
+        let cell = match n {
+            Int::Small(n) => binary::of_int(&mut self.heap, n, width),
+            Int::Big(n) if width <= 64 => {
+                binary::of_int(&mut self.heap, bigint::low_word(&n), width)
+            }
+            Int::Big(n) => {
+                let bytes = binary::from_int(&n, width);
+                binary::make(&mut self.heap, &bytes, width)
+            }
+        };
+        Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    #[inline(never)]
+    fn take_bits(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let b = self.binary(args.get(0))?;
+        let take = self.width(args.get(1))?.min(b.len);
+        let cell = binary::slice(&mut self.heap, b, 0, take);
+        Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    /// The bytes of the string `v`, as a binary.
+    fn binary_of(&mut self, v: Value) -> Result<Value, Stop> {
+        Ok(Value::cell(binary::of_string(&mut self.heap, v)?))
+    }
+
+    /// The binaries `a` and `b` as a new one.
+    pub(super) fn append(&mut self, a: Value, b: Value) -> Result<Value, Stop> {
+        let parts = [self.binary(a)?, self.binary(b)?];
+        let cell = binary::join(&mut self.heap, &parts);
+        Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    #[inline(never)]
+    fn join_bits(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let parts: SmallVec<[Bits; 8]> = args
+            .iter()
+            .map(|v| self.binary(v))
+            .collect::<Result<_, Stop>>()?;
+        let cell = binary::join(&mut self.heap, &parts);
+        Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    #[inline(never)]
+    fn view_bits(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let b = self.binary(args.get(0))?;
+        let (at, len) = (self.width(args.get(1))?, self.width(args.get(2))?);
+        inside(at, len, b.len)?;
+        let cell = binary::slice(&mut self.heap, b, at, len);
+        Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    #[inline(never)]
+    fn has_bits(&self, args: Operands<'_>) -> Result<Value, Stop> {
+        let b = self.opened(args.get(0))?;
+        let at = self.width(args.get(1))?;
+        let prefix = self.opened(args.get(2))?;
+        Ok(Value::bool(binary::has_at(b, at, prefix)))
+    }
+
+    #[inline(never)]
+    fn read_utf8(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let b = self.opened(args.get(0))?;
+        let at = self.width(args.get(1))?;
+        let (cp, took) = binary::read_utf8(b, at).unwrap_or((0, 0));
+        let cp = Value::int(i64::from(cp));
+        let took = i64::try_from(took).ok().and_then(Value::int);
+        let pair = [cp, took];
+        let [Some(cp), Some(took)] = pair else {
+            return Err(Stop::broken(Broken::CodePointTooBig));
+        };
+        let cell = self.heap.holding(Shape::TUPLE, [cp, took]);
+        Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    #[inline(never)]
+    fn read_int(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let b = self.opened(args.get(0))?;
+        let (at, width) = (self.width(args.get(1))?, self.width(args.get(2))?);
+        inside(at, width, b.len())?;
+        let n = match binary::read_uint(b, at, width) {
+            Uint::Word(n) => bigint::of_wide(&mut self.heap, n.into()),
+            Uint::Big(n) => bigint::value(&mut self.heap, n),
+        };
+        n.map_err(fault)
+    }
+
+    /// Byte `index` of the binary `v`, or -1 when it has no such whole byte.
+    pub(super) fn byte_at(&self, v: Value, index: Value) -> Result<Value, Stop> {
+        let b = self.opened(v)?;
+        let found = match self.int_of(index)? {
+            Int::Small(i) => u64::try_from(i).ok().and_then(|i| b.whole_byte(i)),
+            Int::Big(_) => None,
+        };
+        Ok(found.map_or(Value::MINUS_ONE, Value::byte))
+    }
+
+    /// The binary `v`, to read.
+    #[inline]
+    fn opened(&self, v: Value) -> Result<Opened<'_>, Stop> {
+        binary::open(&self.heap, v).ok_or_else(|| not_binary(v))
     }
 
     /// The binary `v` holds.
@@ -891,10 +918,13 @@ impl<'c> Rest<'c, '_> {
     /// the old VM, and past the end of any binary when it does not fit in 64
     /// bits.
     fn width(&self, v: Value) -> Result<u64, Stop> {
-        Ok(match self.int_of(v)? {
-            Int::Small(n) => u64::try_from(n).unwrap_or(0),
-            Int::Big(n) if n.sign() == num_bigint::Sign::Minus => 0,
-            Int::Big(_) => u64::MAX,
+        Ok(match v.small_int() {
+            Some(n) => u64::try_from(n).unwrap_or(0),
+            None => match self.int_of(v)? {
+                Int::Small(n) => u64::try_from(n).unwrap_or(0),
+                Int::Big(n) if n.sign() == num_bigint::Sign::Minus => 0,
+                Int::Big(_) => u64::MAX,
+            },
         })
     }
 
@@ -918,15 +948,6 @@ impl<'c> Rest<'c, '_> {
     #[inline(never)]
     fn text_of(&self, v: Value) -> Result<Vec<u8>, Stop> {
         self.text(v).map(Text::to_vec)
-    }
-
-    /// The bytes of the string `v`, as a binary.
-    fn binary_of(&mut self, v: Value) -> Result<Value, Stop> {
-        let text = self.text(v)?;
-        let bits = binary::bit_len(text.len()).ok_or(Stop::HeapFull)?;
-        let words = binary::words(text.bytes(), bits);
-        let cell = binary::owner(&mut self.heap, &words).map_err(fault)?;
-        Ok(Value::cell(cell))
     }
 
     /// A new array of the pieces `cuts` of the string `v`.
@@ -1176,8 +1197,8 @@ impl<'c> Rest<'c, '_> {
     }
 
     /// The bytes of the binary `v`, the last one padded with zero bits.
-    fn bytes_of(&self, v: Value) -> Result<Vec<u8>, Stop> {
-        Ok(binary::bytes(&self.heap, self.binary(v)?))
+    fn bytes_of(&self, v: Value) -> Result<Cow<'_, [u8]>, Stop> {
+        Ok(self.opened(v)?.bytes())
     }
 
     /// The byte offset `v` into `buf`, clamped to the buffer as `h1`'s
@@ -1346,9 +1367,9 @@ impl<'c> Rest<'c, '_> {
     }
 
     /// The bytes of the binary `v`, or `None` when it is not whole bytes.
-    fn whole_bytes(&self, v: Value) -> Result<Option<Vec<u8>>, Stop> {
-        let b = self.binary(v)?;
-        Ok((b.len % 8 == 0).then(|| binary::bytes(&self.heap, b)))
+    fn whole_bytes(&self, v: Value) -> Result<Option<Cow<'_, [u8]>>, Stop> {
+        let b = self.opened(v)?;
+        Ok(b.len().is_multiple_of(8).then(|| b.bytes()))
     }
 
     /// `Ok` of a new binary holding `bytes`.
@@ -1866,6 +1887,15 @@ fn wrong_arity(entry: &Entry, argc: usize) -> Stop {
 #[inline(never)]
 fn no_func(func: FuncIdx) -> Stop {
     Stop::missing(Missing::NoFunc(func))
+}
+
+/// That a binary of `bits` bits has `len` of them from bit `at`.
+#[inline]
+fn inside(at: u64, len: u64, bits: u64) -> Result<(), Stop> {
+    match at.checked_add(len) {
+        Some(end) if end <= bits => Ok(()),
+        Some(_) | None => Err(Stop::broken(Broken::ReadPastEnd { at, len, bits })),
+    }
 }
 
 /// The stop for a binary operation on `v`, which is no binary.

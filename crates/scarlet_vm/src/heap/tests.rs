@@ -2237,27 +2237,40 @@ fn only_a_cell_in_the_arena_has_short_words() {
     assert_eq!(heap.data(long).len(), 254);
 }
 
-/// Only a string is a string that has one holder, and only while it has one.
+/// A cell is one of a kind that has one holder only when it is of that kind, and only while it
+/// has one.
 #[test]
-fn a_string_is_alone_while_it_has_one_holder() {
+fn a_cell_is_alone_while_it_has_one_holder() {
+    let kinds = [
+        Kind::String,
+        Kind::Binary,
+        Kind::BigInt,
+        Kind::BinarySlice,
+        Kind::Tuple,
+        Kind::ArrayBranch,
+    ];
     let mut heap = Heap::default();
-    for len in [0, 9, 3000] {
-        let cell = heap.string(&vec![b'a'; len]).expect("room");
-        assert!(heap.is_string_alone(cell));
-        for (holders, alone) in [
-            (2, false),
-            (1, true),
-            (0, false),
-            (-1, false),
-            (i32::MAX, false),
-        ] {
-            heap.say_held(cell, holders);
-            assert_eq!(heap.is_string_alone(cell), alone, "{holders}");
+    for (of, per_word) in [(Kind::String, 8), (Kind::Binary, 64)] {
+        for words in [2, 3, 252, 376] {
+            let mut data = vec![0; words];
+            data[0] = (words as u64 - 1) * per_word;
+            let cell = heap.make(of, &data).expect("room");
+            assert!(heap.is_alone(cell, of));
+            for (holders, alone) in [
+                (2, false),
+                (1, true),
+                (0, false),
+                (-1, false),
+                (i32::MAX, false),
+            ] {
+                heap.say_held(cell, holders);
+                assert_eq!(heap.is_alone(cell, of), alone, "{holders}");
+            }
         }
-    }
-    for kind in [Kind::Binary, Kind::BigInt, Kind::Tuple, Kind::ArrayBranch] {
-        let cell = heap.make(kind, &[0, 0]).expect("room");
-        assert!(!heap.is_string_alone(cell), "{kind:?}");
+        for kind in kinds.into_iter().filter(|kind| *kind != of) {
+            let cell = heap.make(kind, &[0, 0, 0]).expect("room");
+            assert!(!heap.is_alone(cell, of), "{kind:?}");
+        }
     }
 }
 

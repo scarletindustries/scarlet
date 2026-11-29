@@ -223,7 +223,7 @@ struct Translator<'c, 'p> {
     reads: HashMap<LocalId, u32>,
     /// Each local met so far that is a constant number.
     numbers: HashMap<LocalId, Number>,
-    /// Each local met so far that is a literal string.
+    /// Each local met so far that is a literal string or binary.
     literals: HashSet<LocalId>,
     /// [`Draft::misses`].
     misses: Vec<Miss>,
@@ -543,7 +543,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                         if let Some(n) = number(c) {
                             self.numbers.insert(bind.id, n);
                         }
-                        if let Some(Const::String(_)) = c {
+                        if let Some(Const::String(_) | Const::Binary { .. }) = c {
                             self.literals.insert(bind.id);
                         }
                     }
@@ -1263,6 +1263,18 @@ impl<'c, 'p> Translator<'c, 'p> {
                 args,
             } if let [a] = args.as_slice() => Ins::FloatFromInt { dst, a: src(*a) },
             Atom::Intrinsic {
+                intrinsic: Intrinsic::BinaryAppend,
+                args,
+            } if args.len() == 2 => self.bits(dst, BitsOp::Append, args)?,
+            Atom::Intrinsic {
+                intrinsic: Intrinsic::BinaryByteAt,
+                args,
+            } if let [bin, index] = args.as_slice() => Ins::ByteAt {
+                dst,
+                bin: src(*bin),
+                index: src(*index),
+            },
+            Atom::Intrinsic {
                 intrinsic: Intrinsic::InternalStackDepth,
                 args,
             } if args.is_empty() => Ins::StackDepth { dst },
@@ -1361,18 +1373,6 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
-    /// `locals`, for an instruction that looks at each.
-    fn looks<const N: usize>(
-        &mut self,
-        locals: &[LocalId],
-    ) -> Result<Fit<Looks<VReg, N>, LookList>, Unfit> {
-        let regs: Vec<VReg> = locals.iter().copied().map(of).collect();
-        Ok(match Looks::new(&regs) {
-            Some(few) => Fit::Inline(few),
-            None => Fit::Listed(LookList(self.reg_list(&regs)?)),
-        })
-    }
-
     /// The instruction that joins `parts` in `dst`. Only one of two strings whose first is no
     /// literal asks to take that. A longer join seldom has room behind its first part, and to
     /// look costs more than it saves.
@@ -1429,9 +1429,27 @@ impl<'c, 'p> Translator<'c, 'p> {
     }
 
     fn bits(&mut self, dst: Dst<VReg>, op: BitsOp, args: &[LocalId]) -> Result<Ins<VReg>, Unfit> {
-        Ok(match self.looks(args)? {
-            Fit::Inline(args) => Ins::Bits { dst, op, args },
-            Fit::Listed(args) => Ins::BitsWide { dst, op, args },
+        let regs: Vec<VReg> = args.iter().copied().map(of).collect();
+        let is_literal = args.first().is_some_and(|l| self.literals.contains(l));
+        let args = match op {
+            BitsOp::Append if !is_literal && regs.len() == 2 => Joins::asking(&regs),
+            BitsOp::Append
+            | BitsOp::FromInt
+            | BitsOp::Take
+            | BitsOp::FromString
+            | BitsOp::Concat
+            | BitsOp::BitSize
+            | BitsOp::View
+            | BitsOp::MatchPrefix
+            | BitsOp::ReadUtf8
+            | BitsOp::ReadInt => Joins::looking(&regs),
+        };
+        Ok(match args {
+            Some(args) => Ins::Bits { dst, op, args },
+            None => {
+                let args = LookList(self.reg_list(&regs)?);
+                Ins::BitsWide { dst, op, args }
+            }
         })
     }
 
@@ -1499,6 +1517,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             PrimOp::BinaryFromInt => bits(self, BitsOp::FromInt, Arity::Two),
             PrimOp::BinaryTake => bits(self, BitsOp::Take, Arity::Two),
             PrimOp::BinaryFromString => bits(self, BitsOp::FromString, Arity::One),
+            PrimOp::BinaryConcatMany if args.len() == 2 => self.bits(dst, BitsOp::Append, args),
             PrimOp::BinaryConcatMany => self.bits(dst, BitsOp::Concat, args),
             PrimOp::BinaryBitSize => bits(self, BitsOp::BitSize, Arity::One),
             PrimOp::BinaryView => bits(self, BitsOp::View, Arity::Three),

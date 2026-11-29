@@ -281,6 +281,15 @@ pub(super) mod of {
         }
     }
 
+    /// An append of `b` to `a` that takes `a` if it may.
+    pub(crate) fn append(dst: u32, a: u32, b: u32) -> Ins<VReg> {
+        Ins::Bits {
+            dst: Dst(VReg(dst)),
+            op: BitsOp::Append,
+            args: Joins::asking(&[a, b].map(VReg)).expect("two"),
+        }
+    }
+
     /// The first element of the array in `src` to `head`, when something is to have it,
     /// and the others to `tail`, or the run continues at `miss`.
     pub(crate) fn uncons(head: Option<u32>, tail: u32, src: u32, miss: u32) -> Ins<VReg> {

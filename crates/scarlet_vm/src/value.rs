@@ -200,6 +200,14 @@ impl Value {
             .then_some(Value(TAG_INT | n.cast_unsigned()))
     }
 
+    pub(crate) const MINUS_ONE: Value = Value(u64::MAX);
+
+    /// The small Int `b`.
+    #[inline(always)]
+    pub(crate) fn byte(b: u8) -> Value {
+        Value(TAG_INT | u64::from(b))
+    }
+
     /// `x` as a Float, or `None` when it is NaN or infinite, which no Float
     /// is (`docs/semantics.md`). So no Float's word is a tagged one.
     #[inline]

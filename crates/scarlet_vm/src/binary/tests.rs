@@ -1,8 +1,40 @@
 use super::*;
 
+mod appends;
+
+/// `bits`, each a byte, as a binary has them.
+fn packed(bits: &[u8]) -> Vec<u8> {
+    let byte = |b: &[u8]| b.iter().zip((0..8).rev()).fold(0, |n, (b, k)| n | b << k);
+    bits.chunks(8).map(byte).collect()
+}
+
 fn owner(heap: &mut Heap, bytes: &[u8], len: u64) -> Bits {
     let cell = make(heap, bytes, len).expect("room");
     bits(heap, Value::cell(cell)).expect("a binary")
+}
+
+fn equal(heap: &Heap, a: Bits, b: Bits) -> bool {
+    a.len == b.len && opened(heap, a).same(opened(heap, b))
+}
+
+/// The `width` bits of `b` from bit `at`, as an Int.
+fn uint(heap: &Heap, b: Bits, at: u64, width: u64) -> BigInt {
+    match read_uint(opened(heap, b), at, width) {
+        Uint::Word(n) => n.into(),
+        Uint::Big(n) => n,
+    }
+}
+
+fn whole_bytes(heap: &Heap, b: Bits) -> Vec<u8> {
+    opened(heap, b).whole().bytes().into_owned()
+}
+
+fn starts_with(heap: &Heap, b: Bits, at: u64, prefix: Bits) -> bool {
+    has_at(opened(heap, b), at, opened(heap, prefix))
+}
+
+fn utf8(heap: &Heap, b: Bits, at: u64) -> Option<(u32, u64)> {
+    read_utf8(opened(heap, b), at)
 }
 
 #[test]
@@ -41,8 +73,8 @@ fn slices_read_through_to_the_owner() {
     let s2 = bits(&heap, Value::cell(s2)).expect("a slice");
     // Bits 5..14 of the owner: 1 0 0 0 0 1 1 0 1.
     assert_eq!(bytes(&heap, s2), vec![0b1000_0110, 0b1000_0000]);
-    assert_eq!(read_uint(&heap, s2, 0, 9), BigInt::from(0b1_0000_1101));
-    assert_eq!(read_uint(&heap, s2, 5, 8), BigInt::from(0b1101_0000));
+    assert_eq!(uint(&heap, s2, 0, 9), BigInt::from(0b1_0000_1101));
+    assert_eq!(uint(&heap, s2, 5, 4), BigInt::from(0b1101));
     let want = owner(&mut heap, &[0b1000_0110, 0b1000_0000], 9);
     assert!(equal(&heap, s2, want));
 }
@@ -73,7 +105,7 @@ fn the_same_bits_are_equal_from_any_bit_on() {
             let all = bits(&heap, Value::cell(all)).expect("a binary");
             Bits { at, len, ..all }
         });
-        let want = bytes(&heap, part);
+        let want = bytes(&heap, part).into_owned();
         for a in copies {
             assert_eq!(bytes(&heap, a), want);
             let words: Vec<u64> = opened(&heap, a).words().collect();
@@ -93,8 +125,8 @@ fn the_same_bits_are_equal_from_any_bit_on() {
             let before = Bits { len: 69, ..around };
             let moved = join(&mut heap, &[before, other, around]).expect("room");
             let moved = bits(&heap, Value::cell(moved)).expect("a binary");
-            assert!(has_at(&heap, moved, 69, other));
-            assert!(!has_at(&heap, moved, 69, part), "bit {flip} of {len}");
+            assert!(starts_with(&heap, moved, 69, other));
+            assert!(!starts_with(&heap, moved, 69, part), "bit {flip} of {len}");
             let moved = Bits {
                 at: 69,
                 len,
@@ -148,10 +180,10 @@ fn join_packs_at_any_bit() {
 fn utf8_reads_one_code_point_or_none() {
     let mut heap = Heap::default();
     let b = owner(&mut heap, "é!".as_bytes(), 24);
-    assert_eq!(read_utf8(&heap, b, 0), Some(('é' as u32, 16)));
-    assert_eq!(read_utf8(&heap, b, 16), Some(('!' as u32, 8)));
-    assert_eq!(read_utf8(&heap, b, 8), None);
-    assert_eq!(read_utf8(&heap, b, 24), None);
+    assert_eq!(utf8(&heap, b, 0), Some(('é' as u32, 16)));
+    assert_eq!(utf8(&heap, b, 16), Some(('!' as u32, 8)));
+    assert_eq!(utf8(&heap, b, 8), None);
+    assert_eq!(utf8(&heap, b, 24), None);
 }
 
 /// Binaries of every shape, as a cell and as a literal, in one heap.
@@ -233,17 +265,18 @@ fn same(heap: &mut Heap, a: Bits, b: Bits, values: [Value; 2]) {
             let [x, y] = [a, b].map(|x| byte_range(heap, x, from, n));
             assert_eq!(x, y);
             assert_eq!(bytes_from(heap, a, from, n), bytes_from(heap, b, from, n));
-            if let Some(x) = x {
-                assert!(bytes_are(heap, a, from, &x) && bytes_are(heap, b, from, &x));
-            }
         }
     }
     for at in [0, 1, 8, 24, 72, a.len] {
-        assert_eq!(read_utf8(heap, a, at), read_utf8(heap, b, at));
-        assert_eq!(read_uint(heap, a, at, 70), read_uint(heap, b, at, 70));
+        assert_eq!(utf8(heap, a, at), utf8(heap, b, at));
+        for width in [0, 1, 8, 50, 51, 64, 65, 70] {
+            if at + width <= a.len {
+                assert_eq!(uint(heap, a, at, width), uint(heap, b, at, width));
+            }
+        }
     }
-    assert!(has_at(heap, a, 0, b) && has_at(heap, b, 0, a));
-    assert!(!has_at(heap, b, 1, a) || a.len == 0);
+    assert!(starts_with(heap, a, 0, b) && starts_with(heap, b, 0, a));
+    assert!(!starts_with(heap, b, 1, a) || a.len == 0);
     let joined = [[a, b, a], [b, a, b]].map(|parts| join(heap, &parts).expect("room"));
     let [x, y] = joined.map(|c| bits(heap, Value::cell(c)).expect("a binary"));
     assert!(equal(heap, x, y));
@@ -267,7 +300,7 @@ fn a_slice_of_a_literal_holds_no_cell() {
     assert_eq!(heap.unique(first), Ok(true));
     heap.release(first).expect("live");
     let part = bits(&heap, Value::cell(second)).expect("a slice");
-    assert_eq!(bytes(&heap, part), [2]);
+    assert_eq!(*bytes(&heap, part), [2]);
     assert!(heap.audit(std::iter::once(Value::cell(second))).is_ok());
     heap.release(second).expect("live");
     assert_eq!(heap.live(), 0);
@@ -307,18 +340,15 @@ fn spare_words_are_no_part_of_a_binary() {
         }
         assert_eq!(bytes(&heap, a), want, "{len}");
         assert_eq!(whole_bytes(&heap, a), want[..to_usize(len / 8)], "{len}");
-        assert_eq!(bytes_from(&heap, a, 3, 9000), want[3..to_usize(len / 8)]);
+        assert_eq!(*bytes_from(&heap, a, 3, 9000), want[3..to_usize(len / 8)]);
         assert_eq!(byte_range(&heap, a, 0, len / 8 + 1), None, "{len}");
         assert_eq!(text(&heap, a), text(&heap, b), "{len}");
         assert!(crate::eq::equal(&heap, vx, vy) && crate::eq::equal(&heap, vy, vx));
         assert_eq!(crate::hash::hash(&heap, vx), crate::hash::hash(&heap, vy));
         assert_eq!(word(&heap, a, len / 64), None, "{len}");
         assert_eq!(opened(&heap, a).whole_byte(len / 8), None, "{len}");
-        assert_eq!(
-            read_uint(&heap, a, len - 5, 70),
-            read_uint(&heap, b, len - 5, 70)
-        );
-        assert_eq!(read_utf8(&heap, a, len), None);
+        assert_eq!(uint(&heap, a, len - 5, 5), uint(&heap, b, len - 5, 5));
+        assert_eq!(utf8(&heap, a, len), None);
         let mut held = vec![vx, vy];
         for from in [0, 1, 8, 64, 65, len - 70, len - 64, len - 1, len] {
             let [p, q] = [a, b].map(|of| slice(&mut heap, of, from, len - from).expect("room"));
@@ -332,7 +362,7 @@ fn spare_words_are_no_part_of_a_binary() {
                 crate::eq::equal(&heap, Value::cell(copy), vq),
                 "{len} from {from}"
             );
-            assert!(has_at(&heap, a, from, p), "{len} from {from}");
+            assert!(starts_with(&heap, a, from, p), "{len} from {from}");
             held.extend([vp, vq, Value::cell(copy)]);
         }
         heap.audit(held.into_iter()).expect("a whole heap");
@@ -621,4 +651,390 @@ fn a_concat_of_a_freed_array_stops_the_run() {
     let got = concat(&mut heap, stored.expect("stored")).map(Value::bits);
     let stop = Stop::broken(Broken::NoArrayElement { index: 0 });
     assert_eq!(got, Err(stop));
+}
+
+/// The bits `at` to `at + width` of `bits` as an Int.
+fn int_of(bits: &[u8], at: u64, width: u64) -> BigInt {
+    let bits = &bits[to_usize(at)..to_usize(at + width)];
+    bits.iter().fold(BigInt::from(0), |n, b| n * 2 + *b)
+}
+
+/// An Int is read from any bit on, of any width, whether it is done the short way or not.
+#[test]
+fn an_int_is_read_from_any_bit_on() {
+    let mut heap = Heap::default();
+    heap.spoil_all_sizes();
+    for of in [1, 50, 64, 65, 130, 200, 257] {
+        let whole = owner(&mut heap, &noise(40), of);
+        heap.spoil(&[whole.owner.as_cell().expect("an owner")]);
+        for from in (0..=of).filter(|n| n % 7 < 3 || *n > of - 3) {
+            let cut = slice(&mut heap, whole, from, of - from).expect("room");
+            let cut = Value::cell(cut);
+            let b = bits(&heap, cut).expect("a slice");
+            let all = each_bit(&heap, b);
+            for at in (0..=b.len).filter(|n| n % 5 < 2 || *n + 66 > b.len) {
+                for width in 0..=(b.len - at).min(132) {
+                    let want = int_of(&all, at, width);
+                    assert_eq!(uint(&heap, b, at, width), want, "{of} {from} {at} {width}");
+                    let [a, w] = [at, width].map(|n| Value::int(n as i64).expect("small"));
+                    let got = small_uint(&heap, cut, a, w).map(|v| v.small_int());
+                    let want = i64::try_from(want).ok();
+                    let want = (1..=50).contains(&width).then_some(want);
+                    assert_eq!(got, want, "{of} {from} {at} {width}");
+                }
+                // Past its end it has none.
+                for width in [b.len - at + 1, 50, 51, 64] {
+                    let [a, w] = [at, width].map(|n| Value::int(n as i64).expect("small"));
+                    let short = at + width <= b.len && width <= 50;
+                    let got = small_uint(&heap, cut, a, w).is_some();
+                    assert_eq!(got, short && width > 0, "{of} {from} {at} {width}");
+                }
+            }
+        }
+    }
+    let v = owner(&mut heap, &noise(40), 320).owner;
+    let n = |n: i64| Value::int(n).expect("small");
+    let most = n((1 << 50) - 1);
+    let big = Value::cell(heap.big_int(&(BigInt::from(1) << 70)).expect("room"));
+    for (at, width) in [
+        (n(-1), n(8)),
+        (n(8), n(-8)),
+        (most, n(8)),
+        (n(8), most),
+        (most, most),
+        (n(320), n(1)),
+        (big, n(8)),
+        (n(8), big),
+        (Value::NIL, n(8)),
+        (Value::float(0.0), n(8)),
+    ] {
+        assert!(
+            small_uint(&heap, v, at, width).is_none(),
+            "{at:?} {width:?}"
+        );
+    }
+    for v in [big, Value::NIL, n(5)] {
+        assert!(small_uint(&heap, v, n(0), n(8)).is_none());
+    }
+    assert_eq!(
+        small_uint(&heap, v, n(0), n(8)).map(Value::small_int),
+        Some(Some(89))
+    );
+}
+
+/// The bytes of a slice from any bit on are the bits, and where they are whole bytes of the
+/// owner they are where they lie.
+#[test]
+fn bytes_are_read_from_any_bit_on() {
+    let mut heap = Heap::default();
+    let whole = owner(&mut heap, &noise(60), 480);
+    for at in 0..=130 {
+        for len in 0..=130 {
+            let part = Bits { at, len, ..whole };
+            let all = each_bit(&heap, part);
+            let want = packed(&all);
+            let one_by_one: Vec<u8> = (0..len.div_ceil(8))
+                .map(|i| {
+                    let left = (len - i * 8).min(8);
+                    let n = int_of(&all, i * 8, left) << (8 - left);
+                    u8::try_from(n).expect("a byte")
+                })
+                .collect();
+            assert_eq!(want, one_by_one);
+            let got = bytes(&heap, part);
+            assert_eq!(*got, *want, "{at} {len}");
+            let lie = matches!(got, Cow::Borrowed(_));
+            assert_eq!(lie, at % 8 == 0 && len % 8 == 0, "{at} {len}");
+            let n = to_usize(len / 8);
+            assert_eq!(whole_bytes(&heap, part), want[..n], "{at} {len}");
+            let b = opened(&heap, part);
+            for i in 0..=n + 1 {
+                let want = want.get(i).copied().filter(|_| i < n);
+                assert_eq!(b.whole_byte(i as u64), want, "{at} {len} {i}");
+            }
+            for (from, some) in [(0, 2), (1, 3), (3, 0), (n, 1), (n + 1, 1), (2, 99)] {
+                let cut = want[..n].iter().skip(from).take(some).copied();
+                let cut: Vec<u8> = cut.collect();
+                let (from, some) = (from as u64, some as u64);
+                assert_eq!(
+                    *bytes_from(&heap, part, from, some),
+                    *cut,
+                    "{at} {len} {from}"
+                );
+                let range = byte_range(&heap, part, from, some);
+                let inside = from + some <= n as u64;
+                assert_eq!(
+                    range.map(Cow::into_owned),
+                    inside.then_some(cut),
+                    "{at} {len}"
+                );
+            }
+        }
+    }
+    let far = Bits { len: 80, ..whole };
+    for (from, n) in [
+        (u64::MAX, 1),
+        (1, u64::MAX),
+        (1 << 61, 1 << 61),
+        (u64::MAX, u64::MAX),
+    ] {
+        assert!(byte_range(&heap, far, from, n).is_none());
+        let want: &[u8] = if from == 1 { &noise(10)[1..] } else { &[] };
+        assert_eq!(*bytes_from(&heap, far, from, n), *want);
+    }
+    for (i, byte) in (0..).zip(noise(60)) {
+        assert_eq!(near_byte(&heap, whole.owner, i), Some(byte));
+    }
+    for i in [i64::MIN, -1, 60, i64::MAX] {
+        assert_eq!(near_byte(&heap, whole.owner, i), None);
+    }
+    assert_eq!(opened(&heap, whole).whole_byte(u64::MAX), None);
+}
+
+/// A binary that is no owner, or is no cell, is not read the near way.
+#[test]
+fn only_an_owner_is_read_the_near_way() {
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = Value::frozen(freezing.binary(&[1, 2, 3], 24).expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    let text = Value::cell(heap.string(b"abc").expect("room"));
+    let of = bits(&heap, lit).expect("a binary");
+    let cut = Value::cell(slice(&mut heap, of, 0, 24).expect("room"));
+    for v in [lit, text, cut, Value::NIL] {
+        assert_eq!(near_byte(&heap, v, 0), None, "{v:?}");
+    }
+    for len in [0, 7, 8, 9, 15, 16, 16_127, 16_128, 16_129, 20_000] {
+        let b = owner(&mut heap, &noise(2500), len);
+        heap.spoil(&[b.owner.as_cell().expect("an owner")]);
+        let whole = (len / 8) as i64;
+        for i in [0, 1, whole - 1, whole, whole + 1] {
+            let want = (0..whole).contains(&i).then(|| noise(2500)[i as usize]);
+            assert_eq!(near_byte(&heap, b.owner, i), want, "{len} {i}");
+        }
+    }
+}
+
+/// The low bits of an Int of any width are its two's complement, as the long way has them.
+#[test]
+fn an_int_of_any_width_is_its_low_bits() {
+    let mut heap = Heap::default();
+    heap.spoil_all_sizes();
+    let edges = [
+        0,
+        1,
+        5,
+        127,
+        255,
+        256,
+        1 << 31,
+        1 << 49,
+        (1 << 50) - 1,
+        i64::MAX,
+    ];
+    for n in edges.into_iter().flat_map(|n: i64| [n, -n, !n]) {
+        let widths = (0..=200).chain([255, 256, 2000, 16_127, 16_128, 16_129, 30_000]);
+        for width in widths {
+            let cell = of_int(&mut heap, n, width).expect("room");
+            heap.spoil(&[cell]);
+            assert!(audit_owner(&heap, cell), "{n} {width}");
+            let b = bits(&heap, Value::cell(cell)).expect("a binary");
+            assert_eq!(b.len, width);
+            assert_eq!(*bytes(&heap, b), from_int(&n.into(), width), "{n} {width}");
+            heap.discard(cell).expect("live");
+        }
+        for more in [0u128, 1 << 64, 1 << 90] {
+            let big = BigInt::from(n) + BigInt::from(more);
+            for big in [big.clone(), -big] {
+                let low = crate::bigint::low_word(&big);
+                for width in 1..=64 {
+                    let cell = of_int(&mut heap, low, width).expect("room");
+                    let b = bits(&heap, Value::cell(cell)).expect("a binary");
+                    assert_eq!(*bytes(&heap, b), from_int(&big, width), "{big} {width}");
+                    heap.discard(cell).expect("live");
+                }
+            }
+        }
+    }
+    assert_eq!(of_int(&mut heap, 1, MAX_BITS + 1).err(), Some(Fault::Full));
+    assert_eq!(heap.live(), 0);
+}
+
+/// A string of the bytes of a binary is made when they are UTF-8, from any bit on and of any
+/// length, with junk in all the space it may go to, and a binary of a string's bytes gives
+/// them back.
+#[test]
+fn a_string_and_its_bytes_are_made_of_each_other() {
+    let text: String = "aé漢😀".chars().cycle().take(1200).collect();
+    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let mut heap = Heap::default();
+    heap.spoil_all_sizes();
+    let lens = ends
+        .iter()
+        .copied()
+        .filter(|n| *n < 160 || (2000..2030).contains(n));
+    for len in lens {
+        let want = &text[..len];
+        let s = heap.string(want.as_bytes()).expect("room");
+        let made = of_string(&mut heap, Value::cell(s)).expect("room");
+        heap.spoil(&[made, s]);
+        assert!(audit_owner(&heap, made), "{len}");
+        let b = bits(&heap, Value::cell(made)).expect("a binary");
+        assert_eq!(*bytes(&heap, b), *want.as_bytes(), "{len}");
+        for before in [0, 1, 3, 8, 13, 64, 65] {
+            let front = owner(&mut heap, &noise(20), before);
+            let back = owner(&mut heap, &[0xFF], 5);
+            let all = join(&mut heap, &[front, b, back]).expect("room");
+            let of = bits(&heap, Value::cell(all)).expect("a binary");
+            let cut = slice(&mut heap, of, before, b.len).expect("room");
+            let got = to_string(&mut heap, Value::cell(cut));
+            let got = got.expect("a binary").expect("UTF-8");
+            heap.spoil(&[got]);
+            assert!(heap.string_is(got, want.as_bytes()), "{len} {before}");
+            assert!(text::audit(&heap, got), "{len} {before}");
+            for c in [got, cut, all] {
+                heap.release(c).expect("live");
+            }
+            for b in [front, back] {
+                heap.release(b.owner.as_cell().expect("an owner"))
+                    .expect("live");
+            }
+        }
+        heap.release(made).expect("live");
+        heap.release(s).expect("live");
+    }
+    for (bad, len) in [
+        (&b"\xff"[..], 8),
+        (b"abcdefgh\x80", 72),
+        (b"ab\xe6\xbc", 32),
+        (b"abc", 23),
+        (b"abc", 1),
+        (b"\xed\xa0\x80", 24),
+        (b"\xc0\x80", 16),
+        (&[b'a'; 40], 319),
+    ] {
+        let b = owner(&mut heap, bad, len);
+        let shifted = owner(&mut heap, &[0], 3);
+        let all = join(&mut heap, &[shifted, b]).expect("room");
+        let of = bits(&heap, Value::cell(all)).expect("a binary");
+        let cut = slice(&mut heap, of, 3, len).expect("room");
+        let made = heap.made();
+        for v in [b.owner, Value::cell(cut)] {
+            assert_eq!(to_string(&mut heap, v), Ok(None), "{bad:?}");
+        }
+        assert_eq!(heap.made(), made);
+        for c in [cut, all] {
+            heap.release(c).expect("live");
+        }
+        for b in [b, shifted] {
+            heap.release(b.owner.as_cell().expect("an owner"))
+                .expect("live");
+        }
+    }
+    assert_eq!(heap.live(), 0);
+}
+
+/// What is made of a binary or a string that the heap has no room for is refused, and nothing
+/// is made. So is what is made of neither.
+#[test]
+fn what_is_made_of_a_binary_with_no_room_is_refused() {
+    for len in [1, 8, 9, 16, 17, 128, 200, 2017] {
+        let mut heap = Heap::default();
+        let b = owner(&mut heap, &vec![b'A'; len], len as u64 * 8).owner;
+        let s = Value::cell(heap.string(&vec![b'A'; len]).expect("room"));
+        let used = heap.words_used();
+        heap.limit_to(used);
+        let made = heap.made();
+        assert_eq!(to_string(&mut heap, b).err(), Some(Stop::HeapFull));
+        assert_eq!(of_string(&mut heap, s).err(), Some(Stop::HeapFull));
+        assert_eq!(to_ascii_lower(&mut heap, b).err(), Some(Stop::HeapFull));
+        assert_eq!(
+            of_int(&mut heap, 1, len as u64 * 8).err(),
+            Some(Fault::Full)
+        );
+        assert_eq!((heap.made(), heap.live()), (made, 2), "{len}");
+        for v in [s, Value::NIL] {
+            let stop = || Some(Stop::broken(Broken::NotBinary(v.view())));
+            assert_eq!(to_string(&mut heap, v).err(), stop());
+            assert_eq!(to_ascii_lower(&mut heap, v).err(), stop());
+        }
+        let stop = Stop::broken(Broken::NotString(b.view()));
+        assert_eq!(of_string(&mut heap, b).err(), Some(stop));
+        heap.audit([b, s].into_iter()).expect("a whole heap");
+    }
+}
+
+/// The letters of ASCII are made lower case from any bit on, and no other byte is changed. A
+/// last byte that is not whole is left out.
+#[test]
+fn letters_of_ascii_are_made_lower_case() {
+    let all: Vec<u8> = (0..=255).chain(0..=255).collect();
+    let mut heap = Heap::default();
+    heap.spoil_all_sizes();
+    let whole = owner(&mut heap, &all, 4096);
+    for at in [0, 1, 8, 63, 64, 75] {
+        for len in (0..=140).chain([1000, 2048, 4000]) {
+            let cut = slice(&mut heap, whole, at, len).expect("room");
+            let got = to_ascii_lower(&mut heap, Value::cell(cut)).expect("room");
+            heap.spoil(&[got]);
+            assert!(audit_owner(&heap, got), "{at} {len}");
+            let mut want = whole_bytes(&heap, Bits { at, len, ..whole });
+            want.make_ascii_lowercase();
+            let b = bits(&heap, Value::cell(got)).expect("a binary");
+            assert_eq!(b.len, len / 8 * 8);
+            assert_eq!(*bytes(&heap, b), *want, "{at} {len}");
+            heap.release(got).expect("live");
+            heap.release(cut).expect("live");
+        }
+    }
+}
+
+/// A code point is read from any bit on, and one that is cut off is none.
+#[test]
+fn utf8_is_read_from_any_bit_on() {
+    let mut heap = Heap::default();
+    for before in 0..=70 {
+        for c in [
+            'a',
+            '\u{7f}',
+            '\u{80}',
+            'é',
+            '\u{7ff}',
+            '\u{800}',
+            '漢',
+            '\u{ffff}',
+            '😀',
+            '\u{10ffff}',
+        ] {
+            let text = c.to_string();
+            let front = owner(&mut heap, &noise(20), before);
+            let part = owner(&mut heap, text.as_bytes(), text.len() as u64 * 8);
+            let all = join(&mut heap, &[front, part]).expect("room");
+            let b = bits(&heap, Value::cell(all)).expect("a binary");
+            let len = text.len() as u64 * 8;
+            assert_eq!(utf8(&heap, b, before), Some((c as u32, len)));
+            for cut in 1..=len {
+                let short = Bits {
+                    len: b.len - cut,
+                    ..b
+                };
+                assert_eq!(utf8(&heap, short, before), None, "{c} {cut}");
+            }
+        }
+    }
+    for bad in [
+        &b"\x80"[..],
+        b"\xc0\x80",
+        b"\xe0\x80\x80",
+        b"\xed\xa0\x80",
+        b"\xf4\x90\x80\x80",
+        b"\xff",
+        b"\xe6a\x80",
+    ] {
+        let b = owner(&mut heap, bad, bad.len() as u64 * 8);
+        assert_eq!(utf8(&heap, b, 0), None, "{bad:?}");
+    }
+    let b = owner(&mut heap, b"abc", 24);
+    for at in [24, 25, 1 << 40, u64::MAX] {
+        assert_eq!(utf8(&heap, b, at), None);
+    }
 }

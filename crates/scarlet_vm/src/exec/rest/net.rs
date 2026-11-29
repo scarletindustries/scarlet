@@ -123,6 +123,7 @@ impl Rest<'_, '_> {
                     let unaligned = self.net_types()?.unaligned_binary;
                     return self.err(unaligned);
                 };
+                let bytes = bytes.into_owned();
                 match self.host.write(conn, &[&bytes]) {
                     Ok(()) => self.ok(Value::NIL),
                     Err(e) => self.net_err(e),
@@ -137,7 +138,7 @@ impl Rest<'_, '_> {
                         let unaligned = self.net_types()?.unaligned_binary;
                         return self.err(unaligned);
                     };
-                    bytes.push(b);
+                    bytes.push(b.into_owned());
                 }
                 let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
                 match self.host.write(conn, &slices) {
@@ -196,6 +197,7 @@ impl Rest<'_, '_> {
                     let e = self.build(transport, [unaligned])?;
                     return self.err(e);
                 };
+                let bytes = bytes.into_owned();
                 match self.host.tls_write(conn, &bytes) {
                     Ok(()) => self.ok(Value::NIL),
                     Err(e) => self.tls_err(e),

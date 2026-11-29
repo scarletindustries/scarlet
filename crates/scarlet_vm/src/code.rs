@@ -444,9 +444,7 @@ fn built(i: Intrinsic, argc: usize) -> bool {
         | Intrinsic::IntBitwiseXor
         | Intrinsic::IntBitwiseShiftLeft
         | Intrinsic::IntBitwiseShiftRight => 2,
-        Intrinsic::BinaryAppend
-        | Intrinsic::BinaryByteAt
-        | Intrinsic::BinaryParseInt
+        Intrinsic::BinaryParseInt
         | Intrinsic::BinaryEqIgnoreAsciiCase
         | Intrinsic::BinaryFromIntAscii => 2,
         Intrinsic::BinarySliceBits | Intrinsic::BinaryIndexOf | Intrinsic::StringReplace => 3,
