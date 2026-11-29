@@ -625,6 +625,87 @@ impl<const N: usize> Place for Args<VReg, N> {
     }
 }
 
+/// Up to `N` registers that the instruction joins, held in the instruction. It may hand the
+/// first on, and only looks at the others.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Joins<R, const N: usize> {
+    regs: Few<R, N>,
+    first: First,
+}
+
+/// What a join does with its first register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum First {
+    Looks,
+    /// It is not known yet whether it takes it.
+    Asks,
+    Takes,
+}
+
+impl<R: Names, const N: usize> Joins<R, N> {
+    /// `of`, which it only looks at, or `None` when there is no room for it here.
+    pub(crate) fn looking(of: &[R]) -> Option<Self> {
+        let regs = Few::new(of)?;
+        let first = First::Looks;
+        Some(Joins { regs, first })
+    }
+
+    /// [`Self::looking`], of which it takes the first if nothing reads that behind it.
+    pub(crate) fn asking(of: &[R]) -> Option<Self> {
+        let regs = Few::new(of)?;
+        let first = First::Asks;
+        Some(Joins { regs, first })
+    }
+}
+
+impl<R: Copy, const N: usize> Joins<R, N> {
+    #[inline(always)]
+    pub(crate) fn regs(&self) -> &[R] {
+        self.regs.regs()
+    }
+
+    /// The first, when it takes it.
+    #[inline(always)]
+    pub(crate) fn taken(&self) -> Option<Taken<R>> {
+        match self.first {
+            First::Takes => self.regs().first().copied().map(Taken),
+            First::Looks | First::Asks => None,
+        }
+    }
+}
+
+impl<R: Names, const N: usize> Part<R> for Joins<R, N> {
+    fn operands(self, _: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        let mut role = match self.first {
+            First::Looks => Role::Look,
+            First::Asks => Role::Pass { moved: false },
+            First::Takes => Role::Pass { moved: true },
+        };
+        for reg in self.regs() {
+            f(*reg, role);
+            role = Role::Look;
+        }
+    }
+
+    fn decide(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
+        if self.first == First::Looks {
+            return;
+        }
+        let takes = self.regs().first().is_some_and(|r| moved(*r));
+        self.first = if takes { First::Takes } else { First::Looks };
+    }
+}
+
+impl<const N: usize> Place for Joins<VReg, N> {
+    type Placed = Joins<Reg, N>;
+    fn place(self, at: &impl Places) -> Result<Joins<Reg, N>, Unplaced> {
+        Ok(Joins {
+            regs: self.regs.place(at)?,
+            first: self.first,
+        })
+    }
+}
+
 /// A constructor that an instruction updates, and what `N` of its fields are
 /// set to.
 #[derive(Debug, Clone, Copy)]

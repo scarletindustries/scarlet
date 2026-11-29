@@ -21,7 +21,7 @@
 //! instruction: what it takes to make it depends on where its arguments are
 //! ([`super::moves`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
@@ -35,9 +35,9 @@ use scarlet_ir::tivec::Idx;
 use super::forms::Form;
 use super::ins::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, Dead, Dst, DstList, Hit, HitList, Hits, Ins,
-    IntTable, Label, LastReg, Length, Lists, LookList, Looks, Makes, MaybeDst, MaybeHit, Near,
-    Newline, OwnEntry, OwnRoom, PlaceList, Role, Sets, ShareList, Shared, Shares, Split, SplitWide,
-    Src, Table, Taken, VReg,
+    IntTable, Joins, Label, LastReg, Length, Lists, LookList, Looks, Makes, MaybeDst, MaybeHit,
+    Near, Newline, OwnEntry, OwnRoom, PlaceList, Role, Sets, ShareList, Shared, Shares, Split,
+    SplitWide, Src, Table, Taken, VReg,
 };
 use super::{ReadsClosure, Source, Tables, Unfit, Why, add, built};
 use crate::array::End;
@@ -152,6 +152,7 @@ pub(super) fn translate<'c, 'p>(
         closure: survey.closure,
         reads: survey.reads,
         numbers: HashMap::new(),
+        literals: HashSet::new(),
         misses: Vec::new(),
         no_arm: None,
     };
@@ -222,6 +223,8 @@ struct Translator<'c, 'p> {
     reads: HashMap<LocalId, u32>,
     /// Each local met so far that is a constant number.
     numbers: HashMap<LocalId, Number>,
+    /// Each local met so far that is a literal string.
+    literals: HashSet<LocalId>,
     /// [`Draft::misses`].
     misses: Vec<Miss>,
     /// Where the probes that cannot miss go when they do, behind everything else.
@@ -535,10 +538,14 @@ impl<'c, 'p> Translator<'c, 'p> {
                     e = after.rest;
                 }
                 CoreExpr::Let { bind, rhs, body } => {
-                    if let Atom::Const(c) = rhs
-                        && let Some(n) = number(self.source.program.consts.get(c.index()))
-                    {
-                        self.numbers.insert(bind.id, n);
+                    if let Atom::Const(c) = rhs {
+                        let c = self.source.program.consts.get(c.index());
+                        if let Some(n) = number(c) {
+                            self.numbers.insert(bind.id, n);
+                        }
+                        if let Some(Const::String(_)) = c {
+                            self.literals.insert(bind.id);
+                        }
                     }
                     self.atom(of(bind.id), rhs)?;
                     e = body;
@@ -1366,6 +1373,34 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
+    /// The instruction that joins `parts` in `dst`. Only one of two strings whose first is no
+    /// literal asks to take that. A longer join seldom has room behind its first part, and to
+    /// look costs more than it saves.
+    fn join(&mut self, dst: Dst<VReg>, parts: &[LocalId]) -> Result<Ins<VReg>, Unfit> {
+        let regs: Vec<VReg> = parts.iter().copied().map(of).collect();
+        let is_literal = parts.first().is_some_and(|l| self.literals.contains(l));
+        let asks =
+            parts.len() == 2 && !is_literal && parts.iter().all(|l| self.is_joined_string(*l));
+        let parts = if asks {
+            Joins::asking(&regs)
+        } else {
+            Joins::looking(&regs)
+        };
+        Ok(match parts {
+            Some(parts) => Ins::Concat { dst, parts },
+            None => {
+                let parts = LookList(self.reg_list(&regs)?);
+                Ins::ConcatWide { dst, parts }
+            }
+        })
+    }
+
+    /// Whether `l`, a part of a join, is a string. A part may be of a type with no cells, and
+    /// an Int, and of every other type it is made a string before (`Lower::parts`).
+    fn is_joined_string(&self, l: LocalId) -> bool {
+        self.kinds.get(l.0 as usize) == Some(&Some(Makes::Any))
+    }
+
     /// The instruction that puts `xs` with `items` at `end` in `dst`.
     fn pushes(
         &mut self,
@@ -1457,10 +1492,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             PrimOp::FloatNeg => one().map(|a| Ins::FloatNeg { dst, a }),
             PrimOp::Neg => one().map(|a| Ins::Neg { dst, a }),
             PrimOp::ToString => one().map(|Src(a)| Ins::ToString { dst, a: Shared(a) }),
-            PrimOp::StringConcat | PrimOp::StringConcatMany => Ok(match self.looks(args)? {
-                Fit::Inline(parts) => Ins::Concat { dst, parts },
-                Fit::Listed(parts) => Ins::ConcatWide { dst, parts },
-            }),
+            PrimOp::StringConcat | PrimOp::StringConcatMany => self.join(dst, args),
             PrimOp::Eq => both().map(|(a, b)| Ins::Equal { dst, a, b }),
             PrimOp::Ne => both().map(|(a, b)| Ins::NotEqual { dst, a, b }),
             PrimOp::Not => one().map(|a| Ins::Not { dst, a }),

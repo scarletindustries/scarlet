@@ -108,6 +108,31 @@ pub(crate) fn depth(stack: &[Value], mut base: u32) -> Option<usize> {
     (bottom.below() == 0).then_some(frames)
 }
 
+/// What a register that the running instruction takes holds. It is in there until
+/// [`Window::put_given`] or [`Window::drop_given`] has it, so a run that stops before has
+/// lost nothing.
+///
+/// Only [`Window::given`] makes one, from an operand that the loader says is taken. So
+/// whoever has one knows that the register's reference is the instruction's, and that
+/// nothing reads the register again.
+pub(crate) struct Given {
+    v: Value,
+    from: Reg,
+}
+
+impl Given {
+    #[inline(always)]
+    pub(crate) fn value(&self) -> Value {
+        self.v
+    }
+
+    /// Whether it is in the register `r`.
+    #[inline(always)]
+    pub(crate) fn is_in(&self, r: Dst<Reg>) -> bool {
+        self.from == r.0
+    }
+}
+
 impl Window<'_> {
     /// The same window, for something to use and give back.
     #[inline(always)]
@@ -181,6 +206,32 @@ impl Window<'_> {
             return Ok(());
         }
         give_up(heap, self.get(a.reg))
+    }
+
+    /// What is in `r`, for an instruction that may yet stop.
+    #[inline(always)]
+    pub(crate) fn given(&self, r: Taken<Reg>) -> Given {
+        let v = self.get(r.0);
+        Given { v, from: r.0 }
+    }
+
+    /// [`Self::put`] of what [`Self::given`] gave.
+    #[inline(always)]
+    pub(crate) fn put_given(
+        &mut self,
+        heap: &mut Heap,
+        r: Dst<Reg>,
+        given: Given,
+    ) -> Result<(), DeadCell> {
+        self.empty(given.from);
+        self.put(heap, r, given.v)
+    }
+
+    /// Give up what [`Self::given`] gave.
+    #[inline(always)]
+    pub(crate) fn drop_given(&mut self, heap: &mut Heap, given: Given) -> Result<(), DeadCell> {
+        self.empty(given.from);
+        give_up(heap, given.v)
     }
 
     /// Put `v` in `r`, whose old value is released. `v`'s reference passes to

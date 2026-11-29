@@ -1,5 +1,7 @@
 use super::*;
 use crate::binary;
+use crate::code::Taken;
+use crate::frame::{FIRST, WINDOW, window};
 use crate::frozen::Freezing;
 
 /// `text` twice, as a cell and as a literal, in one heap.
@@ -567,4 +569,225 @@ fn a_piece_of_no_string_is_refused() {
             assert_eq!(refused.err(), Some(Fault::DeadCell), "{v:?}");
         }
     }
+}
+
+/// `v` in a register that the running instruction takes.
+fn given(v: Value) -> Given {
+    let mut stack = vec![Value::NIL; WINDOW];
+    stack[usize::from(FIRST.0)] = v;
+    let win = window(&mut stack, 0).expect("a window");
+    win.given(Taken(FIRST))
+}
+
+/// How a string was put behind another.
+#[derive(Debug, PartialEq)]
+enum How {
+    Pushed,
+    Appended,
+    Not,
+}
+
+/// What came of putting `more` behind `first`, as a join does it, unless something else holds
+/// `first` or it is no string.
+fn put_behind(heap: &mut Heap, first: Value, more: Value) -> Option<How> {
+    Some(match sole(heap, &given(first))?.push(heap, more) {
+        Behind::Put => How::Pushed,
+        Behind::Not => How::Not,
+        Behind::More(sole) => match sole.append(heap, more) {
+            true => How::Appended,
+            false => How::Not,
+        },
+    })
+}
+
+/// A heap whose free cells hold junk, with one literal.
+fn spoiled(lit: &str) -> (Heap, Value) {
+    let mut freezing = Freezing::default();
+    let lit = Value::frozen(freezing.string(lit).expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    heap.spoil_all_sizes();
+    (heap, lit)
+}
+
+/// Put `more` behind a cell of `first` in `heap`. When it has room it is there, and nothing
+/// else has changed, and otherwise nothing has.
+fn check_append(heap: &mut Heap, first: &str, more: &str, as_cell: Option<Value>) {
+    let what = || format!("{} and {}, {as_cell:?}", first.len(), more.len());
+    let cell = heap.string(first.as_bytes()).expect("room");
+    let part = as_cell.unwrap_or_else(|| Value::cell(heap.string(more.as_bytes()).expect("room")));
+    let behind = heap.string(b"the cell behind").expect("room");
+    heap.spoil(&[cell]);
+    let before = heap.data(cell).to_vec();
+    let want = first.to_string() + more;
+    let fits = want.len() <= (before.len() - 1) * 8;
+    let short = more.len() <= 8 && first.len() <= 2016;
+    let how = match (fits, short) {
+        (true, true) => How::Pushed,
+        (true, false) => How::Appended,
+        (false, _) => How::Not,
+    };
+    let (made, grown) = (heap.made(), heap.grown());
+    let put = put_behind(heap, Value::cell(cell), part).expect("nothing else holds it");
+    // Nothing is put there for a part with no bytes.
+    if !more.is_empty() {
+        assert_eq!(put, how, "{}", what());
+    }
+    let longer = usize::from(fits && !more.is_empty());
+    assert_eq!(heap.grown() - grown, longer, "{}", what());
+    assert_eq!(heap.made(), made);
+    if fits {
+        assert!(heap.string_is(cell, want.as_bytes()), "{}", what());
+        // It is word for word what a new string of those bytes is.
+        let fresh = heap.string(want.as_bytes()).expect("room");
+        assert_eq!(of_cell(heap, cell), of_cell(heap, fresh), "{}", what());
+        heap.discard(fresh).expect("live");
+        assert_eq!(heap.data(cell).len(), before.len());
+    } else {
+        assert_eq!(heap.data(cell), before, "{}", what());
+    }
+    assert!(audit(heap, cell), "{}", what());
+    assert_eq!(heap.held_by(cell), Some(1));
+    assert!(heap.string_is(behind, b"the cell behind"));
+    heap.discard(behind).expect("live");
+    if let Some(v) = part.as_cell() {
+        assert!(heap.string_is(v, more.as_bytes()) && heap.held_by(v) == Some(1));
+        heap.discard(v).expect("live");
+    }
+    heap.discard(cell).expect("live");
+}
+
+/// The other part goes behind the first in its own cell when it has room, whatever is in the
+/// rest of that, at every place a word can end and across the ends of what a cell can be.
+#[test]
+fn an_append_writes_in_the_first_cell_when_there_is_room() {
+    let text = |n: usize, from: usize| -> String {
+        let all = "abcdefghijklmnopqrstuvwxyz".chars().cycle();
+        all.skip(from).take(n).collect()
+    };
+    let edges = [
+        2007, 2008, 2009, 2014, 2015, 2016, 2017, 2023, 2024, 2025, 5000,
+    ];
+    let firsts = (0..=80)
+        .chain([127, 128, 129, 500, 1000, 1023])
+        .chain(edges);
+    let firsts: Vec<String> = firsts.map(|n| text(n, 0)).collect();
+    for m in (0..=25).chain([63, 64, 65, 200, 250, 400]) {
+        let more = text(m, 5);
+        let (mut heap, lit) = spoiled(&more);
+        for first in &firsts {
+            for as_cell in [None, Some(lit)] {
+                check_append(&mut heap, first, &more, as_cell);
+            }
+        }
+        heap.audit(std::iter::empty()).expect("a whole heap");
+        assert_eq!(heap.live(), 0);
+    }
+    for more in ["é", "😀", "漢字漢", "e\u{301}"] {
+        let (mut heap, lit) = spoiled(more);
+        for first in ["é", "漢字", "aé漢😀"] {
+            check_append(&mut heap, first, more, None);
+            check_append(&mut heap, first, more, Some(lit));
+        }
+    }
+}
+
+/// A string grows a byte at a time through all the room of its cell, of every size there is.
+#[test]
+fn a_string_fills_its_cell_byte_by_byte() {
+    for words in 1..=260usize {
+        let (mut heap, lit) = spoiled("x");
+        let mut want = vec![b'a'; words * 8 - 7];
+        let cell = heap.string(&want).expect("room");
+        heap.spoil(&[cell]);
+        let room = (heap.data(cell).len() - 1) * 8;
+        assert!(room >= words * 8, "{words}");
+        let how = if words <= 252 {
+            How::Pushed
+        } else {
+            How::Appended
+        };
+        while want.len() < room {
+            let put = put_behind(&mut heap, Value::cell(cell), lit);
+            assert_eq!(put.as_ref(), Some(&how), "{words}");
+            want.push(b'x');
+            assert!(heap.string_is(cell, &want) && audit(&heap, cell), "{words}");
+        }
+        let full = heap.data(cell).to_vec();
+        let put = put_behind(&mut heap, Value::cell(cell), lit);
+        assert_eq!(put, Some(How::Not));
+        assert_eq!(heap.data(cell), full);
+    }
+}
+
+/// Only a string in a cell with one holder may be written to. What else has the layout of one
+/// may not, and neither may what something else holds or the program does.
+#[test]
+fn nothing_but_a_string_alone_is_sole() {
+    let (mut heap, lit) = spoiled("ab");
+    let big = num_bigint::BigInt::from(1u64 << 62) << 64;
+    let big = heap.big_int(&big).expect("room");
+    let bits = heap.owner(3, 0);
+    let pair = heap
+        .make(Kind::Tuple, &[lit.bits(), lit.bits()])
+        .expect("room");
+    let words = [big, bits, pair].map(Value::cell);
+    let all = [
+        lit,
+        Value::NIL,
+        Value::bool(true),
+        Value::float(0.5),
+        Value::EMPTY_ARRAY,
+    ];
+    let all = all.into_iter().chain(words).chain(Value::int(7));
+    for v in all {
+        assert!(sole(&heap, &given(v)).is_none(), "{v:?}");
+    }
+    for len in [0, 2, 100, 3000] {
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        let v = Value::cell(cell);
+        assert!(sole(&heap, &given(v)).is_some());
+        heap.share(cell).expect("live");
+        assert!(sole(&heap, &given(v)).is_none());
+        heap.release(cell).expect("live");
+        assert!(sole(&heap, &given(v)).is_some());
+        // A count that went past what one can be stays where it is.
+        heap.own_times(v, i32::MAX as usize).expect("live");
+        assert!(sole(&heap, &given(v)).is_none());
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        heap.release(cell).expect("live");
+        assert!(sole(&heap, &given(Value::cell(cell))).is_none());
+    }
+}
+
+/// To put behind a string what is no string changes nothing, whichever door it comes to.
+#[test]
+fn an_append_of_what_is_no_string_changes_nothing() {
+    let mut freezing = Freezing::default();
+    let binary = Value::frozen(freezing.binary(&[5], 3).expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    let cell = heap.string(b"ab").expect("room");
+    let gone = heap.string(b"cd").expect("room");
+    heap.release(gone).expect("live");
+    let pair = heap.make(Kind::Tuple, &[Value::NIL.bits(); 2]);
+    let first = Value::cell(cell);
+    let others = [
+        binary,
+        Value::NIL,
+        Value::int(7).expect("small"),
+        Value::cell(gone),
+        Value::cell(pair.expect("room")),
+        Value::cell(heap.owner(2, 0)),
+    ];
+    for v in others {
+        assert_eq!(put_behind(&mut heap, first, v), Some(How::Not), "{v:?}");
+        let sole = sole(&heap, &given(first)).expect("alone");
+        assert!(!sole.append(&mut heap, v), "{v:?}");
+        assert!(heap.string_is(cell, b"ab") && audit(&heap, cell));
+    }
+    // Nor does one with no bytes, which is there as it is.
+    let empty = Value::cell(heap.string(b"").expect("room"));
+    let sole = sole(&heap, &given(first)).expect("alone");
+    assert!(sole.append(&mut heap, empty));
+    assert!(heap.string_is(cell, b"ab"));
+    assert_eq!(heap.grown(), 0);
 }

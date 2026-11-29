@@ -141,9 +141,46 @@ fn made() {
 	println(string::length(s))
 }
 
+fn go_on(s String, n Int) String {
+	if n == 0 {
+		s
+	} else {
+		go_on(s + "x", n - 1)
+	}
+}
+
+fn go_on_keeping(s String, n Int, old Array(String)) Array(String) {
+	if n == 0 {
+		[..old, s]
+	} else {
+		go_on_keeping(s + "x", n - 1, [..old, s])
+	}
+}
+
+// How many of the strings that something else still holds were made longer, which is none,
+// and of those that nothing does.
+fn kept() {
+	n = 12345
+	before = internal::strings_appended_in_place()
+	a = "a${n}"
+	b = a + "b"
+	c = b + "c"
+	println("${a} ${b} ${c}")
+	println(go_on_keeping("a${n}", 12, []))
+	name = "name${n}"
+	f = fn() name
+	longer = name + "x"
+	println("${f()} ${longer}")
+	between = internal::strings_appended_in_place()
+	println(between - before)
+	println(go_on("a${n}", 12))
+	println(internal::strings_appended_in_place() - between)
+}
+
 pub fn main() {
 	chains()
 	kinds()
 	lengths()
 	made()
+	kept()
 }

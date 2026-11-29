@@ -1,6 +1,6 @@
 use super::super::ins::{Arg, ArgList, Args, LastReg, MaybeDst, OwnRoom, Shared, Taken};
 use super::super::tests::{draft, of};
-use super::super::translate::Draft;
+use super::super::translate::{Draft, TailTo};
 use super::super::{DstList, tests::a_ctor};
 use super::*;
 
@@ -813,4 +813,135 @@ fn a_set_holds_what_was_added_and_not_removed() {
     }
     set.add(VReg(50));
     assert!(!set.has(VReg(50)), "past the values there are");
+}
+
+/// Whether each join of `ins` takes its first part, in order, once [`settle`] has been over
+/// them. Each asks to.
+fn joins(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Vec<bool> {
+    let mut d = draft(10, 4, ins, labels);
+    settle(&mut d).expect("a function that loads");
+    let joins = d.steps.iter().filter_map(|step| match step {
+        Step::Ins(Ins::Concat { parts, .. }) => Some(parts.taken().is_some()),
+        _ => None,
+    });
+    joins.collect()
+}
+
+/// A string gets no `Drop`. What says that its register is dead behind a join is that nothing
+/// that may run there reads it, and that no other part is in it.
+#[test]
+fn a_join_takes_a_first_part_that_is_read_for_the_last_time() {
+    // Values 0 to 3 are parameters.
+    assert_eq!(joins(vec![of::join(5, &[0, 1]), of::ret(5)], &[]), [true]);
+    let three = vec![of::join(5, &[0, 1, 1]), of::ret(5)];
+    assert_eq!(joins(three, &[]), [true]);
+    // It is read again: as the result, by a copy, and by whatever else reads it.
+    assert_eq!(joins(vec![of::join(5, &[0, 1]), of::ret(0)], &[]), [false]);
+    let reads = [
+        of::mv(6, 0),
+        of::len(6, 0),
+        of::join(6, &[1, 0]),
+        of::open([Some(6), None], 0),
+        Ins::SetGlobal {
+            slot: scarlet_ir::core_ir::GlobalSlot(0),
+            src: Shared(VReg(0)),
+        },
+    ];
+    for read in reads {
+        let ins = vec![of::join(5, &[0, 1]), read, of::ret(5)];
+        assert!(!joins(ins, &[])[0], "{read:?}");
+        // What comes before it and what reads the other part are nothing to it.
+        if matches!(read, Ins::Open2 { .. }) {
+            continue;
+        }
+        let ins = vec![read, of::join(5, &[0, 1]), of::len(7, 1), of::ret(5)];
+        assert_eq!(joins(ins, &[]).pop(), Some(true), "{read:?}");
+    }
+}
+
+/// The other parts are read behind the first, so it is not taken when it is one of them.
+#[test]
+fn a_join_does_not_take_what_is_another_of_its_parts() {
+    for parts in [&[0, 0][..], &[0, 0, 1], &[0, 1, 0], &[0, 0, 0]] {
+        let ins = vec![of::join(5, parts), of::ret(5)];
+        assert_eq!(joins(ins, &[]), [false], "{parts:?}");
+    }
+}
+
+/// A chain of joins takes each string that the one in front made, up to one that is read
+/// again.
+#[test]
+fn joins_behind_each_other_take_what_the_one_before_made() {
+    let chain = |end: u32| {
+        let ins = vec![
+            of::join(4, &[0, 1]),
+            of::join(5, &[4, 2]),
+            of::join(6, &[5, 3]),
+            of::len(7, end),
+            of::ret(6),
+        ];
+        joins(ins, &[])
+    };
+    assert_eq!(chain(1), [true; 3]);
+    for (end, kept) in [(0, 0), (4, 1), (5, 2)] {
+        let mut want = [true; 3];
+        want[kept] = false;
+        assert_eq!(chain(end), want, "{end}");
+    }
+}
+
+/// Every way on counts, a `Drop` does not, and a way that does not run behind the join does
+/// not either.
+#[test]
+fn a_join_takes_what_no_way_on_reads() {
+    let branch = |there: u32, here: u32| {
+        let ins = vec![
+            of::join(5, &[0, 1]),
+            of::unless(2, 0),
+            of::ret(here),
+            of::ret(there),
+        ];
+        joins(ins, &[3])
+    };
+    assert_eq!(branch(5, 5), [true]);
+    assert_eq!(branch(0, 5), [false]);
+    assert_eq!(branch(5, 0), [false]);
+    let other = vec![
+        of::unless(2, 0),
+        of::join(5, &[0, 1]),
+        of::ret(5),
+        of::ret(0),
+    ];
+    assert_eq!(joins(other, &[3]), [true]);
+    let dropped = vec![of::join(5, &[0, 1]), of::drop(0), of::ret(5)];
+    assert_eq!(joins(dropped, &[]), [true]);
+    // What a probe's miss reads is read.
+    let missed = vec![
+        of::join(5, &[0, 1]),
+        of::uncons(None, 6, 2, 0),
+        of::ret(5),
+        of::ret(0),
+    ];
+    assert_eq!(joins(missed, &[3]), [false]);
+}
+
+/// A tail call passes its arguments on, so one of those is not dead in front of it. A turn of
+/// a loop reads nothing else of the turn before.
+#[test]
+fn a_turn_of_a_loop_takes_the_string_it_goes_on_with() {
+    let turn = |args: [u32; 4]| {
+        let mut d = draft(10, 4, vec![of::join(5, &[0, 1])], &[]);
+        d.steps.push(Step::TailCall {
+            to: TailTo::Own,
+            args: args.map(VReg).into(),
+        });
+        settle(&mut d).expect("a function that loads");
+        match d.steps.first() {
+            Some(Step::Ins(Ins::Concat { parts, .. })) => parts.taken().is_some(),
+            _ => panic!("a join"),
+        }
+    };
+    assert!(turn([5, 1, 2, 3]));
+    assert!(!turn([5, 1, 2, 0]));
+    assert!(turn([5, 5, 5, 5]));
 }

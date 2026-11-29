@@ -22,19 +22,20 @@ use scarlet_ir::core_ir::{GlobalSlot, MAX_PARAMS};
 use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
 use crate::bigint;
 use crate::code::{
-    Arg, AssignList, BitsOp, Code, Counted, Dead, Dst, Entry, Hands, Hit, Hits, Ins, Makes,
+    Arg, AssignList, BitsOp, Code, Counted, Dead, Dst, Entry, Hands, Hit, Hits, Ins, Joins, Makes,
     MaybeDst, MaybeHit, Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
 use crate::float;
-use crate::frame::{self, CLOSURE, FIRST, Link, RESULT, WINDOW, Window, window};
+use crate::frame::{self, CLOSURE, FIRST, Given, Link, RESULT, WINDOW, Window, window};
 use crate::heap::{Cell, Ctor, DeadCell, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape};
 use crate::host::Host;
 use crate::int;
 use crate::map;
 use crate::ops::{Arith, Compare, Order};
 use crate::stop::{Broken, Missing, fault};
+use crate::text::{self, Behind, Sole};
 use crate::value::{Value, View};
 use crate::word::to_usize;
 use crate::{Audit, Stop};
@@ -606,9 +607,9 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                     make_text(win.lend(), rest, dst, v)?;
                 }
             }
-            Ins::Concat { dst, parts } => concat(win.lend(), rest, dst, parts.regs())?,
+            Ins::Concat { dst, ref parts } => concat(win.lend(), rest, dst, parts)?,
             Ins::ConcatWide { dst, parts } => {
-                concat(win.lend(), rest, dst, parts.regs(&code.lists))?;
+                new_string(win.lend(), rest, dst, parts.regs(&code.lists))?;
             }
             Ins::Ctor1 {
                 dst,
@@ -1900,8 +1901,36 @@ fn make_text(
     Ok(win.put(&mut rest.heap, dst, v)?)
 }
 
+/// Join `parts`. When there are two, the first is taken and nothing else holds it, the other
+/// goes behind it in its cell if it has room there. One of no more than a word does so here,
+/// in no more than a call from the loop.
 #[inline(never)]
 fn concat(
+    win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    parts: &Joins<Reg, 8>,
+) -> Result<(), Stop> {
+    let regs = parts.regs();
+    let Some(given) = parts.taken().map(|first| win.given(first)) else {
+        return new_string(win, rest, dst, regs);
+    };
+    let behind = match (text::sole(&rest.heap, &given), regs) {
+        (Some(sole), [_, more]) => sole.push(&mut rest.heap, win.get(*more)),
+        (Some(_) | None, _) => Behind::Not,
+    };
+    match behind {
+        // Most often the string grows where it is, and then there is nothing left to do.
+        Behind::Put if given.is_in(dst) => Ok(()),
+        Behind::Put => put_given(win, rest, dst, given),
+        Behind::Not => new_string_taken(win, rest, dst, given, regs),
+        Behind::More(sole) => append(win, rest, dst, given, sole, parts),
+    }
+}
+
+/// A new string of `parts` in `dst`.
+#[inline(never)]
+fn new_string(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: Dst<Reg>,
@@ -1909,6 +1938,68 @@ fn concat(
 ) -> Result<(), Stop> {
     let v = rest.concat(win.regs(), parts)?;
     Ok(win.put(&mut rest.heap, dst, v)?)
+}
+
+/// [`new_string`], when the first of `parts` is taken.
+#[inline(always)]
+fn new_string_taken(
+    win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    first: Given,
+    parts: &[Reg],
+) -> Result<(), Stop> {
+    if first.is_in(dst) {
+        // The new string goes over it.
+        new_string(win, rest, dst, parts)
+    } else {
+        new_string_for(win, rest, dst, first, parts)
+    }
+}
+
+/// [`new_string_taken`], when the first is not in `dst`.
+#[inline(never)]
+fn new_string_for(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    first: Given,
+    parts: &[Reg],
+) -> Result<(), Stop> {
+    let v = rest.concat(win.regs(), parts)?;
+    win.drop_given(&mut rest.heap, first)?;
+    Ok(win.put(&mut rest.heap, dst, v)?)
+}
+
+/// The string `given`, with the other parts of the join behind it now, in `dst`.
+#[inline(never)]
+fn put_given(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    given: Given,
+) -> Result<(), Stop> {
+    Ok(win.put_given(&mut rest.heap, dst, given)?)
+}
+
+/// [`concat`] of what is more than a word behind `sole`, which is `given`.
+#[inline(never)]
+fn append(
+    win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    given: Given,
+    sole: Sole,
+    parts: &Joins<Reg, 8>,
+) -> Result<(), Stop> {
+    let regs = parts.regs();
+    if let [_, more] = regs
+        && sole.append(&mut rest.heap, win.get(*more))
+    {
+        put_given(win, rest, dst, given)
+    } else {
+        new_string_taken(win, rest, dst, given, regs)
+    }
 }
 
 /// A new array of what `given` hands on in `dst`. As in [`new_cell`], the operands are gone

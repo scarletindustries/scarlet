@@ -10,6 +10,11 @@ pub fn stack_depth() Int
 @vm(internal__cells_made)
 pub fn cells_made() Int
 
+// How many times a join of two strings in this process put the second behind
+// the first, in the first one's own cell, and made no new string.
+@vm(internal__strings_appended_in_place)
+pub fn strings_appended_in_place() Int
+
 // The number of mailboxes open across the program. That is every subject
 // still held, plus every supervised worker's address.
 @vm(internal__live_subjects)

@@ -451,6 +451,135 @@ fn strings_print_join_and_interpolate() {
     );
 }
 
+/// A join puts the other part behind the first in its cell when nothing else holds that and
+/// it has room. A program cannot see it but by the counter: whatever still holds the first
+/// part sees what it held.
+#[test]
+fn a_join_never_changes_a_string_that_something_else_holds() {
+    prints(
+        "import scarlet/array\n\
+         import scarlet/internal\n\
+         import scarlet/map\n\
+         import scarlet/string\n\
+         type R {\n\
+         \tR(name String, n Int)\n\
+         }\n\
+         fn counted(what String, f fn() String) {\n\
+         \tmade = internal::cells_made()\n\
+         \tgrown = internal::strings_appended_in_place()\n\
+         \ts = f()\n\
+         \tg = internal::strings_appended_in_place() - grown\n\
+         \tm = internal::cells_made() - made\n\
+         \tprintln(\"${what}: ${s} ${m} ${g}\")\n\
+         }\n\
+         fn mk(n Int) String { \"ab${n}\" }\n\
+         fn loud(r R, t String) (R, String) {\n\
+         \tmatch r {\n\
+         \t\tR(name, _) -> (r, name + t)\n\
+         \t}\n\
+         }\n\
+         fn taken(r R) String {\n\
+         \tmatch r {\n\
+         \t\tR(name, _) -> name + \"!\"\n\
+         \t}\n\
+         }\n\
+         fn turns(s String, n Int, old Array(String)) (String, Array(String)) {\n\
+         \tif n == 0 { (s, old) } else { turns(s + \"x\", n - 1, [..old, s]) }\n\
+         }\n\
+         fn turn(s String, n Int) String {\n\
+         \tif n == 0 { s } else { turn(s + \"x\", n - 1) }\n\
+         }\n\
+         fn all(old Array(String)) String { array::fold(old, \"\", fn(t, s) \"${t},${s}\") }\n\
+         pub fn main() {\n\
+         \tcounted(\"alone\", fn() mk(1) + \"!\")\n\
+         \tcounted(\"turn\", fn() turn(mk(1), 5))\n\
+         \tcounted(\"full\", fn() turn(mk(1), 6))\n\
+         \tcounted(\"named\", fn() {\n\
+         \t\ts = mk(2)\n\
+         \t\tt = s + \"!\"\n\
+         \t\tu = s + \"?\"\n\
+         \t\t\"${s} ${t} ${u}\"\n\
+         \t})\n\
+         \tcounted(\"turns\", fn() {\n\
+         \t\tt = turns(mk(3), 3, [])\n\
+         \t\tall(t.1) + t.0\n\
+         \t})\n\
+         \tcounted(\"record\", fn() {\n\
+         \t\tl = loud(R(mk(4), 1), \"!\")\n\
+         \t\tr = l.0\n\
+         \t\t\"${r.name} ${l.1}\"\n\
+         \t})\n\
+         \tcounted(\"taken apart\", fn() taken(R(mk(5), 1)))\n\
+         \tcounted(\"closure\", fn() {\n\
+         \t\ts = mk(6)\n\
+         \t\tf = fn() s\n\
+         \t\tt = s + \"!\"\n\
+         \t\tu = f()\n\
+         \t\t\"${u} ${t}\"\n\
+         \t})\n\
+         \tcounted(\"key\", fn() {\n\
+         \t\ts = mk(7)\n\
+         \t\tm = map::set(map::new(), s, s)\n\
+         \t\tt = s + \"!\"\n\
+         \t\tu = map::get(m, \"ab7\") or \"none\"\n\
+         \t\t\"${u} ${t} ${map::size(m)}\"\n\
+         \t})\n\
+         \tcounted(\"trimmed\", fn() {\n\
+         \t\ts = mk(8)\n\
+         \t\tt = string::trim(s)\n\
+         \t\tu = t + \"!\"\n\
+         \t\t\"${s} ${u}\"\n\
+         \t})\n\
+         \tcounted(\"itself\", fn() {\n\
+         \t\ts = mk(9)\n\
+         \t\ts + s\n\
+         \t})\n\
+         \tcounted(\"literal\", fn() turn(\"ab\", 2))\n\
+         \tcounted(\"nothing\", fn() mk(1) + string::trim(\" \"))\n\
+         }\n",
+        "alone: ab1! 1 1\n\
+         turn: ab1xxxxx 1 5\n\
+         full: ab1xxxxxx 2 5\n\
+         named: ab2 ab2! ab2? 4 0\n\
+         turns: ,ab3,ab3x,ab3xxab3xxx 11 0\n\
+         record: ab4 ab4! 5 0\n\
+         taken apart: ab5! 2 1\n\
+         closure: ab6 ab6! 4 0\n\
+         key: ab7 ab7! 1 5 0\n\
+         trimmed: ab8 ab8! 3 0\n\
+         itself: ab9ab9 2 0\n\
+         literal: abxx 1 1\n\
+         nothing: ab1 2 0\n",
+    );
+}
+
+/// A string that grows past the arena's longest cell goes on in boxes, and the old ones are as
+/// they were.
+#[test]
+fn a_string_grows_in_place_across_the_end_of_the_arena() {
+    prints(
+        "import scarlet/internal\n\
+         import scarlet/string\n\
+         fn grow(s String, n Int) String { if n == 0 { s } else { grow(s + \"x\", n - 1) } }\n\
+         fn both(s String) (String, String) { (grow(s, 1), grow(s, 2)) }\n\
+         pub fn main() {\n\
+         \ts = grow(\"a\", 2005)\n\
+         \tmade = internal::cells_made()\n\
+         \tgrown = internal::strings_appended_in_place()\n\
+         \tt = grow(\"${s}b\", 30)\n\
+         \tprintln(internal::cells_made() - made)\n\
+         \tprintln(internal::strings_appended_in_place() - grown)\n\
+         \tprintln(\"${string::length(s)} ${string::length(t)}\")\n\
+         \tprintln(string::contains(s, \"b\"))\n\
+         \tu = both(t)\n\
+         \tprintln(\"${string::length(t)} ${string::length(u.0)} ${string::length(u.1)}\")\n\
+         \tprintln(u.0 + \"x\" == u.1)\n\
+         }\n",
+        // A new one at 2,007 bytes, at 2,017, at 2,025 and at 2,033.
+        "4\n27\n2006 2037\nFalse\n2037 2038 2039\nTrue\n",
+    );
+}
+
 /// An Int is exact however big it gets. Past 51 bits it moves to the heap,
 /// and past 64 it keeps going. The first line is a number well inside the
 /// small range.
@@ -4061,7 +4190,8 @@ fn a_chain_may_have_more_parts_than_a_frame_holds() {
 
 /// Such a chain is joined in as few pieces as fit: 32 parts at a time, then also up to where
 /// another join is made between two parts, and only then a part at a time. A join of names
-/// beside it is cut no finer than 32.
+/// beside it is cut no finer than 32. Each join makes a cell or grows the string it goes on
+/// from.
 #[test]
 fn a_join_is_cut_no_finer_than_it_has_to_be() {
     let nest = |deep: usize| {
@@ -4117,8 +4247,10 @@ fn a_join_is_cut_no_finer_than_it_has_to_be() {
              fn f(s String) String {{ {body} }}\n\
              pub fn main() {{\n\
              \tmade = internal::cells_made()\n\
+             \tgrown = internal::strings_appended_in_place()\n\
              \tt = f(\"ab\")\n\
-             \tprintln(internal::cells_made() - made)\n\
+             \tgrew = internal::strings_appended_in_place() - grown\n\
+             \tprintln(internal::cells_made() - made + grew)\n\
              \tprintln(t != \"\")\n\
              }}\n"
         );
@@ -4898,7 +5030,8 @@ fn a_closure_too_wide_for_the_arena_is_a_closure() {
 /// A string of 2,016 bytes is the longest whose cell the arena holds, and a
 /// longer one keeps its text in a box. `a` is 2,010 bytes and `b` is 2,020,
 /// and `lengths` grows a string a byte at a time from one side of the line
-/// to the other. Strings and binaries on both sides are compared, joined,
+/// to the other. Its 294 joins make 28 cells, one each time the last has no
+/// room for another byte. Strings and binaries on both sides are compared, joined,
 /// searched, split, sliced and used as map keys, and print what they printed
 /// before the heap had an arena.
 #[test]
@@ -4948,7 +5081,7 @@ fn a_string_or_binary_too_long_for_the_arena_reads_the_same() {
          \t\tErr(Nil) -> println(\"no slice\")\n\
          \t}\n\
          }\n",
-        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n294\nSome(1)\nSome(2)\nNone\n\
+        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n28\nSome(1)\nSome(2)\nNone\n\
          10000\n106\n20000\n5000\n106\nOk(abcdefghij)\n",
     );
 }

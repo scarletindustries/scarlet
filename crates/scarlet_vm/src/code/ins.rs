@@ -31,9 +31,9 @@ mod fields;
 
 pub(crate) use fields::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Hands, Hit, HitList, Hits, IntTable, Last, Length, Lists, LookList, Looks, MaybeDst, MaybeHit,
-    Names, Near, Newline, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets, ShareList,
-    Shared, Shares, Split, SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
+    Hands, Hit, HitList, Hits, IntTable, Joins, Last, Length, Lists, LookList, Looks, MaybeDst,
+    MaybeHit, Names, Near, Newline, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets,
+    ShareList, Shared, Shares, Split, SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, LastReg, OwnEntry, OwnRoom};
 
@@ -241,8 +241,9 @@ instructions! {
     Print { dst: Dst<R>, a: Src<R>, newline: Newline },
     /// The text `${a}` shows. A string shows as itself.
     ToString { dst: Dst<R>, a: Shared<R> },
-    /// Every string in `parts`, joined in order.
-    Concat { dst: Dst<R>, parts: Looks<R, 8> },
+    /// Every string in `parts`, joined in order. When it takes the first of two, the other
+    /// goes behind it in its cell if nothing else holds that and it has room there.
+    Concat { dst: Dst<R>, parts: Joins<R, 8> },
     ConcatWide { dst: Dst<R>, parts: LookList },
     /// A new cell for constructor `ctor`, holding `fields`. A constructor with
     /// no fields needs no cell, so it is an [`Ins::Const`] instead. One with a

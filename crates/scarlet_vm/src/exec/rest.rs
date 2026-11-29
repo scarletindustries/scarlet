@@ -97,6 +97,10 @@ impl<'c> Rest<'c, '_> {
                 let n = self.heap.made();
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
+            Intrinsic::InternalStringsAppendedInPlace => {
+                let n = self.heap.grown();
+                bigint::int(&mut self.heap, n).map_err(fault)
+            }
             Intrinsic::BinaryFromString => self.binary_of(v),
             Intrinsic::BinaryToString => {
                 let b = self.binary(v)?;

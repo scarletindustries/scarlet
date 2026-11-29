@@ -35,6 +35,7 @@ intrinsics! {
     StringInspect = "string__inspect",
     InternalStackDepth = "internal__stack_depth",
     InternalCellsMade = "internal__cells_made",
+    InternalStringsAppendedInPlace = "internal__strings_appended_in_place",
     InternalLiveSubjects = "internal__live_subjects",
     InternalBlockingThreads = "internal__blocking_threads",
     IoReadFile = "io__read_file",

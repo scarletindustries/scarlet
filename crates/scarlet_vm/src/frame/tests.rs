@@ -259,3 +259,35 @@ fn the_depth_is_how_many_links_there_are_to_the_bottom() {
     }
     assert_eq!(depth(&[], 0), None);
 }
+
+/// What a taken register holds stays there until it is put somewhere or given up, and then
+/// the register is empty. Its reference goes along and nothing else is counted.
+#[test]
+fn what_is_given_leaves_its_register_when_it_goes() {
+    let mut stack = nil_stack(WINDOW);
+    let heap = &mut Heap::default();
+    let cells = [tuple(heap), tuple(heap)];
+    let [a, b] = cells.map(Value::cell);
+    let mut win = window(&mut stack, 0).expect("a window");
+    win.set(heap, Reg(5), a).expect("live");
+    win.set(heap, Reg(6), b).expect("live");
+    let given = win.given(Taken(Reg(5)));
+    assert_eq!(given.value().bits(), a.bits());
+    assert!(given.is_in(Dst(Reg(5))) && !given.is_in(Dst(Reg(6))));
+    assert_eq!(win.get(Reg(5)).bits(), a.bits());
+    // It goes over what was there, which is given up.
+    assert_eq!(win.put_given(heap, Dst(Reg(6)), given), Ok(()));
+    assert_eq!(win.get(Reg(5)).bits(), Value::NIL.bits());
+    assert_eq!(win.get(Reg(6)).bits(), a.bits());
+    assert_eq!(heap.held_by(cells[0]), Some(1));
+    assert_eq!(heap.live(), 1);
+    // Where it is already it stays.
+    let given = win.given(Taken(Reg(6)));
+    assert_eq!(win.put_given(heap, Dst(Reg(6)), given), Ok(()));
+    assert_eq!(win.get(Reg(6)).bits(), a.bits());
+    assert_eq!(heap.held_by(cells[0]), Some(1));
+    let given = win.given(Taken(Reg(6)));
+    assert_eq!(win.drop_given(heap, given), Ok(()));
+    assert_eq!(win.get(Reg(6)).bits(), Value::NIL.bits());
+    assert_eq!(heap.live(), 0);
+}

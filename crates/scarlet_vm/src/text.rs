@@ -20,6 +20,7 @@ use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::digits::Digits;
+use crate::frame::Given;
 use crate::frozen::{Frozen, Lit, LitKind};
 use crate::heap::{Cell, Fault, Heap, Kind};
 use crate::value::Value;
@@ -168,6 +169,110 @@ pub(crate) fn put_bytes(heap: &mut Heap, text: &[u8], cell: Cell, at: usize) -> 
     let room: &mut [u8] = bytemuck::must_cast_slice_mut(heap.data_mut(cell).get_mut(1..)?);
     copy(text, room.get_mut(at..)?)?;
     Some(at.wrapping_add(text.len()))
+}
+
+/// A string that an instruction was given the last reference to, so nothing else can see
+/// what is done to it. Only [`sole`] makes one, and what is put behind a string that is made
+/// goes through one.
+pub(crate) struct Sole(Cell);
+
+/// `given`, when it is a string that nothing else holds.
+#[inline(always)]
+pub(crate) fn sole(heap: &Heap, given: &Given) -> Option<Sole> {
+    let cell = given.value().as_cell()?;
+    heap.is_string_alone(cell).then_some(Sole(cell))
+}
+
+/// What came of a [`Sole::push`].
+pub(crate) enum Behind {
+    Put,
+    /// Nothing has changed, because there is no room or it is no string.
+    Not,
+    /// Nothing has changed. A [`Sole::append`] may put it there.
+    More(Sole),
+}
+
+impl Sole {
+    /// Put the string `more` behind it, when that has no more than a word, this one is in the
+    /// arena and there is room.
+    #[inline(always)]
+    pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind {
+        let Some(Text { len, words }) = of(heap, more) else {
+            return Behind::Not;
+        };
+        let word = match *words {
+            [] => return Behind::Put,
+            [word] => Some(word),
+            [_, _, ..] => None,
+        };
+        // A long one has none here.
+        let Some((now, words)) = heap.short_mut(self.0).split_first_mut() else {
+            return Behind::More(self);
+        };
+        let at = to_usize(*now);
+        let end = at.wrapping_add(len);
+        if end.div_ceil(8) > words.len() {
+            return Behind::Not;
+        }
+        let Some(word) = word else {
+            return Behind::More(self);
+        };
+        if put_word(words, at, word, len).is_none() {
+            return Behind::Not;
+        }
+        *now = end as u64;
+        heap.count_grown();
+        Behind::Put
+    }
+
+    /// Put the string `more` behind it, when there is room for it, and say whether it is there.
+    /// When it is not, nothing has changed.
+    #[inline]
+    pub(crate) fn append(self, heap: &mut Heap, more: Value) -> bool {
+        let put = is(heap, more).then(|| self.put(heap, more)).flatten();
+        if put.is_some_and(|len| len > 0) {
+            heap.count_grown();
+        }
+        put.is_some()
+    }
+
+    /// [`Self::append`], which counts nothing and gives how many bytes are put.
+    #[inline(always)]
+    fn put(self, heap: &mut Heap, more: Value) -> Option<usize> {
+        let (from, to) = heap.pair(more, self.0)?;
+        let text = Text::at(from)?;
+        let (now, words) = to.split_first_mut()?;
+        let at = to_usize(*now);
+        let end = at.saturating_add(text.len);
+        // The word that it ends in now has zeros behind it already.
+        let new = words.get_mut(at.div_ceil(8)..end.div_ceil(8))?;
+        if let Some(last) = new.last_mut() {
+            *last = 0;
+        }
+        text.write(to, at)?;
+        *to.first_mut()? = end as u64;
+        Some(text.len)
+    }
+}
+
+/// Put the `len` bytes of `word`, one at least and with zeros behind them, at byte `at` of
+/// `words`, where a string ends. It is `None`, and nothing has changed, when there is no room.
+#[inline(always)]
+fn put_word(words: &mut [u64], at: usize, word: u64, len: usize) -> Option<()> {
+    let end = at.wrapping_add(len);
+    let used = (at % 8) << 3;
+    match words.get_mut(at / 8..end.div_ceil(8))? {
+        // The word that the string ends in has zeros behind it. One that it does not reach yet
+        // may have anything.
+        [last] if used > 0 => *last |= word << used,
+        [first] => *first = word,
+        [last, next] => {
+            *last |= word << used;
+            *next = word >> (64usize.wrapping_sub(used) & 63);
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 /// Put `from` at the start of `to`. It is `None` when there is no room.

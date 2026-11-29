@@ -158,6 +158,105 @@ fn the_loader_hands_a_join_both_its_arrays() {
     }
 }
 
+/// How many parts each join of the function `name` has, and whether it takes the first.
+fn joins(code: &Code, name: &str) -> Vec<(usize, bool)> {
+    let join = |i: &Ins<Reg>| match i {
+        Ins::Concat { parts, .. } => Some((parts.regs().len(), parts.taken().is_some())),
+        _ => None,
+    };
+    body(code, named(code, name))
+        .iter()
+        .filter_map(join)
+        .collect()
+}
+
+/// A join of two strings takes the first when nothing reads it again and it is no literal.
+/// A longer one takes nothing, and neither does one of a number.
+#[test]
+fn the_loader_hands_a_join_its_first_string() {
+    let code = code(
+        "type R {\n\
+         \tR(name String, n Int)\n\
+         }\n\
+         fn two(a String, b String) String { a + b }\n\
+         fn interpolated(a String, b String) String { \"${a}${b}\" }\n\
+         fn literal_behind(a String) String { a + \"x\" }\n\
+         fn shown(a String, p R) String { a + \"${p}\" }\n\
+         fn turn(s String, n Int) String {\n\
+         \tif n == 0 { s } else { turn(s + \"x\", n - 1) }\n\
+         }\n\
+         fn matched(r R) String {\n\
+         \tmatch r {\n\
+         \t\tR(name, _) -> name + \"!\"\n\
+         \t}\n\
+         }\n\
+         fn chained(a String) (String, String) {\n\
+         \tb = a + \"x\"\n\
+         \tc = b + \"y\"\n\
+         \t(c, \"${c}z\")\n\
+         }\n\
+         fn one_way(a String, c Bool) String {\n\
+         \tb = a + \"x\"\n\
+         \tif c { a } else { b }\n\
+         }\n\
+         fn three(a String, b String) String { a + \"x\" + b }\n\
+         fn eight(a String, b String) String { a + b + a + b + \"x\" + b + a + b }\n\
+         fn literal(b String) String { \"x\" + b }\n\
+         fn named_literal(b String) String {\n\
+         \tx = \"x\"\n\
+         \tx + b\n\
+         }\n\
+         fn number(a String, n Int) String { \"${a}${n}\" }\n\
+         fn float(a String, f Float) String { \"${a}${f}\" }\n\
+         fn number_first(a String, n Int) String { \"${n}${a}\" }\n\
+         fn same(a String) String { a + a }\n\
+         fn generic(a, b) { a + b }\n\
+         fn kept(a String) (String, String) {\n\
+         \tb = a + \"x\"\n\
+         \t(a, b)\n\
+         }\n\
+         fn captured(a String) String {\n\
+         \tf = fn() a\n\
+         \tb = a + \"x\"\n\
+         \t{ f() } + b + \"y\"\n\
+         }\n\
+         fn captured_after(a String) (String, fn() String) {\n\
+         \tb = a + \"x\"\n\
+         \t(b, fn() a)\n\
+         }\n\
+         pub fn main() { Nil }\n",
+    );
+    for name in [
+        ".two",
+        ".interpolated",
+        ".literal_behind",
+        ".shown",
+        ".turn",
+        ".matched",
+        // It is read by the closure, which has a reference of its own by then.
+        ".captured",
+    ] {
+        assert_eq!(joins(&code, name)[0], (2, true), "{name}");
+    }
+    assert_eq!(joins(&code, ".chained"), [(2, true), (2, true), (2, false)]);
+    for (name, parts) in [
+        (".one_way", 2),
+        (".three", 3),
+        (".eight", 8),
+        (".literal", 2),
+        (".named_literal", 2),
+        (".number", 2),
+        (".float", 2),
+        (".number_first", 2),
+        (".same", 2),
+        (".kept", 2),
+        (".captured_after", 2),
+    ] {
+        assert_eq!(joins(&code, name), [(parts, false)], "{name}");
+    }
+    assert_eq!(joins(&code, ".generic"), []);
+}
+
 /// A map that is given up behind a set or a delete gives its reference to it,
 /// wherever its drop is among those there: the key's and the value's may come
 /// first, and do in generic code and for a map that is no parameter.
@@ -800,6 +899,7 @@ fn translator<'c>(
         closure: ReadsClosure::Nothing,
         reads,
         numbers: HashMap::new(),
+        literals: HashSet::new(),
         misses: Vec::new(),
         no_arm: None,
     }

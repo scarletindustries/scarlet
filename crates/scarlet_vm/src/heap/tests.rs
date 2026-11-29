@@ -2214,3 +2214,44 @@ fn a_copy_goes_where_there_is_room() {
         }
     }
 }
+
+/// The short words of a cell are all it has after its header when they are in the arena, and
+/// none when they are in a box or the cell is freed.
+#[test]
+fn only_a_cell_in_the_arena_has_short_words() {
+    let mut heap = Heap::default();
+    for len in [0, 7, 8, 60, 2016] {
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        let words = heap.data(cell).to_vec();
+        assert_eq!(heap.short_mut(cell), words, "{len}");
+        heap.release(cell).expect("live");
+        assert!(heap.short_mut(cell).is_empty(), "{len}");
+    }
+    let long = heap.string(&[b'a'; 2017]).expect("room");
+    assert!(heap.short_mut(long).is_empty());
+    assert_eq!(heap.data(long).len(), 254);
+}
+
+/// Only a string is a string that has one holder, and only while it has one.
+#[test]
+fn a_string_is_alone_while_it_has_one_holder() {
+    let mut heap = Heap::default();
+    for len in [0, 9, 3000] {
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        assert!(heap.is_string_alone(cell));
+        for (holders, alone) in [
+            (2, false),
+            (1, true),
+            (0, false),
+            (-1, false),
+            (i32::MAX, false),
+        ] {
+            heap.say_held(cell, holders);
+            assert_eq!(heap.is_string_alone(cell), alone, "{holders}");
+        }
+    }
+    for kind in [Kind::Binary, Kind::BigInt, Kind::Tuple, Kind::ArrayBranch] {
+        let cell = heap.make(kind, &[0, 0]).expect("room");
+        assert!(!heap.is_string_alone(cell), "{kind:?}");
+    }
+}

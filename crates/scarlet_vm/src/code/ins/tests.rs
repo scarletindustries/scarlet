@@ -245,7 +245,7 @@ fn an_instruction_says_when_it_makes_no_cell() {
         (
             Ins::Concat {
                 dst,
-                parts: Looks::new(&[]).expect("none"),
+                parts: Joins::looking(&[]).expect("none"),
             },
             Makes::Any,
         ),
@@ -624,6 +624,19 @@ fn placing_an_instruction_keeps_what_it_does() {
     ];
     assert_eq!(operands(&placed, &Lists::default()), roles);
 
+    // A join goes on taking its first part.
+    let join: Ins<VReg> = Ins::Concat {
+        dst: Dst(VReg(9)),
+        parts: Joins::taking(&[VReg(6), VReg(4)]).expect("it fits"),
+    };
+    let placed = join.place(&at).expect("a place for everything");
+    let roles = [
+        (Reg(10), Role::Write),
+        (Reg(7), Role::Pass { moved: true }),
+        (Reg(5), Role::Look),
+    ];
+    assert_eq!(operands(&placed, &Lists::default()), roles);
+
     // What is moved comes after where to, and each keeps its order.
     let moves: Ins<VReg> = Ins::Move3 {
         dsts: [VReg(9), VReg(7), VReg(8)].map(Dst),
@@ -663,7 +676,7 @@ fn placing_an_instruction_keeps_what_it_does() {
         },
         Ins::Concat {
             dst: Dst(VReg(0)),
-            parts: Looks::new(&[VReg(1), VReg(50)]).expect("it fits"),
+            parts: Joins::looking(&[VReg(1), VReg(50)]).expect("it fits"),
         },
         Ins::Move3 {
             dsts: [VReg(1), VReg(50), VReg(2)].map(Dst),
@@ -994,4 +1007,91 @@ fn the_listing_shows_what_an_update_sets() {
         many.contains("UpdateWide(move r2, 11.0, .1: move r") && many.contains(", .9: move r3)"),
         "{many}"
     );
+}
+
+/// A join only looks at its parts, or asks to take the first. What is decided then is in
+/// the instruction, and one that does not take it is as one that never asked.
+#[test]
+fn a_join_takes_its_first_part_or_looks_at_it() {
+    let lists = &mut Lists::default();
+    let regs: Vec<VReg> = (10..18).map(VReg).collect();
+    let join = |parts| Ins::Concat {
+        dst: Dst(VReg(3)),
+        parts,
+    };
+    for n in 1..=8 {
+        let parts = &regs[..n];
+        let roles = |first: Role| {
+            let looks = parts.iter().skip(1).map(|r| (*r, Role::Look));
+            let all = [(VReg(3), Role::Write), (VReg(10), first)].into_iter();
+            all.chain(looks).collect::<Vec<_>>()
+        };
+        let mut looking = join(Joins::looking(parts).expect("it fits"));
+        assert_eq!(operands(&looking, lists), roles(Role::Look));
+        looking.decide(lists, &mut |_| panic!("it asks for nothing"));
+        for takes in [false, true] {
+            let mut ins = join(Joins::asking(parts).expect("it fits"));
+            let asks = roles(Role::Pass { moved: false });
+            assert_eq!(operands(&ins, lists), asks);
+            let mut asked = Vec::new();
+            ins.decide(lists, &mut |v| {
+                asked.push(v);
+                takes
+            });
+            assert_eq!(asked, [VReg(10)]);
+            let first = if takes {
+                Role::Pass { moved: true }
+            } else {
+                Role::Look
+            };
+            assert_eq!(operands(&ins, lists), roles(first));
+            let Ins::Concat { parts, .. } = ins else {
+                panic!("a join is a join");
+            };
+            assert_eq!(parts.regs(), &regs[..n]);
+            let taken = parts.taken().map(|r| r.0);
+            assert_eq!(taken, takes.then_some(VReg(10)));
+            assert!(ins.taking().is_none() && ins.falls_through() && !ins.brief());
+            assert!(targets(&ins, lists).is_empty());
+            assert_eq!(ins.makes(), Makes::Any);
+        }
+    }
+    assert!(Joins::<VReg, 8>::asking(&[VReg(1); 9]).is_none());
+    assert!(Joins::<VReg, 8>::looking(&[VReg(1); 9]).is_none());
+    let none = Joins::<VReg, 8>::taking(&[]).expect("it fits");
+    assert!(none.taken().is_none());
+    assert_eq!(operands(&join(none), lists), [(VReg(3), Role::Write)]);
+}
+
+impl<R: Names, const N: usize> Joins<R, N> {
+    /// `of`, whose first is taken.
+    pub(crate) fn taking(of: &[R]) -> Option<Self> {
+        let mut parts = Joins::asking(of)?;
+        parts.decide(&mut Lists::default(), &mut |_| true);
+        Some(parts)
+    }
+}
+
+/// The listing shows whether a join takes its first part.
+#[test]
+fn the_listing_shows_what_a_join_takes() {
+    let program = program(
+        "fn add(a String, b String) String { a + b }\n\
+         fn both(a String, b String) String { b + a + b }\n\
+         pub fn main() {\n\
+         \tprintln(add(\"x\", \"y\"))\n\
+         \tprintln(both(\"x\", \"y\"))\n\
+         }\n",
+    );
+    let listing = crate::listing(&program).expect("the program loads");
+    let code: Code = load(&program, crate::Audit::Never).expect("the program loads");
+    let join = |name: &str| {
+        let mut all = (&code.funcs).into_iter();
+        let index = all.position(|e| e.name.ends_with(name));
+        let text = listing.function(index.expect("a function")).expect("text");
+        let join = text.lines().find_map(|l| l.split_once(" = "));
+        join.expect("a join").1.to_string()
+    };
+    assert_eq!(join(".add"), "Concat(move r2, r3)");
+    assert_eq!(join(".both"), "Concat(r3, r2, r3)");
 }

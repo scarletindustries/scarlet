@@ -25,9 +25,9 @@ use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Hit, HitList, Hits, IntTable, Last, Length, LookList, Looks, Makes, MaybeDst, MaybeHit, Near,
-    Newline, Pc, PlaceList, Room, Sets, ShareList, Shared, Shares, Split, Src, Table, Taken, Why,
-    WhyId,
+    Hit, HitList, Hits, IntTable, Joins, Last, Length, LookList, Looks, Makes, MaybeDst, MaybeHit,
+    Near, Newline, Pc, PlaceList, Room, Sets, ShareList, Shared, Shares, Split, Src, Table, Taken,
+    Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Lit, LitKind};
@@ -367,6 +367,17 @@ impl Show for AssignList {
         for Assign { field, value } in self.sets(&code.lists) {
             line.part(format_args!(".{field}: {value}"));
         }
+    }
+}
+
+impl<const N: usize> Show for Joins<Reg, N> {
+    fn show(self, line: &mut Line<'_>) {
+        let taken = self.taken();
+        if let Some(Taken(reg)) = taken {
+            line.part(Arg::moved(reg));
+        }
+        let looks = self.regs().iter().skip(usize::from(taken.is_some()));
+        looks.for_each(|r| line.part(r));
     }
 }
 

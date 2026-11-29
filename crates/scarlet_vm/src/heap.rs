@@ -472,6 +472,8 @@ pub(crate) struct Heap {
     /// Cells taken from the arena's end or a free list over this heap's life
     /// (`internal.sca`).
     made: usize,
+    /// Times a string was made longer in its own cell (`internal.sca`).
+    grown: usize,
     /// The numbers of handle cells freed since the last
     /// [`Heap::take_released`].
     released: Vec<u64>,
@@ -493,6 +495,7 @@ impl Heap {
             free: Vec::new(),
             constants: Vec::new(),
             made: 0,
+            grown: 0,
             released: Vec::new(),
             ctors,
             frozen,
@@ -1777,6 +1780,22 @@ impl Heap {
         Ok(c == 1)
     }
 
+    /// Whether `cell` is a string that has one holder.
+    #[inline(always)]
+    pub(crate) fn is_string_alone(&self, cell: Cell) -> bool {
+        let h = self.header(cell.index());
+        h & CLASS_AND_COUNT == with_class(1, Class::of(Kind::String))
+    }
+
+    /// [`Self::data_mut`] of a cell whose words are in the arena. A long cell has none.
+    #[inline(always)]
+    pub(crate) fn short_mut(&mut self, cell: Cell) -> &mut [u64] {
+        let index = cell.index();
+        let h = self.header(index);
+        let onward = self.arena.get_mut(index.at()..).unwrap_or_default();
+        onward.get_mut(1..size(h)).unwrap_or_default()
+    }
+
     /// The words of `cell` after its header, for its one holder to change.
     pub(crate) fn data_mut(&mut self, cell: Cell) -> &mut [u64] {
         self.words_mut(cell.index(), 1)
@@ -1907,6 +1926,17 @@ impl Heap {
     /// Cells this heap has made over its whole life.
     pub(crate) fn made(&self) -> usize {
         self.made
+    }
+
+    /// Count a string that was made longer in its own cell.
+    #[inline(always)]
+    pub(crate) fn count_grown(&mut self) {
+        self.grown = self.grown.wrapping_add(1);
+    }
+
+    /// How many were counted over this heap's whole life.
+    pub(crate) fn grown(&self) -> usize {
+        self.grown
     }
 
     /// The words of the arena, which only grows.

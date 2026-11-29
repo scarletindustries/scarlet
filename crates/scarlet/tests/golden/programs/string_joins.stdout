@@ -71,5 +71,15 @@ abc
 6 long, 0 made
 6 long, 0 made
 14 long, 2 made
-200 long, 17 made
+200 long, 15 made
 6
+a12345 a12345b a12345bc
+[
+  a12345, a12345x, a12345xx, a12345xxx, a12345xxxx, a12345xxxxx, 
+  a12345xxxxxx, a12345xxxxxxx, a12345xxxxxxxx, a12345xxxxxxxxx, a12345xxxxxxxxxx, a12345xxxxxxxxxxx, 
+  a12345xxxxxxxxxxxx
+]
+name12345 name12345x
+0
+a12345xxxxxxxxxxxx
+10

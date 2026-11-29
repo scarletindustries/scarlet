@@ -58,7 +58,7 @@ mod translate;
 pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Hands, Hit, HitList, Hits, Ins, IntTable, Last, Length, Lists, LookList, Looks, Makes,
+    Hands, Hit, HitList, Hits, Ins, IntTable, Joins, Last, Length, Lists, LookList, Looks, Makes,
     MaybeDst, MaybeHit, Near, Newline, Op, Pc, PlaceList, Reg, Room, Sets, ShareList, Shared,
     Shares, Split, SplitWide, Src, Table, Taken, WhyId,
 };
@@ -360,6 +360,7 @@ fn built(i: Intrinsic, argc: usize) -> bool {
     let arity = match i {
         Intrinsic::MapNew
         | Intrinsic::InternalCellsMade
+        | Intrinsic::InternalStringsAppendedInPlace
         | Intrinsic::TimeMonotonic
         | Intrinsic::TimeEpochMs
         | Intrinsic::OsArgv

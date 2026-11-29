@@ -272,6 +272,15 @@ pub(super) mod of {
         }
     }
 
+    /// A join that takes the first of `parts` if it may.
+    pub(crate) fn join(dst: u32, parts: &[u32]) -> Ins<VReg> {
+        let parts: Vec<VReg> = parts.iter().copied().map(VReg).collect();
+        Ins::Concat {
+            dst: Dst(VReg(dst)),
+            parts: Joins::asking(&parts).expect("a few parts"),
+        }
+    }
+
     /// The first element of the array in `src` to `head`, when something is to have it,
     /// and the others to `tail`, or the run continues at `miss`.
     pub(crate) fn uncons(head: Option<u32>, tail: u32, src: u32, miss: u32) -> Ins<VReg> {

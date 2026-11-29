@@ -15,6 +15,7 @@ use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
 
+mod appends;
 mod arrays;
 mod copies;
 mod probes;
@@ -2463,7 +2464,7 @@ fn a_join_makes_one_cell_and_takes_nothing() {
         let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
         Ins::Concat {
             dst: Dst(r(dst)),
-            parts: crate::code::Looks::new(&regs).expect("a few"),
+            parts: Joins::looking(&regs).expect("a few"),
         }
     };
     let a_string = |heap: &mut Heap| Some(Value::cell(heap.string(b"part").expect("room")));
@@ -2550,7 +2551,7 @@ fn a_literal_string_is_a_string() {
     let [new, bits] = [string, binary].map(Value::frozen);
     let joined = |regs: &[Reg]| Ins::Concat {
         dst: Dst(r(1)),
-        parts: crate::code::Looks::new(regs).expect("a few"),
+        parts: Joins::looking(regs).expect("a few"),
     };
     let shown = |n: u8| Ins::ToString {
         dst: Dst(r(1)),
