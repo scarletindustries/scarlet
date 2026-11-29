@@ -342,123 +342,155 @@ fn the_loader_reads_a_byte_with_one_instruction() {
     assert_eq!(ops, want);
 }
 
-/// A map that is given up behind a set or a delete gives its reference to it,
-/// wherever its drop is among those there: the key's and the value's may come
-/// first, and do in generic code and for a map that is no parameter.
+/// What each edit of a map in function `name` of `code` takes of the map, the key and the
+/// value.
+fn edits(code: &Code, name: &str) -> Vec<(Op, Vec<bool>)> {
+    let all = body(code, named(code, name));
+    let edit = |ins: &Ins<Reg>| match ins {
+        Ins::MapSet {
+            map, key, value, ..
+        } => Some((ins.op(), vec![map.moved, key.moved, value.moved])),
+        Ins::MapDelete { map, .. } => Some((ins.op(), vec![map.moved])),
+        _ => None,
+    };
+    all.iter().filter_map(edit).collect()
+}
+
+/// An edit takes a map, a key and a value that nothing reads behind it, in generic code and
+/// for a map that is no parameter, in front of a join's jump and of a tail call, and in a
+/// closure. A map that is the key or the value too stays.
 #[test]
-fn a_map_given_up_behind_a_write_gives_it_its_reference() {
-    let all = loaded(
+fn an_edit_of_a_map_takes_what_is_read_for_the_last_time() {
+    let code = code(
         "import scarlet/map\n\
          type Task {\n\
          \tidentity Int\n\
          \tnames Array(String)\n\
          }\n\
-         fn put(k a, v b, m map::Map(a, b)) (map::Map(a, b), Int) {\n\
-         \tr = map::set(m, k, v)\n\
-         \tn = map::size(r)\n\
-         \t(r, n)\n\
-         }\n\
+         fn put(k a, v b, m map::Map(a, b)) map::Map(a, b) { map::set(m, k, v) }\n\
          fn mixed(k a, m map::Map(a, b), v b) (map::Map(a, b), Int) {\n\
          \tr = map::set(m, k, v)\n\
          \tn = map::size(r)\n\
          \t(r, n)\n\
          }\n\
-         fn del(k a, m map::Map(a, b)) (map::Map(a, b), Int) {\n\
-         \tr = map::delete(m, k)\n\
-         \tn = map::size(r)\n\
-         \t(r, n)\n\
+         fn del(k a, m map::Map(a, b)) map::Map(a, b) { map::delete(m, k) }\n\
+         fn both(m map::Map(a, b), j a, k a, v b) map::Map(a, b) {\n\
+         \tm |> map::delete(j) |> map::set(k, v)\n\
          }\n\
-         fn both(m map::Map(a, b), j a, k a, v b) (map::Map(a, b), Int) {\n\
-         \tr = m |> map::delete(j) |> map::set(k, v)\n\
-         \tn = map::size(r)\n\
-         \t(r, n)\n\
-         }\n\
-         fn tasks(t Task, m map::Map(Int, Task)) (map::Map(Int, Task), Int) {\n\
-         \tr = map::set(m, t.identity, t)\n\
-         \tn = map::size(r)\n\
-         \t(r, n)\n\
+         fn tasks(t Task, m map::Map(Int, Task)) map::Map(Int, Task) {\n\
+         \tmap::set(m, t.identity, t)\n\
          }\n\
          fn kept(k a, v b, m map::Map(a, b)) (map::Map(a, b), map::Map(a, b)) {\n\
          \tr = map::set(m, k, v)\n\
          \ts = map::delete(m, k)\n\
          \t(r, s)\n\
          }\n\
-         pub fn main() {\n\
-         \tm = map::set(map::new(), 1, 2)\n\
-         \tprintln(put(1, 2, m))\n\
-         \tprintln(mixed(1, m, 2))\n\
-         \tprintln(del(1, m))\n\
-         \tprintln(both(m, 1, 2, 3))\n\
-         \tprintln(tasks(Task(1, []), map::new()))\n\
-         \tprintln(kept(1, 2, m))\n\
-         }\n",
+         fn one(m map::Map(a, a), x a) map::Map(a, a) { map::set(m, x, x) }\n\
+         fn branch(m map::Map(Int, Int), n Int) Int {\n\
+         \tm = if n > 3 { map::set(m, n, n) } else { map::delete(m, n) }\n\
+         \tmap::size(m) + n\n\
+         }\n\
+         fn one_way(m map::Map(Int, Int), c Bool) map::Map(Int, Int) {\n\
+         \tr = map::set(m, 1, 2)\n\
+         \tif c { m } else { r }\n\
+         }\n\
+         fn turn(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 { m } else { turn(map::set(m, n, n), n - 1) }\n\
+         }\n\
+         fn upd(m map::Map(Int, Array(Int)), k Int) map::Map(Int, Array(Int)) {\n\
+         \tmap::set(m, k, [k, ..map::get(m, k) or []])\n\
+         }\n\
+         fn cyclic(m map::Map(Int, map::Map(Int, Int)), k map::Map(Int, Int)) Int {\n\
+         \tn = map::set(map::new(), k, k)\n\
+         \tmap::size(map::set(m, 1, map::set(k, 1, 1))) + map::size(n)\n\
+         }\n\
+         pub fn main() { Nil }\n",
     );
-    let owned = |name: &str| {
-        let ops = all[name].iter();
-        let writes =
-            ops.filter(|op| matches!(op, Op::MapSetOwned | Op::MapDeleteOwned | Op::Builtin));
-        writes.copied().collect::<Vec<Op>>()
-    };
-    // The last `Builtin` is the size.
-    let set = [Op::MapSetOwned, Op::Builtin];
-    assert_eq!(owned("put"), set);
-    assert_eq!(owned("mixed"), set);
-    assert_eq!(owned("tasks"), set);
-    assert_eq!(owned("del"), [Op::MapDeleteOwned, Op::Builtin]);
-    let both = [Op::MapDeleteOwned, Op::MapSetOwned, Op::Builtin];
-    assert_eq!(owned("both"), both);
-    assert_eq!(owned("kept"), [Op::Builtin, Op::MapDeleteOwned]);
+    let (set, delete) = (Op::MapSet, Op::MapDelete);
+    let edits = |name: &str| edits(&code, name);
+    let all = vec![true; 3];
+    assert_eq!(edits(".put"), [(set, all.clone())]);
+    assert_eq!(edits(".mixed"), [(set, all.clone())]);
+    assert_eq!(edits(".tasks"), [(set, all.clone())]);
+    assert_eq!(edits(".del"), [(delete, vec![true])]);
+    let both = [(delete, vec![true]), (set, all.clone())];
+    assert_eq!(edits(".both"), both);
+    let kept = [(set, vec![false, false, true]), (delete, vec![true])];
+    assert_eq!(edits(".kept"), kept);
+    assert_eq!(edits(".one"), [(set, vec![true, false, true])]);
+    let branch = [(set, vec![true, false, false]), (delete, vec![true])];
+    assert_eq!(edits(".branch"), branch);
+    assert_eq!(edits(".one_way"), [(set, vec![false, true, true])]);
+    assert_eq!(edits(".turn"), [(set, vec![true, false, false])]);
+    assert_eq!(edits(".upd"), [(set, all.clone())]);
+    let cyclic = [
+        (set, vec![true, false, false]),
+        (set, all.clone()),
+        (set, all.clone()),
+    ];
+    assert_eq!(edits(".cyclic"), cyclic);
 }
 
-/// A write's key or value that is the map itself keeps it, and everything given up
-/// behind the write is given up once.
+/// The stdlib's own edits are in place: the loops of `from_list`, `merge` and `filter` take
+/// the map that they add to at every step, with the key and the value.
 #[test]
-fn a_write_to_a_map_gives_up_the_rest_behind_it() {
-    let write = |intrinsic: Intrinsic, args: &[u32], drops: &[u32]| {
+fn the_stdlib_takes_the_map_it_adds_to() {
+    let code = code(
+        "import scarlet/map\n\
+         pub fn main() {\n\
+         \tm = map::from_list([(1, 2)])\n\
+         \tn = map::filter(m, fn(k, v) k < v)\n\
+         \tprintln(map::merge(m, n))\n\
+         }\n",
+    );
+    for of in ["scarlet/map.put_all", "scarlet/map.filter_onto"] {
+        assert_eq!(edits(&code, of), [(Op::MapSet, vec![true; 3])], "{of}");
+    }
+    // Each ends in a loop, which calls no function but the one that `filter` was given.
+    for (of, ends_in, calls) in [
+        ("from_list", "put_all", 0),
+        ("merge", "put_all", 0),
+        ("filter", "filter_onto", 1),
+    ] {
+        let all = body(&code, named(&code, &format!("scarlet/map.{of}")));
+        let to = named(&code, &format!("scarlet/map.{ends_in}"));
+        let last = all.last().expect("an end");
+        let enters = matches!(last, Ins::Enter { to: pc } if pc.index() == to.pc.index());
+        assert!(enters, "{of}: {last:?}");
+        let called = body(&code, to)
+            .iter()
+            .filter(|i| matches!(i, Ins::CallValue { .. }));
+        assert_eq!(called.count(), calls, "{of}");
+    }
+}
+
+/// An edit of a map is one instruction of as many operands as it has arguments. The loader
+/// runs none with another number of them.
+#[test]
+fn an_edit_of_a_map_is_one_instruction() {
+    let write = |intrinsic: Intrinsic, args: &[u32]| {
         let rhs = Atom::Intrinsic {
             intrinsic,
             args: args.iter().copied().map(LocalId).collect(),
         };
-        let body = Box::new(dropping(drops, gives(9)));
-        let body = CoreExpr::Let {
-            bind: bind(9),
-            rhs,
-            body,
-        };
-        let core = function(3, body);
+        let core = function(3, returning(rhs));
         let program = empty_program();
         let source = Source::new(&program).expect("a whole program");
-        let d = translate(&source, &core, None, &mut Tables::default()).expect("it loads");
-        let ins = instructions(&d);
-        let ins = ins.iter().map(|i| shown(i, &d.lists));
-        ins.take(1 + drops.len()).collect::<Vec<String>>()
+        let d = translate(&source, &core, None, &mut Tables::default()).ok()?;
+        Some(shown(&instructions(&d)[0], &d.lists))
     };
-    let set = Intrinsic::MapSet;
-    let delete = Intrinsic::MapDelete;
-    assert_eq!(
-        write(set, &[0, 1, 2], &[1, 0, 2])[..3],
-        ["9 MapSetOwned 0 1 2", "Drop 1", "Drop 2"]
-    );
-    assert_eq!(
-        write(set, &[2, 0, 1], &[0, 1, 2])[..3],
-        ["9 MapSetOwned 2 0 1", "Drop 0", "Drop 1"]
-    );
-    assert_eq!(
-        write(delete, &[1, 0], &[0, 1, 2])[..3],
-        ["9 MapDeleteOwned 1 0", "Drop 0", "Drop 2"]
-    );
-    // The map is not given up, or is one of the other two besides.
-    assert_eq!(
-        write(set, &[0, 1, 2], &[1, 2]),
-        ["9 Builtin 0 1 2", "Drop 1", "Drop 2"]
-    );
-    for args in [[0, 0, 1], [0, 1, 0]] {
-        let got = write(set, &args, &[1, 0]);
-        assert!(got[0].starts_with("9 Builtin"), "{got:?}");
-        assert_eq!(got[1..], ["Drop 1", "Drop 0"]);
+    let (set, delete) = (Intrinsic::MapSet, Intrinsic::MapDelete);
+    let got = |text: &str| Some(format!("200000 {text}"));
+    assert_eq!(write(set, &[0, 1, 2]), got("MapSet 0 1 2"));
+    assert_eq!(write(set, &[2, 0, 0]), got("MapSet 2 0 0"));
+    assert_eq!(write(delete, &[1, 0]), got("MapDelete 1 0"));
+    assert_eq!(write(delete, &[0, 0]), got("MapDelete 0 0"));
+    for args in [&[][..], &[0], &[0, 1], &[0, 1, 2, 0]] {
+        assert_eq!(write(set, args), None, "{args:?}");
     }
-    let got = write(delete, &[0, 0], &[0]);
-    assert!(got[0].starts_with("9 Builtin"), "{got:?}");
+    for args in [&[][..], &[0], &[0, 1, 2]] {
+        assert_eq!(write(delete, args), None, "{args:?}");
+    }
 }
 
 /// The kinds of the instructions each function of `src` is loaded as, by the
@@ -1636,13 +1668,6 @@ fn shown(ins: &Ins<VReg>, lists: &Lists<VReg>) -> String {
     format!("{} {name} {}", dsts.join(" "), reads.join(" "))
         .trim()
         .to_string()
-}
-
-fn dropping(locals: &[u32], rest: CoreExpr) -> CoreExpr {
-    locals.iter().rev().fold(rest, |body, l| CoreExpr::Drop {
-        local: LocalId(*l),
-        body: Box::new(body),
-    })
 }
 
 /// Every number of fields is taken apart, those that do not fit in the

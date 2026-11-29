@@ -662,17 +662,6 @@ impl<'c> Rest<'c, '_> {
                 None => self.err_nil(),
             },
             Intrinsic::MapNew => Ok(Value::cell(map::empty(&mut self.heap).map_err(fault)?)),
-            Intrinsic::MapSet => {
-                let m = self.map(v)?;
-                let (key, value) = (args.get(1), args.get(2));
-                let cell = map::set(&mut self.heap, m, key, value).map_err(fault)?;
-                Ok(Value::cell(cell))
-            }
-            Intrinsic::MapDelete => {
-                let (m, key) = (self.map(v)?, args.get(1));
-                let cell = map::delete(&mut self.heap, m, key).map_err(fault)?;
-                Ok(Value::cell(cell))
-            }
             Intrinsic::MapHas => {
                 let m = self.map(v)?;
                 Ok(Value::bool(map::get(&self.heap, m, args.get(1)).is_some()))
@@ -1020,19 +1009,14 @@ impl<'c> Rest<'c, '_> {
         let mut env = map::empty(heap)?;
         for (name, value) in self.host.env() {
             let k = heap.string(name.as_bytes())?;
-            let next = if map::get(heap, env, Value::cell(k)).is_some() {
-                None
-            } else {
-                let v = heap.string(value.as_bytes())?;
-                let next = map::set(heap, env, Value::cell(k), Value::cell(v))?;
-                heap.release(v)?;
-                Some(next)
-            };
-            heap.release(k)?;
-            if let Some(next) = next {
-                heap.release(env)?;
-                env = next;
+            if map::get(heap, env, Value::cell(k)).is_some() {
+                heap.release(k)?;
+                continue;
             }
+            let v = heap.string(value.as_bytes())?;
+            let next = map::set(heap, env, Value::cell(k), Value::cell(v))?;
+            heap.release(env)?;
+            env = next;
         }
         Ok(env)
     }

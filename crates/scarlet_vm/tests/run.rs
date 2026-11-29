@@ -2129,6 +2129,109 @@ fn a_record_update_sets_a_map_it_holds_in_place() {
     );
 }
 
+/// The cells that a hundred edits of a map of a hundred make, which nothing else holds: none,
+/// whatever is behind an edit and whoever asks for it, but what else is made beside them. A
+/// map that something holds is copied on the way to the key, a node a level and its own cell,
+/// and is as it was. The stdlib's loops make the map, the pairs they go over and no more.
+#[test]
+fn a_map_that_nothing_else_holds_is_edited_in_place() {
+    prints(
+        "import scarlet/array\n\
+         import scarlet/internal\n\
+         import scarlet/map\n\
+         type R {\n\
+         \tm map::Map(Int, Int)\n\
+         \tn Int\n\
+         }\n\
+         fn fill(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 { m } else { fill(map::set(m, n, n), n - 1) }\n\
+         }\n\
+         fn put(k a, v b, m map::Map(a, b)) map::Map(a, b) { map::set(m, k, v) }\n\
+         fn puts(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 { m } else { puts(put(n, 0, m), n - 1) }\n\
+         }\n\
+         fn either(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 {\n\
+         \t\tm\n\
+         \t} else {\n\
+         \t\tm = if n % 2 == 0 { map::set(m, n, n) } else { map::delete(m, 1000 + n) }\n\
+         \t\teither(m, n - 1)\n\
+         \t}\n\
+         }\n\
+         fn drain(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 { m } else { drain(map::delete(m, n), n - 1) }\n\
+         }\n\
+         fn bump(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 {\n\
+         \t\tm\n\
+         \t} else {\n\
+         \t\tx = map::get(m, n) or 0\n\
+         \t\tbump(map::set(m, n, x + 1), n - 1)\n\
+         \t}\n\
+         }\n\
+         fn inr(r R, n Int) R {\n\
+         \tif n == 0 { r } else { inr(R(..r, m: map::set(r.m, n, 0)), n - 1) }\n\
+         }\n\
+         fn ap(f fn(a, b, c) d, x a, y b, z c) d { f(x, y, z) }\n\
+         fn aps(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 { m } else { aps(ap(map::set, m, n, 0), n - 1) }\n\
+         }\n\
+         fn held(m map::Map(Int, Int), n Int) Int {\n\
+         \tif n == 0 {\n\
+         \t\tmap::size(m)\n\
+         \t} else {\n\
+         \t\tx = map::set(m, n, 0)\n\
+         \t\theld(m, n - 1) + map::size(x)\n\
+         \t}\n\
+         }\n\
+         fn cells(what String, f fn(map::Map(Int, Int)) map::Map(Int, Int)) Nil {\n\
+         \tm = fill(map::new(), 100)\n\
+         \tmade = internal::cells_made()\n\
+         \tr = f(m)\n\
+         \tmade = internal::cells_made() - made\n\
+         \tprintln(\"${what} ${made} ${map::size(r)} ${map::get(r, 7)}\")\n\
+         }\n\
+         fn pairs(n Int, acc Array((Int, Int))) Array((Int, Int)) {\n\
+         \tif n == 0 { acc } else { pairs(n - 1, [..acc, (n, n)]) }\n\
+         }\n\
+         pub fn main() {\n\
+         \tcells(\"set\", fn(m) fill(m, 100))\n\
+         \tcells(\"generic\", fn(m) puts(m, 100))\n\
+         \tcells(\"branch\", fn(m) either(m, 100))\n\
+         \tcells(\"drain\", fn(m) drain(m, 90))\n\
+         \tcells(\"drain all\", fn(m) drain(m, 100))\n\
+         \tcells(\"get and set\", fn(m) bump(m, 100))\n\
+         \tcells(\"record\", fn(m) inr(R(m, 0), 100).m)\n\
+         \tcells(\"function value\", fn(m) aps(m, 100))\n\
+         \tcells(\"fold\", fn(m) array::fold(0..100, m, fn(m, n) map::set(m, n, 0)))\n\
+         \tcells(\"held\", fn(m) map::set(m, 7, held(m, 10)))\n\
+         \tcells(\"merge\", fn(m) map::merge(m, m))\n\
+         \tcells(\"merge into empty\", fn(m) map::merge(map::new(), m))\n\
+         \tcells(\"filter\", fn(m) map::filter(m, fn(_k, v) v > 50))\n\
+         \tps = pairs(100, [])\n\
+         \tcells(\"from_list\", fn(_m) map::from_list(ps))\n\
+         \tcells(\"from_list twice\", fn(_m) map::from_list([..ps, ..ps]))\n\
+         }\n\
+         ",
+        "set 0 100 Some(7)\n\
+         generic 0 100 Some(0)\n\
+         branch 0 100 Some(7)\n\
+         drain 0 10 None\n\
+         drain all 0 0 None\n\
+         get and set 0 100 Some(8)\n\
+         record 101 100 Some(0)\n\
+         function value 0 100 Some(0)\n\
+         fold 2 101 Some(0)\n\
+         held 30 100 Some(1100)\n\
+         merge 106 100 Some(7)\n\
+         merge into empty 167 100 Some(7)\n\
+         filter 137 50 None\n\
+         from_list 67 100 Some(7)\n\
+         from_list twice 72 100 Some(7)\n\
+         ",
+    );
+}
+
 /// A record that nothing else holds is updated where it is, whatever the new
 /// field is. So each turn here makes one cell, and the heap grows by none.
 #[test]
@@ -3681,8 +3784,8 @@ fn a_found_value_that_nothing_reads_is_put_nowhere() {
         assert_eq!(out, "1000\n", "{values}");
         assert_eq!(counts.cells_live, 0, "{values}");
         assert_eq!(ran(&counts, "MapGet"), 2000, "{values}");
-        // `fill` gives up what `of` gave it.
-        assert_eq!(ran(&counts, "Drop"), 1000, "{values}");
+        // The map takes what `of` gave `fill`.
+        assert_eq!(ran(&counts, "Drop"), 0, "{values}");
     }
 }
 

@@ -1218,19 +1218,12 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                     return Err(Stop::missing(Missing::Branch(v)));
                 }
             },
-            Ins::MapSetOwned {
+            Ins::MapSet {
                 dst,
                 map,
                 key,
                 value,
-            } => {
-                let m = rest.map(win.get(map.0))?;
-                let (k, v) = (win.look(key), win.look(value));
-                // The register's reference passes to the set.
-                win.take(map);
-                let cell = map::set_owned(&mut rest.heap, m, k, v).map_err(fault)?;
-                win.put(&mut rest.heap, dst, Value::cell(cell))?;
-            }
+            } => map_set(win.lend(), rest, dst, map, key, value)?,
             Ins::MapGet {
                 dst,
                 map,
@@ -1247,14 +1240,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                     (None, _) => pc = miss.index(),
                 }
             }
-            Ins::MapDeleteOwned { dst, map, key } => {
-                let m = rest.map(win.get(map.0))?;
-                let k = win.look(key);
-                // The register's reference passes to the delete.
-                win.take(map);
-                let cell = map::delete_owned(&mut rest.heap, m, k).map_err(fault)?;
-                win.put(&mut rest.heap, dst, Value::cell(cell))?;
-            }
+            Ins::MapDelete { dst, map, key } => map_delete(win.lend(), rest, dst, map, key)?,
             Ins::JumpUnlessIntEq { a, b, ref to } => {
                 jump!(win, rest, pc, to, int_holds(a, b), Compare::Eq);
             }
@@ -2863,6 +2849,112 @@ fn set_apart(
     let written = array::set(&mut rest.heap, array, i, x).map_err(fault)?;
     win.hit(&mut rest.heap, dst, written)?;
     Ok(true)
+}
+
+/// The map in `map` with the key in `key` bound to the value in `value`. When the map is
+/// taken and nothing else holds it, it is changed in place.
+#[inline(never)]
+fn map_set(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    map: Arg<Reg>,
+    key: Arg<Reg>,
+    value: Arg<Reg>,
+) -> Result<(), Stop> {
+    let held = match map.moved.then(|| win.given(Taken(map.reg))) {
+        Some(given) => match map::sole(&rest.heap, &given) {
+            Some(sole) => {
+                let (k, v) = entry(&mut win, rest, key, value)?;
+                sole.set(&mut rest.heap, k, v).map_err(fault)?;
+                return put_map(win, rest, dst, given);
+            }
+            None => Some(given),
+        },
+        None => None,
+    };
+    let m = rest.map(win.get(map.reg))?;
+    let (k, v) = entry(&mut win, rest, key, value)?;
+    let next = map::set(&mut rest.heap, m, k, v).map_err(fault)?;
+    put_new_map(win, rest, dst, held, next)
+}
+
+/// The key and the value that a set puts in a map, with a reference of each.
+#[inline(always)]
+fn entry(
+    win: &mut Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    key: Arg<Reg>,
+    value: Arg<Reg>,
+) -> Result<(Value, Value), Stop> {
+    let k = win.pass(&mut rest.heap, key)?;
+    match win.pass(&mut rest.heap, value) {
+        Ok(v) => Ok((k, v)),
+        Err(dead) => Err(rest.give_back([k], dead.into())),
+    }
+}
+
+/// The map in `map` without the key in `key`, as [`map_set`] is with one.
+#[inline(never)]
+fn map_delete(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    map: Arg<Reg>,
+    key: Src<Reg>,
+) -> Result<(), Stop> {
+    let k = win.look(key);
+    let held = match map.moved.then(|| win.given(Taken(map.reg))) {
+        Some(given) => match map::sole(&rest.heap, &given) {
+            Some(sole) => {
+                sole.delete(&mut rest.heap, k).map_err(fault)?;
+                return put_map(win, rest, dst, given);
+            }
+            None => Some(given),
+        },
+        None => None,
+    };
+    let m = rest.map(win.get(map.reg))?;
+    match (map::delete(&mut rest.heap, m, k).map_err(fault)?, held) {
+        (Some(next), held) => put_new_map(win, rest, dst, held, next),
+        (None, Some(given)) => put_map(win, rest, dst, given),
+        (None, None) => {
+            rest.heap.share(m)?;
+            Ok(win.put(&mut rest.heap, dst, Value::cell(m))?)
+        }
+    }
+}
+
+/// The map `given`, as it is now, in `dst`.
+#[inline(always)]
+fn put_map(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    given: Given,
+) -> Result<(), Stop> {
+    // It is nearly always the same register, which then holds its own word.
+    if !given.is_in(dst) {
+        win.put_given(&mut rest.heap, dst, given)?;
+    }
+    Ok(())
+}
+
+/// The map `next` in `dst`, for one made of `old`, which is given up when it was taken.
+#[inline(always)]
+fn put_new_map(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: Dst<Reg>,
+    old: Option<Given>,
+    next: Cell,
+) -> Result<(), Stop> {
+    if let Some(given) = old
+        && !given.is_in(dst)
+    {
+        win.drop_given(&mut rest.heap, given)?;
+    }
+    Ok(win.put(&mut rest.heap, dst, Value::cell(next))?)
 }
 
 // What an operator instruction does when it cannot answer in place. Each

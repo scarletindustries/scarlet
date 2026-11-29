@@ -1,0 +1,151 @@
+// Maps that are set, deleted from, merged and rebuilt while something else still holds the
+// old ones. Each old map has to print as it did before.
+
+import scarlet/array
+import scarlet/map
+
+type Shape {
+	Dot
+	Line(from Int, to Int)
+	Named(name String, inner Shape)
+}
+
+type Board {
+	cells map::Map(Shape, String)
+	turn Int
+}
+
+type Held {
+	Both(now map::Map(Shape, String), before map::Map(Shape, String))
+	One(now map::Map(Shape, String))
+}
+
+fn shape(n Int) Shape {
+	if n == 0 {
+		Dot
+	} else if n % 2 == 0 {
+		Line(n, n + 1)
+	} else {
+		Named("s${n}", shape(n - 1))
+	}
+}
+
+fn fill(m map::Map(Shape, String), n Int) map::Map(Shape, String) {
+	if n == 0 {
+		m
+	} else {
+		fill(map::set(m, shape(n), "v${n}"), n - 1)
+	}
+}
+
+// What `m` has for the first `n` shapes.
+fn row(m map::Map(Shape, String), n Int, acc String) String {
+	if n == 0 {
+		"${map::size(m)}: ${acc}"
+	} else {
+		found = map::get(m, shape(n - 1)) or "-"
+		row(m, n - 1, "${found} ${acc}")
+	}
+}
+
+fn say(what String, m map::Map(Shape, String)) Nil {
+	println("${what} ${row(m, 8, "")}")
+}
+
+fn put(m map::Map(k, v), key k, value v) map::Map(k, v) {
+	map::set(m, key, value)
+}
+
+// The map after a set and the one before it, when that is asked for.
+fn both(m map::Map(k, v), key k, value v, keep Bool) (map::Map(k, v), map::Map(k, v)) {
+	next = map::set(m, key, value)
+	if keep {
+		(next, m)
+	} else {
+		(next, next)
+	}
+}
+
+fn move(b Board, n Int) Board {
+	if n == 0 {
+		b
+	} else {
+		move(Board(..b, cells: map::set(b.cells, shape(n), "t${b.turn}"), turn: b.turn + 1), n - 1)
+	}
+}
+
+fn taken(h Held) map::Map(Shape, String) {
+	match h {
+		Both(now, before) -> map::merge(map::delete(now, Dot), before)
+		One(now) -> map::set(now, Dot, "one")
+	}
+}
+
+// Every map on the way to one with all of `keys`.
+fn history(
+	m map::Map(Shape, String),
+	keys Array(Shape),
+	old Array(map::Map(Shape, String)),
+) Array(map::Map(Shape, String)) {
+	match keys {
+		[] -> [..old, m]
+		[k, ..rest] -> history(map::set(m, k, "h${array::length(rest)}"), rest, [..old, m])
+	}
+}
+
+fn either(m map::Map(Shape, String), n Int) map::Map(Shape, String) {
+	m = if n % 2 == 0 {
+		map::set(m, shape(n), "even")
+	} else {
+		map::delete(m, shape(n))
+	}
+	if n == 0 {
+		m
+	} else {
+		either(m, n - 1)
+	}
+}
+
+fn ap(f fn(a, b, c) d, x a, y b, z c) d {
+	f(x, y, z)
+}
+
+pub fn main() {
+	m = fill(map::new(), 5)
+	say("filled", m)
+	a = map::set(m, shape(2), "set")
+	b = map::delete(m, Named("s3", Line(2, 3)))
+	say("held", m)
+	say("set", a)
+	say("deleted", b)
+	say("put", put(put(b, Dot, "dot"), shape(7), "seven"))
+	say("held", b)
+	pair = both(a, Dot, "both", True)
+	say("now", pair.0)
+	say("before", pair.1)
+	say("twice", both(a, Dot, "both", False).1)
+	board = Board(m, 0)
+	say("moved", move(board, 6).cells)
+	say("board", board.cells)
+	say("taken", taken(Both(m, b)))
+	say("taken", taken(One(m)))
+	say("held", m)
+	later = fn() m
+	say("either", either(m, 6))
+	say("later", later())
+	array::each(history(map::new(), [Dot, shape(4), Dot, shape(1)], []), fn(h) say("history", h))
+	nested = map::set(map::set(map::new(), m, b), b, m)
+	say("nested", map::get(nested, fill(map::new(), 5)) or map::new())
+	say("nested", map::get(map::set(nested, b, a), b) or map::new())
+	say("nested", map::get(nested, b) or map::new())
+	say("merged", map::merge(b, a))
+	say("itself", map::merge(m, m))
+	say("filtered", map::filter(m, fn(k, _v) k != Line(4, 5)))
+	say("none", map::filter(m, fn(_k, _v) False))
+	say("listed", map::from_list([(Dot, "x"), (shape(3), "y"), (Dot, "z")]))
+	say("applied", ap(map::set, m, Dot, "applied"))
+	say("held", m)
+	println(map::delete(map::new(), m) == map::new())
+	println(map::set(map::new(), map::new(), map::new()))
+	println(map::keys(map::set(m, Dot, "last")))
+}

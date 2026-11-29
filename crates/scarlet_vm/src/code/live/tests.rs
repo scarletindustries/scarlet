@@ -946,6 +946,93 @@ fn a_turn_of_a_loop_takes_the_string_it_goes_on_with() {
     assert!(turn([5, 5, 5, 5]));
 }
 
+/// What an edit of a map takes of its map, its key and its value, and which of the
+/// instructions do nothing, once [`settle`] has been over them.
+fn edits(ins: Vec<Ins<VReg>>, labels: &[usize]) -> (Vec<bool>, Vec<bool>) {
+    let mut d = draft(10, 4, ins, labels);
+    let held = settle(&mut d).expect("a function that loads");
+    let taken = d.steps.iter().find_map(|step| match step {
+        Step::Ins(Ins::MapSet {
+            map, key, value, ..
+        }) => Some(vec![map.moved, key.moved, value.moved]),
+        Step::Ins(Ins::MapDelete { map, .. }) => Some(vec![map.moved]),
+        _ => None,
+    });
+    (taken.expect("an edit"), held.idle)
+}
+
+fn set(dst: u32, args: [u32; 3]) -> Ins<VReg> {
+    let [map, key, value] = args.map(|v| Arg::shared(VReg(v)));
+    let dst = Dst(VReg(dst));
+    Ins::MapSet {
+        dst,
+        map,
+        key,
+        value,
+    }
+}
+
+fn delete(dst: u32, map: u32, key: u32) -> Ins<VReg> {
+    Ins::MapDelete {
+        dst: Dst(VReg(dst)),
+        map: Arg::shared(VReg(map)),
+        key: Src(VReg(key)),
+    }
+}
+
+/// What nothing reads behind an edit is taken, and a `Drop` of it does nothing. Of operands in
+/// one register the last is taken. A map that is the key to delete stays.
+#[test]
+fn an_edit_of_a_map_takes_what_no_way_on_reads() {
+    let drops = |args: [u32; 3]| {
+        let mut ins = vec![set(5, args)];
+        ins.extend([0, 1, 2].map(of::drop));
+        ins.extend([of::len(6, 5), of::ret(6)]);
+        edits(ins, &[])
+    };
+    let idle = |drops: [bool; 3]| [&[false][..], &drops, &[false; 2]].concat();
+    for (args, taken, gone) in [
+        ([0, 1, 2], [true, true, true], [true, true, true]),
+        ([2, 0, 1], [true, true, true], [true, true, true]),
+        ([0, 1, 1], [true, false, true], [true, true, false]),
+        ([0, 0, 1], [false, true, true], [true, true, false]),
+        ([0, 1, 0], [false, true, true], [true, true, false]),
+        ([0, 0, 0], [false, false, true], [true, false, false]),
+        ([3, 1, 2], [true, true, true], [false, true, true]),
+    ] {
+        let want = (taken.to_vec(), idle(gone));
+        assert_eq!(drops(args), want, "{args:?}");
+    }
+    let dropped = |edit: Ins<VReg>| {
+        edits(
+            vec![edit, of::drop(0), of::drop(1), of::len(6, 5), of::ret(6)],
+            &[],
+        )
+    };
+    let idle = |drops: [bool; 2]| [&[false][..], &drops, &[false; 2]].concat();
+    assert_eq!(dropped(delete(5, 0, 1)), (vec![true], idle([true, false])));
+    assert_eq!(dropped(delete(5, 1, 0)), (vec![true], idle([false, true])));
+    assert_eq!(dropped(delete(5, 0, 0)), (vec![false], idle([false; 2])));
+    // Whatever reads one of them behind the edit, on any way there, has it stay.
+    for (v, kept) in [(0, 0), (1, 1), (2, 2)] {
+        let mut want = vec![true; 3];
+        want[kept] = false;
+        for read in [
+            of::len(6, v),
+            of::mv(6, v),
+            set(6, [3, v, 3]),
+            delete(6, v, 3),
+        ] {
+            let ins = vec![set(5, [0, 1, 2]), read, of::drop(v), of::ret(5)];
+            assert_eq!(edits(ins, &[]).0, want, "{read:?}");
+        }
+        let branch = vec![set(5, [0, 1, 2]), of::unless(3, 0), of::ret(5), of::ret(v)];
+        assert_eq!(edits(branch, &[3]).0, want);
+    }
+    let other = vec![of::unless(3, 0), set(5, [0, 1, 2]), of::ret(5), of::ret(0)];
+    assert_eq!(edits(other, &[3]).0, [true; 3]);
+}
+
 /// An append takes its first binary as a join takes its first string. A binary gets a `Drop`,
 /// which is no read, and one of what was taken does nothing.
 #[test]

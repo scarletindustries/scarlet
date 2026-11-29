@@ -36,6 +36,13 @@ pub(super) fn small(n: i64) -> Value {
     Value::int(n).expect("small")
 }
 
+/// `map`, which nothing else holds, with `k` bound to `v`, whose references pass to it.
+pub(super) fn with(heap: &mut Heap, map: Cell, k: Value, v: Value) -> Cell {
+    let sole = map::Sole::of(heap, map).expect("the only holder");
+    sole.set(heap, k, v).expect("room");
+    map
+}
+
 pub(super) fn a_cell(heap: &mut Heap, n: u64) -> Value {
     Value::cell(heap.owner(12, n))
 }
@@ -515,13 +522,8 @@ fn a_lookup_finds_the_value_or_goes_on_at_its_miss() {
                             0 => small(n as i64),
                             _ => a_cell(heap, n),
                         };
-                        map = map::set_owned(heap, map, k, v).expect("room");
+                        map = with(heap, map, k, v);
                         values.push(v);
-                        for v in [k, v] {
-                            if let Some(c) = v.as_cell() {
-                                heap.release(c).expect("live");
-                            }
-                        }
                     }
                     let k = key(heap, asked);
                     let old = a_cell(heap, 77);
@@ -697,7 +699,8 @@ fn a_probe_that_finds_a_freed_cell_stops() {
             let of = match is_map {
                 true => {
                     let map = map::empty(heap).expect("room");
-                    Value::cell(map::set_owned(heap, map, small(0), lost).expect("room"))
+                    heap.own(lost).expect("live");
+                    Value::cell(with(heap, map, small(0), lost))
                 }
                 false => array::from_values(heap, &[lost, Value::NIL]).expect("room"),
             };

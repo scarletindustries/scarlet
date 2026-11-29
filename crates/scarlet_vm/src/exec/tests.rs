@@ -19,6 +19,7 @@ mod appends;
 mod arrays;
 mod bits;
 mod copies;
+mod maps;
 mod probes;
 mod texts;
 mod update;
@@ -1846,15 +1847,32 @@ fn what_an_instruction_takes_leaves_its_register() {
             value,
             miss: pc(3),
         },
-        Ins::MapSetOwned {
+        Ins::MapSet {
             dst,
-            map: a,
-            key: n,
-            value: Src(r(2)),
+            map: whole,
+            key: Arg::shared(r(1)),
+            value,
         },
-        Ins::MapDeleteOwned {
+        Ins::MapSet {
             dst,
-            map: a,
+            map: whole,
+            key: Arg::moved(r(1)),
+            value: Arg::shared(r(2)),
+        },
+        Ins::MapSet {
+            dst,
+            map: Arg::shared(r(0)),
+            key: Arg::moved(r(3)),
+            value,
+        },
+        Ins::MapDelete {
+            dst,
+            map: whole,
+            key: n,
+        },
+        Ins::MapDelete {
+            dst,
+            map: Arg::shared(r(0)),
             key: n,
         },
         Ins::Call1 { dst, own, to, a },
@@ -1950,6 +1968,7 @@ fn what_an_instruction_takes_leaves_its_register() {
                 let whole = match kind {
                     _ if of_map => {
                         let empty = crate::map::empty(heap).expect("room");
+                        heap.own(element).expect("live");
                         let set = crate::map::set(heap, empty, int(1), element).expect("room");
                         heap.release(empty).expect("live");
                         Value::cell(set)

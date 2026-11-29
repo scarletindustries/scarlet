@@ -493,50 +493,6 @@ impl<'c, 'p> Translator<'c, 'p> {
         let mut e = e;
         loop {
             match e {
-                // A map given up right after it is set gives its reference to
-                // the set. What else is given up there goes after it.
-                CoreExpr::Let {
-                    bind,
-                    rhs:
-                        Atom::Intrinsic {
-                            intrinsic: Intrinsic::MapSet,
-                            args,
-                        },
-                    body,
-                } if let [m, k, v] = args.as_slice()
-                    && k != m
-                    && v != m
-                    && let Some(after) = giving_up(*m, body) =>
-                {
-                    self.push(Ins::MapSetOwned {
-                        dst: Dst(of(bind.id)),
-                        map: Taken(of(*m)),
-                        key: src(*k),
-                        value: src(*v),
-                    });
-                    self.give_up_all(&after.drops);
-                    e = after.rest;
-                }
-                CoreExpr::Let {
-                    bind,
-                    rhs:
-                        Atom::Intrinsic {
-                            intrinsic: Intrinsic::MapDelete,
-                            args,
-                        },
-                    body,
-                } if let [m, k] = args.as_slice()
-                    && k != m
-                    && let Some(after) = giving_up(*m, body) =>
-                {
-                    self.push(Ins::MapDeleteOwned {
-                        dst: Dst(of(bind.id)),
-                        map: Taken(of(*m)),
-                        key: src(*k),
-                    });
-                    self.give_up_all(&after.drops);
-                    e = after.rest;
-                }
                 CoreExpr::Let { bind, rhs, body } => {
                     if let Atom::Const(c) = rhs {
                         let c = self.source.program.consts.get(c.index());
@@ -709,10 +665,6 @@ impl<'c, 'p> Translator<'c, 'p> {
             src: Arg::shared(of(local)),
         });
         Ok(Taken(own))
-    }
-
-    fn give_up_all(&mut self, locals: &[LocalId]) {
-        locals.iter().for_each(|l| self.give_up(*l));
     }
 
     fn give_up(&mut self, local: LocalId) {
@@ -1275,6 +1227,23 @@ impl<'c, 'p> Translator<'c, 'p> {
                 index: src(*index),
             },
             Atom::Intrinsic {
+                intrinsic: Intrinsic::MapSet,
+                args,
+            } if let [m, k, v] = args.as_slice() => Ins::MapSet {
+                dst,
+                map: Arg::shared(of(*m)),
+                key: Arg::shared(of(*k)),
+                value: Arg::shared(of(*v)),
+            },
+            Atom::Intrinsic {
+                intrinsic: Intrinsic::MapDelete,
+                args,
+            } if let [m, k] = args.as_slice() => Ins::MapDelete {
+                dst,
+                map: Arg::shared(of(*m)),
+                key: src(*k),
+            },
+            Atom::Intrinsic {
                 intrinsic: Intrinsic::InternalStackDepth,
                 args,
             } if args.is_empty() => Ins::StackDepth { dst },
@@ -1742,29 +1711,6 @@ fn jump_unless(ins: &Ins<VReg>, cond: VReg, to: Label) -> Option<Ins<VReg>> {
     float_compare!(of_pairs);
     float_compare_k!(with_constants);
     None
-}
-
-/// The drops that `e` starts with, and what comes after them.
-struct Head<'e> {
-    drops: Vec<LocalId>,
-    rest: &'e CoreExpr,
-}
-
-fn head(mut e: &CoreExpr) -> Head<'_> {
-    let mut drops = Vec::new();
-    while let CoreExpr::Drop { local, body } = e {
-        drops.push(*local);
-        e = body;
-    }
-    Head { drops, rest: e }
-}
-
-/// What `e` starts with beside a drop of `local`, when it has one there.
-fn giving_up(local: LocalId, e: &CoreExpr) -> Option<Head<'_>> {
-    let Head { mut drops, rest } = head(e);
-    let all = drops.len();
-    drops.retain(|l| *l != local);
-    (drops.len() < all).then_some(Head { drops, rest })
 }
 
 /// What a value of type `ty` may be.

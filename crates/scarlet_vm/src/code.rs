@@ -413,8 +413,8 @@ fn built(i: Intrinsic, argc: usize) -> bool {
         Intrinsic::IoWriteFile | Intrinsic::CryptoHmacSha256 | Intrinsic::CryptoConstEq => 2,
         Intrinsic::CryptoP256Verify | Intrinsic::CryptoEd25519Verify => 3,
         Intrinsic::MapKeys | Intrinsic::MapValues | Intrinsic::MapSize | Intrinsic::MapToList => 1,
-        Intrinsic::MapHas | Intrinsic::MapDelete => 2,
-        Intrinsic::MapSet | Intrinsic::ArrayPushCopies => 3,
+        Intrinsic::MapHas => 2,
+        Intrinsic::ArrayPushCopies => 3,
         Intrinsic::StringInspect
         | Intrinsic::StringLength
         | Intrinsic::ArrayLength

@@ -1,0 +1,47 @@
+filled 5: - v1 v2 v3 v4 v5 - - 
+held 5: - v1 v2 v3 v4 v5 - - 
+set 5: - v1 set v3 v4 v5 - - 
+deleted 4: - v1 v2 - v4 v5 - - 
+put 6: dot v1 v2 - v4 v5 - seven 
+held 4: - v1 v2 - v4 v5 - - 
+now 6: both v1 set v3 v4 v5 - - 
+before 5: - v1 set v3 v4 v5 - - 
+twice 6: both v1 set v3 v4 v5 - - 
+moved 6: - t5 t4 t3 t2 t1 t0 - 
+board 5: - v1 v2 v3 v4 v5 - - 
+taken 5: - v1 v2 v3 v4 v5 - - 
+taken 6: one v1 v2 v3 v4 v5 - - 
+held 5: - v1 v2 v3 v4 v5 - - 
+either 4: even - even - even - even - 
+later 5: - v1 v2 v3 v4 v5 - - 
+history 0: - - - - - - - - 
+history 1: h3 - - - - - - - 
+history 2: h3 - - - h2 - - - 
+history 2: h1 - - - h2 - - - 
+history 3: h1 h0 - - h2 - - - 
+nested 4: - v1 v2 - v4 v5 - - 
+nested 5: - v1 set v3 v4 v5 - - 
+nested 5: - v1 v2 v3 v4 v5 - - 
+merged 5: - v1 set v3 v4 v5 - - 
+itself 5: - v1 v2 v3 v4 v5 - - 
+filtered 4: - v1 v2 v3 - v5 - - 
+none 0: - - - - - - - - 
+listed 2: z - - y - - - - 
+applied 6: applied v1 v2 v3 v4 v5 - - 
+held 5: - v1 v2 v3 v4 v5 - - 
+True
+{{}: {}}
+[
+  Dot,
+  Named(
+    s5,
+    Line(4, 5)
+  ),
+  Named(
+    s3,
+    Line(2, 3)
+  ),
+  Line(2, 3),
+  Named(s1, Dot),
+  Line(4, 5)
+]

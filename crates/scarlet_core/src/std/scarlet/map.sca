@@ -38,9 +38,14 @@ pub fn to_list(m Map(k, v)) Array((k, v))
 
 // Builds a map from pairs. On a repeated key, the later entry wins.
 pub fn from_list(entries Array((k, v))) Map(k, v) {
-	array::fold(entries, new(), fn(acc, entry) match entry {
-		(key, value) -> set(acc, key, value)
-	})
+	put_all(entries, new())
+}
+
+fn put_all(entries Array((k, v)), m Map(k, v)) Map(k, v) {
+	match entries {
+		[] -> m
+		[(key, value), ..rest] -> put_all(rest, set(m, key, value))
+	}
 }
 
 // Calls `f` with the accumulator, key and value of each entry, in the same
@@ -54,13 +59,20 @@ pub fn fold(m Map(k, v), init r, f fn(r, k, v) r) r {
 
 // Returns every entry of `a` and `b`. On a shared key, `b`'s value wins.
 pub fn merge(a Map(k, v), b Map(k, v)) Map(k, v) {
-	fold(b, a, fn(acc, key, value) set(acc, key, value))
+	put_all(to_list(b), a)
 }
 
 pub fn filter(m Map(k, v), keep fn(k, v) Bool) Map(k, v) {
-	fold(m, new(), fn(acc, key, value) if keep(key, value) {
-		set(acc, key, value)
-	} else {
-		acc
-	})
+	filter_onto(to_list(m), new(), keep)
+}
+
+fn filter_onto(entries Array((k, v)), acc Map(k, v), keep fn(k, v) Bool) Map(k, v) {
+	match entries {
+		[] -> acc
+		[(key, value), ..rest] -> if keep(key, value) {
+			filter_onto(rest, set(acc, key, value), keep)
+		} else {
+			filter_onto(rest, acc, keep)
+		}
+	}
 }

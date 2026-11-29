@@ -353,14 +353,14 @@ instructions! {
     JumpUnlessFloatLeK { a: Src<R>, k: Float, to: R::To },
     JumpUnlessFloatGtK { a: Src<R>, k: Float, to: R::To },
     JumpUnlessFloatGeK { a: Src<R>, k: Float, to: R::To },
-    /// `map::set` for a map whose register gives up its reference, so the map
-    /// can change in place when nothing else holds it.
-    MapSetOwned { dst: Dst<R>, map: Taken<R>, key: Src<R>, value: Src<R> },
+    /// The map in `map` with `key` bound to `value`. When it takes the map and nothing
+    /// else holds it, the map is changed in place.
+    MapSet { dst: Dst<R>, map: Arg<R>, key: Arg<R>, value: Arg<R> },
     /// What the map in `map` has for `key`. When it has nothing the run continues at
     /// `miss`.
     MapGet { dst: MaybeHit<R>, map: Src<R>, key: Src<R>, miss: R::To },
-    /// `map::delete`, as [`Ins::MapSetOwned`] is `map::set`.
-    MapDeleteOwned { dst: Dst<R>, map: Taken<R>, key: Src<R> },
+    /// The map in `map` without `key`, as [`Ins::MapSet`] is with one.
+    MapDelete { dst: Dst<R>, map: Arg<R>, key: Src<R> },
     /// Continue at `to` unless the top half of the word in `src` is `tag`,
     /// which says which variant of its type the value is. No cell is looked at.
     JumpUnlessTag { src: Src<R>, tag: Tag, to: R::To },
