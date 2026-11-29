@@ -666,10 +666,7 @@ impl<'c> Rest<'c, '_> {
                 let m = self.map(v)?;
                 Ok(Value::bool(map::get(&self.heap, m, args.get(1)).is_some()))
             }
-            Intrinsic::MapSize => {
-                let n = map::size(&self.heap, self.map(v)?);
-                bigint::int(&mut self.heap, n).map_err(fault)
-            }
+            Intrinsic::MapSize => Ok(map::size(&self.heap, self.map(v)?)),
             Intrinsic::MapKeys | Intrinsic::MapValues | Intrinsic::MapToList => {
                 let entries = map::entries(&self.heap, self.map(v)?);
                 let mut items = Vec::with_capacity(entries.len());

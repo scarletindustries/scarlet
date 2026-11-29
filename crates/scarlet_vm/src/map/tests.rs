@@ -5,6 +5,12 @@ fn key(heap: &mut Heap, n: u64) -> Value {
     Value::cell(heap.string(format!("k{n}").as_bytes()).expect("room"))
 }
 
+/// How many entries `map` says it has.
+fn size(heap: &Heap, map: Cell) -> u64 {
+    let n = super::size(heap, map).small_int().expect("a small Int");
+    u64::try_from(n).expect("a count")
+}
+
 /// The `n` a [`key`] was made from.
 fn number(heap: &Heap, v: Value) -> u64 {
     let mut text = Vec::new();
@@ -37,6 +43,21 @@ impl Sole {
     pub(crate) fn of(heap: &Heap, cell: Cell) -> Option<Sole> {
         Sole::of_cell(heap, cell)
     }
+
+    /// The words that the map in `cell` has to spare in it.
+    pub(crate) fn spare(heap: &Heap, cell: Cell) -> usize {
+        let d = heap.data(cell);
+        room(d.len(), true) - Used::of(d).len()
+    }
+}
+
+/// An empty map, with no word to spare when it is a `tight` one.
+fn empty_of(heap: &mut Heap, tight: bool) -> Cell {
+    match tight {
+        true => heap.make(Kind::Map, &[0, Value::ZERO.bits()]),
+        false => empty(heap),
+    }
+    .expect("room")
 }
 
 /// [`set_by`] of a map that the caller gives up, as an instruction does it.
@@ -48,8 +69,7 @@ fn set_given(
     hash: Hasher,
 ) -> Result<Cell, Fault> {
     if let Some(sole) = Sole::of(heap, map) {
-        sole.set_by(heap, key, value, hash)?;
-        return Ok(map);
+        return sole.set_by(heap, key, value, hash);
     }
     let next = set_by(heap, map, key, value, hash)?;
     heap.release(map)?;
@@ -59,8 +79,7 @@ fn set_given(
 /// [`delete_by`] of one.
 fn delete_given(heap: &mut Heap, map: Cell, key: Value, hash: Hasher) -> Result<Cell, Fault> {
     if let Some(sole) = Sole::of(heap, map) {
-        sole.delete_by(heap, key, hash)?;
-        return Ok(map);
+        return sole.delete_by(heap, key, hash);
     }
     match delete_by(heap, map, key, hash)? {
         Some(next) => {
@@ -153,7 +172,7 @@ fn against_a_list(hash: Hasher) {
         model[k as usize] = None;
         check(&mut heap, map, &model, hash);
     }
-    assert_eq!(top(&heap, map).bits(), Value::NIL.bits());
+    assert_eq!((size(&heap, map), heap.data(map)[0]), (0, 0));
     versions.push((map, model));
     for (map, model) in &versions {
         check(&mut heap, *map, model, hash);
@@ -210,8 +229,8 @@ fn a_map_agrees_with_a_list_when_whole_hashes_clash() {
     against_a_list(clashing);
 }
 
-/// A set copies only the path to its key: one new node a level, and the
-/// new map's root. Every other node is shared with the old map.
+/// A set copies only the path to its key: one new node a level, of which the
+/// first is the new map. Every other node is shared with the old map.
 #[test]
 fn a_set_copies_only_its_path() {
     let mut heap = Heap::default();
@@ -225,13 +244,9 @@ fn a_set_copies_only_its_path() {
     let before = heap.live();
     let kv = key(&mut heap, 5000);
     let next = set(&mut heap, map, kv, Value::NIL).expect("room");
-    // 5,000 entries is three levels, so at most three nodes and a root,
-    // and the new key's string is the one other cell.
-    assert!(
-        heap.live() - before <= 5,
-        "{} new cells",
-        heap.live() - before
-    );
+    // 5,000 entries is three levels, so this is three nodes, the first of which is the map, and
+    // the new key's string.
+    assert_eq!(heap.live() - before, 4);
     heap.release(next).expect("a live cell");
     heap.release(map).expect("a live cell");
     assert_eq!(heap.live(), 0);
@@ -271,13 +286,23 @@ fn a_set_over_a_freed_value_is_a_dead_cell() {
 fn a_node_with_no_words_is_no_empty_node() {
     let mut heap = Heap::default();
     let node = heap.make(Kind::MapNode, &[]).expect("room");
-    let words = [1, Value::cell(node).bits()];
-    let map = heap.make(Kind::Map, &words).expect("room");
-    let set = set_given(&mut heap, map, small(1), Value::NIL, hash::hash);
-    assert_eq!(set, Err(Fault::DeadCell));
-    let delete = delete_given(&mut heap, map, small(1), hash::hash);
-    assert_eq!(delete, Err(Fault::DeadCell));
-    assert_eq!(heap.data(map), words.as_slice());
+    let slot = u64::from(bit(hash::hash(&heap, small(1)), 0));
+    let words = [
+        slot << 32,
+        Value::cell(node).bits(),
+        Value::NIL.bits(),
+        small(1).bits(),
+    ];
+    let below = heap.make(Kind::Map, &words).expect("room");
+    let nothing = heap.make(Kind::Map, &[]).expect("room");
+    for map in [below, nothing] {
+        let set = set_given(&mut heap, map, small(1), Value::NIL, hash::hash);
+        assert_eq!(set, Err(Fault::DeadCell));
+        let delete = delete_given(&mut heap, map, small(1), hash::hash);
+        assert_eq!(delete, Err(Fault::DeadCell));
+        assert!(get(&heap, map, small(1)).is_none());
+    }
+    assert_eq!(heap.data(below), words.as_slice());
 }
 
 /// A key that is a literal and one that is a cell with the same bytes are one key, whichever
@@ -370,8 +395,8 @@ fn entries_of(heap: &Heap, map: Cell) -> Vec<(u64, u64)> {
 }
 
 /// `map` edited as `edit` says with room for `more` words, and whether there was room.
-/// The map that is given up is `held` by something else too, or each of its nodes is, or those
-/// that are not on the way to one key, or it is by nothing. A `tight` one was copied at each
+/// The map that is given up is `held` by something else too, or each of the nodes below it is, or
+/// those that are not on the way to one key, or it is by nothing. A `tight` one was copied at each
 /// step, so no node has a word to spare.
 fn edited_in(
     hash: Hasher,
@@ -382,7 +407,7 @@ fn edited_in(
 ) -> bool {
     let what = format!("{of:?} {edit:?} {held:?} {tight} in {more}");
     let mut heap = Heap::default();
-    let mut map = empty(&mut heap).expect("room");
+    let mut map = empty_of(&mut heap, tight);
     for n in of {
         let k = key(&mut heap, *n);
         // Cells and numbers by turns.
@@ -412,9 +437,8 @@ fn edited_in(
         }
         // A map of the same nodes.
         Holds::Nodes => {
-            let top = top(&heap, map);
-            let words = [size(&heap, map), top.bits()];
-            heap.own(top).expect("live");
+            let words = heap.data(map).to_vec();
+            heap.own_all(&words[1..]).expect("live");
             Some(heap.make(Kind::Map, &words).expect("room"))
         }
     };
@@ -460,7 +484,7 @@ fn edited_in(
         // the instruction's alone.
         assert!(others(&after) + 1 >= others(&want), "{what}");
         assert!(after.iter().all(|e| before.contains(e)), "{what}");
-        if matches!(held, Holds::Map | Holds::Nodes) {
+        if matches!(held, Holds::Map) {
             assert_eq!(after, before, "{what}");
         }
     }
@@ -573,12 +597,12 @@ fn is_any_value(heap: &Heap, v: Value, n: u64) -> bool {
 }
 
 /// `map` has the one shape that its entries give it: each key is where its hash says, no node
-/// below the top has one entry and nothing else, a collision is where the hash has run out, and
-/// the words a node does not use are `Nil`.
+/// below the map has one entry and nothing else, a collision is where the hash has run out, the
+/// words a node does not use are `Nil`, and the last word of the map, and of nothing else, is how
+/// many entries there are.
 fn well_shaped(heap: &Heap, map: Cell, hash: Hasher) {
     let mut entries = 0;
-    let mut todo: Vec<(Cell, u32, u64)> = Vec::new();
-    todo.extend(top(heap, map).as_cell().map(|c| (c, 0, 0)));
+    let mut todo: Vec<(Cell, u32, u64)> = vec![(map, 0, 0)];
     while let Some((at, depth, path)) = todo.pop() {
         let d = heap.data(at);
         let shift = depth * BITS;
@@ -594,11 +618,13 @@ fn well_shaped(heap: &Heap, map: Cell, hash: Hasher) {
             entries += of.len() as u64;
             continue;
         }
-        assert!(heap.is(at, Kind::MapNode));
+        let kind = if depth == 0 { Kind::Map } else { Kind::MapNode };
+        assert!(heap.is(at, kind));
+        let d = &d[..room(d.len(), depth == 0)];
         let used = Used::of(d);
         let (n, c) = (used.entries.count_ones(), used.children.count_ones());
         assert_eq!(used.entries & used.children, 0);
-        assert!(n + c > 0 && (depth == 0 || c > 0 || n > 1));
+        assert!(depth == 0 || c > 0 || n > 1);
         assert!(used.len() <= d.len() && d.len() <= NODE_MAX);
         assert!(d[used.len()..].iter().all(|w| *w == Value::NIL.bits()));
         let of = node(heap, at);
@@ -787,8 +813,8 @@ fn a_set_keeps_the_key_that_is_there() {
         let got = words(entries(&heap, next));
         assert_eq!(got, [(there.bits(), Value::bool(true).bits())]);
         assert_eq!(heap.unique(there.as_cell().expect("a cell")), Ok(taken));
-        // The one that was given is gone, and there is a map and a node for each that is held.
-        assert_eq!(heap.live(), if taken { 3 } else { 5 });
+        // The one that was given is gone, and there is a cell for each map that is held.
+        assert_eq!(heap.live(), if taken { 2 } else { 3 });
         heap.release(next).expect("live");
         if !taken {
             heap.release(map).expect("live");
@@ -875,10 +901,23 @@ fn a_lone_entry_goes_up_from_a_node_that_is_held() {
     assert_eq!(heap.live(), 0);
 }
 
-/// The words that the top node of `map` has to spare.
-fn spare(heap: &Heap, map: Cell) -> usize {
-    let d = heap.data(top(heap, map).as_cell().expect("a node"));
-    d.len() - Used::of(d).len()
+/// A lone entry goes up into a node below the map that has just the room for it, which stays where
+/// it is.
+#[test]
+fn a_lone_entry_goes_up_into_a_node_with_just_the_room() {
+    let mut heap = Heap::default();
+    let mut map = empty(&mut heap).expect("room");
+    // The first two part at the second level, and the third is below the first there.
+    for k in [0, 1 << 5, 1 << 10].map(small) {
+        map = set_given(&mut heap, map, k, k, bits_of).expect("room");
+    }
+    let (made, live) = (heap.made(), heap.live());
+    let same = delete_given(&mut heap, map, small(1 << 10), bits_of).expect("room");
+    assert_eq!((same, heap.made(), heap.live()), (map, made, live - 1));
+    well_shaped(&heap, map, bits_of);
+    assert_eq!(size(&heap, map), 2);
+    heap.release(map).expect("live");
+    assert_eq!(heap.live(), 0);
 }
 
 /// A copy of a node has as many words to spare as the node, and no more than one that moves to a
@@ -897,7 +936,7 @@ fn a_copy_has_the_room_that_its_node_has_or_that_of_a_new_one() {
             map = delete_given(&mut heap, map, small(k), bits_of).expect("room");
         }
         let (there, new, down) = (deletes, sets, deletes + 32);
-        assert_eq!(spare(&heap, map), room);
+        assert_eq!(Sole::spare(&heap, map), room);
         let sets = [there, new, down].map(|k| {
             let of = set_by(&mut heap, map, small(k), Value::NIL, bits_of);
             of.expect("room")
@@ -906,10 +945,10 @@ fn a_copy_has_the_room_that_its_node_has_or_that_of_a_new_one() {
         // The entry that went down comes up again.
         let up = delete_held(&mut heap, sets[2], small(down), bits_of).expect("room");
         for of in sets.into_iter().chain([gone, up]) {
-            assert_eq!(spare(&heap, of), copy, "{room}");
+            assert_eq!(Sole::spare(&heap, of), copy, "{room}");
             well_shaped(&heap, of, bits_of);
         }
-        assert_eq!(spare(&heap, map), room);
+        assert_eq!(Sole::spare(&heap, map), room);
         for of in sets.into_iter().chain([gone, up, map]) {
             heap.release(of).expect("live");
         }
@@ -931,7 +970,7 @@ fn a_copy_is_no_bigger_than_the_biggest_node() {
             map = delete_given(&mut heap, map, small(k), bits_of).expect("room");
         }
         let of = set_by(&mut heap, map, small(0), Value::NIL, bits_of).expect("room");
-        assert_eq!(spare(&heap, of), room, "{entries}");
+        assert_eq!(Sole::spare(&heap, of), room, "{entries}");
         well_shaped(&heap, of, bits_of);
         for map in [of, map] {
             heap.release(map).expect("live");
@@ -960,7 +999,7 @@ fn a_node_does_not_grow_when_an_edit_is_made_and_undone() {
             map = delete_given(&mut heap, map, small(key), bits_of).expect("room");
             well_shaped(&heap, map, bits_of);
             assert_eq!(size(&heap, map), 4, "{key} {turn}");
-            assert!(spare(&heap, map) <= ROOM + 2, "{key} {turn}");
+            assert!(Sole::spare(&heap, map) <= ROOM + 2, "{key} {turn}");
         }
     }
     // And the other way round: the one that is down comes up in the copy.
@@ -971,7 +1010,7 @@ fn a_node_does_not_grow_when_an_edit_is_made_and_undone() {
         heap.release(held).expect("live");
         map = set_given(&mut heap, map, small(33), small(33), bits_of).expect("room");
         well_shaped(&heap, map, bits_of);
-        assert!(spare(&heap, map) <= ROOM + 1, "{turn}");
+        assert!(Sole::spare(&heap, map) <= ROOM + 1, "{turn}");
     }
     assert_eq!(heap.audit([Value::cell(map)].into_iter()), Ok(()));
     let all = |heap: &Heap, map| -> Vec<(Option<i64>, Option<i64>)> {
@@ -1043,4 +1082,177 @@ fn a_small_map_of_two_versions_lasts() {
     two_versions(hash::hash, 60, 100_000);
     // Two keys to a slot, so that entries go down and come up.
     two_versions(|heap, v| bits_of(heap, v) << 4, 12, 100_000);
+}
+
+/// A map that has no entries asks for no hash, and says so at once.
+#[test]
+fn an_empty_map_hashes_no_key() {
+    let mut heap = Heap::default();
+    let none: Hasher = |_, _| panic!("a hash of a key of no map");
+    let map = empty(&mut heap).expect("room");
+    let made = heap.made();
+    assert!(get_by(&heap, map, small(1), none).is_none());
+    assert_eq!(delete_by(&mut heap, map, small(1), none), Ok(None));
+    assert_eq!(delete_given(&mut heap, map, small(1), none), Ok(map));
+    assert_eq!((heap.made(), size(&heap, map)), (made, 0));
+    assert!(entries(&heap, map).is_empty());
+    heap.release(map).expect("live");
+    assert_eq!(heap.live(), 0);
+}
+
+/// A map whose last entry goes keeps its cell when that is a small one and nothing else holds it.
+/// A bigger one is freed, so a map that had many entries takes no more than a new one. An empty
+/// map is the same one whatever its cell has room for, and what it is given next goes where it is.
+#[test]
+fn a_map_that_is_emptied_is_an_empty_map() {
+    let mut heap = Heap::default();
+    let fresh = empty(&mut heap).expect("room");
+    for n in [1, 2, 3, 40] {
+        let mut map = empty(&mut heap).expect("room");
+        for k in 0..n {
+            let v = Value::cell(heap.tuple(&[small(k)]).expect("room"));
+            map = set_given(&mut heap, map, small(k), v, bits_of).expect("room");
+        }
+        for k in 1..n {
+            map = delete_given(&mut heap, map, small(k), bits_of).expect("room");
+            well_shaped(&heap, map, bits_of);
+        }
+        // With one left, a copy of it is empty, and it is as it was.
+        let copy = delete_held(&mut heap, map, small(0), bits_of).expect("room");
+        assert_eq!((size(&heap, copy), size(&heap, map)), (0, 1));
+        let (made, live) = (heap.made(), heap.live());
+        let all = delete_given(&mut heap, map, small(0), bits_of).expect("room");
+        let moved = usize::from(n > 1);
+        assert_eq!((all == map, heap.made()), (n == 1, made + moved));
+        // The value that went was a cell.
+        assert_eq!(heap.live(), live - 1);
+        assert_eq!(heap.data(all).len(), heap.data(fresh).len());
+        for of in [copy, all] {
+            well_shaped(&heap, of, bits_of);
+            let values = [of, fresh].map(Value::cell);
+            assert!(eq::equal(&heap, values[0], values[1]));
+            let [a, b] = values.map(|v| hash::hash(&heap, v));
+            assert_eq!(a, b);
+            let made = heap.made();
+            let one = set_given(&mut heap, of, small(5), small(6), bits_of).expect("room");
+            assert_eq!((one, heap.made()), (of, made));
+            assert_eq!(size(&heap, one), 1);
+            heap.release(one).expect("live");
+        }
+    }
+    // A cell keeps its place with as many words to spare as a new node may have, and no more.
+    for spare in 0..60 {
+        let mut words = vec![1, small(0).bits(), small(0).bits()];
+        words.resize(3 + spare, Value::NIL.bits());
+        words.push(small(1).bits());
+        let map = heap.make(Kind::Map, &words).expect("room");
+        let none = delete_given(&mut heap, map, small(0), bits_of).expect("room");
+        assert_eq!(none == map, spare + 2 <= ROOM, "{spare}");
+        well_shaped(&heap, none, bits_of);
+        heap.release(none).expect("live");
+    }
+    // With no room for a new cell it keeps the one it has.
+    let mut full = Heap::default();
+    let mut words = vec![1, small(0).bits(), small(0).bits()];
+    words.resize(NODE_MAX, Value::NIL.bits());
+    words.push(small(1).bits());
+    let map = full.make(Kind::Map, &words).expect("room");
+    let limit = full.words_used();
+    full.limit_to(limit);
+    let none = delete_given(&mut full, map, small(0), bits_of);
+    assert_eq!((none, size(&full, map)), (Ok(map), 0));
+    assert_eq!(full.data(map).len(), words.len());
+    well_shaped(&full, map, bits_of);
+    assert_eq!(full.audit([Value::cell(map)].into_iter()), Ok(()));
+    // An entry put in one that stays is a map of that and no more.
+    let one = set_by(&mut heap, fresh, small(5), small(6), bits_of).expect("room");
+    assert_eq!((Sole::spare(&heap, one), size(&heap, fresh)), (0, 0));
+    well_shaped(&heap, one, bits_of);
+    heap.release(one).expect("live");
+    heap.release(fresh).expect("live");
+    assert_eq!(heap.live(), 0);
+}
+
+/// A lone entry goes up through every level into the map, which moves to a bigger cell where it has
+/// no room for it, past nodes that are the edit's own and past ones that are held from some level
+/// down.
+#[test]
+fn a_lone_entry_goes_up_into_the_map() {
+    // Two that part at the last level, or never, and others with a place of their own in the map.
+    let far: Hasher = |heap, v| match bits_of(heap, v) {
+        n @ 0..2 => n << 60,
+        n => n,
+    };
+    let same: Hasher = |heap, v| match bits_of(heap, v) {
+        0..2 => 0,
+        n => n,
+    };
+    for hash in [far, same] {
+        for (others, tight) in [0, 1, 2, 9, 30]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+        {
+            // How many cells of the path are the edit's own, when not all are.
+            for own in [None, Some(1), Some(2), Some(6), Some(10)] {
+                let what = format!("{others} {tight} {own:?}");
+                let mut heap = Heap::default();
+                let mut map = empty_of(&mut heap, tight);
+                let keys = std::iter::once(0).chain(2..2 + others).chain([1]);
+                let mut model = Vec::new();
+                for k in keys.map(small) {
+                    let v = Value::cell(heap.tuple(&[k]).expect("room"));
+                    model.push((k, v));
+                    let next = if tight {
+                        let next = set_by(&mut heap, map, k, v, hash).expect("room");
+                        heap.release(map).expect("live");
+                        next
+                    } else {
+                        set_given(&mut heap, map, k, v, hash).expect("room")
+                    };
+                    map = next;
+                }
+                let holder = own.map(|own| match own {
+                    // A map of the same nodes.
+                    1 => {
+                        let words = heap.data(map).to_vec();
+                        heap.own_all(&words[1..]).expect("live");
+                        heap.make(Kind::Map, &words).expect("room")
+                    }
+                    // A key that leaves the path in the last cell that is not shared.
+                    _ => {
+                        let aside = small(1 << (BITS as usize * (own - 1)));
+                        let of = set_by(&mut heap, map, aside, Value::NIL, hash).expect("room");
+                        delete_given(&mut heap, of, aside, hash).expect("room")
+                    }
+                });
+                let path = &mut Path::of(Of::Sole(Sole::of(&heap, map).expect("one holder")));
+                let gone = small(1);
+                down(&heap, path, (gone, false), hash(&heap, gone)).expect("live");
+                assert!(path.len >= DEEPEST, "{what}");
+                assert_eq!(path.alone, own.unwrap_or(path.len), "{what}");
+                let next = delete_given(&mut heap, map, gone, hash).expect("room");
+                assert_eq!(next != map, tight, "{what}");
+                well_shaped(&heap, next, hash);
+                assert_eq!(size(&heap, next), model.len() as u64 - 1, "{what}");
+                for (k, v) in &model {
+                    let want = (k.small_int() != Some(1)).then(|| v.bits());
+                    let got = get_by(&heap, next, *k, hash).map(Value::bits);
+                    assert_eq!(got, want, "{what}");
+                }
+                let roots = [Some(next), holder].into_iter().flatten();
+                assert_eq!(heap.audit(roots.map(Value::cell)), Ok(()), "{what}");
+                if let Some(holder) = holder {
+                    well_shaped(&heap, holder, hash);
+                    assert_eq!(size(&heap, holder), model.len() as u64, "{what}");
+                    for (k, v) in &model {
+                        let got = get_by(&heap, holder, *k, hash).map(Value::bits);
+                        assert_eq!(got, Some(v.bits()), "{what}");
+                    }
+                    heap.release(holder).expect("live");
+                }
+                heap.release(next).expect("live");
+                assert_eq!(heap.live(), 0, "{what}");
+            }
+        }
+    }
 }

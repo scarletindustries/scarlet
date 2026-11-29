@@ -38,7 +38,8 @@ fn a_map(heap: &mut Heap, size: usize) -> (Cell, Vec<(usize, Value)>) {
 /// `map` has `entries`, each with its value, and no other.
 fn holds(m: &mut Machine<'_, '_>, map: Cell, entries: &[(usize, Value)], what: &str) {
     let heap = &mut m.rest.heap;
-    assert_eq!(map::size(heap, map), entries.len() as u64, "{what}");
+    let size = map::size(heap, map).small_int();
+    assert_eq!(size, i64::try_from(entries.len()).ok(), "{what}");
     assert_eq!(map::entries(heap, map).len(), entries.len(), "{what}");
     for (n, want) in entries {
         let k = key(heap, *n);
@@ -176,6 +177,8 @@ fn edited(edit: Edit, size: usize, n: usize, held: Held, more: Option<usize>) ->
             after.push((n, v));
         }
         let heap = &mut m.rest.heap;
+        let words = heap.data(from).len();
+        let spare = map::Sole::spare(heap, from);
         let made = heap.made();
         if let Some(more) = more {
             let limit = heap.words_used() + more;
@@ -199,7 +202,11 @@ fn edited(edit: Edit, size: usize, n: usize, held: Held, more: Option<usize>) ->
             let alone = edit.map.moved && held != Held::Map;
             let there = before.iter().any(|(at, _)| *at == n);
             let same = alone || (edit.does == Does::Delete && !there);
-            assert_eq!(got == from, same, "{what}");
+            // One that is too small for what it is to hold has moved to a bigger cell. An entry
+            // takes two words, and one that comes up takes one more than the child did.
+            let small = spare < if edit.does == Does::Set { 2 } else { 1 };
+            let moved = got != from && m.rest.heap.data(got).len() > words;
+            assert!((got == from) == same || alone && small && moved, "{what}");
             // The nodes were edited in place too, and have room.
             if alone && held == Held::Not && there {
                 assert_eq!(made, 0, "{what}");
@@ -216,7 +223,7 @@ fn edited(edit: Edit, size: usize, n: usize, held: Held, more: Option<usize>) ->
 
 /// Every edit with every operand taken or not, and the result over each of them and over
 /// none, gives the map that it should, and leaves what else holds it as it was. One that it
-/// takes and nothing else holds is the same cell after.
+/// takes and nothing else holds is the same cell after, or a bigger one.
 #[test]
 fn an_edit_takes_what_it_says_and_gives_the_new_map() {
     let mut ran = 0;
@@ -310,7 +317,8 @@ fn a_map_may_be_its_own_key_and_value() {
                 let got = in_register(m, dst.0).as_cell().expect("a map");
                 let new = [FROM, WITH].contains(&key.reg);
                 let size = if new { 4 } else { 3 };
-                assert_eq!(map::size(&m.rest.heap, got), size, "{what}");
+                let got_size = map::size(&m.rest.heap, got).small_int();
+                assert_eq!(got_size, Some(size), "{what}");
                 assert_eq!(got == from, map.moved, "{what}");
                 if [key.reg, value.reg].contains(&FROM) {
                     let entries = map::entries(&m.rest.heap, got);

@@ -2867,8 +2867,8 @@ fn map_set(
     let held = match map.moved.then(|| win.given(Taken(map.reg))) {
         Some(given) => match map::sole(&rest.heap, &given) {
             Some(sole) => {
-                sole.set(&mut rest.heap, k, v).map_err(fault)?;
-                return put_map(win, rest, dst, given);
+                let next = sole.set(&mut rest.heap, k, v).map_err(fault)?;
+                return Ok(win.put_for(&mut rest.heap, dst, given, Value::cell(next))?);
             }
             None => Some(given),
         },
@@ -2906,8 +2906,8 @@ fn map_delete(
     let held = match map.moved.then(|| win.given(Taken(map.reg))) {
         Some(given) => match map::sole(&rest.heap, &given) {
             Some(sole) => {
-                sole.delete(&mut rest.heap, k).map_err(fault)?;
-                return put_map(win, rest, dst, given);
+                let next = sole.delete(&mut rest.heap, k).map_err(fault)?;
+                return Ok(win.put_for(&mut rest.heap, dst, given, Value::cell(next))?);
             }
             None => Some(given),
         },
@@ -2916,27 +2916,12 @@ fn map_delete(
     let m = rest.map(win.get(map.reg))?;
     match (map::delete(&mut rest.heap, m, k).map_err(fault)?, held) {
         (Some(next), held) => put_new_map(win, rest, dst, held, next),
-        (None, Some(given)) => put_map(win, rest, dst, given),
+        (None, Some(given)) => Ok(win.put_for(&mut rest.heap, dst, given, Value::cell(m))?),
         (None, None) => {
             rest.heap.share(m)?;
             Ok(win.put(&mut rest.heap, dst, Value::cell(m))?)
         }
     }
-}
-
-/// The map `given`, as it is now, in `dst`.
-#[inline(always)]
-fn put_map(
-    mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    dst: Dst<Reg>,
-    given: Given,
-) -> Result<(), Stop> {
-    // It is nearly always the same register, which then holds its own word.
-    if !given.is_in(dst) {
-        win.put_given(&mut rest.heap, dst, given)?;
-    }
-    Ok(())
 }
 
 /// The map `next` in `dst`, for one made of `old`, which is given up when it was taken.

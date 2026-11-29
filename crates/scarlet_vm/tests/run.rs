@@ -545,7 +545,7 @@ fn a_join_never_changes_a_string_that_something_else_holds() {
          record: ab4 ab4! 5 0\n\
          taken apart: ab5! 2 1\n\
          closure: ab6 ab6! 4 0\n\
-         key: ab7 ab7! 1 5 0\n\
+         key: ab7 ab7! 1 4 0\n\
          trimmed: ab8 ab8! 3 0\n\
          itself: ab9ab9 2 0\n\
          literal: abxx 1 1\n\
@@ -661,7 +661,7 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
          record: <<0, 4>> <<0, 4, 9>> 7\n\
          taken apart: <<0, 5, 9>> 4\n\
          closure: <<0, 6>> <<0, 6, 9>> 6\n\
-         key: <<0, 7>> <<0, 7, 9>> 1 8\n\
+         key: <<0, 7>> <<0, 7, 9>> 1 7\n\
          sliced: <<16>> <<1, 2, 9>> 7\n\
          slice: <<1, 9>> 5\n\
          slice of it: <<1, 2, 2>> 5\n\
@@ -2217,18 +2217,60 @@ fn a_map_that_nothing_else_holds_is_edited_in_place() {
          generic 0 100 Some(0)\n\
          branch 0 100 Some(7)\n\
          drain 0 10 None\n\
-         drain all 0 0 None\n\
+         drain all 1 0 None\n\
          get and set 0 100 Some(8)\n\
          record 101 100 Some(0)\n\
          function value 0 100 Some(0)\n\
          fold 2 101 Some(0)\n\
-         held 30 100 Some(1100)\n\
+         held 20 100 Some(1100)\n\
          merge 106 100 Some(7)\n\
-         merge into empty 167 100 Some(7)\n\
-         filter 137 50 None\n\
-         from_list 67 100 Some(7)\n\
-         from_list twice 72 100 Some(7)\n\
+         merge into empty 166 100 Some(7)\n\
+         filter 136 50 None\n\
+         from_list 66 100 Some(7)\n\
+         from_list twice 71 100 Some(7)\n\
          ",
+    );
+}
+
+/// An edit that takes its map and has no room for what it is to hold moves it to a bigger cell,
+/// and goes on with that. A set does so for an entry, and a delete for one that comes up out of a
+/// child: of the maps that each `m` is set to, a few have just the room for the child.
+#[test]
+fn an_edit_may_move_the_map_that_it_takes() {
+    prints(
+        "import scarlet/array\n\
+         import scarlet/internal\n\
+         import scarlet/map\n\
+         fn moves(m map::Map(Int, Int), n Int, at (Int, Int)) (Int, Int) {\n\
+         \tif n == 0 {\n\
+         \t\tat\n\
+         \t} else {\n\
+         \t\tx = map::set(m, 100 + n, n)\n\
+         \t\tmade = internal::cells_made()\n\
+         \t\ty = map::delete(x, 100 + n)\n\
+         \t\tmore = internal::cells_made() - made\n\
+         \t\tright = if y == m { 1 } else { 0 }\n\
+         \t\tmoves(m, n - 1, (at.0 + right, at.1 + more))\n\
+         \t}\n\
+         }\n\
+         fn grow(m map::Map(Int, Int), n Int) map::Map(Int, Int) {\n\
+         \tif n == 0 { m } else { grow(map::set(m, n, n), n - 1) }\n\
+         }\n\
+         pub fn main() {\n\
+         \tprintln(moves(map::set(map::new(), 1, 10), 320, (0, 0)))\n\
+         \tmade = internal::cells_made()\n\
+         \tm = grow(map::new(), 5)\n\
+         \tprintln(internal::cells_made() - made)\n\
+         \tprintln(\"${m} ${map::size(m)}\")\n\
+         \to = array::fold(1..6, m, fn(m, n) map::delete(m, n))\n\
+         \tprintln(\"${o} ${map::size(o)} ${map::get(o, 1)}\")\n\
+         \tprintln(map::size(grow(o, 5)))\n\
+         }\n",
+        "(320, 13)\n\
+         3\n\
+         {5: 5, 3: 3, 1: 1, 4: 4, 2: 2} 5\n\
+         {} 0 None\n\
+         5\n",
     );
 }
 

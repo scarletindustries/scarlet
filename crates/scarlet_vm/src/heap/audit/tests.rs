@@ -48,7 +48,8 @@ fn each_kind(n: u64, h: u64) -> [(Kind, Vec<u64>); 14] {
         (Kind::ArrayBranch, vec![h; 32]),
         // Its slots, then that all of them are its elements'.
         (Kind::ArrayFlat, vec![h, h, h, h, 4]),
-        (Kind::Map, vec![n, h]),
+        // Its masks, an entry and how many there are.
+        (Kind::Map, vec![1, h, h, Value::ZERO.bits() + 1]),
         (Kind::MapNode, vec![n, h, h, h]),
         (Kind::MapCollision, vec![n, h, h]),
     ]
@@ -1245,6 +1246,31 @@ fn a_heap_stays_whole_through_a_long_run_of_everything() {
     }
     assert_eq!(audit(&heap, &[]), Ok(()));
     assert_eq!((heap.live(), heap.boxed), (0, 0));
+}
+
+/// A map whose last word is no size is found, and so is one whose masks need more words than its
+/// cell has before that.
+#[test]
+fn a_map_that_does_not_end_with_its_size_is_found() {
+    let mut heap = Heap::default();
+    let one = Value::int(1).expect("small").bits();
+    let map = heap.make(Kind::Map, &[1, one, one, one]).expect("room");
+    assert_eq!(audit(&heap, &[map]), Ok(()));
+    let misshapen = Err(AuditFault::Misshapen { cell: map.index() });
+    for wrong in [Value::NIL, Value::bool(true), Value::MINUS_ONE] {
+        heap.data_mut(map)[3] = wrong.bits();
+        assert_eq!(audit(&heap, &[map]), misshapen);
+    }
+    heap.data_mut(map)[3] = one;
+    for wrong in [3, 1 | 1 << 33] {
+        heap.data_mut(map)[0] = wrong;
+        assert_eq!(audit(&heap, &[map]), misshapen);
+    }
+    heap.data_mut(map)[0] = 0;
+    assert_eq!(audit(&heap, &[map]), Ok(()));
+    let none = heap.make(Kind::Map, &[]).expect("room");
+    let misshapen = Err(AuditFault::Misshapen { cell: none.index() });
+    assert_eq!(audit(&heap, &[none]), misshapen);
 }
 
 /// A string, a big Int or a binary that says it has more than its cell does is found, and

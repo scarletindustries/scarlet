@@ -39,8 +39,7 @@ pub(super) fn small(n: i64) -> Value {
 /// `map`, which nothing else holds, with `k` bound to `v`, whose references pass to it.
 pub(super) fn with(heap: &mut Heap, map: Cell, k: Value, v: Value) -> Cell {
     let sole = map::Sole::of(heap, map).expect("the only holder");
-    sole.set(heap, k, v).expect("room");
-    map
+    sole.set(heap, k, v).expect("room")
 }
 
 pub(super) fn a_cell(heap: &mut Heap, n: u64) -> Value {

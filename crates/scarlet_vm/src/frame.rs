@@ -110,7 +110,8 @@ pub(crate) fn depth(stack: &[Value], mut base: u32) -> Option<usize> {
 
 /// What a register that the running instruction takes holds. It is in there until
 /// [`Window::put_given`] or [`Window::drop_given`] has it, so a run that stops before has
-/// lost nothing.
+/// lost nothing. A map that an edit has moved is in no register until [`Window::put_for`] puts
+/// it there, and that is the next thing done.
 ///
 /// Only [`Window::given`] makes one, from an operand that the loader says is taken. So
 /// whoever has one knows that the register's reference is the instruction's, and that
@@ -225,6 +226,24 @@ impl Window<'_> {
     ) -> Result<(), DeadCell> {
         self.empty(given.from);
         self.put(heap, r, given.v)
+    }
+
+    /// [`Self::put`] of `v`, which what [`Self::given`] gave has become.
+    #[inline(always)]
+    pub(crate) fn put_for(
+        &mut self,
+        heap: &mut Heap,
+        r: Dst<Reg>,
+        given: Given,
+        v: Value,
+    ) -> Result<(), DeadCell> {
+        // It is nearly always the same register.
+        if given.is_in(r) {
+            self.swap(r, v);
+            return Ok(());
+        }
+        self.empty(given.from);
+        self.put(heap, r, v)
     }
 
     /// Give up what [`Self::given`] gave.

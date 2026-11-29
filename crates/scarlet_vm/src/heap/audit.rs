@@ -16,6 +16,7 @@ use crate::array::flat::{self, Wrong};
 use crate::array::{self, Malformed};
 use crate::binary;
 use crate::frozen::{Lit, LitKind};
+use crate::map;
 use crate::text;
 use crate::value::Value;
 use crate::word::{high_u32, low_u32, to_usize};
@@ -41,8 +42,8 @@ pub(crate) enum AuditFault {
     /// words are in a box. Or it is an array's or a slice's and has not the words
     /// of one, or is a root that does not say what is under it. Or it is a string's, a
     /// big Int's or a binary's and has fewer words than it says that it uses, or more than
-    /// that in a box. Or it is a string's that has no zeros behind its bytes. Or it has a
-    /// size that its kind is never rounded to.
+    /// that in a box. Or it is a string's that has no zeros behind its bytes, or a map's that
+    /// does not end with its size. Or it has a size that its kind is never rounded to.
     Misshapen { cell: Index },
     /// A closure's cell does not start with a function.
     NoFunction { cell: Index },
@@ -262,6 +263,7 @@ impl Heap {
             },
             Kind::BinarySlice if words.len() != binary::SLICE => return Err(misshapen),
             Kind::String if !text::audit(self, Cell::new(cell, 0)) => return Err(misshapen),
+            Kind::Map if !map::audit(words) => return Err(misshapen),
             Kind::Binary if !binary::audit_owner(self, Cell::new(cell, 0)) => {
                 return Err(misshapen);
             }

@@ -286,8 +286,21 @@ fn what_is_given_leaves_its_register_when_it_goes() {
     assert_eq!(win.put_given(heap, Dst(Reg(6)), given), Ok(()));
     assert_eq!(win.get(Reg(6)).bits(), a.bits());
     assert_eq!(heap.held_by(cells[0]), Some(1));
+    // What has become of it, whose reference it is, takes its place or goes where it was to.
+    let moved = Value::cell(tuple(heap));
+    heap.discard(cells[0]).expect("live");
     let given = win.given(Taken(Reg(6)));
-    assert_eq!(win.drop_given(heap, given), Ok(()));
+    assert_eq!(win.put_for(heap, Dst(Reg(6)), given, moved), Ok(()));
+    assert_eq!(win.get(Reg(6)).bits(), moved.bits());
+    let there = Value::cell(tuple(heap));
+    win.set(heap, Reg(5), there).expect("live");
+    let given = win.given(Taken(Reg(6)));
+    assert_eq!(win.put_for(heap, Dst(Reg(5)), given, moved), Ok(()));
     assert_eq!(win.get(Reg(6)).bits(), Value::NIL.bits());
+    assert_eq!(win.get(Reg(5)).bits(), moved.bits());
+    assert_eq!(heap.live(), 1);
+    let given = win.given(Taken(Reg(5)));
+    assert_eq!(win.drop_given(heap, given), Ok(()));
+    assert_eq!(win.get(Reg(5)).bits(), Value::NIL.bits());
     assert_eq!(heap.live(), 0);
 }

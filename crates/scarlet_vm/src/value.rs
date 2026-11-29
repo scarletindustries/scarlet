@@ -200,6 +200,7 @@ impl Value {
             .then_some(Value(TAG_INT | n.cast_unsigned()))
     }
 
+    pub(crate) const ZERO: Value = Value(TAG_INT);
     pub(crate) const MINUS_ONE: Value = Value(u64::MAX);
 
     /// The small Int `b`.

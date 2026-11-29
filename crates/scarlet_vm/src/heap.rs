@@ -222,9 +222,9 @@ pub(crate) enum Kind {
     /// says which of them are its elements ([`crate::array`]). Each slot holds one
     /// reference.
     ArrayFlat = 11,
-    /// A map's root, one of its nodes, or a list of keys whose whole hashes
-    /// are equal. [`crate::map`] has their layout. Each holds references in
-    /// every word after its first.
+    /// A map, which is the top node of its trie, one of the nodes below, or a list
+    /// of keys whose whole hashes are equal. [`crate::map`] has their layout. Every
+    /// word of each after its first is a value.
     Map = 12,
     MapNode = 13,
     MapCollision = 14,

@@ -195,7 +195,11 @@ fn cell(heap: &Heap, cell: Cell, s: &mut Sip<1, 3>, todo: &mut Vec<Value>) {
         // instead, because a sum is the same in any order.
         Kind::Map => {
             s.tag(Tag::Map);
-            s.word(map::size(heap, cell));
+            s.word(
+                map::size(heap, cell)
+                    .small_int()
+                    .map_or(0, i64::cast_unsigned),
+            );
             let mut parts = Vec::new();
             for piece in map::pieces(heap, cell) {
                 match piece {
