@@ -1,0 +1,149 @@
+// What puts strings and binaries together, and what reads an Int out of a string. The
+// parts come from arrays of every kind, and lengths end inside a word, at its edge and
+// just past it, on both sides of the longest string that the heap keeps among its other
+// cells.
+
+import scarlet/array
+import scarlet/binary
+import scarlet/int
+import scarlet/internal
+import scarlet/string
+
+fn repeat(s String, n Int) String {
+	string::concat(array::repeat(s, n))
+}
+
+fn words(n Int) Array(String) {
+	array::map(0..n, fn(i) "w${i}")
+}
+
+fn fold_join(parts Array(String), separator String) String {
+	match parts {
+		[] -> ""
+		[first, ..rest] -> array::fold(rest, first, fn(acc, part) acc + separator + part)
+	}
+}
+
+fn same(parts Array(String), separator String) Bool {
+	string::join(parts, separator) == fold_join(parts, separator) &&
+		string::concat(parts) == fold_join(parts, "")
+}
+
+fn apply(f fn(a, b) c, x a, y b) c {
+	f(x, y)
+}
+
+fn pair(x a, f fn(a) b) (a, b) {
+	(x, f(x))
+}
+
+fn cells_for(f fn(String) String, s String) Int {
+	before = internal::cells_made()
+	made = f(s)
+	after = internal::cells_made()
+	after - before + string::length(made) * 0
+}
+
+fn replaced(s String) Nil {
+	println(
+		array::map(["", "a", "aa", "ab", "é", ",", s, s + "!"], fn(on) string::replace(s, on, "-")),
+	)
+	println(
+		array::map(
+			["", "a", s],
+			fn(on) string::length(string::replace(s, on, "a longer one than it")),
+		),
+	)
+}
+
+fn joined() Nil {
+	println(string::join([], ", ") + "|" + string::concat([]))
+	println(string::join(["a"], ", ") + "|" + string::concat(["a"]))
+	println(string::join(["a", "", "漢", ""], ", ") + "|" + string::concat(["a", "", "漢", ""]))
+	println(string::join(["", ""], ", ") + "|" + string::join(["", "", ""], "é"))
+	println(array::map([1, 2, 32, 33, 65], fn(n) {
+		all = words(n)
+		tail = match all {
+			[] -> []
+			[_, ..t] -> t
+		}
+		middle = all[1..{ n - 1 }] or []
+		both = array::concat(tail, all)
+		longer = [..["x", ..all], "y"]
+		array::all(
+			[all, tail, middle, both, longer],
+			fn(parts) same(parts, ", ") && same(parts, "") && same(parts, "a longer separator"),
+		)
+	}))
+	println(array::map([0, 1, 7, 8, 9, 127, 128, 129, 2016, 2017], fn(n) {
+		s = repeat("q", n)
+		string::length(s) == n && s == string::join([s], ",") && string::join([s, s], "") == s + s
+	}))
+}
+
+fn binaries() Nil {
+	println(binary::concat([]))
+	println(binary::concat([<<1, 2>>, <<>>, <<3:3>>, <<255>>, <<5:5>>]))
+	b = <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13>>
+	parts = array::map(0..20, fn(i) binary::slice_bits(b, i, 64 + i) or <<>>)
+	println(binary::concat(parts))
+	println(binary::concat(parts) == array::fold(parts, <<>>, fn(acc, p) binary::append(acc, p)))
+	println(binary::concat(array::repeat(<<"ab">>, 100)) == binary::from_string(repeat("ab", 100)))
+}
+
+fn numbers() Nil {
+	println(
+		array::map(
+			[
+				"",
+				"-",
+				"+",
+				"0",
+				"-0",
+				"+00012",
+				"1125899906842623",
+				"1125899906842624",
+				"-1125899906842624",
+				"-1125899906842625",
+				"9223372036854775807",
+				"-9223372036854775809",
+				"1 ",
+				" 1",
+				"1_0",
+				"0x1",
+				"--1",
+				"é",
+			],
+			int::from_string,
+		),
+	)
+	println(string::length("${int::from_string(repeat("9", 400))}"))
+	println(apply(binary::parse_int, <<"ff">>, binary::Hex))
+}
+
+pub fn main() {
+	array::each(
+		["", "a", "aaa", "aaaa", "abab", "a,b,,c", "é漢é", "abcdefghabcdefgh,abcdefgh"],
+		replaced,
+	)
+	joined()
+	binaries()
+	numbers()
+
+	// They are values like any other function.
+	println(apply(string::join, ["x", "y", "z"], "-"))
+	(parts, whole) = pair(["a", "b"], string::concat)
+	println("${parts} ${whole}")
+	replace = string::replace
+	println(replace("a-b-c", "-", " and "))
+
+	// One cell is made, or none where a string that is there is all of it.
+	row = repeat("id=7,", 50)
+	println(cells_for(fn(s) string::replace(s, "=", ": "), row))
+	println(cells_for(fn(s) string::replace(s, "x", ": "), row))
+	println(cells_for(fn(s) string::replace(s, s, s), row))
+	println(
+		cells_for(fn(s) string::join([s, s, s], ", "), row) -
+			cells_for(fn(s) string::join([s], ""), row),
+	)
+}

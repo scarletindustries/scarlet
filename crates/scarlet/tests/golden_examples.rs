@@ -326,6 +326,10 @@ suite! {
         // Interpolations and chains of `+`, in what order their parts are computed and how
         // many cells they make.
         string_joins,
+        // Replacing in strings, and joins of arrays of strings and of binaries: of every
+        // shape of array, on both sides of a word's edge and of the longest string that
+        // lies among other cells, and how many cells they make.
+        string_builders,
         // Ints and Floats as text and back, at every place where the way to do it
         // changes.
         number_text,

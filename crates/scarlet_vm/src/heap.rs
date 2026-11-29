@@ -99,6 +99,10 @@ const LEAST_WORDS_ROUNDED: usize = 8;
 /// when there are that many.
 pub(crate) const STRIDE: usize = 8;
 
+/// How many words there are on the stack for a string or a binary that is put together
+/// there, when it is short.
+pub(crate) const FEW_WORDS: usize = 16;
+
 /// The most words one cell can take, its header's among them, in the arena
 /// or in a box. That is 2 GiB, an eighth of what a heap holds. It is how long
 /// an Int and a binary can be ([`crate::bigint::MAX_BITS`],
@@ -676,30 +680,112 @@ impl Heap {
         rest: impl ExactSizeIterator<Item = u64>,
     ) -> Result<Cell, Fault> {
         let n = N.saturating_add(rest.len());
+        // Everything that may be refused is asked for before the words are, so
+        // that no cell is left half made.
+        let mut words = self.box_of(n)?;
+        let (place, index) = self.long_stub(make, n)?;
+        words.extend(first);
+        words.extend(rest);
+        Ok(self.fill(place, words, Cell::new(index, make.variant)))
+    }
+
+    /// Room for the `n` words after the header of a long cell.
+    #[inline(always)]
+    fn box_of(&self, n: usize) -> Result<Vec<u64>, Fault> {
         let held = self.arena.len().saturating_add(self.boxed);
         if n >= MAX_CELL_WORDS || held.saturating_add(n) > self.limit {
             return Err(Fault::Full);
         }
-        // Everything that may be refused is asked for before the words are, so
-        // that no cell is left half made.
         let mut words = Vec::new();
         words.try_reserve_exact(n).map_err(|_| Fault::Full)?;
+        Ok(words)
+    }
+
+    /// The stub of a long cell of `n` words, and the place its box goes to.
+    #[inline(always)]
+    fn long_stub(&mut self, make: Make, n: usize) -> Result<(BoxPlace, Index), Fault> {
         let place = self.box_place()?;
         // The stub's two words are tested against the limit with the box's.
         self.boxed = self.boxed.saturating_add(n);
-        let index = match self.stub([make.stub(), u64::from(place.0)]) {
-            Ok(index) => index,
+        match self.stub([make.stub(), u64::from(place.0)]) {
+            Ok(index) => Ok((place, index)),
             Err(refused) => {
                 self.boxed = self.boxed.saturating_sub(n);
                 self.spare.push(place.0);
-                return Err(refused);
+                Err(refused)
             }
-        };
-        words.extend(first);
-        words.extend(rest);
-        self.fill(place, words.into_boxed_slice());
-        self.made = self.made.wrapping_add(1);
-        Ok(Cell::new(index, make.variant))
+        }
+    }
+
+    /// A new string or binary: its length, and then the words that `write` puts behind it,
+    /// which are zeros until it does. `n` is how many there are with the length. When
+    /// `write` gives `None` there is no cell. It is called once at most, and not when there is
+    /// no room for a box. There may be no room for the cell after it, and then none is made.
+    #[inline(always)]
+    pub(crate) fn written(
+        &mut self,
+        kind: Kind,
+        len: u64,
+        n: usize,
+        write: impl FnOnce(&Heap, &mut [u64]) -> Option<()>,
+    ) -> Result<Cell, Fault> {
+        match n {
+            0..=FEW_WORDS => self.written_on::<FEW_WORDS>(kind, len, n, write),
+            _ if n < ARENA_CELL_WORDS => {
+                self.written_on::<{ ARENA_CELL_WORDS - 1 }>(kind, len, n, write)
+            }
+            _ => {
+                let mut words = self.box_of(n)?;
+                words.resize(n, 0);
+                self.write_in(&mut words, len, write)?;
+                let make = Make::of(kind);
+                let (place, index) = self.long_stub(make, n)?;
+                Ok(self.fill(place, words, Cell::new(index, make.variant)))
+            }
+        }
+    }
+
+    /// [`Self::written`], of a string of `len` bytes.
+    #[inline(always)]
+    pub(crate) fn written_string(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&Heap, &mut [u64]) -> Option<()>,
+    ) -> Result<Cell, Fault> {
+        let n = len.div_ceil(8).saturating_add(1);
+        self.written(Kind::String, len as u64, n, write)
+    }
+
+    /// [`Self::written`], of no more than `N` words, which are put together on the stack.
+    #[inline(always)]
+    fn written_on<const N: usize>(
+        &mut self,
+        kind: Kind,
+        len: u64,
+        n: usize,
+        write: impl FnOnce(&Heap, &mut [u64]) -> Option<()>,
+    ) -> Result<Cell, Fault> {
+        let mut words = [0; N];
+        let words = words.get_mut(..n).unwrap_or_default();
+        self.write_in(words, len, write)?;
+        self.make(kind, words)
+    }
+
+    /// Put `len` in `words`, and behind it what `write` puts there.
+    #[inline(always)]
+    fn write_in(
+        &self,
+        words: &mut [u64],
+        len: u64,
+        write: impl FnOnce(&Heap, &mut [u64]) -> Option<()>,
+    ) -> Result<(), Fault> {
+        let written = words.split_first_mut().and_then(|(first, words)| {
+            *first = len;
+            write(self, words)
+        });
+        // What there is to copy is not what was counted, which only a fault of the VM's
+        // brings about.
+        written.ok_or(Fault::DeadCell)
     }
 
     /// Put `stub` where a cell was freed, or at the arena's end.
@@ -725,10 +811,14 @@ impl Heap {
         Ok(BoxPlace(number))
     }
 
-    fn fill(&mut self, place: BoxPlace, words: Box<[u64]>) {
+    /// The long cell `cell`, whose box goes to `place` with `words` in it.
+    #[inline(always)]
+    fn fill(&mut self, place: BoxPlace, words: Vec<u64>, cell: Cell) -> Cell {
         if let Some(empty) = self.outside.get_mut(place.0 as usize) {
-            *empty = Some(words);
+            *empty = Some(words.into_boxed_slice());
         }
+        self.made = self.made.wrapping_add(1);
+        cell
     }
 
     /// Take box `number` out of the table, and keep its place for the next
@@ -1427,9 +1517,19 @@ impl Heap {
 
     /// [`Self::string_of`], of as many of `words` as the bytes are in.
     #[inline(never)]
-    pub(crate) fn string_of_words(&mut self, len: usize, words: &[u64]) -> Result<Cell, Fault> {
+    fn string_of_words(&mut self, len: usize, words: &[u64]) -> Result<Cell, Fault> {
         let words = words.get(..len.div_ceil(8)).unwrap_or(words);
         self.cell(Make::of(Kind::String), [len as u64], words.iter().copied())
+    }
+
+    /// [`Self::string_of_words`], where a short one is made here.
+    #[inline(always)]
+    pub(crate) fn string_of_few(&mut self, len: usize, words: &[u64]) -> Result<Cell, Fault> {
+        match (len, words) {
+            (len @ ..=8, [a, ..]) => self.string_of(len, [*a]),
+            (len @ 9..=16, [a, b, ..]) => self.string_of(len, [*a, *b]),
+            (len, words) => self.string_of_words(len, words),
+        }
     }
 
     /// A new string cell of the `len` bytes that `fill` writes. They are whatever was

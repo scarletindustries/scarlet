@@ -432,6 +432,11 @@ fn a_string_is_one_literal() {
         words.insert(lit.bits(), 1 + text.len().div_ceil(8));
     }
     assert!(words.len() >= 300);
+    // Every program has those of nothing.
+    for empty in [code.empty.string, code.empty.binary] {
+        let lit = empty.as_frozen().expect("a literal");
+        words.entry(lit.bits()).or_insert(1);
+    }
     let all = code.frozen.onward(Lit::from_bits(0)).len();
     assert_eq!(all, words.values().sum::<usize>());
 }

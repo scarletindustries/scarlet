@@ -27,10 +27,13 @@ fn the_entry_listing_is_this_files_functions_and_its_toplevel() {
 fn a_named_listing_reaches_into_the_stdlib() {
     let src = "import scarlet/string\n\
                    pub fn main() {\n\
-                   \tprintln(string::replace(\"a\", \"a\", \"b\"))\n\
+                   \tprintln(string::from_code_points([97]))\n\
                    }\n";
-    let text = listing(&program(src), Filter::Named("replace"), None).expect("replace exists");
-    assert!(text.contains("fn scarlet/string.replace("), "{text}");
+    let text = listing(&program(src), Filter::Named("from_code_points"), None).expect("it exists");
+    assert!(
+        text.contains("fn scarlet/string.from_code_points("),
+        "{text}"
+    );
     assert!(!text.contains("; toplevel"), "{text}");
 }
 

@@ -1,4 +1,3 @@
-import scarlet/array
 import scarlet/int
 
 @vm(binary__from_string)
@@ -75,9 +74,10 @@ pub fn split_at_bytes(b Binary, at Int) (Binary, Binary) {
 @vm(binary__append)
 pub fn append(a Binary, b Binary) Binary
 
-pub fn concat(parts Array(Binary)) Binary {
-	array::fold(parts, <<>>, fn(acc, p) append(acc, p))
-}
+// Joins `parts` in order. It takes time in proportion to how many parts there are
+// and the binary it makes.
+@vm(binary__concat)
+pub fn concat(parts Array(Binary)) Binary
 
 @vm(binary__index_of)
 pub fn index_of(haystack Binary, needle Binary, from Int) Option(Int)

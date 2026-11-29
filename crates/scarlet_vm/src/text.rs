@@ -275,6 +275,79 @@ fn put_word(words: &mut [u64], at: usize, word: u64, len: usize) -> Option<()> {
     Some(())
 }
 
+/// The bytes of a string that is being made, and how many of them are there. Behind those are
+/// zeros. Every method gives `None` when there is no room.
+pub(crate) struct Out<'w> {
+    bytes: &'w mut [u8],
+    len: usize,
+}
+
+impl<'w> Out<'w> {
+    /// None of the string whose bytes will be in `words`, which are zeros.
+    #[inline(always)]
+    pub(crate) fn new(words: &'w mut [u64]) -> Out<'w> {
+        let bytes = bytemuck::must_cast_slice_mut(words);
+        Out { bytes, len: 0 }
+    }
+
+    /// Put `text` on the end.
+    #[inline(always)]
+    pub(crate) fn put(&mut self, text: Text<'_>) -> Option<()> {
+        match *text.words {
+            [] => Some(()),
+            [word] => self.put_word(word, text.len),
+            [a, b] => {
+                self.put_word(a, 8)?;
+                self.put_word(b, text.len.wrapping_sub(8))
+            }
+            [_, _, _, ..] => self.put_bytes(text.bytes()),
+        }
+    }
+
+    /// Put the bytes `at` of `text` on the end.
+    #[inline(always)]
+    pub(crate) fn put_piece(&mut self, text: Text<'_>, at: Range<usize>) -> Option<()> {
+        match at.len() {
+            0 => Some(()),
+            len @ 1..=8 => self.put_word(text.word(at.start, len), len),
+            len @ 9..=16 => {
+                self.put_word(text.word(at.start, 8), 8)?;
+                let rest = len.wrapping_sub(8);
+                self.put_word(text.word(at.start.wrapping_add(8), rest), rest)
+            }
+            _ => self.put_bytes(text.bytes().get(at)?),
+        }
+    }
+
+    /// Put `len` bytes on the end, which are no more than 8 and have zeros behind them in
+    /// `word`.
+    #[inline(always)]
+    fn put_word(&mut self, word: u64, len: usize) -> Option<()> {
+        let room = self.bytes.get_mut(self.len..)?;
+        match room.first_chunk_mut() {
+            // To copy exactly the bytes is a call, and costs more than a whole word. The
+            // zeros are written over by what comes next.
+            Some(to) => *to = word.to_le_bytes(),
+            None => copy(word.to_le_bytes().get(..len)?, room)?,
+        }
+        self.len = self.len.wrapping_add(len);
+        Some(())
+    }
+
+    /// That all `len` bytes of it are there, or `None`.
+    #[inline(always)]
+    pub(crate) fn whole(&self, len: usize) -> Option<()> {
+        (self.len == len).then_some(())
+    }
+
+    #[inline(never)]
+    fn put_bytes(&mut self, bytes: &[u8]) -> Option<()> {
+        copy(bytes, self.bytes.get_mut(self.len..)?)?;
+        self.len = self.len.wrapping_add(bytes.len());
+        Some(())
+    }
+}
+
 /// Put `from` at the start of `to`. It is `None` when there is no room.
 #[inline]
 pub(crate) fn copy(from: &[u8], to: &mut [u8]) -> Option<()> {
@@ -419,31 +492,34 @@ impl<'h> Text<'h> {
         }
     }
 
-    /// Its pieces between one `on` and the next. When `on` has no bytes they are its
-    /// scalar values.
-    pub(crate) fn split(self, on: Text<'_>, cuts: &mut Cuts) -> Result<(), Fault> {
+    /// Give `found` each piece that is before an `on`, front to back, so that each ends where
+    /// an `on` is. One with no bytes is between every two scalar values. Gives where the last
+    /// piece starts, which is behind every `on`.
+    #[inline(always)]
+    pub(crate) fn pieces<E>(
+        self,
+        on: Text<'_>,
+        mut found: impl FnMut(Range<usize>) -> Result<(), E>,
+    ) -> Result<usize, E> {
         let mut start = 0;
         match on.bytes() {
             [] => {
                 for (at, b) in self.bytes().iter().enumerate().skip(1) {
                     if !is_later(*b) {
-                        cut(cuts, start..at)?;
+                        found(start..at)?;
                         start = at;
                     }
-                }
-                if self.len == 0 {
-                    return Ok(());
                 }
             }
             [b] => {
                 for at in memchr::memchr_iter(*b, self.bytes()) {
-                    cut(cuts, start..at)?;
+                    found(start..at)?;
                     start = at.saturating_add(1);
                 }
             }
             on if on.len() >= self.len => {
                 if on == self.bytes() {
-                    cut(cuts, 0..0)?;
+                    found(0..0)?;
                     start = self.len;
                 }
             }
@@ -454,7 +530,7 @@ impl<'h> Text<'h> {
                     Some(memchr::memmem::find(rest, on)?.saturating_add(from))
                 };
                 while let Some(at) = find(start) {
-                    cut(cuts, start..at)?;
+                    found(start..at)?;
                     start = at.saturating_add(on.len());
                 }
             }
@@ -463,20 +539,30 @@ impl<'h> Text<'h> {
                     for at in tries.places() {
                         // A place inside the one found before it does not count.
                         if at >= start && tries.is_at(at) {
-                            cut(cuts, start..at)?;
+                            found(start..at)?;
                             start = at.saturating_add(on.len());
                         }
                     }
                 }
                 None => {
                     for at in memchr::memmem::find_iter(self.bytes(), on) {
-                        cut(cuts, start..at)?;
+                        found(start..at)?;
                         start = at.saturating_add(on.len());
                     }
                 }
             },
         }
-        cut(cuts, start..self.len)
+        Ok(start)
+    }
+
+    /// Its pieces between one `on` and the next. When `on` has no bytes they are its
+    /// scalar values.
+    pub(crate) fn split(self, on: Text<'_>, cuts: &mut Cuts) -> Result<(), Fault> {
+        let last = self.pieces(on, |piece| cut(cuts, piece))?;
+        if self.len == 0 && on.len == 0 {
+            return Ok(());
+        }
+        cut(cuts, last..self.len)
     }
 
     /// Where it is without the white space at its ends.

@@ -4,14 +4,6 @@ import scarlet/array
 import scarlet/binary
 import scarlet/string
 
-// The stdlib has no join, so this does it with a fold.
-fn join(parts Array(String), sep String) String {
-	match parts {
-		[] -> ""
-		[h, ..t] -> array::fold(t, h, fn(acc, p) acc + sep + p)
-	}
-}
-
 pub fn main() {
 	// Interpolation takes any expression, and nests.
 	name = "world"
@@ -53,7 +45,7 @@ pub fn main() {
 	println("words     ${words}")
 	println("longest   ${longest}")
 
-	joined = join(words, ", ")
+	joined = string::join(words, ", ")
 	println("join      ${joined}")
 	println("resplit   ${string::split(joined, ", ") == words}")
 

@@ -2905,6 +2905,73 @@ fn the_string_built_ins_run() {
     );
 }
 
+/// The built-ins that put strings together make one cell for what they give, and none where
+/// a string that is there is all of it. Each is a value like any other function.
+#[test]
+fn strings_are_put_together_in_one_cell() {
+    prints(
+        "import scarlet/array\n\
+         import scarlet/binary\n\
+         import scarlet/int\n\
+         import scarlet/internal\n\
+         import scarlet/string\n\
+         fn cells(f fn(a) b, x a) Int {\n\
+         \tbefore = internal::cells_made()\n\
+         \t_got = f(x)\n\
+         \tinternal::cells_made() - before\n\
+         }\n\
+         fn of(f fn(a) b, x a) b { f(x) }\n\
+         pub fn main() {\n\
+         \tparts = array::map(0..100, fn(i) \"part ${i}\")\n\
+         \tlong = string::join(parts, \",\")\n\
+         \tprintln(cells(string::concat, parts))\n\
+         \tprintln(cells(fn(xs) string::join(xs, \", \"), parts))\n\
+         \tprintln(cells(fn(s) string::replace(s, \"part\", \"a part\"), long))\n\
+         \tprintln(cells(fn(s) string::replace(s, \"none\", \"a part\"), long))\n\
+         \tprintln(cells(string::concat, [long]))\n\
+         \tprintln(cells(string::concat, []))\n\
+         \tprintln(cells(binary::concat, array::map(parts, binary::from_string)))\n\
+         \tprintln(array::length(string::split(long, \",\")))\n\
+         \tprintln(of(string::concat, [\"a\", \"b\"]) + of(fn(p) string::join(p, \"-\"), [\"c\", \"d\"]))\n\
+         \tprintln(array::map([\"7\", \"x\"], int::from_string) == [Ok(7), Err(Nil)])\n\
+         }\n",
+        "1\n1\n1\n0\n0\n0\n1\n100\nabc-d\nTrue\n",
+    );
+}
+
+/// What a join gives outlives the array it was given, which may be all that held the strings
+/// in it, and the array is as it was while anything holds it.
+#[test]
+fn a_join_takes_none_of_its_parts() {
+    prints(
+        "import scarlet/array\n\
+         import scarlet/string\n\
+         fn parts(n Int) Array(String) {\n\
+         \tarray::map(0..n, fn(i) \"${i}\")\n\
+         }\n\
+         fn loop(xs Array(String), n Int) String {\n\
+         \tif n == 0 {\n\
+         \t\tstring::concat(xs)\n\
+         \t} else {\n\
+         \t\tloop([string::concat(xs)], n - 1)\n\
+         \t}\n\
+         }\n\
+         pub fn main() {\n\
+         \tprintln(string::concat(parts(40)))\n\
+         \txs = parts(5)\n\
+         \ts = string::join(xs, string::concat(xs))\n\
+         \tprintln(\"${s} ${xs}\")\n\
+         \tgrown = s + \"!\"\n\
+         \tprintln(\"${grown} ${s}\")\n\
+         \tprintln(loop(parts(12), 1000))\n\
+         }\n",
+        "0123456789101112131415161718192021222324252627282930313233343536373839\n\
+         0012341012342012343012344 [0, 1, 2, 3, 4]\n\
+         0012341012342012343012344! 0012341012342012343012344\n\
+         01234567891011\n",
+    );
+}
+
 /// Bitwise operations treat an Int as an endless row of two's-complement
 /// bits, as `int.sca` says. No bit ever falls off an end.
 #[test]

@@ -155,7 +155,12 @@ impl Heap {
     /// Make and free a cell of each size, so that the next of any size is made in space
     /// that held something else, and spoil that.
     pub(crate) fn spoil_all_sizes(&mut self) {
-        let cells: Vec<Cell> = (1..ARENA_CELL_WORDS)
+        self.spoil_sizes(ARENA_CELL_WORDS);
+    }
+
+    /// The same, of the sizes up to `most` words.
+    pub(crate) fn spoil_sizes(&mut self, most: usize) {
+        let cells: Vec<Cell> = (1..most)
             .map(|n| self.make(Kind::ArrayBranch, &vec![JUNK; n]).expect("room"))
             .collect();
         for cell in cells {
@@ -2253,5 +2258,36 @@ fn a_string_is_alone_while_it_has_one_holder() {
     for kind in [Kind::Binary, Kind::BigInt, Kind::Tuple, Kind::ArrayBranch] {
         let cell = heap.make(kind, &[0, 0]).expect("room");
         assert!(!heap.is_string_alone(cell), "{kind:?}");
+    }
+}
+
+/// A string whose maker cannot write it is none, wherever it would have gone. One that there
+/// is no room for is none either, and only one that goes in a box is then not written.
+#[test]
+fn what_is_not_written_is_no_cell() {
+    for len in [0, 1, 120, 121, 128, 129, 2008, 2016, 2017, 5000] {
+        let mut heap = Heap::default();
+        heap.string(b"another").expect("room");
+        let (made, live) = (heap.made(), heap.live());
+        let got = heap.written_string(len, |_, _| None);
+        assert_eq!(got, Err(Fault::DeadCell), "{len}");
+        assert_eq!((heap.made(), heap.live()), (made, live), "{len}");
+        let words = |bytes: &mut [u64]| {
+            assert_eq!(bytes.len(), len.div_ceil(8), "{len}");
+            assert!(bytes.iter().all(|w| *w == 0), "{len}");
+            Some(())
+        };
+        let cell = heap.written_string(len, |_, bytes| words(bytes));
+        let cell = cell.expect("room");
+        assert!(heap.string_is(cell, &vec![0; len]), "{len}");
+        heap.limit_to(heap.words_used());
+        heap.forget_freed();
+        let mut ran = false;
+        let full = heap.written_string(len + 8, |_, _| {
+            ran = true;
+            Some(())
+        });
+        assert_eq!(full, Err(Fault::Full), "{len}");
+        assert_eq!(ran, len + 8 <= 2016, "{len}");
     }
 }

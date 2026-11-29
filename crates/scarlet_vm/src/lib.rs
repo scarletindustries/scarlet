@@ -39,6 +39,7 @@ mod bigint;
 mod binary;
 #[macro_use]
 mod code;
+mod concat;
 mod counts;
 mod digits;
 mod eq;
@@ -57,6 +58,7 @@ mod listing;
 mod map;
 mod ops;
 mod os_host;
+mod replace;
 mod show;
 mod stop;
 mod text;

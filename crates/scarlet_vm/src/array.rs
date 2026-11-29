@@ -124,7 +124,7 @@ impl Stored {
         }
     }
 
-    fn len(self, heap: &Heap) -> usize {
+    pub(crate) fn len(self, heap: &Heap) -> usize {
         match self {
             Stored::Empty => 0,
             Stored::Flat(flat) => flat.len(),
@@ -141,6 +141,16 @@ impl Seq {
             Seq::Flat(flat) => flat.len() as u64,
             Seq::Tree(cell) => tree(heap, cell).map_or(0, |r| r.len() as u64),
             Seq::Range { start, end } => range_len(start, end),
+        }
+    }
+
+    /// The array, when it is one that stores its elements.
+    pub(crate) fn stored(self) -> Option<Stored> {
+        match self {
+            Seq::Empty => Some(Stored::Empty),
+            Seq::Flat(flat) => Some(Stored::Flat(flat)),
+            Seq::Tree(cell) => Some(Stored::Tree(cell)),
+            Seq::Range { .. } => None,
         }
     }
 }
@@ -601,6 +611,43 @@ pub(crate) fn elements_of_tree(heap: &Heap, array: Cell) -> Vec<Value> {
         }
     }
     out
+}
+
+/// Give `each` the elements of `array` in runs, front to back and with no reference added.
+/// Gives how many there were, which are fewer than the array says only where a part of it is
+/// freed. What `each` refuses ends it.
+#[inline(always)]
+pub(crate) fn runs<E>(
+    heap: &Heap,
+    array: Stored,
+    mut each: impl FnMut(&[u64]) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut found = 0usize;
+    match array {
+        Stored::Empty => {}
+        Stored::Flat(flat) => {
+            for run in flat.slices(heap, 0, flat.len()) {
+                each(run)?;
+                found = found.saturating_add(run.len());
+            }
+        }
+        Stored::Tree(array) => {
+            let Some(r) = tree(heap, array) else {
+                return Ok(0);
+            };
+            if let Some(front) = r.front() {
+                each(&[front.bits()])?;
+                found = 1;
+            }
+            while let Some(part) = part(heap, &r, found) {
+                for run in part.flat.slices(heap, part.at, part.left()) {
+                    each(run)?;
+                    found = found.saturating_add(run.len());
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Whether an array of `has` elements has the `length`.

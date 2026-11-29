@@ -263,8 +263,8 @@ fn parse_say(req http::Request) Result(RoomMsg, http::Response) {
 	bytes <- result::then(body::collect(req.body, MAX_SAY) |> or_reply(413, "too long"))
 	s <- result::then(binary::to_string(bytes) |> or_reply(400, "not utf-8"))
 	// A stray \r would end an SSE line early.
-	(first, rest) = match s |> without("\r") |> string::split("\n") {
-		[first, ..rest] -> (first, join(rest, "\n"))
+	(first, rest) = match s |> string::replace("\r", "") |> string::split("\n") {
+		[first, ..rest] -> (first, string::join(rest, "\n"))
 		[] -> ("", "")
 	}
 	name <- result::then(field(first, MAX_NAME, "bad name"))
@@ -282,17 +282,6 @@ fn field(s String, max Int, why String) Result(String, http::Response) {
 		Err(text(400, why))
 	} else {
 		Ok(trimmed)
-	}
-}
-
-fn without(s String, needle String) String {
-	s |> string::split(needle) |> join("")
-}
-
-fn join(parts Array(String), sep String) String {
-	match parts {
-		[] -> ""
-		[first, ..rest] -> array::fold(rest, first, fn(acc, part) acc + sep + part)
 	}
 }
 
@@ -348,7 +337,7 @@ fn log_failed(e net::ConnectionError) Nil {
 
 // The dashboard. Messages render with textContent, never as markup.
 
-const PAGE = PAGE_LINES |> join("\n") |> binary::from_string
+const PAGE = PAGE_LINES |> string::join("\n") |> binary::from_string
 
 const PAGE_LINES = [
 	"<!doctype html>",

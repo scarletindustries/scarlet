@@ -24,8 +24,11 @@
 
 use num_bigint::{BigInt, Sign};
 
+use crate::Stop;
+use crate::array::{self, Stored};
 use crate::frozen::{Frozen, Lit, LitKind};
 use crate::heap::{Cell, Fault, Heap, Kind, text_words};
+use crate::stop::{Broken, fault};
 use crate::value::Value;
 use crate::word::{low_byte, to_usize};
 
@@ -471,38 +474,128 @@ pub(crate) fn has_at(heap: &Heap, b: Bits, at: u64, prefix: Bits) -> bool {
 
 /// All of `parts`, one after another, as a new owner.
 pub(crate) fn join(heap: &mut Heap, parts: &[Bits]) -> Result<Cell, Fault> {
-    let len = parts
-        .iter()
-        .try_fold(0u64, |len, p| len.checked_add(p.len))
-        .filter(|len| *len <= MAX_BITS)
-        .ok_or(Fault::Full)?;
-    let mut out = vec![0u8; to_usize(len.div_ceil(8))];
-    // Every position below is inside `len`, which fits, so the sums are
-    // exact.
-    let mut at = 0u64;
+    let mut len = 0u64;
     for p in parts {
-        let p = opened(heap, *p);
-        for i in (0..p.len).step_by(8) {
-            let chunk = p.byte(i);
-            let n = p.len.saturating_sub(i).min(8);
-            put(&mut out, at.saturating_add(i), chunk, n);
-        }
-        at = at.saturating_add(p.len);
+        len = len.checked_add(p.len).ok_or(Fault::Full)?;
     }
-    make(heap, &out, len)
+    joined(heap, len, |heap, out| {
+        for p in parts {
+            out.put(opened(heap, *p))?;
+        }
+        Some(())
+    })
 }
 
-/// Write the top `n` bits of `chunk` into `out` from bit `at`.
-fn put(out: &mut [u8], at: u64, chunk: u8, n: u64) {
-    for j in 0..n {
-        if chunk & (0x80 >> j) != 0 {
-            let Some(p) = at.checked_add(j) else {
-                return;
-            };
-            if let Some(b) = out.get_mut(to_usize(p / 8)) {
-                *b |= 0x80 >> (p % 8);
+/// A new owner of the `len` bits that `write` puts.
+#[inline(always)]
+fn joined(
+    heap: &mut Heap,
+    len: u64,
+    write: impl FnOnce(&Heap, &mut Out<'_>) -> Option<()>,
+) -> Result<Cell, Fault> {
+    let n = to_usize(len.div_ceil(64)).saturating_add(1);
+    heap.written(Kind::Binary, len, n, |heap, words| {
+        let mut out = Out { words, len: 0 };
+        write(heap, &mut out)?;
+        (out.len == len).then_some(())
+    })
+}
+
+/// The binaries of `array`, one after another. Where an owner is all of it, it is that one,
+/// and the caller has a reference to it. A slice is copied, so that what is put together
+/// holds nothing of what it was cut from.
+pub(crate) fn concat(heap: &mut Heap, array: Stored) -> Result<Value, Stop> {
+    let (mut len, mut last) = (0u64, None);
+    let found = array::runs(heap, array, |run| {
+        for v in run.iter().copied().map(Value::from_bits) {
+            let b = bits(heap, v).ok_or_else(|| Stop::broken(Broken::NotBinary(v.view())))?;
+            if b.len > 0 || last.is_none() {
+                last = Some((v, b.len));
+                len = len.saturating_add(b.len);
             }
         }
+        Ok::<(), Stop>(())
+    })?;
+    if found < array.len(heap) {
+        return Err(Stop::broken(Broken::NoArrayElement { index: found }));
+    }
+    if let Some((v, n)) = last
+        && n == len
+        && !v.as_cell().is_some_and(|c| heap.is(c, Kind::BinarySlice))
+    {
+        return Ok(heap.own(v)?);
+    }
+    let cell = joined(heap, len, |heap, out| {
+        let found = array::runs(heap, array, |run| {
+            for v in run.iter().copied().map(Value::from_bits) {
+                out.put(open(heap, v).ok_or(())?).ok_or(())?;
+            }
+            Ok::<(), ()>(())
+        });
+        found.ok().map(drop)
+    });
+    Ok(Value::cell(cell.map_err(fault)?))
+}
+
+/// The bits of a binary that is being made, as an owner has them, and how many of them are
+/// there. Behind those are zeros.
+struct Out<'w> {
+    words: &'w mut [u64],
+    len: u64,
+}
+
+impl Out<'_> {
+    /// Put `part` on the end. It is `None` when there is no room.
+    #[inline]
+    fn put(&mut self, part: Opened<'_>) -> Option<()> {
+        match part.len {
+            0 => return Some(()),
+            1..=64 => self.put_word(self.len, part.word(0), part.len)?,
+            // To copy bytes is a call, and only worth it for a few words.
+            65.. if part.at.is_multiple_of(8) && self.len.is_multiple_of(8) => {
+                self.put_bytes(part)?;
+            }
+            65.. => {
+                let mut at = self.len;
+                for word in part.words() {
+                    let left = self.len.saturating_add(part.len).saturating_sub(at);
+                    self.put_word(at, word, left.min(64))?;
+                    at = at.saturating_add(64);
+                }
+            }
+        }
+        self.len = self.len.saturating_add(part.len);
+        Some(())
+    }
+
+    /// Put the first `len` bits of `word`, which has zeros behind them, at bit `at`.
+    #[inline(always)]
+    fn put_word(&mut self, at: u64, word: u64, len: u64) -> Option<()> {
+        let (i, s) = (to_usize(at / 64), at % 64);
+        // Bits run from a byte's highest down, so they are in order in a word whose first
+        // byte is highest.
+        let word = word.swap_bytes();
+        *self.words.get_mut(i)? |= (word >> s).swap_bytes();
+        if s.saturating_add(len) > 64 {
+            *self.words.get_mut(i.wrapping_add(1))? |= (word << 64u64.abs_diff(s)).swap_bytes();
+        }
+        Some(())
+    }
+
+    /// Put `part`, which starts on a byte, on the end, which is one too.
+    #[inline(never)]
+    fn put_bytes(&mut self, part: Opened<'_>) -> Option<()> {
+        let n = to_usize(part.len.div_ceil(8));
+        let from: &[u8] = bytemuck::must_cast_slice(part.data.get(1..)?);
+        let from = from.get(to_usize(part.at / 8)..)?.get(..n)?;
+        let to: &mut [u8] = bytemuck::must_cast_slice_mut(self.words);
+        let to = to.get_mut(to_usize(self.len / 8)..)?.get_mut(..n)?;
+        to.copy_from_slice(from);
+        // The bits behind the last of a byte that is not whole are the owner's.
+        if let (rem @ 1.., Some(last)) = (part.len % 8, to.last_mut()) {
+            *last &= !(0xFF >> rem);
+        }
+        Some(())
     }
 }
 

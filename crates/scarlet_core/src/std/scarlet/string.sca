@@ -31,12 +31,19 @@ pub fn trim(s String) String
 
 // Replaces every occurrence of `pattern`, left to right. An empty `pattern`
 // puts `replacement` between every two scalar values.
-pub fn replace(s String, pattern String, replacement String) String {
-	match split(s, pattern) {
-		[] -> s
-		[first, ..rest] -> array::fold(rest, first, fn(acc, piece) acc + replacement + piece)
-	}
-}
+@vm(string__replace)
+pub fn replace(s String, pattern String, replacement String) String
+
+// Joins `parts` in order, with `separator` between every two. It takes time in
+// proportion to how many parts there are and the string it makes, whatever else
+// holds them.
+@vm(string__join)
+pub fn join(parts Array(String), separator String) String
+
+// Joins `parts` in order, with nothing between them. This and `join` are the way
+// to build a long string from many.
+@vm(string__concat)
+pub fn concat(parts Array(String)) String
 
 // Splits `s` into extended grapheme clusters (UAX #29). A base and its
 // combining marks, or a whole ZWJ sequence, stay one piece.

@@ -346,7 +346,7 @@ fn redirect_with(redirect_uri String, params Array((String, String))) String {
 			(k, v) = p
 			"${form::pct_encode(k)}=${form::pct_encode(v)}"
 		})
-		|> join("&")
+		|> string::join("&")
 	"${redirect_uri}${sep}${query}"
 }
 
@@ -479,14 +479,6 @@ fn param(pairs Array((String, String)), name String) Result(Option(String), Stri
 	} else {
 		Ok(form::get(pairs, name))
 	}
-}
-
-fn join(xs Array(String), sep String) String {
-	joined = array::fold(xs, None, fn(acc, x) match acc {
-		None -> Some(x)
-		Some(a) -> Some("${a}${sep}${x}")
-	})
-	joined or ""
 }
 
 // Makes 32 random bytes as URL-safe base64, for tokens, codes and client IDs.

@@ -2,8 +2,8 @@ use super::*;
 use crate::OsHost;
 use crate::bigint;
 use crate::code::{
-    Args, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeHit, Pc, PlaceList, ReadsClosure,
-    Shared, Shares, Split, SplitWide, Table, Why, WhyId,
+    Args, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeHit, Pc, PlaceList,
+    ReadsClosure, Shared, Shares, Split, SplitWide, Table, Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
@@ -19,6 +19,7 @@ mod appends;
 mod arrays;
 mod copies;
 mod probes;
+mod texts;
 mod update;
 
 /// The fields the loop reads at every turn come first, where one load reaches
@@ -937,10 +938,11 @@ fn function_of(
     };
     let funcs = std::iter::once(entry()).collect();
     let toplevels = vec![entry()];
+    let (frozen, _, of_nothing) = frozen();
     Box::leak(Box::new(Code {
         ins,
         lists,
-        frozen: literals().0,
+        frozen,
         whys: vec![Why::Broken(Broken::NoArm)],
         funcs,
         toplevels,
@@ -950,17 +952,25 @@ fn function_of(
         ctors,
         names: TiVec::new(),
         abi: empty.abi,
+        empty: of_nothing,
     }))
 }
 
 /// The literals of every program that [`function_of`] makes: the string `new`, the
 /// binary `<<5:size(3)>>` and the string `newt`.
 fn literals() -> (Frozen, [Lit; 3]) {
+    let (frozen, spelt, _) = frozen();
+    (frozen, spelt)
+}
+
+/// [`literals`], with those that every program has.
+fn frozen() -> (Frozen, [Lit; 3], Empty) {
     let mut freezing = Freezing::default();
     let string = freezing.string("new").expect("room");
     let binary = freezing.binary(&[0b1010_0000], 3).expect("room");
     let longer = freezing.string("newt").expect("room");
-    (freezing.finish(), [string, binary, longer])
+    let empty = Empty::new(&mut freezing).expect("room");
+    (freezing.finish(), [string, binary, longer], empty)
 }
 
 /// Run `body` as a function that holds `values` values and takes nothing,

@@ -43,6 +43,7 @@ use crate::frozen::{Freezing, Frozen, NotFrozen};
 use crate::heap::Ctors;
 use crate::show::Types;
 use crate::stop::{Broken, Limit, Missing, Stop};
+use crate::value::Value;
 
 mod alloc;
 mod emit;
@@ -89,6 +90,23 @@ pub(crate) struct Code {
     pub(crate) names: TiVec<FuncIdx, String>,
     /// The stdlib constructors the VM builds on its own.
     pub(crate) abi: Abi<Built>,
+    pub(crate) empty: Empty,
+}
+
+/// The literals that a join of nothing gives. Every program has them.
+#[derive(Clone, Copy)]
+pub(crate) struct Empty {
+    pub(crate) string: Value,
+    pub(crate) binary: Value,
+}
+
+impl Empty {
+    pub(crate) fn new(frozen: &mut Freezing<'_>) -> Result<Empty, NotFrozen> {
+        Ok(Empty {
+            string: Value::frozen(frozen.string("")?),
+            binary: Value::frozen(frozen.binary(&[], 0)?),
+        })
+    }
 }
 
 impl Code {
@@ -208,6 +226,7 @@ fn load_as(program: &Program, extra: emit::Extra<'_>) -> Result<Code, Stop> {
         return Err(main.called_by_name());
     }
     let placed = emit::emit(&funcs, &toplevels, extra)?;
+    let empty = Empty::new(&mut tables.frozen).map_err(|_| Stop::ProgramTooLong)?;
     Ok(Code {
         ins: placed.ins,
         lists: placed.lists,
@@ -221,6 +240,7 @@ fn load_as(program: &Program, extra: emit::Extra<'_>) -> Result<Code, Stop> {
         ctors: source.ctors.clone(),
         names,
         abi: source.abi,
+        empty,
     })
 }
 
@@ -409,11 +429,14 @@ fn built(i: Intrinsic, argc: usize) -> bool {
         | Intrinsic::BinaryBitSize
         | Intrinsic::BinaryByteSize => 1,
         Intrinsic::BinaryToAsciiLower
+        | Intrinsic::BinaryConcat
+        | Intrinsic::StringConcat
         | Intrinsic::StringTrim
         | Intrinsic::StringToGraphemes
         | Intrinsic::IntFromString
         | Intrinsic::IntBitwiseNot => 1,
         Intrinsic::StringSplit
+        | Intrinsic::StringJoin
         | Intrinsic::FloatFromDecimal
         | Intrinsic::StringContains
         | Intrinsic::IntBitwiseAnd
@@ -426,7 +449,7 @@ fn built(i: Intrinsic, argc: usize) -> bool {
         | Intrinsic::BinaryParseInt
         | Intrinsic::BinaryEqIgnoreAsciiCase
         | Intrinsic::BinaryFromIntAscii => 2,
-        Intrinsic::BinarySliceBits | Intrinsic::BinaryIndexOf => 3,
+        Intrinsic::BinarySliceBits | Intrinsic::BinaryIndexOf | Intrinsic::StringReplace => 3,
         Intrinsic::AddressParse
         | Intrinsic::NetResolve
         | Intrinsic::NetListen

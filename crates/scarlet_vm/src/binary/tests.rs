@@ -338,3 +338,287 @@ fn spare_words_are_no_part_of_a_binary() {
         heap.audit(held.into_iter()).expect("a whole heap");
     }
 }
+
+/// The bits of `b`, each a byte.
+fn each_bit(heap: &Heap, b: Bits) -> Vec<u8> {
+    let all = bytes(heap, b);
+    let bit = |i: u64| all[to_usize(i / 8)] >> (7 - i % 8) & 1;
+    (0..b.len).map(bit).collect()
+}
+
+/// Noise of which no two parts are alike.
+fn noise(n: u32) -> Vec<u8> {
+    (0..n).map(|i| (i * 167 + i / 7 * 31 + 89) as u8).collect()
+}
+
+/// Parts of any length are put behind any number of bits, wherever they start in their owner,
+/// and with junk in all the space that the new one is made in.
+#[test]
+fn a_join_is_every_bit_of_its_parts() {
+    let mut heap = Heap::default();
+    heap.spoil_all_sizes();
+    let from = owner(&mut heap, &noise(1200), 9600);
+    let lens = [0, 1, 7, 8, 9, 63, 64, 65, 72, 127, 128, 129, 200, 1000];
+    for before in [0, 1, 8, 13, 63, 64, 65, 128] {
+        for at in [0, 1, 8, 24, 61, 64, 67, 72] {
+            for len in lens {
+                let first = Bits {
+                    at: 300,
+                    len: before,
+                    ..from
+                };
+                let part = Bits { at, len, ..from };
+                let last = Bits {
+                    at: 5,
+                    len: 70,
+                    ..from
+                };
+                let parts = [first, part, last, part];
+                let mut want = Vec::new();
+                for p in parts {
+                    want.extend(each_bit(&heap, p));
+                }
+                let got = join(&mut heap, &parts).expect("room");
+                heap.spoil(&[got]);
+                // Nothing is behind the last bit in its word.
+                let words = heap.data(got).to_vec();
+                let used = to_usize(words[0].div_ceil(64));
+                let last = words[used].swap_bytes();
+                let spare = used as u64 * 64 - words[0];
+                assert!(spare == 64 || last.trailing_zeros() as u64 >= spare);
+                let b = bits(&heap, Value::cell(got)).expect("a binary");
+                assert_eq!(each_bit(&heap, b), want, "{before} {at} {len}");
+                heap.release(got).expect("live");
+            }
+        }
+    }
+}
+
+/// What an array of `parts` is, whose references go to it. The test holds `held`.
+fn concat_of(heap: &mut Heap, parts: &[Value], held: Option<Value>) -> Result<Value, Stop> {
+    let array = array::from_values(heap, parts).expect("room");
+    let stored = array::seq(heap, array).and_then(array::Seq::stored);
+    let got = concat(heap, stored.expect("stored"));
+    let holds = [array].into_iter().chain(held).chain(got.iter().copied());
+    heap.audit(holds).expect("a whole heap");
+    heap.release(array.as_cell().expect("an array"))
+        .expect("live");
+    got
+}
+
+#[test]
+fn an_array_of_binaries_is_every_bit_of_them() {
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = freezing.binary(&[0xA5, 0x5A, 0xF0], 21).expect("room");
+    let mut heap = Heap::with_literals(freezing.finish());
+    heap.spoil_all_sizes();
+    for n in [1, 2, 3, 31, 32, 33, 100] {
+        for len in [0, 1, 8, 24, 63, 64, 65, 200, 520, 700] {
+            let (mut parts, mut want) = (Vec::new(), Vec::new());
+            for i in 0..n {
+                let v = match i % 3 {
+                    0 => Value::cell(make(&mut heap, &noise(100), len).expect("room")),
+                    1 => {
+                        let whole = owner(&mut heap, &noise(100), 800);
+                        let cut = slice(&mut heap, whole, i % 11, len).expect("room");
+                        let cell = whole.owner.as_cell().expect("an owner");
+                        heap.release(cell).expect("live");
+                        Value::cell(cut)
+                    }
+                    _ => Value::frozen(lit),
+                };
+                let b = bits(&heap, v).expect("a binary");
+                want.extend(each_bit(&heap, b));
+                parts.push(v);
+            }
+            let got = concat_of(&mut heap, &parts, None).expect("room");
+            let b = bits(&heap, got).expect("a binary");
+            assert_eq!(each_bit(&heap, b), want, "{n} of {len}");
+            match got.as_cell() {
+                Some(cell) => {
+                    assert!(heap.is(cell, Kind::Binary));
+                    heap.release(cell).expect("live");
+                }
+                // The one part that has any bits.
+                None => assert_eq!((len, b.len), (0, if n < 3 { 0 } else { 21 })),
+            }
+            assert_eq!(heap.live(), 0);
+        }
+    }
+}
+
+/// An array that has its first element in its root, as one that was taken apart may.
+#[test]
+fn the_first_of_an_array_may_be_in_its_root() {
+    let mut heap = Heap::default();
+    let whole = owner(&mut heap, &noise(100), 800);
+    let cuts: Vec<Value> = (0..40)
+        .map(|i| Value::cell(slice(&mut heap, whole, i, 70 + i).expect("room")))
+        .collect();
+    let array = array::from_values(&mut heap, &cuts).expect("room");
+    let cell = array.as_cell().expect("a tree");
+    let (first, rest) = array::uncons(&mut heap, cell, true)
+        .expect("room")
+        .expect("an element");
+    let before = cuts.iter().flat_map(|v| {
+        let b = bits(&heap, *v).expect("a binary");
+        each_bit(&heap, b)
+    });
+    let want: Vec<u8> = before.collect();
+    let front = heap.field(cell, 0).expect("a root");
+    assert_eq!(front.bits(), cuts[0].bits(), "the first is in the root");
+    for (array, want) in [(array, &want[..]), (rest, &want[70..])] {
+        let stored = array::seq(&heap, array).and_then(array::Seq::stored);
+        let got = concat(&mut heap, stored.expect("stored")).expect("room");
+        let b = bits(&heap, got).expect("a binary");
+        assert_eq!(each_bit(&heap, b), want);
+        let holds = [whole.owner, first, rest, Value::cell(cell), got];
+        heap.audit(holds.into_iter()).expect("a whole heap");
+        heap.release(got.as_cell().expect("a cell")).expect("live");
+    }
+}
+
+/// Where one owner is all of it, it is that one. A slice is copied, and so nothing that is
+/// put together holds what it was cut from.
+#[test]
+fn an_owner_that_is_all_of_it_is_it() {
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = Value::frozen(freezing.binary(&[0xA5], 5).expect("room"));
+    let none = Value::frozen(freezing.binary(&[], 0).expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    let whole = owner(&mut heap, &noise(40), 320).owner;
+    for (parts, want) in [
+        (vec![whole], whole),
+        (vec![none, whole, none], whole),
+        (vec![lit], lit),
+        (vec![none, lit, none, none], lit),
+        (vec![none, none], none),
+    ] {
+        for v in &parts {
+            heap.own(*v).expect("live");
+        }
+        let got = concat_of(&mut heap, &parts, Some(whole)).map(Value::bits);
+        assert_eq!(got, Ok(want.bits()));
+        if let Some(cell) = want.as_cell() {
+            heap.release(cell).expect("live");
+        }
+    }
+    let of = bits(&heap, whole).expect("a binary");
+    for (from, len) in [(0, 320), (8, 64), (3, 100)] {
+        let cut = Value::cell(slice(&mut heap, of, from, len).expect("room"));
+        let cell = whole.as_cell().expect("an owner");
+        let got = concat_of(&mut heap, &[none, cut], Some(whole)).expect("room");
+        let copy = got.as_cell().filter(|c| heap.is(*c, Kind::Binary));
+        assert!(copy.is_some(), "{from} {len}");
+        assert_eq!(heap.held_by(cell), Some(1), "{from} {len}");
+        let b = bits(&heap, got).expect("a binary");
+        let want = Bits {
+            at: from,
+            len,
+            ..of
+        };
+        assert_eq!(each_bit(&heap, b), each_bit(&heap, want));
+        heap.release(copy.expect("a copy")).expect("live");
+    }
+}
+
+/// A join with no room, and one of more bits than a binary may have, makes nothing.
+#[test]
+fn binaries_with_no_room_make_nothing() {
+    for n in [1, 2, 40, 300] {
+        let mut heap = Heap::default();
+        let a = owner(&mut heap, &noise(8 * n), 64 * u64::from(n));
+        let b = owner(&mut heap, &[1], 3);
+        let parts = [a.owner, b.owner];
+        let array = array::from_values(&mut heap, &parts).expect("room");
+        let stored = array::seq(&heap, array).and_then(array::Seq::stored);
+        let stored = stored.expect("stored");
+        let (made, live, used) = (heap.made(), heap.live(), heap.words_used());
+        let words = n as usize + 2;
+        let mut room = false;
+        for more in 0..words + 80 {
+            heap.limit_to(used + more);
+            match concat(&mut heap, stored) {
+                Err(stop) => {
+                    assert_eq!(stop, Stop::HeapFull);
+                    assert_eq!((heap.made(), heap.live()), (made, live));
+                }
+                Ok(v) => {
+                    assert!(more >= words);
+                    heap.release(v.as_cell().expect("a cell")).expect("live");
+                    room = true;
+                    break;
+                }
+            }
+            heap.audit([array].into_iter()).expect("a whole heap");
+        }
+        assert!(room, "{n}");
+        heap.release(array.as_cell().expect("an array"))
+            .expect("live");
+    }
+    let mut heap = Heap::default();
+    let big = owner(&mut heap, &vec![7; 1 << 20], 8 << 20);
+    let long = vec![big.owner; 3000];
+    let too_long: Vec<Bits> = long.iter().map(|_| big).collect();
+    assert_eq!(join(&mut heap, &too_long).err(), Some(Fault::Full));
+    heap.own_times(big.owner, 2999).expect("live");
+    let got = concat_of(&mut heap, &long, None).map(Value::bits);
+    assert_eq!(got, Err(Stop::HeapFull));
+    assert_eq!(heap.live(), 0);
+}
+
+#[test]
+fn only_binaries_are_concatenated() {
+    let mut heap = Heap::default();
+    let s = Value::cell(heap.string(b"a string").expect("room"));
+    let b = owner(&mut heap, &noise(9), 72).owner;
+    let freed = owner(&mut heap, &noise(9), 72).owner;
+    heap.release(freed.as_cell().expect("an owner"))
+        .expect("live");
+    for wrong in [Value::NIL, Value::EMPTY_ARRAY, s, freed] {
+        for n in [1, 2, 33, 100] {
+            for at in [0, n / 2, n - 1] {
+                let mut parts = vec![b; n];
+                parts[at] = wrong;
+                // The references are the array's, and it is never given up.
+                let array = array::from_values(&mut heap, &parts).expect("room");
+                let stored = array::seq(&heap, array).and_then(array::Seq::stored);
+                let made = heap.made();
+                let got = concat(&mut heap, stored.expect("stored")).map(Value::bits);
+                assert_eq!(got, Err(Stop::broken(Broken::NotBinary(wrong.view()))));
+                assert_eq!(heap.made(), made);
+            }
+        }
+    }
+}
+
+/// An array with a part that is freed stops the run, and says where.
+#[test]
+fn a_concat_of_a_freed_part_stops_the_run() {
+    let mut heap = Heap::default();
+    let b = owner(&mut heap, &noise(9), 72).owner;
+    let array = array::from_values(&mut heap, &vec![b; 100]).expect("room");
+    let cell = array.as_cell().expect("a tree");
+    let tail = heap.field(cell, 3).expect("a tail").as_cell();
+    heap.discard(tail.expect("a short array")).expect("live");
+    let stored = array::seq(&heap, array).and_then(array::Seq::stored);
+    let made = heap.made();
+    let got = concat(&mut heap, stored.expect("stored")).map(Value::bits);
+    let stop = Stop::broken(Broken::NoArrayElement { index: 96 });
+    assert_eq!(got, Err(stop));
+    assert_eq!(heap.made(), made);
+}
+
+/// A short array that is freed has no elements, so the run stops for the first.
+#[test]
+fn a_concat_of_a_freed_array_stops_the_run() {
+    let mut heap = Heap::default();
+    let b = owner(&mut heap, &noise(9), 72).owner;
+    let array = array::from_values(&mut heap, &[b, b]).expect("room");
+    let stored = array::seq(&heap, array).and_then(array::Seq::stored);
+    heap.discard(array.as_cell().expect("an array"))
+        .expect("live");
+    let got = concat(&mut heap, stored.expect("stored")).map(Value::bits);
+    let stop = Stop::broken(Broken::NoArrayElement { index: 0 });
+    assert_eq!(got, Err(stop));
+}

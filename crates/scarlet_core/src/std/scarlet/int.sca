@@ -1,19 +1,11 @@
 @vm(int__to_string)
 pub fn to_string(n Int) String
 
-// The VM returns an Option, and `from_string` turns it into a Result.
-@vm(int__from_string)
-fn from_string_raw(s String) Option(Int)
-
 // Parses an optional `+` or `-` followed by ASCII digits. Nothing else is
 // allowed, not even spaces. Leading zeros are fine, and no number of digits is
 // too many.
-pub fn from_string(s String) Result(Int, Nil) {
-	match from_string_raw(s) {
-		Some(n) -> Ok(n)
-		None -> Err(Nil)
-	}
-}
+@vm(int__from_string)
+pub fn from_string(s String) Result(Int, Nil)
 
 pub fn max(a Int, b Int) Int {
 	if a > b { a } else { b }

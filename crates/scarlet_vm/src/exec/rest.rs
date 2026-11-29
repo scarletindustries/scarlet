@@ -17,6 +17,7 @@ use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
 use crate::binary::{self, Bits};
 use crate::code::{BitsOp, Built, Code, CtorOf, Entry, MaybeHit, Pc, PlaceList, Reg};
+use crate::concat::concat;
 use crate::digits::{Base, Digits};
 use crate::float;
 use crate::frame::WINDOW;
@@ -29,6 +30,7 @@ use crate::join::join;
 use crate::json;
 use crate::map;
 use crate::ops::{Arith, Compare, NumOp};
+use crate::replace::replace;
 use crate::show;
 use crate::stop::{Broken, Missing, fault};
 use crate::text::{self, Cuts, Text};
@@ -224,6 +226,15 @@ impl<'c> Rest<'c, '_> {
                 s.split(on, &mut cuts).map_err(fault)?;
                 self.pieces(v, &cuts)
             }
+            Intrinsic::StringReplace => replace(&mut self.heap, v, args.get(1), args.get(2)),
+            Intrinsic::StringJoin => self.join(v, Some(args.get(1))),
+            Intrinsic::StringConcat => self.join(v, None),
+            Intrinsic::BinaryConcat => match self.stored_array(v)? {
+                Stored::Empty => Ok(self.code.empty.binary),
+                parts @ (Stored::Flat(_) | Stored::Tree(_)) => {
+                    binary::concat(&mut self.heap, parts)
+                }
+            },
             Intrinsic::StringContains => {
                 let found = self.text(v)?.contains(self.text(args.get(1))?);
                 Ok(Value::bool(found))
@@ -239,8 +250,11 @@ impl<'c> Rest<'c, '_> {
                 self.pieces(v, &cuts)
             }
             Intrinsic::IntFromString => match int::parse(&mut self.heap, v)? {
-                Some(n) => self.some(n),
-                None => Ok(self.code.abi.none),
+                Some(n) => match self.ok(n) {
+                    Ok(ok) => Ok(ok),
+                    Err(stop) => Err(self.give_back([n], stop)),
+                },
+                None => self.err_nil(),
             },
             // These treat an Int as an endless row of two's-complement bits
             // (`int.sca`).
@@ -930,6 +944,15 @@ impl<'c> Rest<'c, '_> {
         array::from_values(&mut self.heap, &items).map_err(fault)
     }
 
+    /// The strings of the array `v`, with `between` between every two.
+    #[inline(always)]
+    fn join(&mut self, v: Value, between: Option<Value>) -> Result<Value, Stop> {
+        match self.stored_array(v)? {
+            Stored::Empty => Ok(self.code.empty.string),
+            parts @ (Stored::Flat(_) | Stored::Tree(_)) => concat(&mut self.heap, parts, between),
+        }
+    }
+
     /// The base a `scarlet/binary.Radix` stands for.
     fn radix(&self, v: Value) -> Result<Base, Stop> {
         match self.code.abi.radix {
@@ -1345,6 +1368,12 @@ impl<'c> Rest<'c, '_> {
     #[inline(always)]
     pub(super) fn seq(&self, v: Value) -> Result<Seq, Stop> {
         array::seq(&self.heap, v).ok_or_else(|| not_an_array(v))
+    }
+
+    /// The array `v`, which stores its elements. No array of strings or of binaries is a
+    /// range.
+    fn stored_array(&self, v: Value) -> Result<Stored, Stop> {
+        self.seq(v)?.stored().ok_or_else(|| not_an_array(v))
     }
 
     /// The elements of the array `v`, with no reference added, or `None` when it is a

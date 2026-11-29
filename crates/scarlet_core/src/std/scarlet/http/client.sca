@@ -1,4 +1,3 @@
-import scarlet/array
 import scarlet/binary
 import scarlet/http/h1
 import scarlet/http/headers
@@ -209,12 +208,19 @@ fn serialize_request(req Request) Result(Binary, ClientError) {
 			|> headers::set(NAME_HOST, url::authority(req.url))
 			|> headers::set(NAME_CONTENT_LENGTH, length)
 			|> headers::set(NAME_CONNECTION, VAL_CLOSE)
-		Ok(concat([req.method, SP, req.url.target, SP, HTTP11, CRLF, ..headers::render(hs), CRLF]))
+		Ok(
+			binary::concat([
+				req.method,
+				SP,
+				req.url.target,
+				SP,
+				HTTP11,
+				CRLF,
+				..headers::render(hs),
+				CRLF,
+			]),
+		)
 	}
-}
-
-fn concat(parts Array(Binary)) Binary {
-	array::fold(parts, EMPTY, fn(acc, p) binary::append(acc, p))
 }
 
 // Reads one response: the head, then the body, framed as RFC 9112 §6.3 says.

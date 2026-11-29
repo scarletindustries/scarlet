@@ -14,17 +14,14 @@ use smallvec::SmallVec;
 use crate::Stop;
 use crate::digits::{Base, Digits};
 use crate::float;
-use crate::heap::{Cell, Fault, Heap, Kind};
+use crate::heap::{Cell, FEW_WORDS, Heap, Kind};
 use crate::int;
 use crate::show::{self, Types};
 use crate::stop::{Missing, fault};
 use crate::text;
 use crate::value::{Value, View};
 
-/// How many words there are on the stack for a join at first.
-const FEW: usize = 16;
-
-/// How many there are for one that has no room in those.
+/// How many words there are on the stack for a join that has no room in a few.
 const MANY: usize = 64;
 
 /// What a part that is no string shows as.
@@ -156,16 +153,10 @@ impl<const N: usize> Join<N> {
     fn value(&self, heap: &mut Heap) -> Result<Value, Stop> {
         match self.whole(self.len) {
             Some(v) => Ok(heap.own(v)?),
-            None => Ok(Value::cell(self.string(heap).map_err(fault)?)),
-        }
-    }
-
-    #[inline(always)]
-    fn string(&self, heap: &mut Heap) -> Result<Cell, Fault> {
-        match (self.len, &self.words[..]) {
-            (len @ ..=8, [a, ..]) => heap.string_of(len, [*a]),
-            (len @ 9..=16, [a, b, ..]) => heap.string_of(len, [*a, *b]),
-            (len, words) => heap.string_of_words(len, words),
+            None => {
+                let cell = heap.string_of_few(self.len, &self.words);
+                Ok(Value::cell(cell.map_err(fault)?))
+            }
         }
     }
 }
@@ -179,7 +170,7 @@ pub(crate) fn join(
     parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value, Stop> {
     let mut join = Join {
-        words: [0; FEW],
+        words: [0; FEW_WORDS],
         len: 0,
         first: None,
     };
@@ -194,12 +185,12 @@ pub(crate) fn join(
 fn longer(
     heap: &mut Heap,
     types: &Types,
-    so_far: &mut Join<FEW>,
+    so_far: &mut Join<FEW_WORDS>,
     parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value, Stop> {
     // A long part is copied once, into the cell.
     let next = parts.clone().next().and_then(|v| text::of(heap, v));
-    if next.is_some_and(|text| text.words().len() > FEW) {
+    if next.is_some_and(|text| text.words().len() > FEW_WORDS) {
         return long(heap, types, so_far, parts);
     }
     let mut join = Join {
