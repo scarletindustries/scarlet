@@ -8,7 +8,7 @@
 //! Bool becomes an `If`. So a backend never needs to know which `TypeId` is
 //! the prelude's `Bool`, and a Bool only ever looks one way.
 //!
-//! It runs between `lower` and `perceus`, so Perceus never sees a Bool as a
+//! It runs in front of every other pass, so `rc` never sees a Bool as a
 //! constructor.
 
 use scarlet_ir::TypeId;
@@ -92,9 +92,8 @@ impl Immediates {
                     self.expr(body);
                     cont
                 }
-                CoreExpr::SetGlobal { body, .. }
-                | CoreExpr::Drop { body, .. }
-                | CoreExpr::Open { body, .. } => body,
+                CoreExpr::SetGlobal { body, .. } => body,
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Switch {
                     scrut,
                     cases: Cases::Variant { ty, arms },

@@ -18,9 +18,7 @@
 //! call when the new order would hold so many values at once that the function
 //! might no longer fit the VM's registers.
 //!
-//! It runs after `perceus`. What moves is never dropped and reads nothing that
-//! is, so no drop has to be found again. The drops behind a line are of what
-//! that line was the last to read, and they stay behind it.
+//! It runs in front of `rc`, which says what each line is then the last to read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,7 +71,6 @@ enum Line<'e> {
         params: &'e [CoreBind],
         body: &'e CoreExpr,
     },
-    Drop,
 }
 
 impl<'e> Line<'e> {
@@ -81,17 +78,14 @@ impl<'e> Line<'e> {
         match self {
             Line::Let { bind, .. } => std::slice::from_ref(bind),
             Line::Join { params, .. } => params,
-            Line::Drop => &[],
         }
     }
 
-    /// Call `f` with each local the line reads. A drop reads none: what it
-    /// releases has been read.
+    /// Call `f` with each local the line reads.
     fn for_each_read(self, f: impl FnMut(LocalId)) {
         match self {
             Line::Let { rhs, .. } => rhs.for_each_operand(f),
             Line::Join { body, .. } => reads(body).into_iter().for_each(f),
-            Line::Drop => {}
         }
     }
 }
@@ -133,14 +127,7 @@ fn names(e: &CoreExpr) -> Names {
                 work.push(cont);
                 work.push(body);
             }
-            CoreExpr::Drop { body, .. } => work.push(body),
-            CoreExpr::Open {
-                cell, fields, body, ..
-            } => {
-                read.insert(*cell);
-                bound.extend(fields.iter().map(|(_, b)| b.id));
-                work.push(body);
-            }
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Switch {
                 scrut,
                 cases,
@@ -187,9 +174,8 @@ fn after(mut e: &mut CoreExpr, n: usize) -> &mut CoreExpr {
         e = match e {
             CoreExpr::Let { body, .. }
             | CoreExpr::SetGlobal { body, .. }
-            | CoreExpr::Join { cont: body, .. }
-            | CoreExpr::Open { body, .. }
-            | CoreExpr::Drop { body, .. } => body,
+            | CoreExpr::Join { cont: body, .. } => body,
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Switch { .. }
             | CoreExpr::NoArm
             | CoreExpr::If { .. }
@@ -213,10 +199,9 @@ impl Scheduler<'_> {
                 cont,
                 body,
             } if self.reached.contains(id) => Some((Line::Join { params, body }, cont)),
-            CoreExpr::Drop { body, .. } => Some((Line::Drop, body)),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::SetGlobal { .. }
             | CoreExpr::Join { .. }
-            | CoreExpr::Open { .. }
             | CoreExpr::Switch { .. }
             | CoreExpr::NoArm
             | CoreExpr::If { .. }
@@ -253,7 +238,8 @@ impl Scheduler<'_> {
                     self.expr(body)?;
                     cont
                 }
-                CoreExpr::SetGlobal { body, .. } | CoreExpr::Open { body, .. } => body,
+                CoreExpr::SetGlobal { body, .. } => body,
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Switch { cases, default, .. } => {
                     for arm in cases.arms_mut() {
                         self.expr(arm)?;
@@ -274,7 +260,6 @@ impl Scheduler<'_> {
                     return Ok(());
                 }
                 CoreExpr::Let { .. }
-                | CoreExpr::Drop { .. }
                 | CoreExpr::Ret(_)
                 | CoreExpr::TailCall { .. }
                 | CoreExpr::Jump { .. }
@@ -521,17 +506,14 @@ impl Arguments<'_> {
         if !moves {
             return None;
         }
-        // Each goes after the last line that reads what it replaces and stays,
-        // with the drops behind that line, and after each of these that reads
-        // it, which comes first here.
+        // Each goes after the last line that reads what it replaces and stays, and
+        // after each of these that reads it, which comes first here.
         let stays = |(_, at): &&(usize, usize)| keys.get(*at).is_some_and(|key| key.1 == 0);
-        let dropped = |at: &usize| matches!(lines.get(*at), Some(Line::Drop));
         for (i, arg) in self.all.iter_mut().enumerate() {
             if arg.sinks
                 && let Some((_, last)) = self.reads.readers(i).iter().rev().find(stays)
             {
-                let drops = (last.saturating_add(1)..).take_while(dropped);
-                arg.after = drops.last().or(Some(*last)).max(arg.after);
+                arg.after = Some(*last).max(arg.after);
             }
         }
         let mut nth = 0usize;
@@ -704,7 +686,7 @@ impl Reads {
             Line::Join { .. } => now.around_no_more_than(was),
             // What may move takes no register but for what it reads and makes.
             Line::Let { rhs, .. } if computes(rhs) => now.most <= most,
-            Line::Let { .. } | Line::Drop => now.most <= was.most.max(FEW),
+            Line::Let { .. } => now.most <= was.most.max(FEW),
         })
     }
 
@@ -722,7 +704,6 @@ impl Reads {
                     all.extend(read);
                     all.extend(bound);
                 }
-                Line::Drop => {}
             }
             if all.len() > FEW {
                 return false;

@@ -237,7 +237,7 @@ impl Maker {
         scope.push(joined);
     }
 
-    /// A probe, as Perceus leaves one: a value that no code after it reads is given up
+    /// A probe, as the compiler leaves one: a value that no code after it reads is given up
     /// where a hit goes on or where a miss does, or at both, and where it is not it is
     /// what that way gives.
     fn probe(&mut self, depth: usize, scope: &mut Vec<u32>, theirs: usize) {

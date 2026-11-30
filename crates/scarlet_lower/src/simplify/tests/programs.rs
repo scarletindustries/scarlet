@@ -8,9 +8,8 @@ use scarlet_core::compile::{Compiled, compile_text};
 use scarlet_types::name::{ModuleKey, ValueName};
 
 use super::*;
-use crate::inline::{Code, Parts, Passes, each};
+use crate::inline::{Cloned, Code, Parts, Passes, each};
 use crate::program::{Typed, typed};
-use crate::specialise::Key;
 use crate::testkit::programs::{Defs, files};
 use crate::typed_ir::TypedFn;
 
@@ -54,22 +53,20 @@ impl Checked<'_, '_> {
         let before = lowered.core.to_string();
         let hosts = host.is_some();
         let mut made = cells(&lowered.core);
-        let mut check =
-            |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<LocalId>| {
-                let (pool, reached) = (typed.pool(), core.body.always_reached());
-                let counted = perceus(pool, shapes, locals, &reached, dropped, core.clone());
-                let counted = counted.unwrap_or_else(|why| panic!("{what}: {why}\n{core}"));
-                let body = match body {
-                    Body::Function => ownership::Body::Function,
-                    Body::Toplevel => ownership::Body::Toplevel,
-                };
-                let drops = ownership::Drops::Needed(dropped);
-                ownership::check(pool, &fields, &counted, body, drops)
-                    .unwrap_or_else(|why| panic!("{what}: {why}\n{core}\n{counted}"));
-                let now = cells(core);
-                assert!(hosts || now <= made, "{what}: {now} after {made}\n{core}");
-                made = now;
+        let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
+            let (pool, reached) = (typed.pool(), core.body.always_reached());
+            let counted = count(pool, shapes, locals, &reached, core.clone());
+            let counted = counted.unwrap_or_else(|why| panic!("{what}: {why}\n{core}"));
+            let body = match body {
+                Body::Function => ownership::Body::Function,
+                Body::Toplevel => ownership::Body::Toplevel,
             };
+            ownership::check(pool, &fields, &counted, body)
+                .unwrap_or_else(|why| panic!("{what}: {why}\n{core}\n{counted}"));
+            let now = cells(core);
+            assert!(hosts || now <= made, "{what}: {now} after {made}\n{core}");
+            made = now;
+        };
         let consts = &mut self.consts;
         let done = walks(around, consts, &mut lowered, body, host, &mut check);
         self.done.add(&done.rules);
@@ -138,7 +135,7 @@ impl Passes for Checked<'_, '_> {
     fn finish_clone(
         &mut self,
         _: FuncIdx,
-        _: &Key,
+        _: &Cloned,
         _: Lowered,
         _: Done,
     ) -> Result<(), Self::Error> {

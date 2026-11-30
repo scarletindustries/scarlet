@@ -1,6 +1,7 @@
 use super::*;
+use crate::code::Code;
 use crate::code::tests::{a_ctor, body, named, program, targets};
-use crate::code::{Code, load};
+use crate::code::tests::{load, shared};
 use crate::ops::{Arith, Compare, Order};
 
 /// The registers `ins` names and what it does with each, in order.
@@ -118,8 +119,8 @@ fn only_these_instructions_end_or_jump() {
     }
     let (own, last) = (OwnRoom, LastReg);
     let (to, why) = (Callee(FuncIdx(0)), WhyId(0));
-    let args = Args::new(&[]).expect("none");
-    let callee = Shared(VReg(0));
+    let args = Args::new(&shared(&[])).expect("none");
+    let callee = Arg::shared(VReg(0));
     let mut lists = Lists::default();
     lists.tables.extend([Label(5), Label(3), Label(5)]);
     let places = [(1, Label(6)), (900, Label(7))];
@@ -299,9 +300,8 @@ fn an_instruction_holds_as_many_operands_as_fit() {
         assert_eq!(few.regs(), &regs[..n]);
     }
     assert!(Looks::<VReg, 8>::new(&regs).is_none());
-    assert!(Shares::<VReg, 8>::new(&regs).is_none());
-    assert!(Args::<VReg, 6>::new(&regs[..7]).is_none());
-    let args = Args::<VReg, 6>::new(&regs[..6]).expect("it fits");
+    assert!(Args::<VReg, 6>::new(&shared(&regs[..7])).is_none());
+    let args = Args::<VReg, 6>::new(&shared(&regs[..6])).expect("it fits");
     let want: Vec<_> = regs[..6].iter().copied().map(Arg::shared).collect();
     assert_eq!(args.iter().collect::<Vec<_>>(), want);
     assert_eq!(args.len(), 6);
@@ -316,7 +316,7 @@ fn each_argument_is_decided_on_its_own() {
         let mut ins: Ins<VReg> = Ins::CallSelf {
             dst: Dst(VReg(9)),
             to: OwnEntry,
-            args: Args::new(&regs).expect("it fits"),
+            args: Args::new(&shared(&regs)).expect("it fits"),
             own: OwnRoom,
         };
         let mut lists = Lists::default();
@@ -377,7 +377,7 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
             let mut ins: Ins<VReg> = Ins::Ctor {
                 dst: Dst(VReg(3)),
                 ctor: a_ctor(),
-                fields: Args::new(&regs[..n]).expect("it fits"),
+                fields: Args::new(&shared(&regs[..n])).expect("it fits"),
             };
             ins.decide(lists, &mut |v| bits >> (v.0 - 10) & 1 == 1);
             assert_eq!(ins.op(), Op::Ctor);
@@ -460,11 +460,10 @@ fn a_new_cell_is_given_its_operands_in_order() {
     let each = |moved: bool| regs.map(|r| (r.0, moved)).to_vec();
     let taken: Vec<_> = regs.map(Taken).hands().collect();
     assert_eq!(given(&taken), each(true));
-    let shared: Vec<_> = regs.map(Shared).hands().collect();
-    assert_eq!(given(&shared), each(false));
-    let listed: Vec<_> = regs[..].hands().collect();
+    let all = shared(&regs);
+    let listed: Vec<_> = all[..].hands().collect();
     assert_eq!(given(&listed), each(false));
-    let mut args = Args::<Reg, 8>::new(&regs).expect("it fits");
+    let mut args = Args::<Reg, 8>::new(&shared(&regs)).expect("it fits");
     Part::<Reg>::decide(&mut args, &mut Lists::default(), &mut |r| r == Reg(250));
     let want = vec![(7, false), (3, false), (7, false), (250, true)];
     let some: Vec<_> = args.hands().collect();
@@ -540,7 +539,7 @@ impl Places for Shifted {
 #[test]
 fn placing_an_instruction_keeps_what_it_does() {
     let at = Shifted { fits: 50 };
-    let mut args = Args::<VReg, 6>::new(&[VReg(1), VReg(2)]).expect("it fits");
+    let mut args = Args::<VReg, 6>::new(&shared(&[VReg(1), VReg(2)])).expect("it fits");
     Part::<VReg>::decide(&mut args, &mut Lists::default(), &mut |v| v == VReg(2));
     let call: Ins<VReg> = Ins::Call {
         dst: Dst(VReg(3)),
@@ -622,13 +621,13 @@ fn placing_an_instruction_keeps_what_it_does() {
     assert_eq!(operands(&placed, &Lists::default()), roles);
     let pair: Ins<VReg> = Ins::Tuple2 {
         dst: Dst(VReg(9)),
-        elements: [VReg(6), VReg(4)].map(Shared),
+        elements: [VReg(6), VReg(4)].map(Taken),
     };
     let placed = pair.place(&at).expect("a place for everything");
     let roles = [
         (Reg(10), Role::Write),
-        (Reg(7), Role::Share),
-        (Reg(5), Role::Share),
+        (Reg(7), Role::Take),
+        (Reg(5), Role::Take),
     ];
     assert_eq!(operands(&placed, &Lists::default()), roles);
 
@@ -676,7 +675,7 @@ fn placing_an_instruction_keeps_what_it_does() {
         },
         Ins::Tuple3 {
             dst: Dst(VReg(0)),
-            elements: [VReg(50), VReg(1), VReg(2)].map(Shared),
+            elements: [VReg(50), VReg(1), VReg(2)].map(Taken),
         },
         Ins::Jump { to: Label(4) },
         Ins::Drop {
@@ -697,7 +696,7 @@ fn placing_an_instruction_keeps_what_it_does() {
         Ins::CallSelf {
             dst: Dst(VReg(1)),
             to: OwnEntry,
-            args: Args::new(&[VReg(50)]).expect("it fits"),
+            args: Args::new(&shared(&[VReg(50)])).expect("it fits"),
             own: OwnRoom,
         },
     ];
@@ -822,8 +821,8 @@ fn the_listing_shows_what_a_new_cell_is_given() {
     for (name, want) in [
         (".taken", ["= Ctor3(", ".0, move r4, move r2, move r3)\n"]),
         (".shared", ["= Ctor(", ".0, r3, move r2, move r3)\n"]),
-        (".pair", ["= Tuple2(", "(r3, r2)\n"]),
-        (".three", ["= Tuple3(", "(r3, r2, r3)\n"]),
+        (".pair", ["= Tuple2(", "(move r3, move r2)\n"]),
+        (".three", ["= Tuple(", "(r3, move r2, move r3)\n"]),
     ] {
         let mut all = (&code.funcs).into_iter();
         let index = all.position(|e| e.name.ends_with(name));
@@ -897,7 +896,8 @@ fn an_update_names_its_base_and_then_its_values() {
         let role = |v: u32| Role::Pass {
             moved: takes(VReg(v)),
         };
-        let mut sets = Sets::<VReg, 3>::new(VReg(9), a_layout(8), &listed).expect("three");
+        let mut sets =
+            Sets::<VReg, 3>::new(Arg::shared(VReg(9)), a_layout(8), &listed).expect("three");
         Part::<VReg>::decide(&mut sets, &mut Lists::default(), &mut |v| takes(v));
         let dst = Dst(VReg(2));
         let update: Ins<VReg> = Ins::Update3 { dst, sets };
@@ -944,7 +944,8 @@ fn an_update_names_its_base_and_then_its_values() {
     }
     // It takes the fields of no long constructor, and no more than it has room
     // for, nor one past what it can name.
-    let new = |layout, sets: &[Assign<VReg>]| Sets::<VReg, 3>::new(VReg(9), layout, sets);
+    let new =
+        |layout, sets: &[Assign<VReg>]| Sets::<VReg, 3>::new(Arg::shared(VReg(9)), layout, sets);
     assert!(new(a_layout(300), &listed).is_none());
     assert!(new(a_layout(8), &listed[..2]).is_none());
     let past = [1, 2, 256].map(|field| assign(field, Arg::shared(VReg(0))));
@@ -959,7 +960,7 @@ fn an_update_names_its_base_and_then_its_values() {
         }
         .place(&at);
         assert_eq!(placed.is_ok(), bad == VReg(3));
-        let sets = Sets::<VReg, 3>::new(bad, a_layout(8), &listed).expect("three");
+        let sets = Sets::<VReg, 3>::new(Arg::shared(bad), a_layout(8), &listed).expect("three");
         let placed = Ins::Update3 {
             dst: Dst(VReg(0)),
             sets,
@@ -1038,7 +1039,7 @@ fn a_join_takes_its_first_part_or_looks_at_it() {
         assert_eq!(operands(&looking, lists), roles(Role::Look));
         looking.decide(lists, &mut |_| panic!("it asks for nothing"));
         for takes in [false, true] {
-            let mut ins = join(Joins::asking(parts).expect("it fits"));
+            let mut ins = join(Joins::asking(parts, false).expect("it fits"));
             let asks = roles(Role::Pass { moved: false });
             assert_eq!(operands(&ins, lists), asks);
             let mut asked = Vec::new();
@@ -1064,7 +1065,7 @@ fn a_join_takes_its_first_part_or_looks_at_it() {
             assert_eq!(ins.makes(), Makes::Any);
         }
     }
-    assert!(Joins::<VReg, 8>::asking(&[VReg(1); 9]).is_none());
+    assert!(Joins::<VReg, 8>::asking(&[VReg(1); 9], false).is_none());
     assert!(Joins::<VReg, 8>::looking(&[VReg(1); 9]).is_none());
     let none = Joins::<VReg, 8>::taking(&[]).expect("it fits");
     assert!(none.taken().is_none());
@@ -1074,7 +1075,7 @@ fn a_join_takes_its_first_part_or_looks_at_it() {
 impl<R: Names, const N: usize> Joins<R, N> {
     /// `of`, whose first is taken.
     pub(crate) fn taking(of: &[R]) -> Option<Self> {
-        let mut parts = Joins::asking(of)?;
+        let mut parts = Joins::asking(of, false)?;
         parts.decide(&mut Lists::default(), &mut |_| true);
         Some(parts)
     }

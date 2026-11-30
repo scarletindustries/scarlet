@@ -1,6 +1,6 @@
 use super::*;
 use crate::testkit::{
-    bind, bound, ctor, func, iff, join, jump, local, ret, switch, tail_call as tail, vref,
+    bind, bound, ctor, func, iff, join, jump, local, ret, switch, tail_call as tail,
 };
 use crate::{ConstId, FuncIdx, ProbeOp};
 use scarlet_ir::TypeId;
@@ -218,25 +218,16 @@ fn what_a_join_reads_is_bound_outside_it() {
             jump(0, &[10, 12]),
         ),
     );
-    let opened = CoreExpr::Open {
-        cell: local(15),
-        variant: vref(0, 0),
-        fields: vec![(0, bind(13, INT)), (2, bind(16, INT))],
-        body: Box::new(tail(Callee::Self_, &[13, 16, 17])),
-    };
-    let arms = vec![(vec![0], opened), (vec![1, 2], CoreExpr::NoArm)];
+    let call_last = tail(Callee::Self_, &[13, 16, 17]);
+    let arms = vec![(vec![0], call_last), (vec![1, 2], CoreExpr::NoArm)];
     let first = |rest| bound(bind(1, INT), call(1, &[2]).2, rest);
-    let dropped = CoreExpr::Drop {
-        local: local(1),
-        body: Box::new(switch(3, arms, Some(inner))),
-    };
     let stored = CoreExpr::SetGlobal {
         slot: crate::GlobalSlot(0),
         value: local(14),
-        body: Box::new(first(dropped)),
+        body: Box::new(first(switch(3, arms, Some(inner)))),
     };
     let got: Vec<u32> = reads(&stored).into_iter().map(|l| l.0).collect();
-    assert_eq!(got, [2, 3, 6, 7, 8, 9, 11, 12, 14, 15, 17]);
+    assert_eq!(got, [2, 3, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17]);
 }
 
 /// Only what has no effect, cannot fail and reads only numbers moves.
@@ -347,47 +338,6 @@ fn no_line_that_stays_has_more_around_it() {
         assert!(!moved(before, add(5, 10, 11)), "{before}");
         assert!(moved(before, add(5, 0, 0)), "{before}");
     }
-}
-
-/// An argument goes behind the drops of the line it goes after, which release
-/// what that line read, and a drop is no read. What has been dropped is not read
-/// again.
-#[test]
-fn an_argument_goes_behind_the_drops() {
-    let drop = |of: u32, body: CoreExpr| CoreExpr::Drop {
-        local: local(of),
-        body: Box::new(body),
-    };
-    let one = |(id, ty, rhs): Line, body: CoreExpr| bound(bind(id, ty), rhs, body);
-    let text = |e: &CoreExpr| -> Vec<String> {
-        let mut e = e;
-        let mut out = Vec::new();
-        loop {
-            match e {
-                CoreExpr::Let { bind, body, .. } => {
-                    out.push(format!("{}", bind.id.0));
-                    e = body;
-                }
-                CoreExpr::Drop { local, body } => {
-                    out.push(format!("drop {}", local.0));
-                    e = body;
-                }
-                _ => return out,
-            }
-        }
-    };
-    // 4 replaces 0, which the call that makes 5 is the last to read.
-    let end = || tail(Callee::Self_, &[4, 5]);
-    let after = drop(0, drop(3, one(call(6, &[]), drop(6, end()))));
-    let body = one(call(3, &[]), one(constant(4), one(call(5, &[0, 3]), after)));
-    let got = scheduled(2, body);
-    assert_eq!(
-        text(&got),
-        ["3", "5", "drop 0", "drop 3", "4", "6", "drop 6"]
-    );
-    // A drop of the parameter itself, with no read after the argument.
-    let body = one(constant(4), drop(0, one(call(5, &[]), end())));
-    assert_eq!(text(&scheduled(2, body)), ["4", "drop 0", "5"]);
 }
 
 /// So many values in the body of a join that how many it holds is not known.
@@ -554,14 +504,13 @@ fn an_update_goes_on_taking_its_operands() {
 fn every_tail_call_is_put_in_order_and_nothing_else() {
     let lines = [add(3, 0, 0), add(4, 1, 0)];
     let arm = || spine(&lines, tail(Callee::Self_, &[3, 4]));
-    // In a case, in a default and behind a cell taken apart.
-    let opened = CoreExpr::Open {
-        cell: local(2),
-        variant: vref(0, 0),
-        fields: vec![(0, bind(8, INT))],
+    // In a case, in a default and behind a global that is set.
+    let stored = CoreExpr::SetGlobal {
+        slot: crate::GlobalSlot(0),
+        value: local(2),
         body: Box::new(arm()),
     };
-    let inner = switch(1, vec![(vec![0], opened)], Some(arm()));
+    let inner = switch(1, vec![(vec![0], stored)], Some(arm()));
     let inner = iff(1, jump(0, &[]), inner);
     let branch = iff(0, arm(), join(0, Vec::new(), inner, arm()));
     let body = scheduled(3, spine(&[add(6, 0, 0), add(7, 0, 1)], branch));

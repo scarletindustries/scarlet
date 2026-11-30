@@ -1,6 +1,6 @@
 //! How many values a function holds at once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use scarlet_ir::core_ir::FuncIdx;
 
@@ -36,21 +36,6 @@ impl Held {
     }
 }
 
-/// The locals that `f` works out and holds no more where it calls itself and goes on, as far
-/// as it is laid out so. A constant is not worked out.
-pub(super) fn dead_at_turns(f: &CoreFn) -> BTreeSet<LocalId> {
-    let Spans {
-        of, turn, consts, ..
-    } = spans(f, |_, _| {});
-    let Some(turn) = turn else {
-        return BTreeSet::new();
-    };
-    let all = (0..).map(LocalId).zip(&of.0);
-    let dead = all.filter_map(|(l, span)| span.is_some_and(|(_, last)| last < turn).then_some(l));
-    let consts: BTreeSet<LocalId> = consts.into_iter().collect();
-    dead.filter(|l| !consts.contains(l)).collect()
-}
-
 /// Where each local of `f` is held. `named` is told of each place that names a function.
 fn spans(f: &CoreFn, mut named: impl FnMut(FuncIdx, usize)) -> Spans {
     let mut spans = Spans::default();
@@ -69,14 +54,10 @@ fn spans(f: &CoreFn, mut named: impl FnMut(FuncIdx, usize)) -> Spans {
                         ..
                     } => named(*f, spans.at),
                     Atom::Call {
-                        callee: Callee::Self_,
-                        ..
-                    } => spans.turn = Some(spans.at),
-                    Atom::Const(_) => spans.consts.push(bind.id),
-                    Atom::Call {
-                        callee: Callee::Local(_),
+                        callee: Callee::Local(_) | Callee::Self_,
                         ..
                     }
+                    | Atom::Const(_)
                     | Atom::Local(_)
                     | Atom::Nil
                     | Atom::Bool(_)
@@ -99,17 +80,7 @@ fn spans(f: &CoreFn, mut named: impl FnMut(FuncIdx, usize)) -> Spans {
                 params.iter().for_each(|p| spans.bind(p.id));
                 work.extend([&**cont, &**body]);
             }
-            CoreExpr::Drop { local, body } => {
-                spans.read(*local);
-                work.push(body);
-            }
-            CoreExpr::Open {
-                cell, fields, body, ..
-            } => {
-                spans.read(*cell);
-                fields.iter().for_each(|(_, b)| spans.bind(b.id));
-                work.push(body);
-            }
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Switch {
                 scrut,
                 cases,
@@ -155,10 +126,6 @@ struct Spans {
     at: usize,
     /// Where each is bound, and the last place that names it.
     of: Each<Option<(usize, usize)>>,
-    /// The last place where the function calls itself and goes on.
-    turn: Option<usize>,
-    /// Those that are constants.
-    consts: Vec<LocalId>,
 }
 
 impl Spans {

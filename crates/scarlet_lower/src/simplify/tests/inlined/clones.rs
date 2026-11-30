@@ -483,7 +483,7 @@ fn some_lambdas_are_in_no_copy() {
         (4, ANY, call(900, &[3])),
     ];
     assert_eq!(made(all(stops, ret(2))), 0);
-    // What it calls last is not given up by then, where the function goes on.
+    // It gives way to what it calls last, and the copy would go on.
     let last = all(
         vec![(2, FUN, capture(0))],
         tail_call(Callee::Local(local(2)), &[0, 1]),
@@ -646,76 +646,6 @@ fn a_copy_of_a_deep_function_takes_little() {
             assert_eq!(made(body, captures), captures <= most, "{body} {captures}");
         }
     }
-}
-
-/// An Int that a lambda works out is given up in the copy where it dies, when that is in
-/// front of where the copy calls itself and goes on. There may be a great many frames then,
-/// and it may be large. A constant is not, and neither is what dies behind.
-#[test]
-fn an_int_of_a_lambda_is_not_held_in_each_frame() {
-    let works = all(
-        vec![
-            (2, INT, capture(0)),
-            (3, INT, add(1, 2)),
-            (4, INT, constant(1)),
-            (5, INT, prim(PrimOp::IntMul, &[3, 4])),
-            (7, FLOAT, call(901, &[])),
-            (8, FLOAT, prim(PrimOp::FloatAdd, &[7, 7])),
-            (6, ANY, call(900, &[5, 3, 8])),
-        ],
-        ret(6),
-    );
-    let host = all(
-        vec![(3, FUN, closure(2, &[1])), (4, ANY, call(1, &[3, 1, 2]))],
-        ret(4),
-    );
-    let drops = |again: CoreExpr| {
-        let got = Program::default()
-            .with(&HOST, host.clone(), ANY)
-            .with(&TAKES, turning_with(again), ANY)
-            .with(&LAMBDA, works.clone(), ANY)
-            .all();
-        assert_eq!(got.clones.len(), 1);
-        let copy = &got.of[&FuncIdx(3)];
-        let locals = copy.dropped.iter();
-        assert!(locals.clone().all(|l| copy.locals.get(*l) == Some(&INT)));
-        let pool = pool();
-        let core = counted(
-            &pool,
-            &copy.locals,
-            &copy.dropped,
-            &copy.core,
-            Body::Function,
-        );
-        let bound = |l: &&LocalId| copy.text().contains(&format!("{l}:0 = "));
-        let found: Vec<bool> = locals
-            .clone()
-            .filter(bound)
-            .map(|l| core.body.to_string().contains(&format!("drop {l}\n")))
-            .collect();
-        assert!(found.iter().all(|dropped| *dropped), "{core}");
-        found.len()
-    };
-    let inner = |with: u32| Atom::Call {
-        callee: Callee::Self_,
-        args: locals(&[0, 4, with]),
-    };
-    assert_eq!(drops(tail_call(Callee::Self_, &[0, 4, 5])), 0);
-    // The sum is read last in the product or the call, and so is the product.
-    assert_eq!(drops(all(vec![(9, ANY, inner(5))], ret(9))), 2);
-    assert_eq!(drops(all(vec![(9, ANY, inner(2))], ret(9))), 2);
-    // What is worked out between two such calls dies in front of the second, and what is
-    // behind both does not.
-    let between = |first, last| {
-        let call = (10, ANY, call_both(0, &[2, 1]));
-        let turn = vec![(9, ANY, inner(5)), (11, ANY, inner(first)), call];
-        let turn: Vec<_> = match last {
-            true => turn,
-            false => [0, 2, 1].map(|i| turn[i].clone()).into(),
-        };
-        drops(all(turn, ret(11)))
-    };
-    assert_eq!((between(10, false), between(9, true)), (4, 2));
 }
 
 /// Lambdas that are in no copy are asked for again and again only so often, and cost another
@@ -1034,7 +964,7 @@ fn a_copy_knows_the_types_of_its_lambda() {
         (V, false, V),
         (V, true, V),
         (INT, false, INT),
-        (INT, true, VAR),
+        (INT, true, INT),
         (STRING, false, STRING),
         (STRING, true, STRING),
     ] {
@@ -1042,7 +972,6 @@ fn a_copy_knows_the_types_of_its_lambda() {
         assert_eq!(copy.core.ret_ty, is, "{ty} {deep}");
         let acc = copy.core.params[2];
         assert_eq!((acc.ty, copy.locals.get(acc.id)), (is, Some(&is)));
-        assert_eq!(copy.dropped.contains(&acc.id), ty == STRING);
         // The other parameters are as they were.
         assert_eq!(copy.core.params[0].ty, ANY);
         assert_eq!(copy.core.params[1].ty, INT);
@@ -1468,11 +1397,6 @@ fn a_copy_knows_what_any_lambda_says() {
     let copy = &got.of[&FuncIdx(3)];
     let types: Vec<RTy> = copy.core.params.iter().map(|p| p.ty).collect();
     assert_eq!(types, [STRING, TO_VAR, INT, STRING, STRING]);
-    // Each string has a drop, also one that the lambda captured and does not read, and one
-    // that only comes back in the end.
-    for i in [0, 3, 4] {
-        assert!(copy.dropped.contains(&copy.core.params[i].id), "{i}");
-    }
     // The first of these is called and says nothing, and the second does.
     let body = {
         let turn = vec![
@@ -1640,7 +1564,13 @@ impl Passes for Full<'_> {
         Ok(())
     }
 
-    fn finish_clone(&mut self, _: FuncIdx, _: &Key, _: Lowered, _: Done) -> Result<(), Infallible> {
+    fn finish_clone(
+        &mut self,
+        _: FuncIdx,
+        _: &Cloned,
+        _: Lowered,
+        _: Done,
+    ) -> Result<(), Infallible> {
         Ok(())
     }
 }

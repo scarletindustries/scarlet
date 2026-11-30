@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use scarlet_vm::Listing;
 
-use crate::core_ir::{CloneOf, CoreExpr, FuncIdx, LoweredFn, Program, Simplified};
+use crate::core_ir::{CloneOf, CoreExpr, Counted, FuncIdx, LoweredFn, Program, Simplified};
 use crate::module::ModuleKey;
 
 /// Which functions a listing shows.
@@ -70,7 +70,7 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
         let of = program.fns.get(f)?;
         Some(format!("{f} {}.{}", of.module, of.name))
     };
-    let mut shown: Vec<&CoreExpr> = Vec::new();
+    let mut shown: Vec<&CoreExpr<Counted>> = Vec::new();
     for (i, f) in (&program.fns).into_iter().enumerate() {
         let keep = match filter {
             Filter::Entry => f.module == entry.as_str(),
@@ -78,7 +78,7 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
         };
         if keep {
             let _ = writeln!(out, "\n; fn#{i}");
-            if let Some(CloneOf { of, with }) = &f.clone_of {
+            if let Some(CloneOf { of, with, .. }) = &f.clone_of {
                 let with: Vec<String> = with.iter().filter_map(|f| name(*f)).collect();
                 let of = name(*of).unwrap_or_default();
                 let _ = writeln!(out, "; a clone of {of} with {}", with.join(", "));
@@ -117,7 +117,7 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
 
 /// One comment line per type a constructor in `bodies` belongs to:
 /// `; 512 Option: .0 Some(value), .1 None`.
-fn types(program: &Program, bodies: &[&CoreExpr], out: &mut String) {
+fn types(program: &Program, bodies: &[&CoreExpr<Counted>], out: &mut String) {
     let mut ids = BTreeSet::new();
     for body in bodies {
         body.for_each_variant(|v| {

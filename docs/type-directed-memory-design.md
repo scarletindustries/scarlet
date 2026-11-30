@@ -1,6 +1,6 @@
 # Type-directed memory and code generation for Scarlet
 
-**Status**: this was the design for the old bytecode VM, and the results below were measured on it. The old VM is gone. Perceus's drops carry on in `crates/scarlet_lower/src/perceus.rs` and the new VM. Its reuse of a cell in place (tier 2) did too, until step 13 of `docs/perf-plan.md`. The opcodes, `MiHeap`, `heap/space.rs` and the file and line references here are the old VM's. `docs/vm-design.md` has the plan for memory in the new VM.
+**Status**: this was the design for the old bytecode VM, and the results below were measured on it. The old VM is gone. Perceus's drops carry on in `crates/scarlet_lower/src/rc.rs` and the new VM. Its reuse of a cell in place (tier 2) did too, until step 13 of `docs/perf-plan.md`. The opcodes, `MiHeap`, `heap/space.rs` and the file and line references here are the old VM's. `docs/vm-design.md` has the plan for memory in the new VM.
 
 Each tier comes from a peer-reviewed primary source. Putting them together follows Cyclone's proven template, fitted to Scarlet's constraints.
 
@@ -44,7 +44,7 @@ Scarlet's constraints are the ones the best techniques in the literature were de
 
 ### Tier 4 — RC over mimalloc (`α=shared`, or `ρ` the analysis can't pin)
 **Placement**: the `MiHeap` of the time, with a non-atomic refcount before each object and `mi_free` when it reaches zero.
-**Analysis**: Perceus inserts precise ownership [Reinking et al. PLDI'21]. Scarlet already did what Lean 4's single-threaded tag does [Ullrich'19]: RC is non-atomic, because a process is single-threaded between messages.
+**Analysis**: Perceus inserts precise ownership [Reinking et al. PLDI'21]. What became of it is `rc.rs` in `scarlet_lower`, which says of each operand whether the frame's reference is lent, given or copied, and is checked where a program is loaded (`docs/vm-design.md`, "Memory"). Scarlet already did what Lean 4's single-threaded tag does [Ullrich'19]: RC is non-atomic, because a process is single-threaded between messages.
 **Between processes**: keep BEAM-style **copy on send** (`rc_copy_graph`). That avoids Lean's `markMT` promotion, which costs O(reachable) anyway, and keeps processes isolated, which we want. Large `Binary` bytes stay shared as `Arc<[u8]>`, with no copy.
 
 ### Tier 5 — frozen immortal (`ρ=immortal`)

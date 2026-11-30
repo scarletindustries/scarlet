@@ -1,15 +1,14 @@
 fn main.make(%0:t0) -> :t1
-  let %1:t1 = ctor 10.0(%0, %0, %0, %0)
+  let %1:t1 = ctor 10.0(copy %0, copy %0, copy %0, %0)
   ret %1
 
 fn main.f(%0:t0) -> :t1
   let %1:t0 = c0
-  let %2:t0 = IntAdd(%0, %1)
-  let %3:t1 = call fn#0(%0)
+  let %2:t0 = IntAdd(%0, give %1)
+  let %3:t1 = call fn#0(copy %0)
   let %4:t0 = c1
-  let %5:t0 = IntAdd(%0, %4)
+  let %5:t0 = IntAdd(give %0, give %4)
   let %6:t1 = update 10.0(..%3, 0: %2, 2: %5)
-  drop %3
   ret %6
 
 fn main.main() -> :t0

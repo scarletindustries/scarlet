@@ -94,9 +94,8 @@ pub enum PrimOp {
     /// `a + b` on two strings.
     StringConcat,
     /// The text of every arg joined in order: the parts of an interpolated string, or of
-    /// a chain of `+`. An arg is of a type that gets no `Drop`
-    /// ([`ResolvedPool::gets_drop`](crate::rty::ResolvedPool::gets_drop)). One that is no
-    /// String is joined as [`ToString`](PrimOp::ToString) shows it.
+    /// a chain of `+`. An arg is a String, a number, or of a type that has no cells. One
+    /// that is no String is joined as [`ToString`](PrimOp::ToString) shows it.
     StringConcatMany,
     /// Any value's text, as an interpolated `${x}` shows it.
     ToString,

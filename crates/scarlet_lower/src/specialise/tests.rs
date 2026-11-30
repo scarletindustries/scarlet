@@ -115,11 +115,6 @@ fn every_other_use_of_a_parameter_is_seen() {
         body: Box::new(ret(1)),
     };
     assert!(of(sets(1)) && !of(sets(0)));
-    let drops = |l| CoreExpr::Drop {
-        local: local(l),
-        body: Box::new(ret(1)),
-    };
-    assert!(of(drops(1)) && !of(drops(0)));
     let line = |rhs| of(bound(bind(20, ANY), rhs, ret(1)));
     assert!(line(ctor(&[1])) && !line(ctor(&[0])));
     assert!(!line(Atom::Local(local(0))));
@@ -172,7 +167,6 @@ fn each_way_has_to_call_the_lambda_often_enough() {
             core,
             locals: TiVec::new(),
             joins: 0,
-            dropped: BTreeSet::new(),
             walked_back: false,
         };
         let turns = Turns {
@@ -258,11 +252,7 @@ fn each_way_has_to_call_the_lambda_often_enough() {
     let outer = join(0, vec![bind(20, ANY)], into(1, 1), inner);
     assert_eq!(most(outer), Some(1));
     // What does nothing is passed by.
-    let drops = CoreExpr::Drop {
-        local: local(1),
-        body: Box::new(one()),
-    };
-    assert_eq!(most(bound(bind(5, ANY), ctor(&[]), drops)), Some(2));
+    assert_eq!(most(bound(bind(5, ANY), ctor(&[]), one())), Some(2));
 }
 
 /// What a copy takes for a lambda is all that is not known of it.

@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use scarlet_types::name::ModuleKey;
 
 use super::*;
-use crate::inline::{Code, Parts, Passes, each};
+use crate::inline::{Cloned, Code, Parts, Passes, each};
 use crate::specialise::Key;
 use scarlet_ir::intrinsic::Intrinsic;
 
@@ -24,7 +24,6 @@ struct Program {
 struct Became {
     core: CoreFn,
     done: Done,
-    dropped: BTreeSet<LocalId>,
     locals: TiVec<LocalId, RTy>,
 }
 
@@ -74,8 +73,8 @@ impl Simplify<'_> {
             pool: self.pool,
             shapes: &shapes,
         };
-        let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<_>| {
-            counted(self.pool, locals, dropped, core, body);
+        let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
+            counted(self.pool, locals, core, body);
         };
         let consts = &mut self.consts;
         let done = walks(around, consts, &mut lowered, body, host, &mut check);
@@ -84,18 +83,8 @@ impl Simplify<'_> {
 }
 
 fn became(of: Lowered, done: Done) -> Became {
-    let Lowered {
-        core,
-        locals,
-        dropped,
-        ..
-    } = of;
-    Became {
-        core,
-        done,
-        dropped,
-        locals,
-    }
+    let Lowered { core, locals, .. } = of;
+    Became { core, done, locals }
 }
 
 impl Passes for Simplify<'_> {
@@ -160,12 +149,12 @@ impl Passes for Simplify<'_> {
     fn finish_clone(
         &mut self,
         f: FuncIdx,
-        key: &Key,
+        of: &Cloned,
         simple: Lowered,
         done: Done,
     ) -> Result<(), Infallible> {
         assert_eq!(f.index(), self.program.fns.len() + self.all.clones.len());
-        self.all.clones.insert(f, key.clone());
+        self.all.clones.insert(f, of.key.clone());
         self.finish(Code::Function(f), simple, done)
     }
 }
@@ -799,11 +788,11 @@ fn a_function_that_is_known_is_called_by_its_name() {
     assert_eq!((got.count("call %1"), got.rules().as_str()), (2, ""));
 }
 
-/// A frame that calls a value last has given it up by then, and one that goes on keeps it
+/// A frame that calls a value last gives way to what it calls, and one that goes on is there
 /// until the call is over. So a function that does the first is put where it goes on only
-/// when what it calls is put there too, or is nothing that could be kept.
+/// when what it calls is put there too, or is called by its name.
 #[test]
-fn what_is_called_last_is_kept_no_longer() {
+fn what_gives_way_is_put_where_nothing_goes_on() {
     let applies = tail_call(Callee::Local(local(1)), &[0]);
     let host = |made: Vec<(u32, RTy, Atom)>, last: bool| {
         if last {
@@ -1053,108 +1042,6 @@ fn what_is_put_is_no_deep_nest() {
         }
     });
     run.expect("a thread").join().expect("it ends");
-}
-
-/// A string that a function held to its end gets a drop where it is put, and so does one
-/// that was passed to it. Others are left to the frame.
-#[test]
-fn a_string_is_given_up_where_its_frame_would_have_ended() {
-    let length = all(
-        vec![(1, STRING, call(9, &[0])), (2, INT, call(8, &[0, 1]))],
-        ret(2),
-    );
-    let host = all(
-        vec![
-            (2, STRING, call(7, &[])),
-            (3, INT, call(1, &[0])),
-            (4, INT, call(6, &[2, 3])),
-        ],
-        ret(4),
-    );
-    let got = Program::default()
-        .with(&[(0, STRING), (1, STRING)], host, INT)
-        .with(&[(0, STRING)], length, INT)
-        .first();
-    let text = got.text();
-    let dropped: Vec<LocalId> = got.dropped.iter().copied().collect();
-    assert_eq!(dropped.len(), 2, "{text}");
-    assert_eq!(dropped[0], local(0));
-    let inner = text.lines().find(|l| l.contains("call fn#9")).unwrap();
-    assert!(inner.contains(&format!("let {}:", dropped[1])), "{text}");
-    let pool = pool();
-    let core = counted(&pool, &got.locals, &got.dropped, &got.core, Body::Function);
-    assert_eq!(core.body.to_string().matches("drop").count(), 2);
-    // A name for one that is dropped is dropped, and so is one that takes the place of a
-    // value that nothing is known of.
-    let gives = all(vec![(1, STRING, call(9, &[0]))], ret(1));
-    let host = all(
-        vec![(2, STRING, call(1, &[0])), (3, INT, call(6, &[2, 2]))],
-        ret(3),
-    );
-    let got = Program::default()
-        .with(&[(0, ANY)], host.clone(), INT)
-        .with(&[(0, VAR)], gives, STRING)
-        .first();
-    assert_eq!(got.dropped.len(), 1, "{}", got.text());
-    let same = Program::default()
-        .with(&[(0, STRING)], host, INT)
-        .with(&[(0, VAR)], ret(0), VAR)
-        .first();
-    assert_eq!(same.dropped, [local(0)].into(), "{}", same.text());
-    // So is a string of the caller that one of the body is found to be, and what a way
-    // past a branch takes in place of a string of the body.
-    let reads = all(
-        vec![(1, STRING, elem(0, 0)), (2, INT, call(9, &[1]))],
-        ret(2),
-    );
-    let host = all(
-        vec![
-            (1, STRING, call(7, &[])),
-            (2, PAIR, tuple(&[1, 1])),
-            (3, INT, call(1, &[2])),
-        ],
-        ret(3),
-    );
-    let got = Program::default()
-        .with(&[], host, INT)
-        .with(&[(0, PAIR)], reads, INT)
-        .first();
-    assert!(got.dropped.contains(&local(1)), "{}", got.text());
-    let known = |id: u32, i: u16| {
-        let fields: &[u32] = if i == 2 { &[3, 3] } else { &[] };
-        all(
-            vec![(id, V, made(v(i), fields)), (id + 1, STRING, call(7, &[3]))],
-            jump(0, &[id, id + 1]),
-        )
-    };
-    let arm = |id: u32| all(vec![(id, INT, call(id, &[6, 6]))], ret(id));
-    let branches = join(
-        0,
-        vec![bind(5, V), bind(6, STRING)],
-        iff(
-            0,
-            iff(4, known(10, 2), known(20, 1)),
-            iff(4, known(12, 2), known(22, 1)),
-        ),
-        switch(5, vec![(vec![2], arm(30))], Some(arm(31))),
-    );
-    let host = all(
-        vec![(2, INT, call(1, &[0, 1, 4])), (3, INT, call(9, &[2]))],
-        ret(3),
-    );
-    let got = Program::default()
-        .with(&[(0, BOOL), (1, INT), (4, BOOL)], host, INT)
-        .with(&[(0, BOOL), (3, INT), (4, BOOL)], branches, INT)
-        .first();
-    assert!(got.done.rules.to_string().contains("threaded 4"));
-    let text = got.text();
-    for (ty, i) in (&got.locals).into_iter().zip((0..).map(LocalId)) {
-        let there = text.contains(&format!("{i}:{STRING}"));
-        assert!(
-            *ty != STRING || !there || got.dropped.contains(&i),
-            "{i} {text}"
-        );
-    }
 }
 
 /// Where a function is put, its type variables are what the call says they are.
@@ -1463,7 +1350,13 @@ impl Passes for Took<'_> {
         panic!("there are no copies")
     }
 
-    fn finish_clone(&mut self, _: FuncIdx, _: &Key, _: Lowered, _: Done) -> Result<(), Infallible> {
+    fn finish_clone(
+        &mut self,
+        _: FuncIdx,
+        _: &Cloned,
+        _: Lowered,
+        _: Done,
+    ) -> Result<(), Infallible> {
         panic!("there are no copies")
     }
 
@@ -1521,7 +1414,7 @@ fn a_body_that_is_not_well_made_is_refused() {
         fn finish_clone(
             &mut self,
             _: FuncIdx,
-            _: &Key,
+            _: &Cloned,
             _: Lowered,
             _: Done,
         ) -> Result<(), Infallible> {
@@ -1585,14 +1478,6 @@ fn a_body_that_is_not_well_made_is_refused() {
         body: Box::new(ret(0)),
     };
     assert_eq!(why(sets), Some(InternalLinkError::ToplevelCopied.into()));
-    let drops = CoreExpr::Drop {
-        local: local(0),
-        body: Box::new(ret(0)),
-    };
-    assert_eq!(
-        why(drops),
-        Some(InternalLinkError::DropsGiven(local(0)).into())
-    );
     assert_eq!(
         why(ret(7)),
         Some(InternalLinkError::UntypedLocal(local(7)).into())

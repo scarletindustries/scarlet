@@ -33,7 +33,7 @@ pub(crate) use fields::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
     Hands, Hit, HitList, Hits, IntTable, Joins, Last, Length, Lists, LookList, Looks, MaybeDst,
     MaybeHit, Names, Near, Newline, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets,
-    ShareList, Shared, Shares, Split, SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
+    Shared, Split, SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, LastReg, OwnEntry, OwnRoom};
 
@@ -180,7 +180,7 @@ instructions! {
     Move2 { dsts: [Dst<R>; 2], srcs: [Taken<R>; 2] },
     Move3 { dsts: [Dst<R>; 3], srcs: [Taken<R>; 3] },
     GetGlobal { dst: Dst<R>, slot: GlobalSlot },
-    SetGlobal { slot: GlobalSlot, src: Shared<R> },
+    SetGlobal { slot: GlobalSlot, src: Arg<R> },
     // Each operator on two Ints is an instruction of its own, and so is each
     // on two Floats but `==` and `!=`, which are the ones for any two values
     // ([`Ins::Equal`]). So the one jump that finds an instruction finds its
@@ -284,8 +284,7 @@ instructions! {
     Open7 { dsts: [MaybeDst<R>; 7], src: Taken<R>, ctor: Ctor },
     Open8 { dsts: [MaybeDst<R>; 8], src: Taken<R>, ctor: Ctor },
     OpenWide { dsts: DstList, src: Taken<R>, ctor: Ctor },
-    /// Perceus's last use of `reg`. It gives up the reference now instead of
-    /// at the frame's end.
+    /// Gives up the reference in `reg` now, where the compiler says that it ends.
     Drop { reg: Dead<R> },
     /// The same for each of `regs`, which a tail call does not pass
     /// ([`super::moves`]).
@@ -309,14 +308,14 @@ instructions! {
     CallSelf { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: Args<R, 6> },
     CallSelfWide { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: ArgList },
     /// A call to the function value in `callee`, with or without captures.
-    CallValue { dst: Dst<R>, callee: Shared<R>, own: R::Own, args: Args<R, 6> },
-    CallValueWide { dst: Dst<R>, callee: Shared<R>, own: R::Own, args: ArgList },
-    TailCallValue { callee: Shared<R>, args: Args<R, 6>, own: R::Own } => ends,
-    TailCallValueWide { callee: Shared<R>, args: ArgList, own: R::Own } => ends,
+    CallValue { dst: Dst<R>, callee: Arg<R>, own: R::Own, args: Args<R, 6> },
+    CallValueWide { dst: Dst<R>, callee: Arg<R>, own: R::Own, args: ArgList },
+    TailCallValue { callee: Arg<R>, args: Args<R, 6>, own: R::Own } => ends,
+    TailCallValueWide { callee: Arg<R>, args: ArgList, own: R::Own } => ends,
     /// A new closure cell running `func` over `captures`. A function with no
     /// captures needs no cell, so it is an [`Ins::Const`] instead.
-    Closure { dst: Dst<R>, func: FuncIdx, captures: Shares<R, 8> },
-    ClosureWide { dst: Dst<R>, func: FuncIdx, captures: ShareList },
+    Closure { dst: Dst<R>, func: FuncIdx, captures: Args<R, 8> },
+    ClosureWide { dst: Dst<R>, func: FuncIdx, captures: ArgList },
     /// Capture `index` of the closure running now.
     GetCapture { dst: Dst<R>, index: u32 },
     /// The closure running now, as a value. `this` is its function, for when
@@ -380,11 +379,12 @@ instructions! {
     /// Continue at `to` unless `src` is the string `text`.
     JumpUnlessStr { src: Src<R>, text: Lit, to: R::To },
     /// A new tuple holding `elements`. One with a number at its end has that
-    /// many.
-    Tuple2 { dst: Dst<R>, elements: [Shared<R>; 2] },
-    Tuple3 { dst: Dst<R>, elements: [Shared<R>; 3] },
-    Tuple { dst: Dst<R>, elements: Shares<R, 8> },
-    TupleWide { dst: Dst<R>, elements: ShareList },
+    /// many and takes each of them ([`Ins::taking`]).
+    Tuple2 { dst: Dst<R>, elements: [Taken<R>; 2] },
+    Tuple3 { dst: Dst<R>, elements: [Taken<R>; 3] },
+    /// The same, for a tuple that shares an element.
+    Tuple { dst: Dst<R>, elements: Args<R, 8> },
+    TupleWide { dst: Dst<R>, elements: ArgList },
     /// A call to a `@vm` built-in the VM runs ([`super::built`]).
     Builtin { dst: Dst<R>, intrinsic: Intrinsic, args: Looks<R, 3> },
     /// Byte `index` of the binary in `bin`, or -1 when it has no such whole byte.
@@ -454,10 +454,21 @@ instructions! {
 const _: () = assert!(size_of::<Ins<Reg>>() == 16);
 
 impl<R: Names> Ins<R> {
-    /// The call or the constructor that does the same as this one and has
-    /// nothing in it to share with, when this one has few operands to hand on
+    /// The call, the constructor or the tuple that does the same as this one and
+    /// has nothing in it to share with, when this one has few operands to hand on
     /// and takes them all.
     pub(super) fn taking(&self) -> Option<Ins<R>> {
+        if let Ins::Tuple { dst, elements } = *self {
+            let two = elements
+                .taken()
+                .map(|elements| Ins::Tuple2 { dst, elements });
+            let three = || {
+                elements
+                    .taken()
+                    .map(|elements| Ins::Tuple3 { dst, elements })
+            };
+            return two.or_else(three);
+        }
         if let Ins::Ctor { dst, ctor, fields } = *self {
             // The one of these with as many fields.
             macro_rules! one_of {
@@ -618,6 +629,38 @@ impl<R: Names> Ins<R> {
                 | Ins::TailCallValue { .. }
                 | Ins::TailCallValueWide { .. }
         )
+    }
+
+    /// Whether the instruction puts something behind a string or a binary where that is, when
+    /// nothing else holds it.
+    pub(super) fn appends(&self) -> bool {
+        matches!(self, Ins::Concat { .. } | Ins::Bits { .. })
+    }
+
+    /// Whether the instruction calls a function and goes on behind that.
+    pub(super) fn calls(&self) -> bool {
+        matches!(
+            self,
+            Ins::Call0 { .. }
+                | Ins::Call1 { .. }
+                | Ins::Call2 { .. }
+                | Ins::Call3 { .. }
+                | Ins::Call1Share { .. }
+                | Ins::Call2Share { .. }
+                | Ins::Call3Share { .. }
+                | Ins::Call { .. }
+                | Ins::CallWide { .. }
+                | Ins::CallSelf { .. }
+                | Ins::CallSelfWide { .. }
+                | Ins::CallValue { .. }
+                | Ins::CallValueWide { .. }
+        )
+    }
+
+    /// Whether the instruction may wait long for something outside the program. A `Print` waits
+    /// no longer than its reader, and is in front of every other return.
+    pub(super) fn waits(&self) -> bool {
+        matches!(self, Ins::Builtin { intrinsic, .. } if intrinsic.waits())
     }
 
     /// Whether the instruction takes a cell apart.

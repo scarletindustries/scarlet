@@ -1,14 +1,23 @@
 //! Core IR is what the compiler hands a backend. It's typed A-normal form
 //! (ANF), which means every subexpression is bound to a `LocalId` by a `Let`.
-//! That way last use and drops fall out of one backward scan (Perceus). The
-//! passes over it live in the compiler, and `docs/vm-design.md` says what
-//! running it means.
+//! That way the last use of each falls out of one backward scan. The passes over
+//! it live in the compiler, and `docs/vm-design.md` says what running it means.
+//!
+//! A body is [`Raw`] until the last of them has said what becomes of every
+//! reference, and [`Counted`] after. A backend takes a program only as
+//! [`Verified`], which says that those counts balance.
 
 mod prim;
+mod sig;
 mod simplified;
+mod stage;
+mod verify;
 
 pub use prim::PrimOp;
+pub use sig::Takes;
 pub use simplified::{Rule, Simplified};
+pub use stage::{Counted, Operand, Pass, Raw, Stage, Use};
+pub use verify::{Body, OwnershipError, Verified, Wrong, verify};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -443,19 +452,35 @@ pub struct VariantNames {
 /// What a call calls, once resolved: a function known at compile time, the
 /// current function itself, or a closure held in a local.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Callee {
+pub enum Callee<S: Stage = Raw> {
     Known(FuncIdx),
     Self_,
-    Local(LocalId),
+    Local(S::Use),
+}
+
+impl<S: Stage> Callee<S> {
+    /// What it reads, when it reads a local.
+    pub fn operand(self) -> Option<S::Use> {
+        match self {
+            Callee::Local(f) => Some(f),
+            Callee::Known(_) | Callee::Self_ => None,
+        }
+    }
+
+    /// The same, with what `f` makes of what it reads.
+    pub fn map<T: Stage>(self, f: impl FnOnce(S::Use) -> T::Use) -> Callee<T> {
+        match self {
+            Callee::Known(func) => Callee::Known(func),
+            Callee::Self_ => Callee::Self_,
+            Callee::Local(x) => Callee::Local(f(x)),
+        }
+    }
 }
 
 impl Callee {
     /// The local it reads, when it reads one.
     pub fn local(self) -> Option<LocalId> {
-        match self {
-            Callee::Local(f) => Some(f),
-            Callee::Known(_) | Callee::Self_ => None,
-        }
+        self.operand()
     }
 
     /// The same, with `f` of the local it reads in its place.
@@ -491,52 +516,48 @@ pub enum Load {
 /// The right-hand side of a `Let`. Every operand is a `LocalId`, because nested
 /// evaluation has already been flattened into the enclosing spine.
 #[derive(Debug, Clone)]
-pub enum Atom {
-    Local(LocalId),
+pub enum Atom<S: Stage = Raw> {
+    Local(S::Use),
     Const(ConstId),
     Load(Load),
     Nil,
     Bool(bool),
     Ctor {
         variant: VariantRef,
-        fields: Vec<LocalId>,
+        fields: Vec<S::Use>,
     },
     /// `base`, which is a `variant`, with the fields in `sets` in place of its
     /// own. A backend may write them where `base` is when nothing else holds
     /// it, and `base` is held until this runs. Each field is there once, by its
     /// index, in order, and there is at least one.
     Update {
-        base: LocalId,
+        base: S::Use,
         variant: VariantRef,
-        sets: Vec<(u16, LocalId)>,
+        sets: Vec<(u16, S::Use)>,
     },
     /// A primitive operation on `args`. See [`PrimOp`] for each one's operands.
     PrimOp {
         op: PrimOp,
-        args: Vec<LocalId>,
+        args: Vec<S::Use>,
     },
     /// A call to a `@vm` built-in.
     Intrinsic {
         intrinsic: Intrinsic,
-        args: Vec<LocalId>,
+        args: Vec<S::Use>,
     },
     /// A closure over `captures` that runs function `func_idx`. The body is
     /// its own entry in `Program::fns`, so this only points at it.
     Closure {
         func_idx: FuncIdx,
-        captures: Vec<LocalId>,
+        captures: Vec<S::Use>,
     },
     Call {
-        callee: Callee,
-        args: Vec<LocalId>,
+        callee: Callee<S>,
+        args: Vec<S::Use>,
     },
 }
 
-impl Atom {
-    pub fn prim(op: PrimOp, args: Vec<LocalId>) -> Self {
-        Atom::PrimOp { op, args }
-    }
-
+impl<S: Stage> Atom<S> {
     /// The constructor this atom builds, when it builds one.
     fn builds(&self) -> Option<VariantRef> {
         match self {
@@ -551,6 +572,106 @@ impl Atom {
             | Atom::Closure { .. }
             | Atom::Call { .. } => None,
         }
+    }
+
+    /// Call `f` with each local this atom reads, in push order.
+    pub fn for_each_operand(&self, mut f: impl FnMut(LocalId)) {
+        let mut each = |x: &S::Use| f(x.local());
+        match self {
+            Atom::Local(x) => each(x),
+            Atom::Const(_) | Atom::Load(_) | Atom::Nil | Atom::Bool(_) => {}
+            Atom::Ctor { fields: all, .. }
+            | Atom::PrimOp { args: all, .. }
+            | Atom::Intrinsic { args: all, .. }
+            | Atom::Closure { captures: all, .. } => all.iter().for_each(each),
+            Atom::Update { base, sets, .. } => {
+                each(base);
+                sets.iter().for_each(|(_, x)| each(x));
+            }
+            Atom::Call { callee, args } => {
+                args.iter().for_each(&mut each);
+                callee.operand().iter().for_each(each);
+            }
+        }
+    }
+
+    /// Call `f` with each operand and what its place does with it, in the order they are
+    /// passed in.
+    pub fn for_each_use(&self, mut f: impl FnMut(S::Use, Takes)) {
+        let mut keeps = |x: &S::Use| f(*x, Takes::Keeps);
+        match self {
+            Atom::Local(x) => keeps(x),
+            Atom::Const(_) | Atom::Load(_) | Atom::Nil | Atom::Bool(_) => {}
+            Atom::Ctor { fields: all, .. } | Atom::Closure { captures: all, .. } => {
+                all.iter().for_each(keeps);
+            }
+            Atom::PrimOp { op, args } => {
+                for (i, x) in args.iter().enumerate() {
+                    f(*x, op.takes(i, args.len()));
+                }
+            }
+            Atom::Intrinsic { intrinsic, args } => {
+                for (i, x) in args.iter().enumerate() {
+                    f(*x, intrinsic.takes(i));
+                }
+            }
+            Atom::Update { base, sets, .. } => {
+                keeps(base);
+                sets.iter().for_each(|(_, x)| keeps(x));
+            }
+            Atom::Call { callee, args } => {
+                callee.operand().iter().for_each(&mut keeps);
+                args.iter().for_each(keeps);
+            }
+        }
+    }
+
+    /// The same, with what `f` makes of each operand. It is asked in the order they are
+    /// passed in.
+    pub fn map<T: Stage>(self, mut f: impl FnMut(S::Use) -> T::Use) -> Atom<T> {
+        let mut all = |xs: Vec<S::Use>| xs.into_iter().map(&mut f).collect();
+        match self {
+            Atom::Local(x) => Atom::Local(f(x)),
+            Atom::Const(c) => Atom::Const(c),
+            Atom::Load(load) => Atom::Load(load),
+            Atom::Nil => Atom::Nil,
+            Atom::Bool(b) => Atom::Bool(b),
+            Atom::Ctor { variant, fields } => Atom::Ctor {
+                variant,
+                fields: all(fields),
+            },
+            Atom::Update {
+                base,
+                variant,
+                sets,
+            } => Atom::Update {
+                base: f(base),
+                variant,
+                sets: sets.into_iter().map(|(i, x)| (i, f(x))).collect(),
+            },
+            Atom::PrimOp { op, args } => Atom::PrimOp {
+                op,
+                args: all(args),
+            },
+            Atom::Intrinsic { intrinsic, args } => Atom::Intrinsic {
+                intrinsic,
+                args: all(args),
+            },
+            Atom::Closure { func_idx, captures } => Atom::Closure {
+                func_idx,
+                captures: all(captures),
+            },
+            Atom::Call { callee, args } => Atom::Call {
+                callee: callee.map(&mut f),
+                args: args.into_iter().map(f).collect(),
+            },
+        }
+    }
+}
+
+impl Atom {
+    pub fn prim(op: PrimOp, args: Vec<LocalId>) -> Self {
+        Atom::PrimOp { op, args }
     }
 
     /// Put `f` of each local this atom reads in its place.
@@ -569,26 +690,6 @@ impl Atom {
             Atom::Call { callee, args } => {
                 args.iter_mut().for_each(|x| *x = f(*x));
                 *callee = callee.renamed(f);
-            }
-        }
-    }
-
-    /// Call `f` with each local this atom reads, in push order.
-    pub fn for_each_operand(&self, mut f: impl FnMut(LocalId)) {
-        match self {
-            Atom::Local(x) => f(*x),
-            Atom::Const(_) | Atom::Load(_) | Atom::Nil | Atom::Bool(_) => {}
-            Atom::Ctor { fields: all, .. }
-            | Atom::PrimOp { args: all, .. }
-            | Atom::Intrinsic { args: all, .. }
-            | Atom::Closure { captures: all, .. } => all.iter().for_each(|x| f(*x)),
-            Atom::Update { base, sets, .. } => {
-                f(*base);
-                sets.iter().for_each(|(_, x)| f(*x));
-            }
-            Atom::Call { callee, args } => {
-                args.iter().for_each(|x| f(*x));
-                callee.local().into_iter().for_each(f);
             }
         }
     }
@@ -663,9 +764,9 @@ impl<E> Cases<E> {
     }
 }
 
-impl Cases {
+impl<E> Cases<E> {
     /// The same cases, with `f` of each in place of what is done in it.
-    pub fn map<E>(&self, mut f: impl FnMut(&CoreExpr) -> E) -> Cases<E> {
+    pub fn map<F>(&self, mut f: impl FnMut(&E) -> F) -> Cases<F> {
         match self {
             Cases::Variant { ty, arms } => Cases::Variant {
                 ty: *ty,
@@ -681,7 +782,7 @@ impl Cases {
 /// What each case is for, and what is done in it.
 pub type Arms<K, E = CoreExpr> = Vec<(Vec<K>, E)>;
 
-fn map_arms<K: Clone, E>(arms: &Arms<K>, f: &mut impl FnMut(&CoreExpr) -> E) -> Arms<K, E> {
+fn map_arms<K: Clone, E, F>(arms: &Arms<K, E>, f: &mut impl FnMut(&E) -> F) -> Arms<K, F> {
     arms.iter().map(|(keys, e)| (keys.clone(), f(e))).collect()
 }
 
@@ -725,18 +826,18 @@ pub enum ProbeOp {
 ///
 /// Each local is bound in one place, and each join declared in one.
 #[derive(Debug, Clone)]
-pub enum CoreExpr {
+pub enum CoreExpr<S: Stage = Raw> {
     Let {
         bind: CoreBind,
-        rhs: Atom,
-        body: Box<CoreExpr>,
+        rhs: Atom<S>,
+        body: Box<CoreExpr<S>>,
     },
     /// Put `value` in a module-level slot. It is only in a toplevel, and there is
     /// one for each slot.
     SetGlobal {
         slot: GlobalSlot,
-        value: LocalId,
-        body: Box<CoreExpr>,
+        value: S::Use,
+        body: Box<CoreExpr<S>>,
     },
     /// The one place control comes together. `body` runs, and each jump in it to
     /// `id` gives `params` their values and goes on with `cont`. `cont` can read
@@ -745,37 +846,42 @@ pub enum CoreExpr {
     Join {
         id: JoinId,
         params: Vec<CoreBind>,
-        cont: Box<CoreExpr>,
-        body: Box<CoreExpr>,
+        cont: Box<CoreExpr<S>>,
+        body: Box<CoreExpr<S>>,
     },
-    /// `perceus` inserts this after the last use of `local`. It releases the
-    /// frame's reference.
-    Drop { local: LocalId, body: Box<CoreExpr> },
-    /// `perceus` makes this out of reads of `cell`, which is a `variant`, where it
-    /// dies. The frame gives up its reference to the cell, and each local in
-    /// `fields` gets the field with that index, with a reference of its own. Each
-    /// field is there once, in order, and there is at least one.
+    /// The frame gives up its reference to each of `locals`, in order. This is where a
+    /// value ends that nothing is given, and only a counted body has it.
+    Drop {
+        rc: S::Rc,
+        locals: Vec<LocalId>,
+        body: Box<CoreExpr<S>>,
+    },
+    /// Reads of `cell`, which is a `variant`, where it ends. The frame gives up its
+    /// reference to the cell, and each local in `fields` gets the field with that
+    /// index, with a reference of its own. Each field is there once, in order, and
+    /// there is at least one. Only a counted body has it.
     Open {
+        rc: S::Rc,
         cell: LocalId,
         variant: VariantRef,
         fields: Vec<(u16, CoreBind)>,
-        body: Box<CoreExpr>,
+        body: Box<CoreExpr<S>>,
     },
     /// Go on with the case that `scrut` is, or with `default` when it is none of
     /// them. With no `default`, it is one of them. It binds nothing, and a case
     /// reads the fields it needs of `scrut`.
     Switch {
-        scrut: LocalId,
-        cases: Cases,
-        default: Option<Box<CoreExpr>>,
+        scrut: S::Use,
+        cases: Cases<CoreExpr<S>>,
+        default: Option<Box<CoreExpr<S>>>,
     },
     /// No arm of a match takes its value. The checker has proved that every match
     /// has one, so this never runs.
     NoArm,
     If {
-        cond: LocalId,
-        then: Box<CoreExpr>,
-        els: Box<CoreExpr>,
+        cond: S::Use,
+        then: Box<CoreExpr<S>>,
+        els: Box<CoreExpr<S>>,
     },
     /// Ask for `op` of `args`. Where it is there, put what it finds in `binds`, which
     /// is one place for each value that `op` finds, and go on with `hit`. A place may
@@ -783,21 +889,24 @@ pub enum CoreExpr {
     /// `miss`, with nothing bound and every one of `args` as it was.
     Probe {
         op: ProbeOp,
-        args: Vec<LocalId>,
+        args: Vec<S::Use>,
         binds: Vec<Option<CoreBind>>,
-        hit: Box<CoreExpr>,
-        miss: Box<CoreExpr>,
+        hit: Box<CoreExpr<S>>,
+        miss: Box<CoreExpr<S>>,
     },
     /// Return this from the function.
-    Ret(LocalId),
+    Ret(S::Use),
     /// Call this with the frame, and return what it returns.
-    TailCall { callee: Callee, args: Vec<LocalId> },
+    TailCall {
+        callee: Callee<S>,
+        args: Vec<S::Use>,
+    },
     /// Go on with the continuation of the enclosing [`CoreExpr::Join`] that
     /// declares `to`, with an argument for each of its parameters.
-    Jump { to: JoinId, args: Vec<LocalId> },
+    Jump { to: JoinId, args: Vec<S::Use> },
 }
 
-impl CoreExpr {
+impl<S: Stage> CoreExpr<S> {
     /// Calls `f` for each constructor this expression builds, switches on or takes apart,
     /// once per mention, in no set order.
     pub fn for_each_variant(&self, mut f: impl FnMut(VariantRef)) {
@@ -869,7 +978,7 @@ impl Exits {
     /// is `u32::MAX` when no way ends.
     ///
     /// The spine is walked in a loop, so recursion goes as deep as bodies nest.
-    fn outermost(&mut self, mut e: &CoreExpr, depth: u32) -> u32 {
+    fn outermost<S: Stage>(&mut self, mut e: &CoreExpr<S>, depth: u32) -> u32 {
         let mut least = u32::MAX;
         let end = loop {
             match e {
@@ -914,15 +1023,13 @@ impl Exits {
 
 /// One lowered function. Its name travels beside it, on [`LoweredFn`].
 #[derive(Debug, Clone)]
-pub struct CoreFn {
+pub struct CoreFn<S: Stage = Raw> {
     pub params: Vec<CoreBind>,
-    pub body: CoreExpr,
+    pub body: CoreExpr<S>,
     pub ret_ty: RTy,
 }
 
-/// One body ready for a backend: its core IR after Perceus, and the pool its
-/// `RTy`s index. The pool is shared, because one elaboration lowers a body
-/// together with the eta wrappers it minted.
+/// One body ready for a backend, with every count in it stated.
 #[derive(Debug, Clone)]
 pub struct LoweredFn {
     /// The key of the module whose source this body was lowered from, as
@@ -934,7 +1041,7 @@ pub struct LoweredFn {
     /// stack trace or a profile. It's only unique within `module`, because
     /// `scarlet/array` and `scarlet/option` both have a `map`.
     pub name: String,
-    pub core: CoreFn,
+    pub core: CoreFn<Counted>,
     /// What the simplifier did to it.
     pub simplified: Simplified,
     /// The functions whose bodies it has in the places of calls of them. What runs in one
@@ -950,6 +1057,9 @@ pub struct LoweredFn {
 pub struct CloneOf {
     pub of: FuncIdx,
     pub with: Vec<FuncIdx>,
+    /// Whether it goes on behind a call of itself. There may be a great many frames of it
+    /// then.
+    pub deep: bool,
 }
 
 /// A whole compiled program in core IR: what a backend runs.
@@ -999,14 +1109,28 @@ impl fmt::Display for CoreBind {
     }
 }
 
-impl fmt::Display for Callee {
+impl<S: Stage> fmt::Display for Callee<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Callee::Known(i) => write!(f, "{i}"),
             Callee::Self_ => f.write_str("self"),
-            Callee::Local(l) => write!(f, "{l}"),
+            Callee::Local(x) => Shown(*x, Takes::Keeps).fmt(f),
         }
     }
+}
+
+/// An operand in a place that does this with it.
+struct Shown<U>(U, Takes);
+
+impl<U: Operand> fmt::Display for Shown<U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Shown(x, takes) = self;
+        write!(f, "{}{}", x.mark(*takes), x.local())
+    }
+}
+
+fn kept<U: Operand>(xs: &[U]) -> Vec<Shown<U>> {
+    xs.iter().map(|x| Shown(*x, Takes::Keeps)).collect()
 }
 
 fn write_list(f: &mut fmt::Formatter<'_>, xs: &[impl fmt::Display]) -> fmt::Result {
@@ -1019,10 +1143,10 @@ fn write_list(f: &mut fmt::Formatter<'_>, xs: &[impl fmt::Display]) -> fmt::Resu
     Ok(())
 }
 
-impl fmt::Display for Atom {
+impl<S: Stage> fmt::Display for Atom<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Atom::Local(l) => write!(f, "{l}"),
+            Atom::Local(x) => Shown(*x, Takes::Keeps).fmt(f),
             Atom::Const(c) => write!(f, "{c}"),
             Atom::Load(Load::Global(g)) => write!(f, "global{}", g.0),
             Atom::Load(Load::Capture(c)) => write!(f, "capture{}", c.0),
@@ -1031,7 +1155,7 @@ impl fmt::Display for Atom {
             Atom::Bool(b) => write!(f, "{b}"),
             Atom::Ctor { variant, fields } => {
                 write!(f, "ctor {}.{}(", variant.type_id.0, variant.variant_idx)?;
-                write_list(f, fields)?;
+                write_list(f, &kept(fields))?;
                 f.write_str(")")
             }
             Atom::Update {
@@ -1043,30 +1167,36 @@ impl fmt::Display for Atom {
                     type_id,
                     variant_idx,
                 } = variant;
+                let base = Shown(*base, Takes::Keeps);
                 write!(f, "update {}.{}(..{base}", type_id.0, variant_idx)?;
-                for (field, local) in sets {
-                    write!(f, ", {field}: {local}")?;
+                for (field, x) in sets {
+                    write!(f, ", {field}: {}", Shown(*x, Takes::Keeps))?;
                 }
                 f.write_str(")")
             }
             Atom::PrimOp { op, args } => {
                 write!(f, "{op:?}(")?;
-                write_list(f, args)?;
+                let n = args.len();
+                let args = args.iter().enumerate();
+                let shown = args.map(|(i, x)| Shown(*x, op.takes(i, n)));
+                write_list(f, &shown.collect::<Vec<_>>())?;
                 f.write_str(")")
             }
             Atom::Intrinsic { intrinsic, args } => {
                 write!(f, "{intrinsic:?}(")?;
-                write_list(f, args)?;
+                let args = args.iter().enumerate();
+                let shown = args.map(|(i, x)| Shown(*x, intrinsic.takes(i)));
+                write_list(f, &shown.collect::<Vec<_>>())?;
                 f.write_str(")")
             }
             Atom::Closure { func_idx, captures } => {
                 write!(f, "closure {func_idx}(")?;
-                write_list(f, captures)?;
+                write_list(f, &kept(captures))?;
                 f.write_str(")")
             }
             Atom::Call { callee, args } => {
                 write!(f, "call {callee}(")?;
-                write_list(f, args)?;
+                write_list(f, &kept(args))?;
                 f.write_str(")")
             }
         }
@@ -1080,9 +1210,9 @@ impl fmt::Display for FloatKey {
 }
 
 /// A `CoreExpr` printed `depth` levels in.
-pub struct Indented<'a>(&'a CoreExpr, usize);
+struct Indented<'a, S: Stage>(&'a CoreExpr<S>, usize);
 
-impl fmt::Display for Indented<'_> {
+impl<S: Stage> fmt::Display for Indented<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Indented(e, depth) = *self;
         let pad = |f: &mut fmt::Formatter<'_>, d: usize| {
@@ -1102,6 +1232,7 @@ impl fmt::Display for Indented<'_> {
                     cur = body;
                 }
                 CoreExpr::SetGlobal { slot, value, body } => {
+                    let value = Shown(*value, Takes::Keeps);
                     writeln!(f, "set global{} = {value}", slot.0)?;
                     cur = body;
                 }
@@ -1118,25 +1249,27 @@ impl fmt::Display for Indented<'_> {
                     Indented(body, depth.saturating_add(1)).fmt(f)?;
                     cur = cont;
                 }
-                CoreExpr::Drop { local, body } => {
-                    writeln!(f, "drop {local}")?;
+                CoreExpr::Drop { locals, body, .. } => {
+                    f.write_str("drop ")?;
+                    write_list(f, locals)?;
+                    writeln!(f)?;
                     cur = body;
                 }
                 CoreExpr::Ret(value) => {
-                    return writeln!(f, "ret {value}");
+                    return writeln!(f, "ret {}", Shown(*value, Takes::Keeps));
                 }
                 CoreExpr::TailCall { callee, args } => {
                     write!(f, "tail call {callee}(")?;
-                    write_list(f, args)?;
+                    write_list(f, &kept(args))?;
                     return writeln!(f, ")");
                 }
                 CoreExpr::Jump { to, args } => {
                     write!(f, "jump {to}(")?;
-                    write_list(f, args)?;
+                    write_list(f, &kept(args))?;
                     return writeln!(f, ")");
                 }
                 CoreExpr::If { cond, then, els } => {
-                    writeln!(f, "if {cond}")?;
+                    writeln!(f, "if {}", cond.local())?;
                     Indented(then, depth.saturating_add(1)).fmt(f)?;
                     pad(f, depth)?;
                     writeln!(f, "else")?;
@@ -1147,6 +1280,7 @@ impl fmt::Display for Indented<'_> {
                     variant,
                     fields,
                     body,
+                    ..
                 } => {
                     let VariantRef {
                         type_id,
@@ -1165,9 +1299,9 @@ impl fmt::Display for Indented<'_> {
                     cases,
                     default,
                 } => {
-                    writeln!(f, "switch {scrut}")?;
+                    writeln!(f, "switch {}", scrut.local())?;
                     let mut arm = |keys: &dyn Fn(&mut fmt::Formatter<'_>) -> fmt::Result,
-                                   body: &CoreExpr| {
+                                   body: &CoreExpr<S>| {
                         pad(f, depth.saturating_add(1))?;
                         f.write_str("| ")?;
                         keys(f)?;
@@ -1211,7 +1345,9 @@ impl fmt::Display for Indented<'_> {
                     miss,
                 } => {
                     write!(f, "probe {op:?}(")?;
-                    write_list(f, args)?;
+                    let args = args.iter().enumerate();
+                    let shown = args.map(|(i, x)| Shown(*x, op.takes(i)));
+                    write_list(f, &shown.collect::<Vec<_>>())?;
                     writeln!(f, ")")?;
                     let named = binds.iter().map(|bind| match bind {
                         Some(bind) => bind.to_string(),
@@ -1234,21 +1370,25 @@ impl fmt::Display for Indented<'_> {
     }
 }
 
-impl fmt::Display for CoreExpr {
+impl<S: Stage> fmt::Display for CoreExpr<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Indented(self, 0).fmt(f)
     }
 }
 
 /// A function under `head`, then its parameters, return type and body.
-fn write_fn(f: &mut fmt::Formatter<'_>, head: fmt::Arguments<'_>, core: &CoreFn) -> fmt::Result {
+fn write_fn<S: Stage>(
+    f: &mut fmt::Formatter<'_>,
+    head: fmt::Arguments<'_>,
+    core: &CoreFn<S>,
+) -> fmt::Result {
     write!(f, "{head}(")?;
     write_list(f, &core.params)?;
     writeln!(f, ") -> :{}", core.ret_ty)?;
     write!(f, "{}", Indented(&core.body, 1))
 }
 
-impl fmt::Display for CoreFn {
+impl<S: Stage> fmt::Display for CoreFn<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_fn(f, format_args!("fn"), self)
     }

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Atom, Callee, Cases, Const, ConstId, CoreExpr, CoreFn, FuncIdx, JoinId, LocalId, PrimOp,
-    ProbeOp,
+    Atom, Callee, Cases, Const, ConstId, CoreExpr, CoreFn, FuncIdx, JoinId, LocalId, Operand,
+    PrimOp, ProbeOp, Stage,
 };
 
 use crate::testkit::Dice;
@@ -391,7 +391,7 @@ enum Next {
 }
 
 impl Machine<'_> {
-    pub(super) fn run(&self, f: &CoreFn, v: &Val) -> Run {
+    pub(super) fn run<S: Stage>(&self, f: &CoreFn<S>, v: &Val) -> Run {
         let mut env = HashMap::from([(f.params[0].id, v.clone())]);
         let mut calls = Vec::new();
         let found = match self.expr(&f.body, &mut env, &mut calls) {
@@ -402,9 +402,9 @@ impl Machine<'_> {
         Run { calls, found }
     }
 
-    fn expr(
+    fn expr<S: Stage>(
         &self,
-        mut e: &CoreExpr,
+        mut e: &CoreExpr<S>,
         env: &mut HashMap<LocalId, Val>,
         calls: &mut Vec<Call>,
     ) -> Next {
@@ -415,8 +415,10 @@ impl Machine<'_> {
                     assert!(env.insert(bind.id, v).is_none(), "{} again", bind.id);
                     e = body;
                 }
-                CoreExpr::Drop { local, body } => {
-                    assert!(env.contains_key(local), "{local} is dropped and not there");
+                CoreExpr::Drop { locals, body, .. } => {
+                    for l in locals {
+                        assert!(env.remove(l).is_some(), "{l} is dropped and not there");
+                    }
                     e = body;
                 }
                 CoreExpr::Open {
@@ -424,6 +426,7 @@ impl Machine<'_> {
                     variant,
                     fields,
                     body,
+                    ..
                 } => {
                     let Some(Val::Ctor(ty, idx, parts)) = env.remove(cell) else {
                         panic!("{cell} is taken apart and is no constructor")
@@ -448,7 +451,7 @@ impl Machine<'_> {
                     out @ (Next::Jump(..) | Next::Body | Next::Nothing) => return out,
                 },
                 CoreExpr::If { cond, then, els } => {
-                    e = match self.world.is_true(&env[cond]) {
+                    e = match self.world.is_true(&env[&cond.local()]) {
                         true => then,
                         false => els,
                     };
@@ -460,8 +463,8 @@ impl Machine<'_> {
                     hit,
                     miss,
                 } => {
-                    let [Val::Array(items)] = [&env[&args[0]]] else {
-                        panic!("{op:?} of {:?}", env[&args[0]])
+                    let [Val::Array(items)] = [&env[&args[0].local()]] else {
+                        panic!("{op:?} of {:?}", env[&args[0].local()])
                     };
                     assert_eq!(args.len(), 1);
                     let Some(found) = pieces(*op, items, binds.len()) else {
@@ -484,8 +487,8 @@ impl Machine<'_> {
                     miss,
                     ..
                 } => {
-                    let Val::Ctor(_, idx, parts) = &env[&args[0]] else {
-                        panic!("a probe of {:?}", env[&args[0]])
+                    let Val::Ctor(_, idx, parts) = &env[&args[0].local()] else {
+                        panic!("a probe of {:?}", env[&args[0].local()])
                     };
                     if *idx != 0 {
                         e = miss;
@@ -501,20 +504,23 @@ impl Machine<'_> {
                     scrut,
                     cases,
                     default,
-                } => match self.case(&env[scrut], cases).or(default.as_deref()) {
+                } => match self
+                    .case(&env[&scrut.local()], cases)
+                    .or(default.as_deref())
+                {
                     Some(case) => e = case,
-                    None => panic!("no case for {:?} in\n{e}", env[scrut]),
+                    None => panic!("no case for {:?} in\n{e}", env[&scrut.local()]),
                 },
                 CoreExpr::TailCall { callee, args } => {
                     let Callee::Known(FuncIdx(f)) = callee else {
                         panic!("a call to another")
                     };
-                    let args = args.iter().map(|l| env[l].clone()).collect();
+                    let args = args.iter().map(|x| env[&x.local()].clone()).collect();
                     calls.push((*f, args));
                     return Next::Body;
                 }
                 CoreExpr::Jump { to, args } => {
-                    let args = args.iter().map(|l| env[l].clone()).collect();
+                    let args = args.iter().map(|x| env[&x.local()].clone()).collect();
                     return Next::Jump(*to, args);
                 }
                 CoreExpr::NoArm => return Next::Nothing,
@@ -523,7 +529,7 @@ impl Machine<'_> {
         }
     }
 
-    fn case<'e>(&self, v: &Val, cases: &'e Cases) -> Option<&'e CoreExpr> {
+    fn case<'e, E: std::fmt::Debug>(&self, v: &Val, cases: &'e Cases<E>) -> Option<&'e E> {
         match (cases, v) {
             (Cases::Variant { ty, arms }, Val::Ctor(of, idx, _)) => {
                 assert_eq!(ty, of);
@@ -549,8 +555,16 @@ impl Machine<'_> {
         }
     }
 
-    fn atom(&self, atom: &Atom, env: &HashMap<LocalId, Val>, calls: &mut Vec<Call>) -> Val {
-        let get = |l: &LocalId| env.get(l).unwrap_or_else(|| panic!("{l} is not there"));
+    fn atom<S: Stage>(
+        &self,
+        atom: &Atom<S>,
+        env: &HashMap<LocalId, Val>,
+        calls: &mut Vec<Call>,
+    ) -> Val {
+        let get = |x: &S::Use| {
+            let l = x.local();
+            env.get(&l).unwrap_or_else(|| panic!("{l} is not there"))
+        };
         match atom {
             Atom::Local(l) => get(l).clone(),
             Atom::Const(c) => self.world.constant(*c),

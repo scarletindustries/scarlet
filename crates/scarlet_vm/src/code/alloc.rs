@@ -22,7 +22,7 @@ use std::collections::HashSet;
 
 use super::ins::{Ins, Label, Lists, Makes, VReg};
 use super::live::Held;
-use super::translate::{Draft, Step, TailTo};
+use super::translate::{Draft, Ints, Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit};
 use crate::frame::{CLOSURE, FIRST, LINK, WINDOW};
 use crate::stop::Limit;
@@ -40,6 +40,8 @@ pub(super) struct Assigned {
     pub(super) params: Vec<VReg>,
     /// [`Draft::words`].
     pub(super) words: Vec<(Label, VReg)>,
+    /// [`Draft::ints`].
+    pub(super) ints: Ints,
     /// How many registers its frame has.
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
@@ -78,6 +80,7 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
         kinds: draft.kinds,
         params: draft.params,
         words: draft.words,
+        ints: draft.ints,
         own: room(end),
         closure: draft.closure,
     };
@@ -374,6 +377,20 @@ impl RegSet {
     pub(super) fn add_all(&mut self, other: &RegSet) {
         for (word, more) in self.0.iter_mut().zip(other.0) {
             *word |= more;
+        }
+    }
+
+    /// Leave only what is in `other` too.
+    pub(super) fn keep(&mut self, other: &RegSet) {
+        for (word, kept) in self.0.iter_mut().zip(other.0) {
+            *word &= kept;
+        }
+    }
+
+    /// Take out everything in `other`.
+    pub(super) fn remove_all(&mut self, other: &RegSet) {
+        for (word, gone) in self.0.iter_mut().zip(other.0) {
+            *word &= !gone;
         }
     }
 

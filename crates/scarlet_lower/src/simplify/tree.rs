@@ -132,9 +132,6 @@ impl Block {
                     lines.push(Line::Join { id, params, body });
                     apart.boxes.open(cont)
                 }
-                CoreExpr::Drop { local, .. } | CoreExpr::Open { cell: local, .. } => {
-                    return Err(InternalLinkError::DropsGiven(local).into());
-                }
                 CoreExpr::Ret(value) => break End::Ret(value),
                 CoreExpr::TailCall { callee, args } => break End::TailCall { callee, args },
                 CoreExpr::Jump { to, args } => {

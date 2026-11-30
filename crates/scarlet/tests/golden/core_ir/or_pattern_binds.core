@@ -10,7 +10,7 @@ fn main.f(%0:t0, %1:t0, %2:t1) -> :t0
               drop %1
               jump j0(%11, %12)
             else
-              drop %12
+              drop %11, %12
               switch %1
                 | 10.0 ->
                   open %1 10.0(0: %15:t1, 1: %16:t0)
@@ -18,8 +18,10 @@ fn main.f(%0:t0, %1:t0, %2:t1) -> :t0
                   if %17
                     jump j0(%15, %16)
                   else
+                    drop %2, %15
                     jump j1(%16)
                 | 10.1 ->
+                  drop %2
                   jump j2()
           | 10.1 ->
             switch %1
@@ -29,12 +31,13 @@ fn main.f(%0:t0, %1:t0, %2:t1) -> :t0
                 if %21
                   jump j0(%19, %20)
                 else
+                  drop %2, %19
                   jump j1(%20)
               | 10.1 ->
+                drop %2
                 jump j2()
-      let %6:t1 = IntAdd(%4, %2)
+      let %6:t1 = IntAdd(give %4, give %2)
       let %7:t0 = ctor 10.0(%6, %5)
-      drop %5
       ret %7
     ret %8
   let %9:t0 = ctor 10.1()
@@ -44,7 +47,6 @@ fn main.main() -> :t0
   let %2:t0 = ctor 10.1()
   let %20:t1 = c0
   let %21:t0 = ctor 10.0(%20, %2)
-  drop %2
   ret %21
 
 toplevel:

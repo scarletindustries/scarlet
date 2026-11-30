@@ -13,9 +13,9 @@ See `docs/type-directed-memory-design.md`. Phase 2 put Perceus on the AST walker
 This is the shape today, cut down (`crates/scarlet_ir/src/core_ir/mod.rs`):
 
 ```rust
-pub struct CoreFn {
+pub struct CoreFn<S: Stage> {
     pub params: Vec<CoreBind>,
-    pub body: CoreExpr,
+    pub body: CoreExpr<S>,
     pub ret_ty: RTy,
 }
 
@@ -24,27 +24,35 @@ pub struct CoreBind {
     pub ty: RTy,                      // indexes Program::pool
 }
 
-pub enum CoreExpr {
-    Let { bind: CoreBind, rhs: Atom, body: Box<CoreExpr> },
-    SetGlobal { slot: GlobalSlot, value: LocalId, body: Box<CoreExpr> },
-    Join { id: JoinId, params: Vec<CoreBind>, cont: Box<CoreExpr>, body: Box<CoreExpr> },
-    Drop { local: LocalId, body: Box<CoreExpr> },
-    Open { cell: LocalId, variant: VariantRef, fields: Vec<(u16, CoreBind)>, body: Box<CoreExpr> },
-    Switch { scrut: LocalId, cases: Cases, default: Option<Box<CoreExpr>> },
-    If { cond: LocalId, then: Box<CoreExpr>, els: Box<CoreExpr> },
-    Probe { op: ProbeOp, args: Vec<LocalId>, binds: Vec<Option<CoreBind>>,
-            hit: Box<CoreExpr>, miss: Box<CoreExpr> },
-    Ret(LocalId),
-    TailCall { callee: Callee, args: Vec<LocalId> },
-    Jump { to: JoinId, args: Vec<LocalId> },
+pub trait Stage { type Use; type Rc; }
+pub enum Raw {}                       // Use = LocalId, and nothing makes an Rc
+pub enum Counted {}                   // Use = Use, Rc = ()
+
+pub struct Use { pub local: LocalId, pub pass: Pass }
+pub enum Pass { Lend, Give, Copy }
+
+pub enum CoreExpr<S: Stage> {
+    Let { bind: CoreBind, rhs: Atom<S>, body: Box<Self> },
+    SetGlobal { slot: GlobalSlot, value: S::Use, body: Box<Self> },
+    Join { id: JoinId, params: Vec<CoreBind>, cont: Box<Self>, body: Box<Self> },
+    Drop { rc: S::Rc, locals: Vec<LocalId>, body: Box<Self> },
+    Open { rc: S::Rc, cell: LocalId, variant: VariantRef, fields: Vec<(u16, CoreBind)>,
+           body: Box<Self> },
+    Switch { scrut: S::Use, cases: Cases<Self>, default: Option<Box<Self>> },
+    If { cond: S::Use, then: Box<Self>, els: Box<Self> },
+    Probe { op: ProbeOp, args: Vec<S::Use>, binds: Vec<Option<CoreBind>>,
+            hit: Box<Self>, miss: Box<Self> },
+    Ret(S::Use),
+    TailCall { callee: Callee<S>, args: Vec<S::Use> },
+    Jump { to: JoinId, args: Vec<S::Use> },
     NoArm,
 }
 
-pub enum Cases {                      // each arm with the keys that lead to it
-    Variant { ty: TypeId, arms: Arms<u16> },
-    Int(Arms<i64>),
-    Float(Arms<FloatKey>),            // 0.0 and -0.0 are one key
-    Text(Arms<ConstId>),
+pub enum Cases<E> {                   // each arm with the keys that lead to it
+    Variant { ty: TypeId, arms: Arms<u16, E> },
+    Int(Arms<i64, E>),
+    Float(Arms<FloatKey, E>),         // 0.0 and -0.0 are one key
+    Text(Arms<ConstId, E>),
 }
 
 pub enum ProbeOp {
@@ -56,22 +64,24 @@ pub enum ProbeOp {
     MapGet,
 }
 
-pub enum Atom {
-    Local(LocalId),
+pub enum Atom<S: Stage> {
+    Local(S::Use),
     Const(ConstId),
     Load(Load),
     Nil,
     Bool(bool),
-    Ctor { variant: VariantRef, fields: Vec<LocalId> },
-    Update { base: LocalId, variant: VariantRef, sets: Vec<(u16, LocalId)> },
-    PrimOp { op: PrimOp, args: Vec<LocalId> },
-    Intrinsic { intrinsic: Intrinsic, args: Vec<LocalId> },
-    Closure { func_idx: FuncIdx, captures: Vec<LocalId> },
-    Call { callee: Callee, args: Vec<LocalId> },
+    Ctor { variant: VariantRef, fields: Vec<S::Use> },
+    Update { base: S::Use, variant: VariantRef, sets: Vec<(u16, S::Use)> },
+    PrimOp { op: PrimOp, args: Vec<S::Use> },
+    Intrinsic { intrinsic: Intrinsic, args: Vec<S::Use> },
+    Closure { func_idx: FuncIdx, captures: Vec<S::Use> },
+    Call { callee: Callee<S>, args: Vec<S::Use> },
 }
 
-pub enum Callee { Known(FuncIdx), Self_, Local(LocalId) }
+pub enum Callee<S: Stage> { Known(FuncIdx), Self_, Local(S::Use) }
 ```
+
+A body is `Raw` until `rc`, the last pass, has stated every count in it, and `Counted` after. An operand of a raw body is a `LocalId`, and there is no `Drop` or `Open` in one, because nothing makes its `Rc` (`Infallible`). A pass over raw bodies says so with `match *rc {}`. An operand of a counted body is a `Use`, which says what becomes of the frame's reference to it ("Counts" below). `Program` holds counted bodies only.
 
 `Update` is `base`, a `variant`, with other values at the fields in `sets`. It is what a record update `R(..base, f: x)` becomes when holding `base` until `x` is computed cannot be seen and the variant of `base` is known (`scarlet_lower/src/update.rs`). Any other record update reads each field it keeps, straight after the base, and makes a new `Ctor`.
 
@@ -100,9 +110,10 @@ A `Probe` asks for something that may not be there: an element of an array, a sl
 join j0(%4:0) after
   probe ArraySet(%0, %1, %2)
     | hit(%3:0) ->
-      drop %0
+      drop %1
       jump j0(%3)
     | miss ->
+      drop %1, %2
       jump j0(%0)
 ```
 
@@ -113,12 +124,10 @@ Nothing else makes one of these operations: they are no `PrimOp`s, and a backend
 ```
 probe ArrayUncons(%0)
   | hit(%3:2, %4:1) ->
-    drop %0
-    let %5:3 = call %2(%1, %3)
+    let %5:3 = call copy %2(%1, %3)
     tail call self(%4, %5, %2)
   | miss ->
-    drop %0
-    drop %2
+    drop %0, %2
     ret %1
 ```
 
@@ -126,20 +135,50 @@ probe ArrayUncons(%0)
 
 The end of a spine is a `Ret` of a local, a `TailCall`, a `Jump` or a branch, so a constructor in tail position is a `Let` like any other. `SetGlobal` puts a value in a module-level slot, only in a toplevel and once for each slot. The slot has a reference of its own. Each local is bound in one place and each join declared in one.
 
-Every operand is a `LocalId`, every intermediate value is bound by a `Let`, and every bind has a type. A type is an `RTy`, an index into `Program::pool`, and `ResolvedPool::repr` says whether its values can be heap cells (`Repr`): a Float and a type whose constructors have no fields are a `Word`, and every other type is `Counted`. The compiler gives each named type its `Repr` when it gives it a `TypeId`, so no type in the pool is without one. A function's name travels next to it on `LoweredFn`, not on `CoreFn`.
+Every operand names a local, every intermediate value is bound by a `Let`, and every bind has a type. A type is an `RTy`, an index into `Program::pool`, and `ResolvedPool::repr` says whether its values can be heap cells (`Repr`): a Float and a type whose constructors have no fields are a `Word`, and every other type is `Counted`. The compiler gives each named type its `Repr` when it gives it a `TypeId`, so no type in the pool is without one. A function's name travels next to it on `LoweredFn`, not on `CoreFn`.
 
-The plan also gave each bind a `region` (frame, process or immortal) for mode inference and an `alias` (unique or shared) for Perceus. Neither was built. Perceus records what it decides in the IR instead, as `Drop` nodes.
+The plan also gave each bind a `region` (frame, process or immortal) for mode inference and an `alias` (unique or shared) for Perceus. Neither was built. What `rc` decides is in the IR instead, as the `Pass` of each operand and as `Drop` and `Open` nodes.
 
 ## Pipeline
 
 1. **`lower`** (`crates/scarlet_lower/src/lower.rs`). This walks the elaborator's typed IR and builds ANF. Each subexpression becomes a `Let`, so the evaluation order that was implicit in the tree becomes explicit `Let` nesting. A `match` becomes a decision tree first ("Matches" below). The plan had `lower` walk the typechecked AST and resolve each type through the inference engine. `docs/typed-ir-spec.md` explains why it takes the typed IR instead, with every type already resolved.
 2. **`immediates::rewrite`** turns the prelude's `True`, `False` and `Nil` constructors into `Atom::Bool` and `Atom::Nil`, and a `match` on a Bool into an `If`. This pass wasn't in the plan.
 3. **`simplify`** (`crates/scarlet_lower/src/simplify.rs`) takes out of one function what it need not do ("Simplifying" below), puts other functions in the places of calls of them ("Inlining" below), and makes a copy of a function that calls itself for a lambda that it is handed ("Clones" below). Every function is lowered before the first is simplified.
-4. **`perceus`** (`crates/scarlet_lower/src/perceus.rs`) runs Koka's algorithm on Core. A backward linear scan finds each last use and puts a `Drop` there, inside the body of a join and out of it, and for a value whose type is a variable as for any other. A value whose type is a `Repr::Word` gets none, and neither does what a `Switch` found to be a constructor with no fields, because neither can be a heap cell. Where a run of `Field` reads takes apart a value whose constructor a `Switch` around it has found, and the value's drop comes straight behind them, the reads and the drop are one `Open`. An Int and a String get none either (`ResolvedPool::gets_drop`), but for a String that an inlined body held or was passed (`Lowered::dropped`, "Inlining" below), and an Int that a lambda works out in a clone ("Clones" below). A `Jump` hands over its arguments and what its continuation owns, so that is dropped on neither side of it, and everything else is dropped in front of it. A `Probe` takes nothing, so each of its arms owns its operands and drops those it does not read again, and a place for what nothing reads becomes none. A `Ret` gives up the value it returns and a `TailCall` what it passes, and everything else is dropped before. `scarlet_lower`'s `perceus/tests/ownership.rs` checks all of that on every way through a function, for functions made at random and for every function of every program in the repository. Perceus also paired each drop with a later constructor of the same shape, so the constructor could reuse the cell, until step 13 of `docs/perf-plan.md`. The VM takes a cell apart in one instruction instead, and the next constructor of its size gets the space (`docs/vm-design.md`, "Running code").
-5. **`tail_args::schedule`** computes the arguments of each tail call in the order that lets each take the place of the parameter it replaces. It moves only constants and Int and Float operations. This pass wasn't in the plan.
-6. **The VM** loads the result and turns each function into register instructions once, when the program loads. The plan had an `emit` step to stack bytecode here instead.
+4. **`tail_args::schedule`** computes the arguments of each tail call in the order that lets each take the place of the parameter it replaces. It moves only constants and Int and Float operations. This pass wasn't in the plan.
+5. **`rc::count`** (`crates/scarlet_lower/src/rc.rs`) states every count, and turns a raw body into a counted one ("Counts" below). It is what is left of Perceus, which the plan had here under that name.
+6. **`verify`** (`crates/scarlet_ir/src/core_ir/verify.rs`) checks the counts of the whole program where it is loaded, whoever made it, and the VM takes nothing else ("Counts" below).
+7. **The VM** loads the result and turns each function into register instructions once, when the program loads. The plan had an `emit` step to stack bytecode here instead.
 
 Later passes can slot in between `lower` and the backend: mode inference to set regions, and so on.
+
+## Counts
+
+A frame holds one reference to each value that may be a heap cell, from where the value is bound. A value whose type is a `Repr::Word` is never counted, and neither is one that a `Switch` found to be a constructor with no fields, in that case. Everything else is, whatever its type: an Int, a String and a value whose type is a variable too.
+
+`rc` goes over a function once, from its end to its start, with what is live at each point.
+
+- What an operand's place does with the value is in one table, `Takes`, which is `Looks`, `Shares` or `Keeps` (`crates/scarlet_ir/src/core_ir/sig.rs` for primitive operations, probes and built-ins, and `Atom::for_each_use` for the rest). A constructor's field, a closure's capture, an update's base and what it sets, an argument, a callee, what is returned, what a jump passes and what a global is set to are kept.
+- An operand that reads its local last is given. Any other is lent to a place that only looks at it, and copied for a place that keeps it. Of the operands of one node that are one local only the last is given. A local with no cells is given wherever it is kept, because there is nothing to count.
+- What nothing reads ends where it is bound, with a `Drop`. Where a `Switch`, an `If` or a `Probe` goes on in one of several ways, each starts with a `Drop` of what only the others read. The operand of a `Switch` or an `If` is lent, and so is one that a probe only looks at, so each way has a `Drop` of it when nothing there reads it again. What a probe keeps it takes on a hit, and on a miss it is as it was.
+- A jump hands over its arguments and what its continuation owns. Everything else ends in front of it, so every jump to a join leaves the same.
+- A return gives the value it returns, and a tail call what it passes. Everything else ends in front of them. `NoArm` stops the run, so nothing need end in front of it.
+- A part that is read out of a value has a reference of its own. Where a run of `Field` reads takes apart a value whose constructor a `Switch` around it has found, and the value ends there, the reads and its end are one `Open`.
+
+`scarlet dis` prints the mark of an operand only where it is not the usual one. That is a lend for what is looked at, and a give for what is kept, so `give %3` is the last read of a value that is looked at, and `copy %3` is a value that is kept there and held here too. A `Drop` of several locals is one line.
+
+`verify` goes over a counted function once, forward, with a state for each local: owned, ended, or not counted. It refuses
+
+- a mark that its place does not take: a lend to a place that keeps, or a copy for one that looks;
+- a local named where it is not bound, or after it has ended, and one given up that is not owned;
+- anything owned that is left where a function returns or makes a tail call, or that is bound inside a join and left where a jump leaves it;
+- jumps to one join that leave different values, and a jump to a join that is not around it;
+- an `Open` of what no case says is that constructor, or of fields that it has not, and a part read that its case or its tuple's type has not;
+- a switch on a type's constructors that names one twice, or leaves one out and has no default;
+- a call by name with another number of arguments than the function has, a closure of a function that is not there, and a global that is set twice or in a function.
+
+It passes over a case that cannot be, because the cases around it have left its value no such constructor, which `rc` may have written drops in. What is left to walk is a list and what a branch changes is undone behind it, so it takes no stack and copies nothing. Two things that the plan for it asked are not asked. A field that is read of a value no case is of is not held against the value's type, because the simplifier may know the constructor of a value whose switch it took out, and the VM refuses a wrong read by itself. And a closure's number of captures is not in the IR.
+
+The tests run it over every function of every program in the repository, over what `rc` makes of functions made at random, over every clone, and over what the loader makes of a function whose literals are cut in pieces. `rc/tests/ways.rs` in `scarlet_lower` goes through every way of a function one at a time, and the checker has to say the same of functions made at random and of each of those with one count changed. `scarlet_vm`'s `code/tests/mutants.rs` changes one count at a time in those of the repository and asks that each is refused ("Memory" in `docs/vm-design.md`), and `exec/tests/sig.rs` runs every primitive operation, probe and built-in, where it succeeds and where it fails, with each operand given and not, and holds what the VM did to each operand's count against `Takes`.
 
 ## Simplifying
 
@@ -150,7 +189,7 @@ The walk forward (`simplify/forward.rs`, with what it knows in `simplify/known.r
 - **copy.** A local that is only another name for one is that one, when their types are the same as far as anything asks (`ResolvedPool::stands_for`): the same named type whatever its arguments, a tuple of as many elements, a function, or a type variable for the name, of which nothing is known. Where they are not, it stays a copy.
 - **known part.** A field or an element of a value that is made in the function is what it was made of. A field that an update sets is what it was set to. One that the update keeps is what was read of its base before, and is never read of the base now, because the update may take the base over.
 - **common.** A part read, a Float operation, an `ArrayLen`, a capture or a global (but for a toplevel's) that was worked out on the way here is not worked out again. An Int operation is, because it may make a cell. A comparison is too, because a branch on one that nothing else reads is one instruction, but not where its answer is known.
-- **known variant, known bool.** A `Switch` or an `If` whose outcome is known goes on with that: the value was made here, is a constant, or a branch around this one has asked. A case that is found to be one that cannot be becomes a `NoArm`. Which constructors are left for a default is not worked out for a type of more than 64, and a case that a walk finds last may keep its body. A `Switch` with one way on is taken out where the way reads nothing of the value, because the VM asks nothing there, and a value that Perceus kept up to it would be given up later than the VM gave it up before.
+- **known variant, known bool.** A `Switch` or an `If` whose outcome is known goes on with that: the value was made here, is a constant, or a branch around this one has asked. A case that is found to be one that cannot be becomes a `NoArm`. Which constructors are left for a default is not worked out for a type of more than 64, and a case that a walk finds last may keep its body. A `Switch` with one way on is taken out where the way reads nothing of the value, because the VM asks nothing there, and a value that was kept up to it would be given up later than it was before.
 - **flipped.** An `If` on a `Not` is one on the Bool, with its arms changed over.
 - **flattened.** Where a join only reads parts of a parameter, a jump that passes a tuple or a constructor made here goes to a join of its own, which takes those parts. What the join does is in that one only. A jump that passes anything else goes to the first join, which reads the parts and jumps on. No more than 16 parts are passed.
 - **threaded.** Where a join starts with a branch on a parameter, a jump that passes a known Bool or constructor goes to what is done for it, which is a join of its own and takes the fields that it reads. An arm that does anything else with the value is not gone to. A join has at most four such ways past it, and none when it goes on with a `Switch` of more than 64 cases or is nested near 64 deep. A jump to a join that only jumps goes where that does, unless a branch goes straight to that join. What the join writes for the one it jumps to is written once then, and a jump there that each of them wrote for itself would cost a branch a jump over its next arm. One that gets past what the second join does goes on all the same.
@@ -198,8 +237,8 @@ What keeps a program as it was:
 
 - The arguments are locals already, and each stands where its parameter was, so nothing is worked out in another order. A call that the body ends in becomes a call that goes on, unless the call it is in was the last too. It is in the frame of the caller then, where the frame of the callee would have been replaced, so there are no more frames than there were.
 - A body has an end at each `Ret`. They jump to a join with the rest of the caller, unless the body is one spine.
-- A frame that calls a value keeps it until the call is over, and one that calls it last does not. So a body that calls a value last is put in front of something only where that value is known in the caller and is put there too, or holds nothing.
-- A value that only the callee's frame held dies at its last read, as it did, because Perceus goes over the caller with the body in it. Two types get no `Drop` and were held to the end of the callee's frame. Where a string is one of the body's own or was passed to it, it gets a `Drop` in the caller (`Lowered::dropped`), so that a join behind the call is in place where it was. A big Int that an inlined body has worked out stays in its register until that is written again or the frame of the caller ends. Nothing can tell but by the room it takes.
+- A frame that calls a value last gives way to the frame of what it calls, and one that goes on is there until the call is over, with all its registers and whatever big Ints are still in them. What is called may come back to it, a great many times. So a body that calls a value last is put in front of something only where that value is known in the caller and is put there too, or holds nothing.
+- A value that only the callee's frame held ends at its last read, as it did, because `rc` goes over the caller with the body in it. A big Int that an inlined body has worked out ends there too, but the loader writes no instruction for the end of an Int ("Memory" in `docs/vm-design.md`), so it stays in its register until that is written again or the frame of the caller ends. Nothing can tell but by the room it takes.
 - A type variable of the callee is what the call says it is (`ResolvedPool::instance`), as far as that says. One that it does not say stays a variable, of which nothing is known. Each variable of each module has a number of its own in the program (`Ids::rty`), so it is never taken for one of the caller's. A body gives its value as the type that the caller gives it.
 - The closures that are made are as they were, with the same function's number and the same captures, so `==`, inspecting and the hash see no difference. One that is called where it is made and goes nowhere else is not made at all.
 - A toplevel runs once, so nothing is put in one. It may call a clone. The slots of the module are set by then or are not, whether a function that reads one is called or is inlined in the function that calls it, because a function cannot set one.
@@ -230,7 +269,7 @@ The clones are functions like any other, behind all others in the table, so no f
 What keeps a program as it was, beside what is said of inlining:
 
 - What a lambda captured was held by the closure, and the closure by the loop until the turn that calls it no more. The clone takes it as a parameter, which dies at its last read, and the loop passed the closure on for at least as long as the clone passes that. The caller holds it in a local up to the call, where it held the closure, and no longer.
-- The clone has types of its own. A type variable of the function is what the lambda says it is, as far as that says, and what is a variable of the lambda's is what the lambdas that it captured say. Only a local whose type is the variable changes. A String that had a `Drop`, because nothing was known of it, keeps it. Where there may be many frames an Int stays a variable, and so keeps its `Drop`. An Int that the lambda works out there, and that dies in front of where the clone calls itself and goes on, gets one too (`give_up_ints`), as the lambda's frame would have given it up.
+- The clone has types of its own. A type variable of the function is what the lambda says it is, as far as that says, and what is a variable of the lambda's is what the lambdas that it captured say. Only a local whose type is the variable changes. A clone that goes on behind a call of itself says so (`CloneOf::deep`). Each of its frames would hold the Ints that ended in it, so there the loader writes the `Drop` of an Int, as the lambda's frame would have given it up.
 - A clone is of the code of one function and one lambda, whatever the types are that they are called with, so the types are taken from those two and not from the call.
 - `internal::stack_depth` is less by one in a lambda that a loop has in it, and fewer cells are made.
 
@@ -238,7 +277,7 @@ What keeps a program as it was, beside what is said of inlining:
 
 ## Matches
 
-`crates/scarlet_lower/src/matching.rs` makes a decision tree of a `match`, and `lower/arms.rs` writes the tree as Core IR. An arm is a row of checks, each of which is a place in the matched value and a pattern that it has to fit. The tree asks what the first row still has to know, and every row that asks it too is split by the answer, so nothing is asked twice on one way. This is the algorithm of Jules Jacobs' "How to compile pattern matching", which Gleam uses too. A place is read on the ways that use it and no other, and a name that only a guard or a body reads is read there. Where everything that is wanted of a constructor is wanted straight behind its test, its fields are read together, so that Perceus can make an `Open` of them.
+`crates/scarlet_lower/src/matching.rs` makes a decision tree of a `match`, and `lower/arms.rs` writes the tree as Core IR. An arm is a row of checks, each of which is a place in the matched value and a pattern that it has to fit. The tree asks what the first row still has to know, and every row that asks it too is split by the answer, so nothing is asked twice on one way. This is the algorithm of Jules Jacobs' "How to compile pattern matching", which Gleam uses too. A place is read on the ways that use it and no other, and a name that only a guard or a body reads is read there. Where everything that is wanted of a constructor is wanted straight behind its test, its fields are read together, so that `rc` can make an `Open` of them.
 
 A `match` on a `Probe` is the probe, whose arms are those of the tree's first `Switch`, and what a hit finds is where the tree would read the field. The `Option` or the `Result` is made only on a way that reads it whole, and a tree that does not begin with a switch on it is written over a value that is made. So it is when the value has a name that only the match straight after it reads. Any other use of a probe makes the value in both arms, which jump to a join or return (`lower/probes.rs`).
 

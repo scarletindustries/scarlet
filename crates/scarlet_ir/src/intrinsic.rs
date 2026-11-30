@@ -8,12 +8,14 @@
 
 macro_rules! intrinsics {
     (
+        waits { $($waits:ident = $waits_key:literal,)* }
         runs { $($variant:ident = $key:literal,)* }
         not_yet { $($later:ident = $later_key:literal,)* }
     ) => {
         /// One built-in function, named by its `@vm(key)`.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Intrinsic {
+            $($waits,)*
             $($variant,)*
             $($later,)*
         }
@@ -22,6 +24,7 @@ macro_rules! intrinsics {
             /// The intrinsic an `@vm(key)` names, or `None` for an unknown key.
             pub fn from_key(key: &str) -> Option<Intrinsic> {
                 Some(match key {
+                    $($waits_key => Intrinsic::$waits,)*
                     $($key => Intrinsic::$variant,)*
                     $($later_key => Intrinsic::$later,)*
                     _ => return None,
@@ -33,7 +36,18 @@ macro_rules! intrinsics {
             /// anything.
             pub fn runs(self) -> bool {
                 match self {
+                    $(Intrinsic::$waits => true,)*
                     $(Intrinsic::$variant => true,)*
+                    $(Intrinsic::$later => false,)*
+                }
+            }
+
+            /// Whether it may wait for something outside the program: a peer, a clock or
+            /// what is at the other end of a file. One that the VM does not run yet is not counted.
+            pub fn waits(self) -> bool {
+                match self {
+                    $(Intrinsic::$waits => true,)*
+                    $(Intrinsic::$variant => false,)*
                     $(Intrinsic::$later => false,)*
                 }
             }
@@ -41,6 +55,7 @@ macro_rules! intrinsics {
 
         #[cfg(test)]
         const PAIRS: &[(Intrinsic, &str)] = &[
+            $((Intrinsic::$waits, $waits_key),)*
             $((Intrinsic::$variant, $key),)*
             $((Intrinsic::$later, $later_key),)*
         ];
@@ -48,24 +63,16 @@ macro_rules! intrinsics {
 }
 
 intrinsics! {
-    runs {
+    waits {
         Print = "print",
         Println = "println",
-        StringInspect = "string__inspect",
-        InternalStackDepth = "internal__stack_depth",
-        InternalCellsMade = "internal__cells_made",
-        InternalStringsAppendedInPlace = "internal__strings_appended_in_place",
         IoReadFile = "io__read_file",
         IoWriteFile = "io__write_file",
-        NetListen = "net__listen",
         NetAccept = "net__accept",
         NetConnect = "net__connect",
         NetConnectUntil = "net__connect_until",
-        NetClose = "net__close",
-        NetLocalAddr = "net__local_addr",
         NetResolve = "net__resolve",
         NetResolveUntil = "net__resolve_until",
-        AddressParse = "address__parse",
         SocketRead = "socket__read",
         SocketReadUntil = "socket__read_until",
         SocketWrite = "socket__write",
@@ -77,6 +84,17 @@ intrinsics! {
         TlsReadUntil = "tls__read_until",
         TlsWrite = "tls__write",
         TlsClose = "tls__close",
+        ProcessSleep = "process__sleep",
+    }
+    runs {
+        StringInspect = "string__inspect",
+        InternalStackDepth = "internal__stack_depth",
+        InternalCellsMade = "internal__cells_made",
+        InternalStringsAppendedInPlace = "internal__strings_appended_in_place",
+        NetListen = "net__listen",
+        NetClose = "net__close",
+        NetLocalAddr = "net__local_addr",
+        AddressParse = "address__parse",
         StringSplit = "string__split",
         StringLength = "string__length",
         StringContains = "string__contains",
@@ -125,7 +143,6 @@ intrinsics! {
         FloatFromInt = "float__from_int",
         FloatFromDecimal = "float__from_decimal",
         FloatToString = "float__to_string",
-        ProcessSleep = "process__sleep",
         TimeMonotonic = "time__monotonic",
         TimeEpochMs = "time__epoch_ms",
         CryptoRandomBytes = "crypto__random_bytes",

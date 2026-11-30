@@ -2,7 +2,7 @@ use super::*;
 use crate::typed_ir::RTy;
 use scarlet_ir::TypeId;
 
-#[path = "perceus/tests/ownership.rs"]
+#[path = "rc/tests/ownership.rs"]
 pub(crate) mod ownership;
 pub(crate) mod programs;
 

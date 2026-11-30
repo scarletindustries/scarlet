@@ -18,11 +18,12 @@
 //! For that a `Drop` is a read, because it names the register. But one whose
 //! value every way there has taken does nothing, and neither does one that a
 //! return comes soon after, which gives up every register. What runs in between
-//! makes no cell and calls nothing ([`Ins::brief`]). These are left out, and hold
-//! nothing. One straight after an instruction that writes a register does
-//! nothing either when that register is the dropped value's, because the write
-//! gives up what the register held. So such a value does not keep its register
-//! from what is written there.
+//! makes no cell and calls nothing ([`Ins::brief`]). For a string or an Int it need only call
+//! nothing, append to nothing and wait for nothing, because the end of one closes no handle.
+//! These are left out, and hold nothing. One straight after an instruction that
+//! writes a register does nothing either when that register is the dropped value's,
+//! because the write gives up what the register held. So such a value does not keep
+//! its register from what is written there.
 
 use super::Unfit;
 use super::ins::{Dead, Dst, Ins, Label, Lists, Role, Src, VReg};
@@ -65,6 +66,8 @@ struct AtLabel {
     dropped: Box<[(VReg, Drops)]>,
     /// [`Walk::end`].
     end: End,
+    /// [`Walk::goes_on`].
+    goes_on: bool,
 }
 
 /// What every way from a point comes to, past nothing but [`Ins::brief`]
@@ -102,6 +105,7 @@ pub(super) fn settle(draft: &mut Draft) -> Result<Held, Unfit> {
     }
     let values = draft.values as usize;
     let mut walk = Walk::new(values, draft.labels.len(), draft.steps.len());
+    walk.closes_nothing = std::mem::take(&mut draft.closes_nothing);
     for step in &draft.steps {
         if let Step::Ins(ins) = step
             && let Some(Src(v)) = ins.reads_part_of()
@@ -115,6 +119,7 @@ pub(super) fn settle(draft: &mut Draft) -> Result<Held, Unfit> {
         walk.step(at, step, &mut draft.lists)?;
         walk.stand(&mut labels, at);
     }
+    draft.closes_nothing = std::mem::take(&mut walk.closes_nothing);
     // Where the function starts, only its parameters have values.
     if !walk.held.items.iter().all(|v| draft.params.contains(v)) {
         return Err(Unfit::Broken(Broken::ReadBeforeWritten));
@@ -138,6 +143,12 @@ struct Walk {
     while_pending: Vec<(VReg, VReg, Drops)>,
     drops: AllDrops,
     end: End,
+    /// Whether some way from here on calls a function and goes on behind that, waits, or
+    /// appends to a string or a binary, which is done in place only where nothing else holds
+    /// it. A tail call gives up what is left and would be held.
+    goes_on: bool,
+    /// [`Draft::closes_nothing`].
+    closes_nothing: Vec<bool>,
     /// The values that something is read out of.
     parts: Vec<bool>,
     /// The `Drop`s that run straight after here, as their steps and what they are
@@ -169,6 +180,8 @@ impl Walk {
             while_pending: Vec::new(),
             drops: AllDrops::default(),
             end: End::Other,
+            goes_on: false,
+            closes_nothing: Vec::new(),
             parts: vec![false; values],
             next: Vec::new(),
             out: Held {
@@ -231,6 +244,7 @@ impl Walk {
                 read: self.read.items.as_slice().into(),
                 dropped: dropped.into(),
                 end: self.end,
+                goes_on: self.goes_on,
             };
             if let Some(kept) = self.labels.get_mut(label.0 as usize) {
                 *kept = Some(here);
@@ -259,7 +273,8 @@ impl Walk {
                 End::Open => self.parts.get(v.0 as usize) == Some(&false),
                 End::Other => false,
             };
-            if given_up {
+            let closes_nothing = self.closes_nothing.get(v.0 as usize) == Some(&true);
+            if given_up || closes_nothing && !self.goes_on {
                 if let Some(idle) = self.out.idle.get_mut(at) {
                     *idle = true;
                 }
@@ -274,6 +289,10 @@ impl Walk {
         if !step.falls_through() {
             self.held.clear();
             self.read.clear();
+            self.goes_on = false;
+        }
+        if let Step::Ins(ins) = step {
+            self.goes_on |= ins.calls() || ins.appends() || ins.waits();
         }
         self.operands.clear();
         step.operands(lists, &mut |v, role| self.operands.push((v, role)));
@@ -295,6 +314,7 @@ impl Walk {
         for Label(l) in &targets {
             let kept = self.labels.get(*l as usize).and_then(Option::as_ref);
             let landing = kept.ok_or(Unfit::Broken(Broken::JumpsBack))?;
+            self.goes_on |= landing.goes_on;
             // A value that one way reads and the other drops is not taken on
             // the way to the `Drop`, unless this takes it on that way. And one
             // that the jump leaves alone and that is dropped where it lands is

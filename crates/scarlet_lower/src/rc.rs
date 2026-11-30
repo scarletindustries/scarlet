@@ -1,16 +1,20 @@
-//! Perceus is the pass that adds reference counting to Core IR. It decides
-//! where each heap value is released. This is the dropping half of Lorenzen &
-//! Leijen (ICFP'22, Fig. 5), run as a pass from Core IR to Core IR. In ANF,
-//! finding a value's last use is one backward scan.
+//! The pass that states every count. A raw body goes in, and out comes one that says of each
+//! operand what becomes of the frame's reference to it, and where every other reference that
+//! the frame holds is given up. It is the dropping half of Perceus (Lorenzen and Leijen,
+//! ICFP'22, Fig. 5), and finding a value's last use is one walk back.
 //!
-//! A backward liveness walk inserts a `Drop` after each heap bind's last read.
-//! Where `If`, `Switch` and `Probe` branches split, ownership is evened out so every path
-//! releases every owned slot exactly once (Fig. 5's Δ-rule). A return gives up
-//! the value it returns, a tail call its arguments, and a jump its arguments
-//! and what the continuation it goes to owns.
+//! The frame holds one reference to each value that may be a cell, from where it is bound.
+//! Where an operand is the last to read its local, it is given. Otherwise it is lent to a
+//! place that only looks at it, and copied for one that keeps it ([`Takes`]). What ends with
+//! no operand gets a `Drop`: a value that nothing reads, and, where branches part, at the
+//! head of each what only the others read (Fig. 5's rule for a match). A jump hands over its
+//! arguments and what the continuation owns.
+//!
+//! A test that goes on in one of several ways only looks, and each way gives up what ends
+//! there. What a probe keeps it takes on a hit, and a miss leaves it.
 //!
 //! Where a run of field reads is the last use of a constructor, and the case it
-//! is in says which constructor that is, the reads and the drop behind them are
+//! is in says which constructor that is, the reads and the end of it are
 //! one [`CoreExpr::Open`]. A backend then need not count a reference for each
 //! field that the cell is about to give up.
 
@@ -18,31 +22,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::spine::{End, Frame, peel};
 use super::{
-    Atom, Cases, CoreBind, CoreExpr, CoreFn, JoinId, LocalId, PrimOp, ProbeOp, VariantRef,
+    Atom, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, JoinId, LocalId, Pass, PrimOp,
+    ProbeOp, Takes, Use, VariantRef,
 };
 use crate::program::InternalLinkError;
 use crate::typed_ir::{RTy, ResolvedPool, Shape, Shapes};
+use scarlet_ir::rty::Repr;
 use scarlet_ir::tivec::TiVec;
 
-/// Run Perceus on one lowered function. `locals` is the type of every local
-/// `lower` made for it, `dropped` which strings and Ints among them get a drop like other
-/// values do, `pool` says which of those types can be cells, `shapes`
+/// State the counts of one lowered function. `locals` is the type of every local
+/// `lower` made for it, `pool` says which of those types can be cells, `shapes`
 /// which of their constructors are, and `reached` which joins are
 /// [always reached](CoreExpr::always_reached).
-pub(crate) fn perceus(
+pub(crate) fn count(
     pool: &ResolvedPool,
     shapes: &Shapes,
     locals: &TiVec<LocalId, RTy>,
     reached: &BTreeSet<JoinId>,
-    dropped: &BTreeSet<LocalId>,
     f: CoreFn,
-) -> Result<CoreFn, InternalLinkError> {
-    let mut cx = Perceus {
+) -> Result<CoreFn<Counted>, InternalLinkError> {
+    let mut cx = Counter {
         pool,
         shapes,
         locals,
         reached,
-        dropped,
         entered: BTreeMap::new(),
         around: Vec::new(),
         plain: BTreeSet::new(),
@@ -53,11 +56,10 @@ pub(crate) fn perceus(
         body,
         ret_ty,
     } = f;
-    let (body, live) = cx.drop_pass(body)?;
-    // Params are owned on entry. Any the body doesn't read drop at its head,
-    // so the frame still releases everything it owns.
+    let (body, live) = cx.expr(body)?;
+    // The frame owns its parameters. One that nothing reads ends where it starts.
     let dead = params.iter().map(|p| p.id);
-    let body = cx.wrap_drops(dead.filter(|id| !live.contains(id)), body)?;
+    let body = cx.drops(dead.filter(|id| !live.contains(id)), body)?;
     Ok(CoreFn {
         params,
         body,
@@ -65,18 +67,20 @@ pub(crate) fn perceus(
     })
 }
 
-/// The locals live at a program point, without those in [`Perceus::around`].
+/// A body whose counts are stated.
+type Body = CoreExpr<Counted>;
+
+/// The locals live at a program point, without those in [`Counter::around`].
 /// It's a `BTreeSet` so the order drops are inserted in, and so the golden
 /// snapshots, never changes between runs.
 type Live = BTreeSet<LocalId>;
 
-struct Perceus<'p> {
+struct Counter<'p> {
     pool: &'p ResolvedPool,
     shapes: &'p Shapes,
     locals: &'p TiVec<LocalId, RTy>,
     /// The joins that every way through their body comes to.
     reached: &'p BTreeSet<JoinId>,
-    dropped: &'p BTreeSet<LocalId>,
     /// What is live where the continuation of each join in scope starts, beside
     /// its parameters and what is in [`Self::around`].
     entered: BTreeMap<JoinId, Live>,
@@ -110,21 +114,35 @@ struct Read {
 }
 
 impl Read {
-    fn frame(self) -> Frame {
-        Frame::Let {
+    fn node(self) -> Node {
+        Node::Frame(Frame::Let {
             bind: self.bind,
             rhs: Atom::prim(PrimOp::Field(self.field), vec![self.cell]),
-        }
+        })
     }
 }
 
-impl Perceus<'_> {
-    /// Whether the local gets a drop where it dies.
-    fn gets_drop(&self, id: LocalId) -> Result<bool, InternalLinkError> {
+/// What a line of a spine becomes.
+enum Node {
+    Frame(Frame),
+    /// A [`CoreExpr::Open`].
+    Open {
+        cell: LocalId,
+        variant: VariantRef,
+        fields: Vec<(u16, CoreBind)>,
+    },
+}
+
+impl Counter<'_> {
+    fn repr(&self, id: LocalId) -> Result<Repr, InternalLinkError> {
         let ty = self.locals.get(id).copied();
         let ty = ty.ok_or(InternalLinkError::UntypedLocal(id))?;
-        let drop = self.pool.gets_drop(ty)? || self.dropped.contains(&id);
-        Ok(drop && !self.plain.contains(&id))
+        Ok(self.pool.repr(ty)?)
+    }
+
+    /// Whether the frame holds a reference to what `id` is.
+    fn owns(&self, id: LocalId) -> Result<bool, InternalLinkError> {
+        Ok(self.repr(id)? == Repr::Counted && !self.plain.contains(&id))
     }
 
     fn is_around(&self, id: LocalId) -> bool {
@@ -143,12 +161,10 @@ impl Perceus<'_> {
         }
     }
 
-    /// Transform `e` and return `(e', live)`, where `live` is the locals from
-    /// outer scopes that `e'` reads, which the caller is responsible for.
-    /// Drops are inserted for locals that die inside `e`. The spine is walked
-    /// in a loop, so a long straight-line body, or a long chain of joins,
-    /// doesn't recurse on the Rust stack.
-    fn drop_pass(&mut self, mut e: CoreExpr) -> Result<(CoreExpr, Live), InternalLinkError> {
+    /// `e` with its counts, and the locals from outside it that it reads, which are for
+    /// what is around it to hold. The spine is walked in a loop, so a long straight-line
+    /// body, or a long chain of joins, doesn't recurse on the Rust stack.
+    fn expr(&mut self, mut e: CoreExpr) -> Result<(Body, Live), InternalLinkError> {
         let mut spine: Vec<Frame> = Vec::new();
         let end = loop {
             match peel(e) {
@@ -160,62 +176,62 @@ impl Perceus<'_> {
             }
         };
         let (mut out, mut live) = self.end(end)?;
-        let mut reads = Vec::new();
         while let Some(frame) = spine.pop() {
             let run = match self.part_read(frame) {
                 Ok(last) => self.opens(last, &mut spine, &live)?,
-                Err(frame) => vec![frame],
+                Err(frame) => vec![Node::Frame(frame)],
             };
-            for frame in run.into_iter().rev() {
-                out = self.frame(frame, out, &mut live, &mut reads)?;
+            for node in run.into_iter().rev() {
+                out = self.node(node, out, &mut live)?;
             }
         }
         Ok((out, live))
     }
 
-    /// `frame`, in front of `out`, where `live` is live. Leaves in `live` what is
-    /// live in front of it. `reads` is space to work in.
-    fn frame(
-        &mut self,
-        frame: Frame,
-        mut out: CoreExpr,
-        live: &mut Live,
-        reads: &mut Vec<LocalId>,
-    ) -> Result<CoreExpr, InternalLinkError> {
-        let frame = match frame {
-            // These die here: operands whose last read is this right-hand
-            // side, plus the bind itself if nothing reads it. They drop
-            // straight after it, as early as Perceus allows.
-            Frame::Let { bind, rhs } => {
-                if !live.remove(&bind.id) {
-                    out = self.wrap_drops([bind.id], out)?;
+    /// `node`, in front of `out`, where `live` is live. Leaves in `live` what is
+    /// live in front of it.
+    fn node(&mut self, node: Node, out: Body, live: &mut Live) -> Result<Body, InternalLinkError> {
+        Ok(match node {
+            Node::Frame(Frame::Let { bind, rhs }) => {
+                let dead = !live.remove(&bind.id);
+                let out = self.drops(dead.then_some(bind.id), out)?;
+                let mut uses = Vec::new();
+                rhs.for_each_use(|l, takes| uses.push((l, takes)));
+                let mut marks = Marks::new(self.passes(&uses, live)?);
+                uses.iter().for_each(|(l, _)| self.read(live, *l));
+                let rhs = rhs.map(|l| marks.next(l));
+                marks.done()?;
+                CoreExpr::Let {
+                    bind,
+                    rhs,
+                    body: Box::new(out),
                 }
-                operands(&rhs, reads);
-                let dying = reads.iter().copied();
-                let dying = dying.filter(|x| !self.is_live(live, *x));
-                out = self.wrap_drops(dying, out)?;
-                reads.iter().for_each(|x| self.read(live, *x));
-                Frame::Let { bind, rhs }
             }
             // The slot has a reference of its own.
-            Frame::SetGlobal { slot, value } => {
-                if !self.is_live(live, value) {
-                    out = self.wrap_drops([value], out)?;
-                    live.insert(value);
+            Node::Frame(Frame::SetGlobal { slot, value }) => {
+                let value = self.kept(value, live)?;
+                CoreExpr::SetGlobal {
+                    slot,
+                    value,
+                    body: Box::new(out),
                 }
-                Frame::SetGlobal { slot, value }
             }
-            Frame::Join { id, params, body } => {
+            Node::Frame(Frame::Join { id, params, body }) => {
                 let dead = params.iter().map(|p| p.id);
-                out = self.wrap_drops(dead.filter(|p| !live.contains(p)), out)?;
+                let cont = self.drops(dead.filter(|p| !live.contains(p)), out)?;
                 params.iter().for_each(|p| {
                     live.remove(&p.id);
                 });
-                let body = Box::new(self.join_body(id, *body, live)?);
-                Frame::Join { id, params, body }
+                let body = self.join_body(id, *body, live)?;
+                CoreExpr::Join {
+                    id,
+                    params,
+                    cont: Box::new(cont),
+                    body: Box::new(body),
+                }
             }
             // A field that nothing reads goes with the cell.
-            Frame::Open {
+            Node::Open {
                 cell,
                 variant,
                 mut fields,
@@ -223,17 +239,51 @@ impl Perceus<'_> {
                 fields.retain(|(_, bind)| live.remove(&bind.id));
                 self.read(live, cell);
                 if fields.is_empty() {
-                    return self.wrap_drops([cell], out);
+                    return self.drops([cell], out);
                 }
-                Frame::Open {
+                CoreExpr::Open {
+                    rc: (),
                     cell,
                     variant,
                     fields,
+                    body: Box::new(out),
                 }
             }
-            Frame::Drop { local } => return Err(InternalLinkError::DropsGiven(local)),
-        };
-        Ok(frame.wrap(out))
+        })
+    }
+
+    /// What becomes of `l`, which what comes next keeps, with `live` live behind that. Leaves
+    /// in `live` what is live in front.
+    fn kept(&self, l: LocalId, live: &mut Live) -> Result<Use, InternalLinkError> {
+        let passed = self.passes(&[(l, Takes::Keeps)], live)?;
+        self.read(live, l);
+        let passed = passed.first().copied();
+        passed.ok_or(InternalLinkError::Unmarked(l))
+    }
+
+    /// What becomes of each of `uses`, with `live` live behind them all. Of those that are
+    /// one local only the last is given. What has no cells has no reference to keep, so it is
+    /// handed on wherever it is, and lent to what looks at it.
+    fn passes(
+        &self,
+        uses: &[(LocalId, Takes)],
+        live: &Live,
+    ) -> Result<Vec<Use>, InternalLinkError> {
+        let mut later = BTreeSet::new();
+        let mut passes = Vec::with_capacity(uses.len());
+        for (l, takes) in uses.iter().rev() {
+            let last = later.insert(*l) && !self.is_live(live, *l);
+            let pass = match (takes, last) {
+                (Takes::Keeps, true) => Pass::Give,
+                (Takes::Keeps, false) if self.repr(*l)? == Repr::Word => Pass::Give,
+                (Takes::Keeps, false) => Pass::Copy,
+                (Takes::Looks | Takes::Shares, true) if self.owns(*l)? => Pass::Give,
+                (Takes::Looks | Takes::Shares, _) => Pass::Lend,
+            };
+            passes.push(Use::new(*l, pass));
+        }
+        passes.reverse();
+        Ok(passes)
     }
 
     /// The read of a field that `frame` is, when it is one of a cell whose
@@ -261,7 +311,7 @@ impl Perceus<'_> {
     }
 
     /// The run of such reads that ends in `last` and that `spine` ends in, with one
-    /// [`Frame::Open`] for those of each cell that dies in it. What is live after
+    /// [`Node::Open`] for those of each cell that dies in it. What is live after
     /// it is in `live`. The reads of a cell come together where its first is, which
     /// nothing can tell, because reads are all there is in the run.
     fn opens(
@@ -269,7 +319,7 @@ impl Perceus<'_> {
         last: Read,
         spine: &mut Vec<Frame>,
         live: &Live,
-    ) -> Result<Vec<Frame>, InternalLinkError> {
+    ) -> Result<Vec<Node>, InternalLinkError> {
         let mut run = vec![last];
         while let Some(frame) = spine.pop() {
             match self.part_read(frame) {
@@ -280,8 +330,8 @@ impl Perceus<'_> {
                 }
             }
         }
-        let mut frames: Vec<Frame> = Vec::with_capacity(run.len());
-        // Where the frame is that opens each cell that dies.
+        let mut nodes: Vec<Node> = Vec::with_capacity(run.len());
+        // Where the node is that opens each cell that dies.
         let mut opened: BTreeMap<LocalId, usize> = BTreeMap::new();
         for read in run.into_iter().rev() {
             let Read {
@@ -291,12 +341,12 @@ impl Perceus<'_> {
                 field,
             } = read;
             if self.is_live(live, cell) {
-                frames.push(read.frame());
+                nodes.push(read.node());
                 continue;
             }
-            let at = *opened.entry(cell).or_insert(frames.len());
-            let Some(Frame::Open { fields, .. }) = frames.get_mut(at) else {
-                frames.push(Frame::Open {
+            let at = *opened.entry(cell).or_insert(nodes.len());
+            let Some(Node::Open { fields, .. }) = nodes.get_mut(at) else {
+                nodes.push(Node::Open {
                     cell,
                     variant,
                     fields: vec![(field, bind)],
@@ -308,12 +358,12 @@ impl Perceus<'_> {
                 // A second read of a field is another name for it.
                 Some((f, first)) if *f == field => {
                     let rhs = Atom::Local(first.id);
-                    frames.push(Frame::Let { bind, rhs });
+                    nodes.push(Node::Frame(Frame::Let { bind, rhs }));
                 }
                 Some(_) | None => fields.insert(place, (field, bind)),
             }
         }
-        Ok(frames)
+        Ok(nodes)
     }
 
     /// The body of the join `id`, whose continuation has `live` live where it
@@ -323,109 +373,134 @@ impl Perceus<'_> {
         id: JoinId,
         body: CoreExpr,
         live: &mut Live,
-    ) -> Result<CoreExpr, InternalLinkError> {
+    ) -> Result<Body, InternalLinkError> {
         let entered = std::mem::take(live);
         let (body, in_body) = if self.reached.contains(&id) {
             self.entered.insert(id, Live::new());
             self.around.push(entered);
-            let body = self.drop_pass(body)?;
+            let body = self.expr(body)?;
             let around = self.around.pop();
             *live = around.ok_or(InternalLinkError::NotAround(id))?;
             body
         } else {
             self.entered.insert(id, entered);
-            self.drop_pass(body)?
+            self.expr(body)?
         };
         self.entered.remove(&id);
         live.extend(in_body);
         Ok(body)
     }
 
-    /// [`Self::drop_pass`], of what a spine ends in.
-    fn end(&mut self, end: End) -> Result<(CoreExpr, Live), InternalLinkError> {
+    /// [`Self::expr`], of what a spine ends in.
+    fn end(&mut self, end: End) -> Result<(Body, Live), InternalLinkError> {
         match end {
             End::Ret(value) => {
                 let mut live = Live::new();
                 self.read(&mut live, value);
-                Ok((CoreExpr::Ret(value), live))
+                Ok((CoreExpr::Ret(Use::give(value)), live))
             }
-            // The call gives up what it passes, so that needs no `Drop`. One
-            // here would come before the read.
             End::TailCall { callee, args } => {
                 let mut live = Live::new();
-                callee
-                    .local()
-                    .into_iter()
-                    .for_each(|f| self.read(&mut live, f));
-                args.iter().for_each(|x| self.read(&mut live, *x));
+                let mut marks = Marks::new(self.passed(callee.local(), &args, &mut live)?);
+                let callee: Callee<Counted> = callee.map(|l| marks.next(l));
+                let args = args.into_iter().map(|l| marks.next(l)).collect();
+                marks.done()?;
                 Ok((CoreExpr::TailCall { callee, args }, live))
             }
             // The jump hands over exactly what is live where the continuation
-            // starts, and its arguments. Everything else is dropped before it,
+            // starts, and its arguments. Everything else ends before it,
             // so nothing is released both before a jump and after it, or on
             // neither side.
             End::Jump { to, args } => {
                 let entered = self.entered.get(&to).cloned();
                 let mut live = entered.ok_or(InternalLinkError::UnboundJoin(to))?;
-                args.iter().for_each(|x| self.read(&mut live, *x));
+                let args = self.passed(None, &args, &mut live)?;
                 Ok((CoreExpr::Jump { to, args }, live))
             }
-            End::If { cond, then, els } => self.drop_if(cond, *then, *els),
+            End::If { cond, then, els } => self.branch(cond, *then, *els),
             End::Probe {
                 op,
                 args,
                 binds,
                 hit,
                 miss,
-            } => self.drop_probe(op, args, binds, *hit, *miss),
+            } => self.probe(op, args, binds, *hit, *miss),
             End::Switch {
                 scrut,
                 cases,
                 default,
-            } => self.drop_switch(scrut, cases, default),
+            } => self.switch(scrut, cases, default),
             End::NoArm => Ok((CoreExpr::NoArm, Live::new())),
         }
     }
 
-    fn drop_if(
+    /// What becomes of `first` and of each of `args`, which what comes next keeps, with
+    /// `live` live behind that. Leaves in `live` what is live in front.
+    fn passed(
+        &self,
+        first: Option<LocalId>,
+        args: &[LocalId],
+        live: &mut Live,
+    ) -> Result<Vec<Use>, InternalLinkError> {
+        let all = first.into_iter().chain(args.iter().copied());
+        let uses: Vec<(LocalId, Takes)> = all.map(|l| (l, Takes::Keeps)).collect();
+        let passed = self.passes(&uses, live)?;
+        uses.iter().for_each(|(l, _)| self.read(live, *l));
+        Ok(passed)
+    }
+
+    fn branch(
         &mut self,
         cond: LocalId,
         then: CoreExpr,
         els: CoreExpr,
-    ) -> Result<(CoreExpr, Live), InternalLinkError> {
-        let (then, mut live) = self.drop_pass(then)?;
-        let (els, live_e) = self.drop_pass(els)?;
+    ) -> Result<(Body, Live), InternalLinkError> {
+        let (then, live_t) = self.expr(then)?;
+        let (els, live_e) = self.expr(els)?;
+        let mut live = live_t.clone();
+        live.extend(&live_e);
+        self.read(&mut live, cond);
         // Both branches must release the same set, so the branch that does not
         // need a local drops it at entry.
-        let then = self.drops_at_head(without(&live_e, &live), then)?;
-        let els = self.drops_at_head(without(&live, &live_e), els)?;
-        live.extend(live_e);
-        self.read(&mut live, cond);
-        let (then, els) = (Box::new(then), Box::new(els));
+        let then = Box::new(self.drops(without(&live, &live_t), then)?);
+        let els = Box::new(self.drops(without(&live, &live_e), els)?);
+        let cond = Use::lend(cond);
         Ok((CoreExpr::If { cond, then, els }, live))
     }
 
-    /// A miss takes none of `args`, so each arm owns them all, and one that does not
-    /// read them again drops them at its head. What a hit finds and nothing reads is
-    /// put nowhere.
-    fn drop_probe(
+    /// Each way owns all of `args` that are not given on a hit, and one that does not read
+    /// them again drops them at its head. What a hit finds and nothing reads is put nowhere.
+    fn probe(
         &mut self,
         op: ProbeOp,
         args: Vec<LocalId>,
         mut binds: Vec<Option<CoreBind>>,
         hit: CoreExpr,
         miss: CoreExpr,
-    ) -> Result<(CoreExpr, Live), InternalLinkError> {
-        let (hit, mut live_h) = self.drop_pass(hit)?;
+    ) -> Result<(Body, Live), InternalLinkError> {
+        let (hit, mut live_h) = self.expr(hit)?;
         for bind in &mut binds {
             *bind = bind.filter(|b| live_h.remove(&b.id));
         }
-        let (miss, live_m) = self.drop_pass(miss)?;
+        let (miss, live_m) = self.expr(miss)?;
         let mut live = live_h.clone();
         live.extend(&live_m);
         args.iter().for_each(|x| self.read(&mut live, *x));
-        let hit = Box::new(self.drops_at_head(without(&live, &live_h), hit)?);
-        let miss = Box::new(self.drops_at_head(without(&live, &live_m), miss)?);
+        let uses = args.iter().enumerate().map(|(i, l)| (*l, op.takes(i)));
+        let uses: Vec<(LocalId, Takes)> = uses.collect();
+        let mut args = self.passes(&uses, &live_h)?;
+        let mut held = live_h;
+        for (x, (_, takes)) in args.iter_mut().zip(&uses) {
+            match takes {
+                Takes::Looks | Takes::Shares => x.pass = Pass::Lend,
+                Takes::Keeps if x.pass == Pass::Give => {
+                    held.insert(x.local);
+                }
+                Takes::Keeps => {}
+            }
+        }
+        let hit = Box::new(self.drops(without(&live, &held), hit)?);
+        let miss = Box::new(self.drops(without(&live, &live_m), miss)?);
         let probe = CoreExpr::Probe {
             op,
             args,
@@ -436,43 +511,44 @@ impl Perceus<'_> {
         Ok((probe, live))
     }
 
-    fn drop_switch(
+    fn switch(
         &mut self,
         scrut: LocalId,
-        mut cases: Cases,
-        mut default: Option<Box<CoreExpr>>,
-    ) -> Result<(CoreExpr, Live), InternalLinkError> {
+        cases: Cases,
+        default: Option<Box<CoreExpr>>,
+    ) -> Result<(Body, Live), InternalLinkError> {
         struct Case {
             says: Says,
-            body: CoreExpr,
+            body: Body,
             live: Live,
         }
         // The switch reads `scrut`, and then each case owns it. One that does not
         // read it again drops it at its head.
         let says = self.says(&cases);
-        let bodies = cases.arms_mut().into_iter().chain(default.as_deref_mut());
-        let bodies = bodies.map(|body| std::mem::replace(body, CoreExpr::NoArm));
-        let bodies: Vec<CoreExpr> = bodies.collect();
+        let mut says_of = says.iter().copied();
         let mut live_union = Live::new();
-        let mut walked = Vec::with_capacity(bodies.len());
-        for (body, says) in bodies.into_iter().zip(says) {
-            let (body, live) = self.in_case(scrut, says, |cx| cx.drop_pass(body))?;
+        let mut walk = |cx: &mut Self, body: CoreExpr| {
+            let says = says_of.next().unwrap_or(Says::Nothing);
+            let (body, live) = cx.in_case(scrut, says, |cx| cx.expr(body))?;
             live_union.extend(live.iter().copied());
-            walked.push(Case { says, body, live });
-        }
+            Ok::<Case, InternalLinkError>(Case { says, body, live })
+        };
+        let cases = cases.try_map(|body| walk(self, body))?;
+        let default = default.map(|body| walk(self, *body)).transpose()?;
         let scrut_dies = !self.is_live(&live_union, scrut);
-        let arms = cases.arms_mut().into_iter().chain(default.as_deref_mut());
-        for (arm, case) in arms.zip(walked) {
+        let finish = |cx: &mut Self, case: Case| {
             let Case { says, body, live } = case;
             let drops = without(&live_union, &live).chain(scrut_dies.then_some(scrut));
-            *arm = self.in_case(scrut, says, |cx| cx.drops_at_head(drops, body))?;
-        }
+            cx.in_case(scrut, says, |cx| cx.drops(drops, body))
+        };
+        let cases = cases.try_map(|case| finish(self, case))?;
+        let default = default.map(|case| finish(self, case)).transpose()?;
         let mut live = live_union;
         self.read(&mut live, scrut);
         let switch = CoreExpr::Switch {
-            scrut,
+            scrut: Use::lend(scrut),
             cases,
-            default,
+            default: default.map(Box::new),
         };
         Ok((switch, live))
     }
@@ -541,49 +617,79 @@ impl Perceus<'_> {
         };
     }
 
-    /// [`Self::wrap_drops`], at the head of a branch. One that stops the run gives
-    /// up nothing.
-    fn drops_at_head(
+    /// A `Drop` in front of `body` of those of `dead` that the frame holds a reference to,
+    /// in order. What stops the run gives up nothing.
+    fn drops(
         &self,
-        dead: impl IntoIterator<Item = LocalId, IntoIter: DoubleEndedIterator>,
-        body: CoreExpr,
-    ) -> Result<CoreExpr, InternalLinkError> {
-        if matches!(body, CoreExpr::NoArm) {
-            return Ok(body);
-        }
-        self.wrap_drops(dead, body)
-    }
-
-    /// Put `Drop{x}` in front of `body` for each `x` in `dead` that gets one,
-    /// going in reverse so the printed order matches `dead`.
-    fn wrap_drops(
-        &self,
-        dead: impl IntoIterator<Item = LocalId, IntoIter: DoubleEndedIterator>,
-        mut body: CoreExpr,
-    ) -> Result<CoreExpr, InternalLinkError> {
-        for local in dead.into_iter().rev() {
-            if self.gets_drop(local)? {
-                let rest = Box::new(body);
-                body = CoreExpr::Drop { local, body: rest };
+        dead: impl IntoIterator<Item = LocalId>,
+        body: Body,
+    ) -> Result<Body, InternalLinkError> {
+        let mut locals = Vec::new();
+        for l in dead {
+            if self.owns(l)? {
+                locals.push(l);
             }
         }
-        Ok(body)
+        if locals.is_empty() || matches!(body, CoreExpr::NoArm) {
+            return Ok(body);
+        }
+        let body = match into_drop(body) {
+            Ok((more, body)) => {
+                locals.extend(more);
+                body
+            }
+            Err(body) => Box::new(body),
+        };
+        let rc = ();
+        Ok(CoreExpr::Drop { rc, locals, body })
+    }
+}
+
+/// What `e` drops and what is behind that, when it is a drop.
+fn into_drop(e: Body) -> Result<(Vec<LocalId>, Box<Body>), Body> {
+    if let CoreExpr::Drop { locals, body, .. } = e {
+        Ok((locals, body))
+    } else {
+        Err(e)
+    }
+}
+
+/// What becomes of the operands of one thing, in order.
+struct Marks {
+    left: std::vec::IntoIter<Use>,
+    /// One that there was none for.
+    missed: Option<LocalId>,
+}
+
+impl Marks {
+    fn new(all: Vec<Use>) -> Marks {
+        Marks {
+            left: all.into_iter(),
+            missed: None,
+        }
+    }
+
+    /// The next, which is of `l`.
+    fn next(&mut self, l: LocalId) -> Use {
+        let next = self.left.next().filter(|x| x.local == l);
+        next.unwrap_or_else(|| {
+            self.missed = Some(l);
+            Use::lend(l)
+        })
+    }
+
+    /// Whether there was one for each operand.
+    fn done(self) -> Result<(), InternalLinkError> {
+        match self.missed {
+            Some(l) => Err(InternalLinkError::Unmarked(l)),
+            None => Ok(()),
+        }
     }
 }
 
 /// What is in `a` and not in `b`, in order.
-fn without<'l>(a: &'l Live, b: &'l Live) -> impl DoubleEndedIterator<Item = LocalId> {
+fn without<'l>(a: &'l Live, b: &'l Live) -> impl Iterator<Item = LocalId> {
     a.iter().copied().filter(|x| !b.contains(x))
-}
-
-/// Make `reads` the locals that an atom reads, in order. A repeated operand, as in
-/// `add(x, x)`, is counted once. The VM takes a reference for each operand it
-/// passes on, so the count stays right.
-fn operands(a: &Atom, reads: &mut Vec<LocalId>) {
-    reads.clear();
-    a.for_each_operand(|id| reads.push(id));
-    reads.sort_unstable();
-    reads.dedup();
 }
 
 #[cfg(test)]

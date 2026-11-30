@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use scarlet_ir::core_ir::{ConstId, FuncIdx, MAX_PARAMS, PrimOp, ProbeOp, VariantRef};
+use scarlet_ir::core_ir::{
+    ConstId, FuncIdx, MAX_PARAMS, OwnershipError, PrimOp, ProbeOp, VariantRef,
+};
 use scarlet_ir::intrinsic::Intrinsic;
 
 use crate::frame::MAX_VALUES;
@@ -272,6 +274,8 @@ pub(crate) enum Broken {
     RangeEnd(View),
     Position(View),
     NotAFunction(View),
+    /// A count that the compiler states is wrong.
+    Unverified(Box<OwnershipError>),
     CallArity {
         func: String,
         got: usize,
@@ -441,6 +445,7 @@ impl fmt::Display for BadProgram {
             Broken::RangeEnd(v) => write!(f, "a range whose end is {v:?}, not an Int"),
             Broken::Position(v) => write!(f, "an array position that is {v:?}, not an Int"),
             Broken::NotAFunction(v) => write!(f, "a call to {v:?}, which is not a function"),
+            Broken::Unverified(why) => write!(f, "{why}"),
             Broken::CallArity { func, got, want } => {
                 write!(f, "{func} called with {got} arguments, not {want}")
             }

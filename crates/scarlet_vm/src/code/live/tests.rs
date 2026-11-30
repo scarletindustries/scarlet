@@ -30,7 +30,7 @@ fn a_move_takes_a_source_nothing_reads_later() {
     assert_eq!(takes(d), [true]);
 }
 
-/// The `Drop` Perceus puts after a copy does not read the register: it
+/// A `Drop` after a copy does not read the register: it
 /// finds it empty and does nothing.
 #[test]
 fn a_move_takes_a_source_that_is_only_dropped_later() {
@@ -120,8 +120,15 @@ fn of_the_operands_that_name_one_register_only_the_last_takes_it() {
 #[test]
 fn an_argument_may_take_the_register_of_the_function_called() {
     let call = Ins::TailCallValue {
-        callee: Shared(VReg(0)),
-        args: Args::new(&[VReg(0), VReg(1)]).expect("room for two"),
+        callee: Arg::shared(VReg(0)),
+        args: Args::new(&super::super::tests::shared(&[VReg(0), VReg(1)])).expect("room for two"),
+        own: OwnRoom,
+    };
+    assert_eq!(takes(draft(2, 2, vec![call], &[])), [false, true, true]);
+    // One that no argument is takes the register it is in.
+    let call = Ins::TailCallValue {
+        callee: Arg::shared(VReg(0)),
+        args: Args::new(&super::super::tests::shared(&[VReg(1)])).expect("room for one"),
         own: OwnRoom,
     };
     assert_eq!(takes(draft(2, 2, vec![call], &[])), [true, true]);
@@ -266,7 +273,7 @@ fn a_list_of_arguments_is_decided_as_the_others_are() {
     let arg = |v| Arg::shared(VReg(v));
     d.lists.args.push(Box::new([arg(0), arg(1), arg(0)]));
     d.steps.push(Step::Ins(Ins::TailCallValueWide {
-        callee: Shared(VReg(1)),
+        callee: Arg::shared(VReg(1)),
         args: ArgList(0),
         own: OwnRoom,
     }));
@@ -366,10 +373,9 @@ fn a_drop_of_what_was_taken_does_nothing() {
     assert_eq!(idle(d), [0; 0]);
     let ins = vec![of::mv(1, 0), of::len(2, 0), of::drop(0), of::halt(1)];
     assert_eq!(idle(draft(3, 1, ins, &[])), [0; 0]);
-    let shared = Ins::Closure {
+    let shared = Ins::ToString {
         dst: Dst(VReg(1)),
-        func: scarlet_ir::core_ir::FuncIdx(0),
-        captures: crate::code::Shares::new(&[VReg(0)]).expect("room for one"),
+        a: Shared(VReg(0)),
     };
     let ins = vec![shared, of::drop(0), of::halt(1)];
     assert_eq!(idle(draft(3, 3, ins, &[])), [0; 0]);
@@ -844,7 +850,7 @@ fn a_join_takes_a_first_part_that_is_read_for_the_last_time() {
         of::open([Some(6), None], 0),
         Ins::SetGlobal {
             slot: scarlet_ir::core_ir::GlobalSlot(0),
-            src: Shared(VReg(0)),
+            src: Arg::shared(VReg(0)),
         },
     ];
     for read in reads {

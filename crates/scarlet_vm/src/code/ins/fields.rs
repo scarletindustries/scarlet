@@ -310,7 +310,6 @@ macro_rules! registers_of_one_role {
 
 registers_of_one_role! {
     Dst Role::Write;
-    Shared Role::Share;
     Taken Role::Take;
 }
 
@@ -543,8 +542,6 @@ macro_rules! several {
 several! {
     /// Registers the instruction only looks at.
     Looks LookList Role::Look;
-    /// Registers whose values the instruction shares.
-    Shares ShareList Role::Share;
 }
 
 /// Up to `N` [`Arg`]s, held in the instruction.
@@ -560,13 +557,14 @@ impl<R: Names, const N: usize> Args<R, N> {
     /// more than eight does not compile.
     const FITS: () = assert!(N <= 8);
 
-    /// `of`, each shared, or `None` when there is no room for it here.
-    pub(crate) fn new(of: &[R]) -> Option<Self> {
+    /// `of`, or `None` when there is no room for it here.
+    pub(crate) fn new(of: &[Arg<R>]) -> Option<Self> {
         let () = Self::FITS;
-        Some(Args {
-            regs: Few::new(of)?,
-            moved: 0,
-        })
+        let regs: Vec<R> = of.iter().map(|a| a.reg).collect();
+        let regs = Few::new(&regs)?;
+        let moved = of.iter().rev();
+        let moved = moved.fold(0, |bits, a| bits << 1 | u8::from(a.moved));
+        Some(Args { regs, moved })
     }
 }
 
@@ -650,10 +648,11 @@ impl<R: Names, const N: usize> Joins<R, N> {
         Some(Joins { regs, first })
     }
 
-    /// [`Self::looking`], of which it takes the first if nothing reads that behind it.
-    pub(crate) fn asking(of: &[R]) -> Option<Self> {
+    /// [`Self::looking`], of which it takes the first if nothing reads that behind it, as
+    /// `moved` says for now.
+    pub(crate) fn asking(of: &[R], moved: bool) -> Option<Self> {
         let regs = Few::new(of)?;
-        let first = First::Asks;
+        let first = if moved { First::Takes } else { First::Asks };
         Some(Joins { regs, first })
     }
 }
@@ -721,18 +720,24 @@ pub(crate) struct Sets<R, const N: usize> {
 
 impl<R: Names, const N: usize> Sets<R, N> {
     /// `sets` of `base`, when there are `N` of them and the instruction can name
-    /// their fields. Each is shared.
-    pub(crate) fn new(base: R, layout: Layout, sets: &[Assign<R>]) -> Option<Self> {
+    /// their fields.
+    pub(crate) fn new(base: Arg<R>, layout: Layout, sets: &[Assign<R>]) -> Option<Self> {
         let () = Self::FITS;
         let sets: &[Assign<R>; N] = sets.try_into().ok()?;
         let (mut at, mut values) = ([0; N], [R::UNUSED; N]);
+        let (mut moved, mut bit) = (u8::from(base.moved), 1u8);
         for ((at, value), set) in at.iter_mut().zip(&mut values).zip(sets) {
             *at = u8::try_from(set.field).ok()?;
             *value = set.value.reg;
+            bit = bit.wrapping_shl(1);
+            if set.value.moved {
+                moved |= bit;
+            }
         }
+        let base = base.reg;
         (!layout.is_long()).then_some(Sets {
             base,
-            moved: 0,
+            moved,
             layout,
             at,
             values,
@@ -829,13 +834,6 @@ impl<const N: usize> Hands for [Taken<Reg>; N] {
     }
 }
 
-impl<const N: usize> Hands for [Shared<Reg>; N] {
-    #[inline(always)]
-    fn hands(&self) -> impl ExactSizeIterator<Item = Arg<Reg>> {
-        self.iter().map(|r| Arg::shared(r.0))
-    }
-}
-
 impl<const N: usize> Hands for Args<Reg, N> {
     #[inline(always)]
     fn hands(&self) -> impl ExactSizeIterator<Item = Arg<Reg>> {
@@ -847,13 +845,6 @@ impl Hands for [Arg<Reg>] {
     #[inline(always)]
     fn hands(&self) -> impl ExactSizeIterator<Item = Arg<Reg>> {
         self.iter().copied()
-    }
-}
-
-impl Hands for [Reg] {
-    #[inline(always)]
-    fn hands(&self) -> impl ExactSizeIterator<Item = Arg<Reg>> {
-        self.iter().map(|r| Arg::shared(*r))
     }
 }
 

@@ -1,16 +1,16 @@
 fn main.f(%0:t0) -> :t0
   let %1:t0 = c0
-  let %2:t0 = IntAdd(%0, %1)
+  let %2:t0 = IntAdd(give %0, give %1)
   let %3:t0 = c1
-  let %4:t0 = IntMul(%2, %3)
-  let %5:t0 = IntSub(%4, %2)
+  let %4:t0 = IntMul(%2, give %3)
+  let %5:t0 = IntSub(give %4, give %2)
   ret %5
 
 fn main.main() -> :t0
   let %2:t0 = c1
   let %3:t0 = c1
-  let %4:t0 = IntMul(%2, %3)
-  let %5:t0 = IntSub(%4, %2)
+  let %4:t0 = IntMul(%2, give %3)
+  let %5:t0 = IntSub(give %4, give %2)
   ret %5
 
 toplevel:

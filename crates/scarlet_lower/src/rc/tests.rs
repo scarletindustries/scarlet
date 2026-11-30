@@ -1,14 +1,22 @@
 use super::*;
-use crate::testkit::ownership::{Body, Drops, NEEDED};
+use crate::testkit::ownership::{self, Body};
 use crate::testkit::{
-    FIELDS, bind, bound, ctor, field, func, iff, join, jump, local, ownership, probe, ret, switch,
-    switch_on, tail_call, variant,
+    FIELDS, bind, bound, ctor, field, func, iff, join, jump, local, probe, ret, switch, switch_on,
+    tail_call, variant,
 };
 use crate::{Callee, CaptureIdx, ConstId, FuncIdx, GlobalSlot, Load};
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
 
-/// The same kind of arena the elaborator hands `perceus` in the real
+mod changes;
+mod ways;
+
+use changes::{change, changes};
+use ways::{Ways, Wrong};
+
+type Expr = CoreExpr<Counted>;
+
+/// The same kind of arena the elaborator hands the pass in the real
 /// pipeline.
 fn pool() -> ResolvedPool {
     ResolvedPool::new(PrimIds::default())
@@ -24,20 +32,20 @@ fn word(p: &mut ResolvedPool, id: i32) -> RTy {
     p.mk_con(TypeId(id), Repr::Word, &[]).unwrap()
 }
 
-/// `Int`, which gets no `Drop`.
+/// `Int`.
 fn int_ty(p: &mut ResolvedPool) -> RTy {
     let int = p.prims().int;
     p.mk_con(int, Repr::Counted, &[]).unwrap()
 }
 
-/// Every drop in `e`.
-fn drops(e: &CoreExpr) -> Vec<LocalId> {
+/// Every local that a drop in `e` is of.
+fn drops(e: &Expr) -> Vec<LocalId> {
     let mut out = Vec::new();
     let mut work = vec![e];
     while let Some(e) = work.pop() {
         match e {
-            CoreExpr::Drop { local, body } => {
-                out.push(*local);
+            CoreExpr::Drop { locals, body, .. } => {
+                out.extend(locals);
                 work.push(body);
             }
             CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
@@ -62,11 +70,11 @@ fn drops(e: &CoreExpr) -> Vec<LocalId> {
     out
 }
 
-fn count_drops(e: &CoreExpr) -> usize {
+fn count_drops(e: &Expr) -> usize {
     drops(e).len()
 }
 
-fn find_drop(e: &CoreExpr, id: LocalId) -> bool {
+fn find_drop(e: &Expr, id: LocalId) -> bool {
     drops(e).contains(&id)
 }
 
@@ -74,15 +82,8 @@ fn run(
     pool: &ResolvedPool,
     locals: &TiVec<LocalId, RTy>,
     f: CoreFn,
-) -> Result<CoreFn, InternalLinkError> {
-    super::perceus(
-        pool,
-        &shapes(),
-        locals,
-        &f.body.always_reached(),
-        &BTreeSet::new(),
-        f,
-    )
+) -> Result<CoreFn<Counted>, InternalLinkError> {
+    count(pool, &shapes(), locals, &f.body.always_reached(), f)
 }
 
 /// Type 0 is the one that the tests' constructors are of.
@@ -99,20 +100,19 @@ fn fields(ty: TypeId) -> Vec<usize> {
 
 /// Run the pass with every bind's type in the table, the way `lower`
 /// hands it over.
-fn perceus(pool: &ResolvedPool, f: CoreFn) -> CoreFn {
+fn counted(pool: &ResolvedPool, f: CoreFn) -> CoreFn<Counted> {
     run(pool, &types_of(&f), f).expect("every local is typed")
 }
 
 /// The checker finds nothing wrong with `f`.
-fn checked(pool: &ResolvedPool, f: &CoreFn, body: Body) {
-    let needed = NEEDED;
-    ownership::check(pool, &fields, f, body, needed).unwrap_or_else(|why| panic!("{why}\n{f}"));
+fn checked(pool: &ResolvedPool, f: &CoreFn<Counted>, body: Body) {
+    ownership::check(pool, &fields, f, body).unwrap_or_else(|why| panic!("{why}\n{f}"));
 }
 
-/// What `perceus` makes of `f`, as the lines it prints, without the types. It
+/// What the pass makes of `f`, as the lines it prints, without the types. It
 /// has to pass the checker.
 fn lines(pool: &ResolvedPool, f: CoreFn) -> Vec<String> {
-    let f = perceus(pool, f);
+    let f = counted(pool, f);
     checked(pool, &f, Body::Function);
     let text = f.body.to_string();
     let untyped = |l: &str| {
@@ -145,17 +145,14 @@ fn types_of(f: &CoreFn) -> TiVec<LocalId, RTy> {
                 all.extend(params);
                 work.extend([&**cont, &**body]);
             }
-            CoreExpr::SetGlobal { body, .. } | CoreExpr::Drop { body, .. } => work.push(body),
+            CoreExpr::SetGlobal { body, .. } => work.push(body),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::If { then, els, .. } => work.extend([&**then, &**els]),
             CoreExpr::Probe {
                 binds, hit, miss, ..
             } => {
                 all.extend(binds.iter().flatten());
                 work.extend([&**hit, &**miss]);
-            }
-            CoreExpr::Open { fields, body, .. } => {
-                all.extend(fields.iter().map(|(_, b)| *b));
-                work.push(body);
             }
             CoreExpr::Switch { cases, default, .. } => {
                 work.extend(cases.arms());
@@ -185,10 +182,10 @@ fn call(args: &[u32]) -> Atom {
     }
 }
 
-/// A toplevel gives up its own reference to what it stores in a global, at its
-/// last use. The slot has another.
+/// A toplevel gives a global what it reads for the last time there, and a copy of what it
+/// reads again.
 #[test]
-fn a_stored_value_is_dropped_where_the_toplevel_last_reads_it() {
+fn a_global_is_given_what_the_toplevel_reads_no_more() {
     let mut pool = pool();
     let obj = con(&mut pool, 7);
     let store = |slot, value, rest| CoreExpr::SetGlobal {
@@ -202,7 +199,7 @@ fn a_stored_value_is_dropped_where_the_toplevel_last_reads_it() {
         call(&[]),
         bound(bind(1, obj), call(&[]), body),
     );
-    let f = perceus(&pool, func(Vec::new(), body, obj));
+    let f = counted(&pool, func(Vec::new(), body, obj));
     checked(&pool, &f, Body::Toplevel);
     let text = f.body.to_string();
     let lines: Vec<&str> = text.lines().skip(2).collect();
@@ -210,10 +207,8 @@ fn a_stored_value_is_dropped_where_the_toplevel_last_reads_it() {
         lines,
         [
             "set global0 = %0",
-            "drop %0",
-            "set global1 = %1",
+            "set global1 = copy %1",
             "let %2:0 = ctor 0.0(%1)",
-            "drop %1",
             "ret %2",
         ]
     );
@@ -258,22 +253,16 @@ fn a_case_takes_its_scrutinee_apart_where_it_dies() {
             "    drop %0",
             "    open %1 0.0(1: %5)",
             "    let %6 = call self(%5)",
-            "    drop %5",
             "    let %7 = ctor 0.0(%6)",
-            "    drop %6",
             "    ret %7",
             "  | 0.1 ->",
             "    ret %0",
             "  | 0.2 ->",
             "    drop %0",
             "    open %1 0.2(0: %20, 1: %21)",
-            "    let %22 = %20",
+            "    let %22 = copy %20",
             "    let %23 = ctor 0.0(%20, %21, %22)",
-            "    drop %20",
-            "    drop %21",
-            "    drop %22",
             "    ret %23",
-            // Only the constructor without fields that no case names is left.
             "  | _ ->",
             "    drop %0",
             "    let %30 = call fn#0()",
@@ -297,14 +286,11 @@ fn a_case_takes_its_scrutinee_apart_where_it_dies() {
             "switch %1",
             "  | 0.0, 0.2 ->",
             "    drop %0",
-            "    let %9 = Field(0)(%1)",
-            "    drop %1",
+            "    let %9 = Field(0)(give %1)",
             "    ret %9",
             "  | _ ->",
             "    let %14 = Field(1)(%1)",
             "    let %16 = ctor 0.0(%0, %1, %14)",
-            "    drop %0",
-            "    drop %14",
             "    ret %16",
         ]
     );
@@ -337,13 +323,9 @@ fn a_cell_is_taken_apart_at_its_last_run_of_reads() {
             "        open %0 0.0(1: %2, 2: %4)",
             "        open %1 0.2(1: %3)",
             "        let %6 = ctor 0.0(%2, %3, %4)",
-            "        drop %2",
-            "        drop %3",
-            "        drop %4",
             "        ret %6",
             "      | _ ->",
-            "        drop %0",
-            "        drop %1",
+            "        drop %0, %1",
             "        ret %9",
             "  | _ ->",
             "    drop %0",
@@ -367,12 +349,10 @@ fn a_cell_is_taken_apart_at_its_last_run_of_reads() {
             "  | 0.0 ->",
             "    let %2 = Field(0)(%0)",
             "    let %5 = call fn#0()",
+            "    drop %5",
             "    open %0 0.0(1: %3)",
             "    let %6 = ctor 0.0(%2, %3)",
-            "    drop %2",
-            "    drop %3",
             "    ret %6",
-            // Nothing is given up where the run stops.
             "  | _ ->",
             "    no arm",
         ]
@@ -438,10 +418,10 @@ fn what_is_for_constructors_with_no_fields_drops_nothing() {
         (vec![1], field(bind(2, t), 0, 0, ret(1))),
     ];
     let body = switch_on(0, Cases::Variant { ty, arms }, Some(ret(1)));
-    let got = perceus(&pool, func(vec![bind(0, t), bind(1, int)], body, int));
+    let got = counted(&pool, func(vec![bind(0, t), bind(1, int)], body, int));
     assert_eq!(
         drops(&got.body),
-        [local(0), local(0), local(2), local(0)].to_vec(),
+        [local(0), local(2), local(0)].to_vec(),
         "{got}"
     );
     // Ints, Floats and texts say nothing.
@@ -454,7 +434,7 @@ fn what_is_for_constructors_with_no_fields_drops_nothing() {
         Cases::Text(vec![(vec![ConstId(1)], ret(1)), (vec![], ret(1))]),
     ] {
         let body = switch_on(0, cases, Some(ret(1)));
-        let got = perceus(&pool, func(vec![bind(0, t), bind(1, int)], body, int));
+        let got = counted(&pool, func(vec![bind(0, t), bind(1, int)], body, int));
         assert_eq!(drops(&got.body), [local(0); 3].to_vec(), "{got}");
     }
 }
@@ -474,16 +454,15 @@ fn a_loop_drops_what_a_turn_made() {
     let got = lines(&pool, f);
     assert_eq!(
         got[2..5],
-        ["let %4 = call fn#0(%2, %3)", "drop %2", "drop %3"]
+        ["let %4 = call fn#0(%2, %3)", "if %0", "  drop %0, %4",]
     );
     assert_eq!(got.iter().filter(|l| l.contains("drop")).count(), 2);
 }
 
-/// A tail call reads its arguments before its frame's references go, so
-/// no argument is dropped ahead of it: that drop would come before the
-/// read. Other locals the frame holds still drop as usual.
+/// A tail call is given its arguments and the value that it calls, so none of them is dropped
+/// in front of it. Whatever else the frame holds is.
 #[test]
-fn a_tail_call_argument_is_not_dropped_before_the_call() {
+fn a_tail_call_is_given_what_it_passes() {
     let mut pool = pool();
     let list = con(&mut pool, 99);
     for callee in [
@@ -493,22 +472,92 @@ fn a_tail_call_argument_is_not_dropped_before_the_call() {
     ] {
         let body = bound(bind(1, list), ctor(&[0]), tail_call(callee, &[1]));
         let f = func(vec![bind(0, list), bind(2, list)], body, list);
-        let f = perceus(&pool, f);
+        let f = counted(&pool, f);
         checked(&pool, &f, Body::Function);
         assert!(!find_drop(&f.body, local(1)), "{}", f.body);
-        assert!(find_drop(&f.body, local(0)), "{}", f.body);
         let called = callee == Callee::Local(local(2));
         assert_eq!(find_drop(&f.body, local(2)), !called, "{}", f.body);
     }
 }
 
+/// An Int ends like any other value, because a big one is a cell: at the operator that reads
+/// it last, or where it is dropped. A value that can be no cell is lent to what looks at it
+/// and handed to what keeps it, wherever that is.
 #[test]
-fn no_drop_for_unboxed_prims() {
+fn an_int_ends_and_a_word_does_not() {
     let mut pool = pool();
-    let int = int_ty(&mut pool);
-    let body = bound(bind(1, int), Atom::Const(ConstId(0)), ret(1));
-    let f = perceus(&pool, func(vec![bind(0, int)], body, int));
-    assert_eq!(count_drops(&f.body), 0);
+    let (int, flag, t) = (int_ty(&mut pool), word(&mut pool, 98), con(&mut pool, 99));
+    let add = |a, b| Atom::prim(PrimOp::IntAdd, vec![local(a), local(b)]);
+    let body = bound(
+        bind(2, int),
+        add(0, 1),
+        bound(bind(3, int), add(0, 2), ret(3)),
+    );
+    let f = func(vec![bind(0, int), bind(1, int), bind(4, int)], body, int);
+    let got = lines(&pool, f);
+    let want = [
+        "drop %4",
+        "let %2 = IntAdd(%0, give %1)",
+        "let %3 = IntAdd(give %0, give %2)",
+        "ret %3",
+    ];
+    assert_eq!(got, want);
+    // One local twice ends at the last of the two.
+    let body = bound(bind(2, int), add(0, 0), ret(2));
+    let got = lines(&pool, func(vec![bind(0, int)], body, int));
+    assert_eq!(got[0], "let %2 = IntAdd(%0, give %0)");
+    let not = Atom::prim(PrimOp::Not, vec![local(0)]);
+    let body = bound(
+        bind(2, t),
+        ctor(&[0, 0, 1]),
+        bound(bind(3, flag), not, ret(2)),
+    );
+    let got = lines(&pool, func(vec![bind(0, flag), bind(1, t)], body, t));
+    let want = [
+        "let %2 = ctor 0.0(%0, %0, %1)",
+        "let %3 = Not(%0)",
+        "ret %2",
+    ];
+    assert_eq!(got, want);
+}
+
+/// What keeps its operands is given each at its last place, and copied any before. A closure
+/// that is called comes in front of what it is called with.
+#[test]
+fn of_the_places_of_one_local_the_last_is_given() {
+    let mut pool = pool();
+    let string = pool.prims().string;
+    let t = pool.mk_con(string, Repr::Counted, &[]).unwrap();
+    let one = |rhs| {
+        let body = bound(bind(3, t), rhs, ret(3));
+        let params = vec![bind(0, t), bind(1, t), bind(2, t)];
+        lines(&pool, func(params, body, t))
+    };
+    let prim = |op, args: &[u32]| Atom::prim(op, args.iter().copied().map(local).collect());
+    let tuple = one(prim(PrimOp::MakeTuple, &[0, 1, 0, 2]));
+    assert_eq!(tuple[0], "let %3 = MakeTuple(copy %0, %1, %0, %2)");
+    let called = one(Atom::Call {
+        callee: Callee::Local(local(0)),
+        args: vec![local(1), local(0)],
+    });
+    assert_eq!(called[..2], ["drop %2", "let %3 = call copy %0(%1, %0)"]);
+    let update = one(Atom::Update {
+        base: local(0),
+        variant: variant(),
+        sets: vec![(0, local(1)), (1, local(0)), (2, local(2))],
+    });
+    assert_eq!(
+        update[0],
+        "let %3 = update 0.0(..copy %0, 0: %1, 1: %0, 2: %2)"
+    );
+    // A place that keeps in front of one that looks, and the other way round.
+    let joined = one(prim(PrimOp::StringConcat, &[0, 0]));
+    assert_eq!(joined[1], "let %3 = StringConcat(copy %0, give %0)");
+    let set = Atom::Intrinsic {
+        intrinsic: scarlet_ir::intrinsic::Intrinsic::MapDelete,
+        args: vec![local(0), local(1)],
+    };
+    assert_eq!(one(set)[1], "let %3 = MapDelete(%0, give %1)");
 }
 
 /// A heap local bound to a call's result that nothing reads is dropped where it
@@ -531,30 +580,33 @@ fn branches_equalise_ownership() {
     let int = int_ty(&mut pool);
     let params = vec![bind(0, t), bind(1, int)];
     let els = tail_call(Callee::Known(FuncIdx(0)), &[]);
-    let f = perceus(&pool, func(params, iff(1, ret(0), els), t));
+    let f = counted(&pool, func(params, iff(1, ret(0), els), t));
     let CoreExpr::If { then, els, .. } = &f.body else {
         panic!()
     };
-    assert_eq!(count_drops(then), 0, "then reads %0 as its return value");
-    assert_eq!(count_drops(els), 1, "els drops %0 at head");
+    assert!(
+        !find_drop(then, local(0)),
+        "then reads %0 as its return value"
+    );
+    assert!(find_drop(els, local(0)), "els drops %0 at its head");
 }
 
 /// A value whose type is a variable is dropped like any other that may be a
-/// cell, and one of a type that is never a cell is not.
+/// cell, and so is an Int. One of a type that is never a cell is not.
 #[test]
 fn a_value_of_a_variable_type_is_dropped() {
     let mut pool = pool();
     let generic = pool.mk_bound(0).unwrap();
     let int = int_ty(&mut pool);
     let (t, flag) = (con(&mut pool, 99), word(&mut pool, 98));
-    for (ty, want) in [(generic, 1), (t, 1), (int, 0), (flag, 0)] {
+    for (ty, want) in [(generic, 1), (t, 1), (int, 1), (flag, 0)] {
         let params = vec![bind(0, ty), bind(1, int)];
-        let f = perceus(&pool, func(params, ret(1), int));
+        let f = counted(&pool, func(params, ret(1), int));
         assert_eq!(count_drops(&f.body), want, "{f}");
         // Whatever gives it.
         for rhs in [call(&[]), Atom::Load(Load::Capture(CaptureIdx(0)))] {
             let body = bound(bind(0, ty), rhs, ret(1));
-            let f = perceus(&pool, func(vec![bind(1, int)], body, int));
+            let f = counted(&pool, func(vec![bind(1, int)], body, int));
             assert_eq!(count_drops(&f.body), want, "{f}");
         }
     }
@@ -575,10 +627,10 @@ fn jumps_equalise_ownership() {
         [
             "join j0() after",
             "  if %1",
-            "    drop %2",
+            "    drop %1, %2",
             "    jump j0()",
             "  else",
-            "    drop %0",
+            "    drop %0, %1",
             "    ret %2",
             "ret %0",
         ]
@@ -596,8 +648,8 @@ fn a_local_the_continuation_reads_is_dropped_there() {
     let params = vec![bind(0, t), bind(1, int)];
     let body = join(0, Vec::new(), iff(1, jump(0, &[]), jump(0, &[])), cont);
     let got = lines(&pool, func(params, body, int));
-    assert_eq!(got[5..], ["let %2 = call fn#0(%0)", "drop %0", "ret %2"]);
-    assert!(!got[..5].iter().any(|l| l.contains("drop")), "{got:?}");
+    assert_eq!(got[7..], ["let %2 = call fn#0(%0)", "ret %2"]);
+    assert!(!got.iter().any(|l| l.contains("drop %0")), "{got:?}");
 }
 
 /// Inside the body of a join that gives a value, what dies there is dropped
@@ -623,16 +675,15 @@ fn the_body_of_a_join_drops_what_dies_in_it() {
         [
             "join j0(%5) after",
             "  if %1",
-            "    let %3 = call fn#0(%0)",
+            "    drop %1",
+            "    let %3 = call fn#0(copy %0)",
             "    let %4 = call fn#0(%3, %0)",
-            "    drop %0",
-            "    drop %3",
             "    jump j0(%4)",
             "  else",
             "    drop %0",
             "    jump j0(%1)",
             "let %6 = call fn#0(%2)",
-            "drop %2",
+            "drop %6",
             "ret %5",
         ]
     );
@@ -657,14 +708,13 @@ fn a_jump_hands_over_its_arguments() {
         [
             "join j0(%4, %5, %6) after",
             "  if %1",
-            "    jump j0(%0, %2, %2)",
+            "    drop %1",
+            "    jump j0(copy %0, copy %2, %2)",
             "  else",
-            "    jump j0(%2, %0, %2)",
-            "drop %5",
-            "drop %6",
+            "    drop %1",
+            "    jump j0(copy %2, copy %0, %2)",
+            "drop %5, %6",
             "let %7 = call fn#0(%4, %0)",
-            "drop %0",
-            "drop %4",
             "ret %7",
         ]
     );
@@ -699,17 +749,15 @@ fn a_jump_past_a_join_drops_what_its_continuation_owned() {
             "  join j1() after",
             "    switch %0",
             "      | 0.0 ->",
-            "        drop %0",
+            "        drop %1, %0",
             "        jump j1()",
             "      | _ ->",
-            "        drop %0",
-            "        drop %2",
+            "        drop %0, %2",
             "        jump j0(%1)",
             "  let %6 = call fn#0(%2)",
-            "  drop %2",
             "  jump j0(%6)",
+            "drop %7",
             "let %8 = call fn#0(%3)",
-            "drop %3",
             "ret %8",
         ]
     );
@@ -731,13 +779,20 @@ fn a_scrutinee_that_is_read_after_the_join_is_kept() {
     let cont = bound(bind(3, int), call(&[0, 2]), ret(3));
     let body = join(0, vec![bind(2, t)], matched, cont);
     let got = lines(&pool, func(vec![bind(0, t)], body, int));
-    let dropped: Vec<&str> = got
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| l.contains("drop"))
-        .collect();
-    assert_eq!(dropped, ["drop %0", "drop %2"], "{got:?}");
-    assert_eq!(got[got.len() - 2], "drop %2");
+    assert_eq!(
+        got,
+        [
+            "join j0(%2) after",
+            "  switch %0",
+            "    | 0.0 ->",
+            "      let %1 = Field(0)(%0)",
+            "      jump j0(%1)",
+            "    | 0.1, 0.2, 0.3 ->",
+            "      jump j0(copy %0)",
+            "let %3 = call fn#0(%0, %2)",
+            "ret %3",
+        ]
+    );
 }
 
 /// A jump to a join that is not around it is refused, from a continuation and
@@ -1107,31 +1162,27 @@ fn functions(mut each: impl FnMut(u64, &ResolvedPool, &CoreFn)) {
     }
 }
 
-/// Whether each drop in `e` is of something that could not have been dropped
-/// before: what the line in front of it reads or makes, or, where a branch
-/// starts, something that another branch needs, or what the branch is on.
-/// `starts` is what may die where `e` starts, when that is known. Nothing in `e` reads a
-/// field that nothing reads.
-fn drops_are_early(mut e: &CoreExpr, starts: Option<Live>) -> bool {
+/// Whether each drop in `e` is of something that could not have ended before: what the
+/// line in front of it makes, or, where a branch starts, something that another branch
+/// needs, or what the branch is on. What a line reads last it is given. `starts` is what may
+/// die where `e` starts, when that is known. Nothing in `e` reads a field that nothing reads.
+fn drops_are_early(mut e: &Expr, starts: Option<Live>) -> bool {
     let mut may = starts;
     loop {
         match e {
-            CoreExpr::Drop { local, body } => {
-                let late = may.as_ref().is_some_and(|may| !may.contains(local));
-                if late {
+            CoreExpr::Drop { locals, body, .. } => {
+                let late = |may: &Live| locals.iter().any(|l| !may.contains(l));
+                if may.as_ref().is_some_and(late) {
                     return false;
                 }
                 e = body;
             }
-            CoreExpr::Let { bind, rhs, body } => {
-                let mut here = Vec::new();
-                operands(rhs, &mut here);
-                here.push(bind.id);
-                may = Some(here.into_iter().collect());
+            CoreExpr::Let { bind, body, .. } => {
+                may = Some(Live::from([bind.id]));
                 e = body;
             }
-            CoreExpr::SetGlobal { value, body, .. } => {
-                may = Some(Live::from([*value]));
+            CoreExpr::SetGlobal { body, .. } => {
+                may = Some(Live::new());
                 e = body;
             }
             CoreExpr::Join {
@@ -1144,9 +1195,9 @@ fn drops_are_early(mut e: &CoreExpr, starts: Option<Live>) -> bool {
                 e = cont;
             }
             CoreExpr::If { cond, then, els } => {
-                let with = |other: &CoreExpr| {
+                let with = |other: &Expr| {
                     let mut may = needed(other)?;
-                    may.insert(*cond);
+                    may.insert(cond.local);
                     Some(may)
                 };
                 return drops_are_early(then, with(els)) && drops_are_early(els, with(then));
@@ -1155,9 +1206,9 @@ fn drops_are_early(mut e: &CoreExpr, starts: Option<Live>) -> bool {
             CoreExpr::Probe {
                 args, hit, miss, ..
             } => {
-                let with = |other: &CoreExpr| {
+                let with = |other: &Expr| {
                     let mut may = needed(other)?;
-                    may.extend(args);
+                    may.extend(args.iter().map(|x| x.local));
                     Some(may)
                 };
                 return drops_are_early(hit, with(miss)) && drops_are_early(miss, with(hit));
@@ -1174,7 +1225,7 @@ fn drops_are_early(mut e: &CoreExpr, starts: Option<Live>) -> bool {
                 let arms: Vec<_> = cases.arms().into_iter().chain(default.as_deref()).collect();
                 return (0..arms.len()).all(|i| {
                     let mut others = arms.iter().enumerate().filter(|(j, _)| *j != i);
-                    let may = others.try_fold(Live::from([*scrut]), |mut may, (_, other)| {
+                    let may = others.try_fold(Live::from([scrut.local]), |mut may, (_, other)| {
                         may.extend(needed(other)?);
                         Some(may)
                     });
@@ -1212,10 +1263,8 @@ fn take_unread(e: &mut CoreExpr) -> bool {
             any = true;
         }
         match e {
-            CoreExpr::Let { body, .. }
-            | CoreExpr::SetGlobal { body, .. }
-            | CoreExpr::Drop { body, .. }
-            | CoreExpr::Open { body, .. } => work.push(body),
+            CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { id, cont, body, .. } => {
                 if never.contains(id) {
                     **cont = CoreExpr::NoArm;
@@ -1269,7 +1318,7 @@ fn all_read(e: &CoreExpr) -> (Live, BTreeSet<JoinId>) {
                 read.insert(*value);
                 work.push(body);
             }
-            CoreExpr::Drop { body, .. } | CoreExpr::Open { body, .. } => work.push(body),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { id, cont, body, .. } => {
                 conts.insert(*id, &**cont);
                 work.push(body);
@@ -1341,10 +1390,8 @@ fn runs(e: &CoreExpr) -> Runs {
             e = body;
         }
         match e {
-            CoreExpr::SetGlobal { body, .. }
-            | CoreExpr::Drop { body, .. }
-            | CoreExpr::Open { body, .. }
-            | CoreExpr::Let { body, .. } => work.push(body),
+            CoreExpr::SetGlobal { body, .. } | CoreExpr::Let { body, .. } => work.push(body),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
             CoreExpr::If {
                 then: a, els: b, ..
@@ -1367,7 +1414,7 @@ fn runs(e: &CoreExpr) -> Runs {
 
 /// Whether each `open` in `e` is of fields that one of `runs` read, and stands where
 /// that run stood.
-fn opens_stand_where_they_read(e: &CoreExpr, runs: &Runs) -> bool {
+fn opens_stand_where_they_read(e: &Expr, runs: &Runs) -> bool {
     let mut work = vec![e];
     // The runs that are over, and those that have not begun, as far as a walk that comes
     // to the parts of `e` in any order can say. A run is on one spine.
@@ -1415,12 +1462,98 @@ fn opens_stand_where_they_read(e: &CoreExpr, runs: &Runs) -> bool {
     true
 }
 
-/// What `e` reads or drops, unless it jumps out: what the continuation needs is
-/// not known here.
-fn needed(e: &CoreExpr) -> Option<Live> {
-    let free = ownership::free(e);
-    let inside = free.jumps.is_empty();
-    inside.then_some(free.named)
+/// What `e` reads or drops of what is bound outside it, unless it jumps out: what the
+/// continuation needs is not known here.
+fn needed(e: &Expr) -> Option<Live> {
+    let (mut named, mut bound) = (Live::new(), Live::new());
+    let (mut jumps, mut conts) = (BTreeSet::new(), BTreeMap::new());
+    let mut work = vec![e];
+    while let Some(e) = work.pop() {
+        match e {
+            CoreExpr::Let { bind, rhs, body } => {
+                bound.insert(bind.id);
+                rhs.for_each_operand(|l| {
+                    named.insert(l);
+                });
+                work.push(body);
+            }
+            CoreExpr::SetGlobal { value, body, .. } => {
+                named.insert(value.local);
+                work.push(body);
+            }
+            CoreExpr::Drop { locals, body, .. } => {
+                named.extend(locals);
+                work.push(body);
+            }
+            CoreExpr::Open {
+                cell, fields, body, ..
+            } => {
+                named.insert(*cell);
+                bound.extend(fields.iter().map(|(_, b)| b.id));
+                work.push(body);
+            }
+            CoreExpr::Join {
+                id,
+                params,
+                cont,
+                body,
+            } => {
+                bound.extend(params.iter().map(|p| p.id));
+                // What nothing jumps to does not count.
+                conts.insert(*id, &**cont);
+                work.push(body);
+            }
+            CoreExpr::If { cond, then, els } => {
+                named.insert(cond.local);
+                work.extend([&**then, &**els]);
+            }
+            CoreExpr::Probe {
+                args,
+                binds,
+                hit,
+                miss,
+                ..
+            } => {
+                named.extend(args.iter().map(|x| x.local));
+                bound.extend(binds.iter().flatten().map(|b| b.id));
+                work.extend([&**hit, &**miss]);
+            }
+            CoreExpr::Switch {
+                scrut,
+                cases,
+                default,
+            } => {
+                named.insert(scrut.local);
+                work.extend(cases.arms());
+                work.extend(default.as_deref());
+            }
+            CoreExpr::NoArm => {}
+            CoreExpr::Ret(value) => {
+                named.insert(value.local);
+            }
+            CoreExpr::TailCall { callee, args } => {
+                named.extend(callee.operand().iter().chain(args).map(|x| x.local));
+            }
+            CoreExpr::Jump { to, args } => {
+                named.extend(args.iter().map(|x| x.local));
+                jumps.insert(*to);
+                work.extend(conts.remove(to));
+            }
+        }
+    }
+    let inside = jumps.iter().all(|to| declared(e).contains(to));
+    inside.then(|| named.difference(&bound).copied().collect())
+}
+
+/// The joins that are declared in `e`.
+fn declared(e: &Expr) -> BTreeSet<JoinId> {
+    let mut all = BTreeSet::new();
+    ownership::each(&mut e.clone(), &mut |e| {
+        if let CoreExpr::Join { id, .. } = e {
+            all.insert(*id);
+        }
+    });
+    all
 }
 
 /// Whatever the function, every way through it gives up each value once and
@@ -1429,11 +1562,11 @@ fn needed(e: &CoreExpr) -> Option<Live> {
 fn every_way_gives_up_each_value_once() {
     let mut seen = [0; 8];
     functions(|seed, p, f| {
-        let got = perceus(p, f.clone());
-        let checked = ownership::check(p, &fields, &got, Body::Function, NEEDED);
+        let got = counted(p, f.clone());
+        let checked = ownership::check(p, &fields, &got, Body::Function);
         assert_eq!(checked, Ok(()), "{seed}:\n{got}");
         let plain = without_unread(f);
-        let plain_got = perceus(p, plain.clone());
+        let plain_got = counted(p, plain.clone());
         let early = drops_are_early(&plain_got.body, Some(all_params(f)));
         assert!(early, "{seed}:\n{plain_got}");
         let in_place = opens_stand_where_they_read(&plain_got.body, &runs(&plain.body));
@@ -1451,31 +1584,47 @@ fn every_way_gives_up_each_value_once() {
     assert!(seen.iter().all(|n| *n > 5000), "{seen:?}");
 }
 
-fn all_params(f: &CoreFn) -> Live {
-    f.params.iter().map(|p| p.id).collect()
+/// The checker says of a function, and of each that has one count of it changed, what going
+/// through every way says. Where a way stops the run the checker may ask for more.
+#[test]
+fn the_checker_agrees_with_every_way() {
+    let (mut same, mut stricter, mut long) = ([0usize; 2], 0usize, 0usize);
+    functions(|seed, p, f| {
+        // Each has some tens of counts.
+        if seed % 20 != 0 {
+            return;
+        }
+        let got = counted(p, f.clone());
+        let stops = got.body.to_string().contains("no arm");
+        let mut agree = |f: &CoreFn<Counted>, what: &dyn Fn() -> String| {
+            let ways = Ways::check(p, &fields, f);
+            if ways == Err(Wrong::Long) {
+                long += 1;
+                return;
+            }
+            let checker = ownership::counts(p, &fields, f, Body::Function);
+            if checker.is_ok() == ways.is_ok() {
+                same[usize::from(ways.is_ok())] += 1;
+                return;
+            }
+            let more = ways.is_ok() && stops;
+            assert!(more, "{seed} {}: {ways:?} {checker:?}\n{f}", what());
+            stricter += 1;
+        };
+        agree(&got, &String::new);
+        for (place, l, how) in changes(&got) {
+            let mut changed = got.clone();
+            change(&mut changed, place, how);
+            agree(&changed, &|| format!("{l} {how:?}"));
+        }
+    });
+    assert!(same.iter().all(|n| *n > 10_000), "{same:?}");
+    assert!(long < same[0] / 100, "{long} {same:?}");
+    assert!(stricter < same[0] / 100, "{stricter} {same:?}");
 }
 
-/// The pass is where drops come from, so a function that has one already is one
-/// that something else was wrong with.
-#[test]
-fn a_function_with_a_drop_is_refused() {
-    let mut p = pool();
-    let t = con(&mut p, 7);
-    let drop = |local, body| CoreExpr::Drop {
-        local: LocalId(local),
-        body: Box::new(body),
-    };
-    for body in [
-        drop(0, ret(1)),
-        bound(bind(2, t), call(&[1]), drop(0, ret(2))),
-        iff(1, ret(1), drop(0, ret(1))),
-        join(0, vec![bind(2, t)], drop(0, jump(0, &[1])), ret(2)),
-    ] {
-        let f = func(vec![bind(0, t), bind(1, t)], body, t);
-        let types = types_of(&f);
-        let got = run(&p, &types, f);
-        assert_eq!(got.unwrap_err(), InternalLinkError::DropsGiven(LocalId(0)));
-    }
+fn all_params(f: &CoreFn) -> Live {
+    f.params.iter().map(|p| p.id).collect()
 }
 
 /// That a join is always reached is only a shorter way to say what is live in its
@@ -1490,8 +1639,7 @@ fn what_is_live_around_a_join_is_found_either_way() {
         }
         let types = types_of(f);
         let shapes = shapes();
-        let mut cx = Perceus {
-            dropped: &BTreeSet::new(),
+        let mut cx = Counter {
             pool: p,
             shapes: &shapes,
             locals: &types,
@@ -1501,14 +1649,12 @@ fn what_is_live_around_a_join_is_found_either_way() {
             plain: BTreeSet::new(),
             known: BTreeMap::new(),
         };
-        let (body, live) = cx.drop_pass(f.body.clone()).expect("it is well made");
+        let (body, live) = cx.expr(f.body.clone()).expect("it is well made");
         let dead = all_params(f);
-        let body = cx
-            .wrap_drops(without(&dead, &live), body)
-            .expect("it is typed");
+        let body = cx.drops(without(&dead, &live), body).expect("it is typed");
         assert_eq!(
             body.to_string(),
-            perceus(p, f.clone()).body.to_string(),
+            counted(p, f.clone()).body.to_string(),
             "{seed}"
         );
         reached += f.body.always_reached().len();
@@ -1522,11 +1668,11 @@ fn what_is_live_around_a_join_is_found_either_way() {
 fn what_can_be_no_cell_gets_no_drop() {
     let mut fewer = 0;
     functions(|seed, p, f| {
-        let got = perceus(p, f.clone());
+        let got = counted(p, f.clone());
         let mut q = pool();
         let (_, _, _) = (con(&mut q, 7), int_ty(&mut q), con(&mut q, 8));
         q.mk_bound(0).unwrap();
-        let every = perceus(&q, f.clone());
+        let every = counted(&q, f.clone());
         let words = |l: &LocalId| p.repr(*types_of(f).get(*l).unwrap()).unwrap() == Repr::Word;
         let mut want = drops(&every.body);
         let all = want.len();
@@ -1537,9 +1683,9 @@ fn what_can_be_no_cell_gets_no_drop() {
     assert!(fewer > 5000, "{fewer}");
 }
 
-/// A probe takes nothing, so what it is the last to read is dropped where a hit goes on
-/// and where a miss does. So is what only the other of the two reads, and what a hit
-/// finds and nothing reads is put nowhere.
+/// A hit is given what it keeps and nothing reads behind it, and a miss gives up the same
+/// itself. What the probe only looks at is dropped at the head of each way that reads it no
+/// more, and what a hit finds and nothing reads is put nowhere.
 #[test]
 fn a_probe_leaves_each_way_to_drop_its_own() {
     let mut p = pool();
@@ -1555,11 +1701,10 @@ fn a_probe_leaves_each_way_to_drop_its_own() {
         [
             "probe ArraySet(%0, %1, %2)",
             "  | hit(%4) ->",
-            "    drop %0",
-            "    drop %2",
+            "    drop %1",
             "    ret %4",
             "  | miss ->",
-            "    drop %2",
+            "    drop %1, %2",
             "    ret %0",
         ]
     );
@@ -1568,14 +1713,13 @@ fn a_probe_leaves_each_way_to_drop_its_own() {
     assert_eq!(
         set(bind(4, t), again(), ret(2)),
         [
-            "probe ArraySet(%0, %1, %2)",
+            "probe ArraySet(copy %0, %1, %2)",
             "  | hit(_) ->",
-            "    drop %2",
+            "    drop %1",
             "    let %5 = call fn#0(%0)",
-            "    drop %0",
             "    ret %5",
             "  | miss ->",
-            "    drop %0",
+            "    drop %0, %1",
             "    ret %2",
         ]
     );
@@ -1583,14 +1727,13 @@ fn a_probe_leaves_each_way_to_drop_its_own() {
     assert_eq!(
         set(bind(4, t), iff(1, ret(4), ret(0)), CoreExpr::NoArm),
         [
-            "probe ArraySet(%0, %1, %2)",
+            "probe ArraySet(copy %0, %1, %2)",
             "  | hit(%4) ->",
-            "    drop %2",
             "    if %1",
-            "      drop %0",
+            "      drop %0, %1",
             "      ret %4",
             "    else",
-            "      drop %4",
+            "      drop %1, %4",
             "      ret %0",
             "  | miss ->",
             "    no arm",
@@ -1615,147 +1758,22 @@ fn a_probe_leaves_each_way_to_drop_its_own() {
         lines(&p, f),
         [
             "join j0(%5) after",
-            "  probe ArraySlice(%0, %0, %0)",
+            "  probe ArraySlice(copy %0, %0, %0)",
             "    | hit(%4) ->",
             "      drop %0",
             "      jump j0(%4)",
             "    | miss ->",
             "      jump j0(%0)",
             "let %6 = call fn#0(%3, %5)",
-            "drop %3",
-            "drop %5",
             "ret %6",
         ]
     );
 }
 
-/// The checker of finished IR finds a probe that gives up too little or too much, on
-/// either way, and one that is made of the wrong things.
+/// An update is given its base and each value that it is the last to read, and a copy of any
+/// other.
 #[test]
-fn a_probe_that_is_wrong_is_found() {
-    let mut p = pool();
-    let (t, int) = (con(&mut p, 1), int_ty(&mut p));
-    let drop = |local, body| CoreExpr::Drop {
-        local: LocalId(local),
-        body: Box::new(body),
-    };
-    let is_wrong = |body: CoreExpr| {
-        let f = func(vec![bind(0, t), bind(1, int)], body, t);
-        ownership::check(&p, &fields, &f, Body::Function, NEEDED).is_err()
-    };
-    let get = |args: &[u32], found: Option<CoreBind>, hit, miss| {
-        probe(ProbeOp::ArrayGet, args, found, hit, miss)
-    };
-    let found = || Some(bind(2, t));
-    let right = || drop(0, ret(2));
-    assert!(!is_wrong(get(&[0, 1], found(), right(), ret(0))));
-    assert!(!is_wrong(get(&[0, 1], None, ret(0), ret(0))));
-    // The array, and what was found, left behind.
-    assert!(is_wrong(get(&[0, 1], found(), ret(2), ret(0))));
-    assert!(is_wrong(get(&[0, 1], found(), ret(0), ret(0))));
-    // What was found, read where nothing was.
-    assert!(is_wrong(get(&[0, 1], found(), right(), ret(2))));
-    // The array given up on a miss and read after.
-    assert!(is_wrong(get(&[0, 1], found(), right(), drop(0, ret(0)))));
-    // An operand that is not there, or was given up.
-    assert!(is_wrong(get(&[0, 7], found(), right(), ret(0))));
-    assert!(is_wrong(drop(0, get(&[0, 1], found(), ret(2), ret(2)))));
-    // Too few operands, and no place for what it finds.
-    assert!(is_wrong(get(&[0], found(), right(), ret(0))));
-    let mut none = get(&[0, 1], None, ret(0), ret(0));
-    if let CoreExpr::Probe { binds, .. } = &mut none {
-        binds.clear();
-    }
-    assert!(is_wrong(none));
-}
-
-/// The checker that the tests here use finds a join of what may not be joined, and a drop
-/// of what needs none. Only a string that the loader has cut up may be dropped, and once.
-#[test]
-fn a_join_that_is_wrong_is_found() {
-    let mut p = pool();
-    let (t, int, nullary) = (con(&mut p, 1), int_ty(&mut p), word(&mut p, 2));
-    let string = p.prims().string;
-    let string = p.mk_con(string, Repr::Counted, &[]).unwrap();
-    let drop = |local, body| CoreExpr::Drop {
-        local: LocalId(local),
-        body: Box::new(body),
-    };
-    let check = |body: CoreExpr, drops: Drops| {
-        let params = vec![bind(0, t), bind(1, int), bind(2, string), bind(3, nullary)];
-        let f = func(params, drop(0, body), int);
-        ownership::check(&p, &fields, &f, Body::Function, drops)
-    };
-    let is_right = |body: CoreExpr| {
-        let [a, b] = [Drops::Pieces, NEEDED].map(|drops| check(body.clone(), drops));
-        assert_eq!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
-        a.is_ok()
-    };
-    let joined = |op, args: &[u32], ty| {
-        let args = args.iter().copied().map(LocalId).collect();
-        bound(bind(4, ty), Atom::prim(op, args), ret(1))
-    };
-    let (two, many) = (PrimOp::StringConcat, PrimOp::StringConcatMany);
-    assert!(is_right(joined(two, &[2, 2], string)));
-    assert!(is_right(joined(many, &[2, 1, 3, 2], string)));
-    // A join of two that are not strings, of one, and one that gives no string.
-    assert!(!is_right(joined(two, &[2, 1], string)));
-    assert!(!is_right(joined(two, &[2, 3], string)));
-    assert!(!is_right(joined(two, &[2], string)));
-    assert!(!is_right(joined(two, &[2, 2], int)));
-    assert!(!is_right(joined(many, &[2, 1], int)));
-    // A part that gets a drop.
-    let held = bound(bind(5, t), ctor(&[]), drop(5, ret(1)));
-    assert!(is_right(held));
-    let part = joined(many, &[2, 5], string);
-    let CoreExpr::Let { bind: b, rhs, .. } = part else {
-        panic!("a join")
-    };
-    let held = bound(b, rhs, drop(5, ret(1)));
-    assert!(!is_right(bound(bind(5, t), ctor(&[]), held)));
-
-    // A string, dropped when nothing reads it, is right only where strings are cut up.
-    let piece = |body| check(body, Drops::Pieces).is_ok();
-    let whole = |body| check(body, NEEDED).is_ok();
-    assert!(piece(drop(2, ret(1))) && !whole(drop(2, ret(1))));
-    let last = || {
-        bound(
-            bind(4, string),
-            Atom::prim(two, vec![local(2), local(2)]),
-            ret(1),
-        )
-    };
-    assert!(!is_right(drop(2, last())));
-    assert!(!is_right(drop(2, drop(2, ret(1)))));
-    // So is an Int in a clone, once, and nothing else is.
-    let clone = |body| check(body, Drops::Clone).is_ok();
-    assert!(clone(drop(2, ret(1))) && clone(ret(1)));
-    let two_ints = |rest| bound(bind(4, int), Atom::Local(local(1)), rest);
-    assert!(clone(two_ints(drop(4, ret(1)))) && clone(two_ints(drop(1, ret(4)))));
-    assert!(!piece(two_ints(drop(4, ret(1)))));
-    assert!(!clone(two_ints(drop(4, drop(4, ret(1))))) && !clone(drop(1, ret(1))));
-    assert!(!clone(drop(3, ret(1))));
-    // One that is to be given up like another value is, once, and others are not.
-    let strings = BTreeSet::from([LocalId(2)]);
-    let with = |body| check(body, Drops::Needed(&strings)).is_ok();
-    assert!(with(drop(2, ret(1))) && !with(ret(1)));
-    assert!(!with(drop(2, drop(2, ret(1)))) && !with(drop(2, drop(2, last()))));
-    let joined = |rest| {
-        let parts = [2, 1].map(LocalId).to_vec();
-        bound(bind(4, string), Atom::prim(many, parts), rest)
-    };
-    assert!(with(joined(drop(2, ret(1)))) && !with(joined(drop(2, drop(4, ret(1))))));
-    // Nothing else that needs no drop is dropped, nor what is not there.
-    assert!(!is_right(drop(1, ret(1))));
-    assert!(!is_right(drop(3, ret(1))));
-    assert!(check(drop(9, ret(1)), Drops::Pieces).is_err());
-    assert!(!is_right(drop(0, ret(1))));
-}
-
-/// An update reads its base and its values, so each that is read last there is
-/// dropped behind it, and the VM then takes it.
-#[test]
-fn an_update_drops_what_it_is_the_last_to_read() {
+fn an_update_is_given_what_it_is_the_last_to_read() {
     let mut p = pool();
     let t = con(&mut p, 1);
     let update = Atom::Update {
@@ -1768,12 +1786,8 @@ fn an_update_drops_what_it_is_the_last_to_read() {
     assert_eq!(
         lines(&p, func(params, body, t)),
         [
-            "let %3 = update 0.0(..%0, 0: %1, 2: %2)",
-            "drop %0",
-            "drop %1",
+            "let %3 = update 0.0(..%0, 0: %1, 2: copy %2)",
             "let %4 = ctor 0.0(%2, %3)",
-            "drop %2",
-            "drop %3",
             "ret %4",
         ]
     );
@@ -1792,7 +1806,7 @@ fn a_plain_scrutinee_is_dropped_only_past_a_join() {
         &p,
         func(vec![bind(0, t)], join(0, Vec::new(), body, cont), int),
     );
-    assert_eq!(got[got.len() - 2], "drop %0");
+    assert_eq!(got[got.len() - 2], "let %2 = call fn#0(%0)");
     let plain = switch(0, vec![(vec![1], ret(1))], Some(ret(1)));
     let got = lines(&p, func(vec![bind(0, t), bind(1, int)], plain, int));
     assert_eq!(
@@ -1840,13 +1854,17 @@ fn a_long_chain_of_joins_is_walked_in_a_loop() {
         count
     });
     let count = run.expect("a thread").join().expect("it ends");
-    assert_eq!(count, 20_000 + 20_000 + 1);
+    // The branches are on an Int, which ends in front of the call.
+    assert_eq!(count, 20_000 + 1);
 }
 
-fn take_apart(e: CoreExpr) {
-    let mut e = e;
-    while let Ok((_, rest)) = peel(e) {
-        e = rest;
+fn take_apart(mut e: Expr) {
+    loop {
+        e = match e {
+            CoreExpr::Let { body, .. } | CoreExpr::Drop { body, .. } => *body,
+            CoreExpr::Join { cont, .. } => *cont,
+            _ => return,
+        };
     }
 }
 
@@ -1869,7 +1887,7 @@ fn joins_in_joins_take_a_little_stack() {
             body = join(i, vec![param], iff(2, body, jump(i, &[2])), end);
         }
         let f = func(vec![bind(0, t), bind(2, int)], body, int);
-        let got = perceus(&p, f);
+        let got = counted(&p, f);
         checked(&p, &got, Body::Function);
         count_drops(&got.body)
     });

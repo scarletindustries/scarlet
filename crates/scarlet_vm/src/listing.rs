@@ -26,8 +26,7 @@ use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
     Hit, HitList, Hits, IntTable, Joins, Last, Length, LookList, Looks, Makes, MaybeDst, MaybeHit,
-    Near, Newline, Pc, PlaceList, Room, Sets, ShareList, Shared, Shares, Split, Src, Table, Taken,
-    Why, WhyId,
+    Near, Newline, Pc, PlaceList, Room, Sets, Shared, Split, Src, Table, Taken, Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Lit, LitKind};
@@ -59,7 +58,7 @@ impl Listing {
 
 /// Load `program` as a run would, and list what was loaded.
 pub fn listing(program: &Program) -> Result<Listing, Stop> {
-    let code = code::load(program, Audit::Never)?;
+    let code = code::load(crate::checked(program)?, Audit::Never)?;
     let function = |entry| function(&code, entry);
     Ok(Listing {
         fns: (&code.funcs).into_iter().map(function).collect(),
@@ -338,12 +337,6 @@ impl<const N: usize> Show for [Taken<Reg>; N] {
     }
 }
 
-impl<const N: usize> Show for [Shared<Reg>; N] {
-    fn show(self, line: &mut Line<'_>) {
-        self.into_iter().for_each(|r| r.show(line));
-    }
-}
-
 impl Show for ArgList {
     fn show(self, line: &mut Line<'_>) {
         let code = line.code;
@@ -387,12 +380,6 @@ impl<const N: usize> Show for Looks<Reg, N> {
     }
 }
 
-impl<const N: usize> Show for Shares<Reg, N> {
-    fn show(self, line: &mut Line<'_>) {
-        self.regs().iter().for_each(|r| line.part(r));
-    }
-}
-
 impl Show for DeadList {
     fn show(self, line: &mut Line<'_>) {
         let code = line.code;
@@ -401,13 +388,6 @@ impl Show for DeadList {
 }
 
 impl Show for LookList {
-    fn show(self, line: &mut Line<'_>) {
-        let code = line.code;
-        self.regs(&code.lists).iter().for_each(|r| line.part(r));
-    }
-}
-
-impl Show for ShareList {
     fn show(self, line: &mut Line<'_>) {
         let code = line.code;
         self.regs(&code.lists).iter().for_each(|r| line.part(r));

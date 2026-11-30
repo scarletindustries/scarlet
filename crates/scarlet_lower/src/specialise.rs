@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scarlet_ir::core_ir::{CaptureIdx, FuncIdx, JoinId, Load, LocalId, MAX_PARAMS};
-use scarlet_ir::rty::{ForeignRTy, Prim, RTy, ResolvedPool};
+use scarlet_ir::rty::{ForeignRTy, RTy, ResolvedPool};
 use scarlet_ir::tivec::TiVec;
 use scarlet_types::name::ModuleKey;
 
@@ -148,13 +148,7 @@ impl Turns {
                     uses.other(*value);
                     work.push(body);
                 }
-                CoreExpr::Drop { local, body }
-                | CoreExpr::Open {
-                    cell: local, body, ..
-                } => {
-                    uses.other(*local);
-                    work.push(body);
-                }
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
                 CoreExpr::Switch {
                     scrut,
@@ -311,12 +305,11 @@ pub(crate) fn pays(of: &Of<'_>, this: FuncIdx, with: &[(usize, Shape)]) -> bool 
                 work.push(Way::Through(body, left));
                 continue;
             }
-            CoreExpr::SetGlobal { body, .. }
-            | CoreExpr::Drop { body, .. }
-            | CoreExpr::Open { body, .. } => {
+            CoreExpr::SetGlobal { body, .. } => {
                 work.push(Way::Through(body, left));
                 continue;
             }
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { id, cont, body, .. } => {
                 work.extend([Way::Behind(*id, cont), Way::Through(body, left)]);
                 continue;
@@ -398,7 +391,7 @@ pub(crate) fn body<'l>(
     key: &Key,
     lambda: &dyn Fn(FuncIdx) -> Option<Lambda<'l>>,
 ) -> R<Option<Body>> {
-    let Of { body, turns } = of;
+    let body = of.body;
     let (this, with) = (key.of, key.with.as_slice());
     let mut cloning = Cloning {
         pool,
@@ -422,17 +415,6 @@ pub(crate) fn body<'l>(
                 }
             }
         }
-    }
-    // A value of which nothing is known has a drop where it dies, and an Int has none. Many
-    // frames of a function that goes on behind a call of itself would hold one each.
-    if turns.deep {
-        let mut kept = BTreeMap::new();
-        for (var, ty) in vars {
-            if cloning.prim(ty)? != Some(Prim::Int) {
-                kept.insert(var, ty);
-            }
-        }
-        vars = kept;
     }
     cloning.retype(&vars)?;
     // What takes the place of each parameter that is left out.
@@ -502,10 +484,6 @@ impl Cloning<'_, '_> {
         Ok(self.pool.var(ty).map_err(InternalLinkError::from)?)
     }
 
-    fn prim(&self, ty: RTy) -> R<Option<Prim>> {
-        Ok(self.pool.prim_of(ty).map_err(InternalLinkError::from)?)
-    }
-
     /// What `ty` is, as far as a variable says.
     fn in_place(&self, ty: RTy, vars: &Vars) -> R<RTy> {
         let found = self.var(ty)?.and_then(|v| vars.get(&v));
@@ -543,8 +521,7 @@ impl Cloning<'_, '_> {
         Ok(vars)
     }
 
-    /// Give every local the type that `vars` say it is. One of which nothing was known had
-    /// a drop where it died, and a string keeps that.
+    /// Give every local the type that `vars` say it is.
     fn retype(&mut self, vars: &Vars) -> R<()> {
         if vars.is_empty() {
             return Ok(());
@@ -552,12 +529,8 @@ impl Cloning<'_, '_> {
         let mut own = TiVec::new();
         for ty in &self.body.locals {
             let is = self.in_place(*ty, vars)?;
-            let id: LocalId = own
-                .push(is)
+            own.push(is)
                 .map_err(|_| LinkError::TooMany(Table::Locals))?;
-            if is != *ty && self.prim(is)? == Some(Prim::String) {
-                self.body.dropped.insert(id);
-            }
         }
         let (pool, core) = (self.pool, &mut self.body.core);
         let ty = |ty: &mut RTy| -> R<()> {
@@ -581,11 +554,8 @@ impl Cloning<'_, '_> {
                     let mut binds = binds.iter_mut().flatten();
                     binds.try_for_each(|p| ty(&mut p.ty))?;
                 }
-                CoreExpr::Open { fields, .. } => {
-                    fields.iter_mut().try_for_each(|(_, p)| ty(&mut p.ty))?;
-                }
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::SetGlobal { .. }
-                | CoreExpr::Drop { .. }
                 | CoreExpr::Switch { .. }
                 | CoreExpr::NoArm
                 | CoreExpr::If { .. }
@@ -602,9 +572,6 @@ impl Cloning<'_, '_> {
     fn fresh(&mut self, ty: RTy) -> R<CoreBind> {
         let id = self.body.locals.push(ty);
         let id = id.map_err(|_| LinkError::TooMany(Table::Locals))?;
-        if self.prim(ty)? == Some(Prim::String) {
-            self.body.dropped.insert(id);
-        }
         Ok(CoreBind::new(id, ty))
     }
 
@@ -701,10 +668,8 @@ fn turn(body: &mut CoreExpr, this: FuncIdx, places: &BTreeMap<usize, Vec<LocalId
 /// Put what is in `e` in `work`.
 fn inner<'e>(e: &'e mut CoreExpr, work: &mut Vec<&'e mut CoreExpr>) {
     match e {
-        CoreExpr::Let { body, .. }
-        | CoreExpr::SetGlobal { body, .. }
-        | CoreExpr::Drop { body, .. }
-        | CoreExpr::Open { body, .. } => work.push(body),
+        CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
+        CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
         CoreExpr::Join { cont, body, .. } => work.extend([&mut **cont, &mut **body]),
         CoreExpr::Switch { cases, default, .. } => {
             work.extend(cases.arms_mut());
@@ -732,9 +697,8 @@ pub(crate) fn binds(f: &CoreFn, locals: &[LocalId]) -> bool {
                 }
                 work.push(body);
             }
-            CoreExpr::SetGlobal { body, .. }
-            | CoreExpr::Drop { body, .. }
-            | CoreExpr::Open { body, .. } => work.push(body),
+            CoreExpr::SetGlobal { body, .. } => work.push(body),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
             CoreExpr::Switch { cases, default, .. } => {
                 work.extend(cases.arms());

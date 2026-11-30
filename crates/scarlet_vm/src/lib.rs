@@ -65,7 +65,7 @@ mod text;
 mod value;
 mod word;
 
-use scarlet_ir::core_ir::Program;
+use scarlet_ir::core_ir::{Program, Verified, verify};
 
 pub use counts::Counts;
 pub use host::{
@@ -92,9 +92,14 @@ pub enum Audit {
     EachInstruction,
 }
 
+/// `program`, when its counts balance. The compiler makes no other.
+fn checked(program: &Program) -> Result<Verified<'_>, Stop> {
+    verify(program).map_err(|why| Stop::broken(stop::Broken::Unverified(Box::new(why))))
+}
+
 /// Run `program` in `host`'s world.
 pub fn run(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<(), Stop> {
-    let code = code::load(program, audit)?;
+    let code = code::load(checked(program)?, audit)?;
     let mut machine = exec::Machine::new(&code, host);
     let ended = machine.run()?;
     machine.finish(ended, audit)
@@ -105,7 +110,7 @@ pub fn run(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<(), S
 /// the heap grew. A run that stops early has no counts, because the counting is
 /// by whole blocks of instructions and a stop leaves some of them half run.
 pub fn run_counted(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<Counts, Stop> {
-    let counted = code::load_counted(program, audit)?;
+    let counted = code::load_counted(checked(program)?, audit)?;
     let mut machine = exec::Machine::counting(&counted, host);
     let ended = machine.run()?;
     // Counted before the audit, which frees what the program still held.
@@ -118,7 +123,7 @@ pub fn run_counted(program: &Program, host: &mut dyn Host, audit: Audit) -> Resu
 /// shows it, or `None` when that value is `Nil`. The REPL runs each entry this
 /// way, because an entry's last expression is the program's last value.
 pub fn run_showing(program: &Program, host: &mut dyn Host) -> Result<Option<String>, Stop> {
-    let code = code::load(program, Audit::Never)?;
+    let code = code::load(checked(program)?, Audit::Never)?;
     let mut machine = exec::Machine::new(&code, host);
     let ended = machine.run()?;
     machine.shown(ended)

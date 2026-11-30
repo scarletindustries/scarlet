@@ -17,11 +17,11 @@ use crate::Stop;
 use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
 use crate::binary::{self, Bits, Opened, Uint};
-use crate::code::{BitsOp, Built, Code, CtorOf, Entry, MaybeHit, Pc, PlaceList, Reg};
+use crate::code::{Arg, BitsOp, Built, Code, CtorOf, Dead, Entry, MaybeHit, Pc, PlaceList, Reg};
 use crate::concat::concat;
 use crate::digits::{Base, Digits};
 use crate::float;
-use crate::frame::WINDOW;
+use crate::frame::{WINDOW, Window};
 use crate::frozen::Lit;
 use crate::heap::{Cell, DeadCell, Fault, Heap, Kind, Shape};
 use crate::host::{Host, IoError};
@@ -1784,11 +1784,17 @@ impl<'c> Rest<'c, '_> {
         join(&mut self.heap, &self.code.types, regs.iter().map(part))
     }
 
-    /// The function value `f` runs, and what a frame for it has in its closure
-    /// register: `f`, with one more reference, when the function keeps the
-    /// closure it runs as.
+    /// The function that the value in `callee` runs, and what a frame for it has in its
+    /// closure register: that value, with the register's reference or one more, when the
+    /// function keeps the closure it runs as.
     #[inline(never)]
-    pub(super) fn callee(&mut self, f: Value, argc: usize) -> Result<(&'c Entry, Value), Stop> {
+    pub(super) fn callee(
+        &mut self,
+        mut win: Window<'_>,
+        callee: Arg<Reg>,
+        argc: usize,
+    ) -> Result<(&'c Entry, Value), Stop> {
+        let f = win.get(callee.reg);
         let func = match f.view() {
             View::Func(func) => func,
             View::Cell(cell) => match self.heap.closure_func(cell) {
@@ -1811,8 +1817,11 @@ impl<'c> Rest<'c, '_> {
             return Err(wrong_arity(entry, argc));
         }
         let closure = if entry.closure.keeps() {
-            self.share(f)?
+            win.pass(&mut self.heap, callee)?
         } else {
+            if callee.moved {
+                win.drop(&mut self.heap, Dead(callee.reg))?;
+            }
             Value::NIL
         };
         Ok((entry, closure))

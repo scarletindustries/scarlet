@@ -24,7 +24,7 @@ const SQUARE: &str = "fn square(x Int) Int { x * x }\n\
 fn the_entry_listing_is_this_files_functions_and_its_toplevel() {
     let text = listing(&program(SQUARE), Filter::Entry).expect("main has functions");
     assert!(text.contains("fn main.square(%0:"), "{text}");
-    assert!(text.contains("IntMul(%0, %0)"), "{text}");
+    assert!(text.contains("IntMul(%0, give %0)"), "{text}");
     assert!(text.contains("\n; toplevel\nfn main.__main__("), "{text}");
     assert!(
         !text.contains("fn scarlet."),

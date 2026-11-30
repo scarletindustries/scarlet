@@ -1247,7 +1247,7 @@ fn field_access_through_a_module_fn_inferred_scrutinee_runs() {
 }
 
 /// Binding an inferred scrutinee's heap payload makes the arm responsible for
-/// releasing it, so Perceus needs the payload's real type to emit the `Drop`.
+/// releasing it, so `rc` needs the payload's real type to emit the `Drop`.
 /// The `inferred_scrutinee_drops_heap_payload` Core IR golden pins the `drop`
 /// itself, and this pins the answer.
 #[test]

@@ -34,7 +34,9 @@
 //! needs, and only a call to it stops the run. So a program runs as far as
 //! the VM has come.
 
-use scarlet_ir::core_ir::{Abi, CoreFn, FuncIdx, LoweredFn, MAX_PARAMS, Program};
+use scarlet_ir::core_ir::{
+    self, Abi, Counted, FuncIdx, LoweredFn, MAX_PARAMS, OwnershipError, Program, Verified,
+};
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
 
@@ -60,13 +62,22 @@ pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
     Hands, Hit, HitList, Hits, Ins, IntTable, Joins, Last, Length, Lists, LookList, Looks, Makes,
-    MaybeDst, MaybeHit, Near, Newline, Op, Pc, PlaceList, Reg, Room, Sets, ShareList, Shared,
-    Shares, Split, SplitWide, Src, Table, Taken, WhyId,
+    MaybeDst, MaybeHit, Near, Newline, Op, Pc, PlaceList, Reg, Room, Sets, Shared, Split,
+    SplitWide, Src, Table, Taken, WhyId,
 };
 
 use forms::Forms;
 use literals::Cuts;
 use moves::{Body, Fitted};
+use translate::Ints;
+
+// Core IR as it is loaded: with every count stated.
+type Arms<K> = core_ir::Arms<K, CoreExpr>;
+type Atom = core_ir::Atom<Counted>;
+type Callee = core_ir::Callee<Counted>;
+type Cases = core_ir::Cases<CoreExpr>;
+type CoreExpr = core_ir::CoreExpr<Counted>;
+type CoreFn = core_ir::CoreFn<Counted>;
 
 /// A whole loaded program.
 pub(crate) struct Code {
@@ -177,7 +188,7 @@ pub(crate) struct Entry {
 
 /// A program loaded so that a run of it can say how often each instruction
 /// ran ([`load_counted`]).
-pub(crate) struct Counted {
+pub(crate) struct CountedCode {
     /// The program, with an [`Ins::Count`] at the head of every basic block.
     pub(crate) code: Code,
     /// The kinds of the instructions in each block, by the number the
@@ -188,23 +199,34 @@ pub(crate) struct Counted {
 /// Load `program` for a run that checks its heap when `audit` says. One that
 /// is to check before every instruction gets an [`Ins::Audit`] in front of
 /// each, and any other gets none.
-pub(crate) fn load(program: &Program, audit: Audit) -> Result<Code, Stop> {
-    load_as(program, emit::Extra { count: None, audit })
+pub(crate) fn load(program: Verified<'_>, audit: Audit) -> Result<Code, Stop> {
+    let extra = emit::Extra { count: None, audit };
+    load_as(program.program(), &recheck(program), extra)
 }
 
 /// [`load`], with an [`Ins::Count`] at the head of every basic block. The
 /// counts leave the audits out.
-pub(crate) fn load_counted(program: &Program, audit: Audit) -> Result<Counted, Stop> {
+pub(crate) fn load_counted(program: Verified<'_>, audit: Audit) -> Result<CountedCode, Stop> {
     let mut blocks = Vec::new();
     let extra = emit::Extra {
         count: Some(&mut blocks),
         audit,
     };
-    let code = load_as(program, extra)?;
-    Ok(Counted { code, blocks })
+    let code = load_as(program.program(), &recheck(program), extra)?;
+    Ok(CountedCode { code, blocks })
 }
 
-fn load_as(program: &Program, extra: emit::Extra<'_>) -> Result<Code, Stop> {
+/// A check of what the loader would run in the place of a function that it was handed.
+type Recheck<'r> = &'r dyn Fn(&LoweredFn, core_ir::Body, &CoreFn) -> Result<(), OwnershipError>;
+
+/// The check that `program` has passed.
+fn recheck(
+    program: Verified<'_>,
+) -> impl Fn(&LoweredFn, core_ir::Body, &CoreFn) -> Result<(), OwnershipError> {
+    move |f, body, core| program.in_place_of(f, body, core)
+}
+
+fn load_as(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Result<Code, Stop> {
     let full = |_| Stop::broken(Broken::TooManyFunctions);
     let source = &Source::new(program)?;
     let mut tables = Tables::default();
@@ -212,13 +234,13 @@ fn load_as(program: &Program, extra: emit::Extra<'_>) -> Result<Code, Stop> {
     let mut names = TiVec::new();
     for f in &program.fns {
         let this = funcs.next_idx().map_err(full)?;
-        let fitted = fit(source, f, Some(this), &mut tables)?;
+        let fitted = fit(recheck, source, f, Some(this), &mut tables)?;
         funcs.push(fitted).map_err(full)?;
         names.push(f.name.clone()).map_err(full)?;
     }
     let mut toplevels = Vec::new();
     for f in program.inits.iter().chain([&program.toplevel]) {
-        toplevels.push(fit(source, f, None, &mut tables)?);
+        toplevels.push(fit(recheck, source, f, None, &mut tables)?);
     }
     if let Some(main) = program.main.and_then(|main| funcs.get(main))
         && main.body.closure.needs_one()
@@ -325,6 +347,7 @@ impl From<Missing> for Unfit {
 /// Take `f` as far as registers. `this` is the function's own index, which a
 /// call to `self` means. A toplevel has none, and cannot call itself.
 fn fit<'p>(
+    recheck: Recheck<'_>,
     source: &Source<'p>,
     f: &LoweredFn,
     this: Option<FuncIdx>,
@@ -332,16 +355,24 @@ fn fit<'p>(
 ) -> Result<Fitted, Stop> {
     let name = format!("{}.{}", f.module, f.name);
     let whys = tables.whys.len();
-    let mut fitted = fit_core(source, &f.core, this, tables);
+    let ints = Ints::of(f);
+    let mut fitted = fit_core(source, &f.core, this, ints, tables);
     // A literal is built a piece at a time only here, so that a function with room
     // for its literals makes each at once.
     for cuts in Cuts::ALL {
         if fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
-            && let Some(core) = literals::in_pieces(&f.core, cuts)
+            && let Some(core) = literals::in_pieces(&f.core, &source.program.pool, cuts)
         {
             // Nothing names what the last try gave. Its literals are this one's too.
             tables.whys.truncate(whys);
-            fitted = fit_core(source, &core, this, tables);
+            let body = match this {
+                Some(_) => core_ir::Body::Function,
+                None => core_ir::Body::Toplevel,
+            };
+            fitted = match recheck(f, body, &core) {
+                Ok(()) => fit_core(source, &core, this, ints, tables),
+                Err(why) => Err(Broken::Unverified(Box::new(why)).into()),
+            };
         }
     }
     let why = match fitted {
@@ -362,12 +393,13 @@ fn fit_core<'p>(
     source: &Source<'p>,
     core: &CoreFn,
     this: Option<FuncIdx>,
+    ints: Ints,
     tables: &mut Tables<'p>,
 ) -> Result<Body, Unfit> {
     if core.params.len() > MAX_PARAMS {
         return Err(Unfit::TooMany(Limit::Parameters));
     }
-    let mut draft = translate::translate(source, core, this, tables)?;
+    let mut draft = translate::translate(source, core, this, ints, tables)?;
     let misses = std::mem::take(&mut draft.misses);
     let held = live::settle(&mut draft)?;
     let body = moves::expand(alloc::allocate(draft, &held)?)?;

@@ -789,8 +789,8 @@ fn a_function_does_the_same_after_each_walk() {
             shapes: &shapes,
         };
         let mut after = Vec::new();
-        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<_>| {
-            counted(&pool, locals, dropped, core, Body::Function);
+        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
+            counted(&pool, locals, core, Body::Function);
             after.push(core.clone());
         };
         let walked_over = walks(

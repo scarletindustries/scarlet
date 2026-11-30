@@ -3,36 +3,37 @@ fn main.step(%0:t0) -> :t1
     join j2() after
       let %1:t1 = Field(0)(%0)
       let %2:t1 = Field(1)(%0)
-      let %3:t1 = IntAdd(%1, %2)
+      let %3:t1 = IntAdd(give %1, %2)
       let %4:t1 = c0
-      let %5:t2 = IntGt(%3, %4)
+      let %5:t2 = IntGt(give %3, give %4)
       if %5
         let %7:t1 = c1
-        let %8:t2 = IntGt(%2, %7)
+        let %8:t2 = IntGt(%2, give %7)
         if %8
           drop %0
           let %11:t1 = c0
-          let %13:t1 = IntNeg(%2)
+          let %13:t1 = IntNeg(give %2)
           jump j3(%11, %13)
         else
+          drop %2
           jump j2()
       else
+        drop %2
         jump j2()
     let %15:t1 = Field(0)(%0)
-    let %16:t1 = Field(1)(%0)
-    drop %0
+    let %16:t1 = Field(1)(give %0)
     jump j3(%15, %16)
   let %21:t1 = c2
-  let %22:t1 = IntMul(%24, %21)
-  let %23:t1 = IntAdd(%22, %25)
+  let %22:t1 = IntMul(give %24, give %21)
+  let %23:t1 = IntAdd(give %22, give %25)
   ret %23
 
 fn main.main() -> :t1
   let %13:t1 = c0
   let %15:t1 = c3
   let %23:t1 = c2
-  let %24:t1 = IntMul(%13, %23)
-  let %25:t1 = IntAdd(%24, %15)
+  let %24:t1 = IntMul(give %13, give %23)
+  let %25:t1 = IntAdd(give %24, give %15)
   ret %25
 
 toplevel:

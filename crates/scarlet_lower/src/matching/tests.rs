@@ -3,8 +3,8 @@ use scarlet_ir::rty::{PrimIds, Repr, ResolvedPool};
 
 use crate::immediates;
 use crate::lower::{Around, Lowered, lower_fn};
-use crate::perceus::perceus;
 use crate::program::{Consts, LinkError, PreludeCtors};
+use crate::rc::count;
 use crate::testkit::{Dice, ownership, vref};
 use crate::typed_ir::{
     BindingId, Gives, TypedBinPatSeg, TypedCallee, TypedExpr, TypedFn, ValueRef,
@@ -82,9 +82,9 @@ impl Case<'_> {
     }
 
     /// What it is lowered to, what the passes behind that make of it, with and without
-    /// the simplifier, which have to pass the ownership checker, and the constants there
+    /// the simplifier, which have to pass the checker of counts, and the constants there
     /// are then.
-    fn lowered(&self, allowance: Allowance) -> ([CoreFn; 3], Vec<Const>) {
+    fn lowered(&self, allowance: Allowance) -> (CoreFn, [CoreFn<crate::Counted>; 2], Vec<Const>) {
         let around = Around {
             pool: self.pool,
             temps: self.temps,
@@ -110,7 +110,7 @@ impl Case<'_> {
         }
         // A constant that is there twice would have another number.
         if consts.all() != self.consts {
-            return ([first, plain.clone(), plain], self.consts.to_vec());
+            return (first, [plain.clone(), plain], self.consts.to_vec());
         }
         let around = simplify::Around {
             pool: self.pool,
@@ -122,22 +122,16 @@ impl Case<'_> {
             simplify::Outcome::Done(_) => self.counted(&lowered.locals, lowered.core),
             simplify::Outcome::Full => plain.clone(),
         };
-        ([first, plain, last], consts.all().to_vec())
+        (first, [plain, last], consts.all().to_vec())
     }
 
-    /// `core` with its drops and its tail calls in order.
-    fn counted(&self, locals: &TiVec<LocalId, RTy>, core: CoreFn) -> CoreFn {
+    /// `core` with its tail calls in order and its counts.
+    fn counted(&self, locals: &TiVec<LocalId, RTy>, core: CoreFn) -> CoreFn<crate::Counted> {
         let reached = core.body.always_reached();
-        let core = perceus(
-            self.pool,
-            self.shapes,
-            locals,
-            &reached,
-            &BTreeSet::new(),
-            core,
-        );
-        let core = tail_args::schedule(self.pool, &reached, core.expect("it has drops"));
+        let core = tail_args::schedule(self.pool, &reached, core);
         let core = core.expect("it is in order");
+        let core = count(self.pool, self.shapes, locals, &reached, core);
+        let core = core.expect("it is well made");
         let fields = |ty| match self.shapes.of(ty) {
             Some(shape) => {
                 let all = 0..u16::try_from(shape.variants()).unwrap();
@@ -145,13 +139,8 @@ impl Case<'_> {
             }
             None => Vec::new(),
         };
-        let checked = ownership::check(
-            self.pool,
-            &fields,
-            &core,
-            ownership::Body::Function,
-            ownership::NEEDED,
-        );
+        let body = ownership::Body::Function;
+        let checked = ownership::check(self.pool, &fields, &core, body);
         assert_eq!(checked, Ok(()), "{core}");
         core
     }
@@ -172,7 +161,7 @@ fn agrees(
     what: &str,
 ) -> BTreeSet<u32> {
     let mut found = BTreeSet::new();
-    let (all, consts) = m.lowered(allowance);
+    let (first, all, consts) = m.lowered(allowance);
     let world = World {
         consts: &consts,
         true_: m.ctors.true_,
@@ -210,9 +199,9 @@ fn agrees(
             world: &world,
             answers: &answers,
         };
-        for f in &all {
-            let got = machine.run(f, &v);
-            let [first, plain, last] = &all;
+        let [plain, last] = &all;
+        let first_got = machine.run(&first, &v);
+        for got in [first_got, machine.run(plain, &v), machine.run(last, &v)] {
             assert_eq!(
                 got,
                 want,
@@ -288,7 +277,7 @@ fn holds_no_array_that_nothing_reads_again(sizes: usize) {
             arrays: 2,
         };
         let m = make(&mut dice, kind);
-        let ([first, ..], _) = Case::of(&m).lowered(Allowance::USUAL);
+        let (first, ..) = Case::of(&m).lowered(Allowance::USUAL);
         // The checker refuses a match with an arm that nothing comes to.
         let core = first.to_string();
         let mut bodies = (oracle::BODIES..).take(Case::of(&m).arms().len());
@@ -484,8 +473,8 @@ impl Write {
         self.tried(arms).expect("it is lowered").core
     }
 
-    /// What it is once it has drops.
-    fn dropped(&self, arms: Vec<(TypedPat, bool)>) -> CoreFn {
+    /// What it is once its counts are stated.
+    fn counted(&self, arms: Vec<(TypedPat, bool)>) -> CoreFn<crate::Counted> {
         let mut pool = ResolvedPool::new(PrimIds::default());
         let int = pool.prims().int;
         let mut con = |id, repr| pool.mk_con(id, repr, &[]);
@@ -498,7 +487,7 @@ impl Write {
         assert_eq!(all, [INT, OF_T, BOOL_TY, TUPLE].map(Ok));
         let Lowered { core, locals, .. } = self.tried(arms).expect("it is lowered");
         let reached = core.body.always_reached();
-        perceus(&pool, &shapes(), &locals, &reached, &BTreeSet::new(), core).expect("it has drops")
+        count(&pool, &shapes(), &locals, &reached, core).expect("it is well made")
     }
 }
 
@@ -1298,10 +1287,13 @@ fn a_tail_waits_for_a_size_where_the_array_is_read_again() {
 #[test]
 fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
     let gives_up = |core: &str| {
-        let drop = core.find("drop %0").expect("it is given up");
+        // A probe that keeps it is given it.
+        let ends = ["drop %0", "give %0", "ArrayUncons(%0)", "}(%0)"];
+        let ends = ends.iter().filter_map(|end| core.find(end)).min();
+        let ends = ends.expect("it is given up");
         let guard = core.find("call fn#0").expect("a guard");
         let length = core.find("ArrayLen").is_some_and(|at| at < guard);
-        (length, drop < guard)
+        (length, ends < guard)
     };
     let unread = |n: usize, rest| array(vec![wild(); n], rest);
     let tried = |behind: &dyn Fn(&mut Write) -> Vec<TypedPat>| {
@@ -1311,7 +1303,7 @@ fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
         let mut arms = vec![(first, true)];
         arms.extend(behind(&mut w).into_iter().map(|p| (p, false)));
         arms.push((wild(), false));
-        gives_up(&w.dropped(arms).to_string())
+        gives_up(&w.counted(arms).to_string())
     };
     assert_eq!(tried(&|_| vec![unread(3, PatRest::Discard)]), (true, true));
     assert_eq!(tried(&|_| vec![unread(3, PatRest::None)]), (true, true));
@@ -1328,7 +1320,7 @@ fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
         let mut arms: Vec<(TypedPat, bool)> = elements.map(|p| (p, true)).collect();
         arms.push((unread(2, PatRest::None), false));
         arms.push((wild(), false));
-        w.dropped(arms).to_string()
+        w.counted(arms).to_string()
     };
     assert_eq!(gives_up(&many(&mut Write::default())), (true, true));
     // What has names that nothing reads is the same.
@@ -1354,7 +1346,7 @@ fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
     let first = array(vec![range], PatRest::Discard);
     let third = unread(3, PatRest::None);
     let arms = vec![(first, true), (third, false), (wild(), false)];
-    assert_eq!(gives_up(&w.dropped(arms).to_string()), (true, true));
+    assert_eq!(gives_up(&w.counted(arms).to_string()), (true, true));
     // What is found of it is known not to fit, so nothing is asked of it behind that.
     for either in [false, true] {
         let mut w = Write::default();
@@ -1367,7 +1359,7 @@ fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
         };
         let items = vec![never, TypedPat::Bind(w.name()), wild(), wild()];
         let third = array(items, PatRest::None);
-        let core = w.dropped(vec![
+        let core = w.counted(vec![
             (first, false),
             (second, true),
             (third, false),
@@ -1375,7 +1367,7 @@ fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
         ]);
         let core = core.to_string();
         let guard = core.find("call fn#1").expect("a guard");
-        assert!(core[..guard].contains("drop %0"), "{core}");
+        assert!(core[..guard].contains("ArrayUncons(%0)"), "{core}");
         assert!(!core.contains("ArrayLen"), "{core}");
     }
     // The length is read before the tail is taken, which is then in place.
@@ -1388,7 +1380,7 @@ fn a_length_is_read_in_front_of_a_guard_where_nothing_else_of_the_array_is() {
             second[0] = TypedPat::Bind(w.name());
         }
         let second = array(second, PatRest::None);
-        let core = w.dropped(vec![(cons, true), (second, false), (wild(), false)]);
+        let core = w.counted(vec![(cons, true), (second, false), (wild(), false)]);
         let core = core.to_string();
         let length = core.find("ArrayLen").expect("it is read");
         let tail = core.find("| hit(_, ").expect("the tail");
@@ -1409,68 +1401,56 @@ fn a_tail_that_was_put_off_is_taken_once_nothing_else_is_read() {
     let gives_up = |guard: u32, arms: &dyn Fn(&mut Write) -> Vec<(TypedPat, bool)>| {
         let mut w = Write::default();
         let arms = arms(&mut w);
-        let core = w.dropped(arms).to_string();
+        let core = w.counted(arms).to_string();
         let first = core.find("call fn#0").expect("the first guard");
         let guard = core.find(&format!("call fn#{guard}(")).expect("a guard");
         assert!(first < guard, "{core}");
         // It was put off, and is not any more.
-        assert!(!core[..first].contains("drop %0"), "{core}");
+        assert!(!core[..first].contains("ArrayUncons(%0)"), "{core}");
         let (_, failed) = core[first..guard].split_once("else").expect("it fails");
-        let taken = failed.rsplit_once("ArrayUncons(%0)");
-        taken.map(|(_, taken)| taken.contains("drop %0"))
+        // It is given to the probe, and not copied.
+        failed.contains("ArrayUncons(%0)")
     };
-    assert_eq!(
-        Some(true),
-        gives_up(1, &|w| {
-            let second = array(vec![wild(), TypedPat::Bind(w.name())], PatRest::None);
-            let (first, third) = (cons(w), cons(w));
-            vec![
-                (first, true),
-                (second, true),
-                (third, false),
-                (wild(), false),
-            ]
-        })
-    );
+    assert!(gives_up(1, &|w| {
+        let second = array(vec![wild(), TypedPat::Bind(w.name())], PatRest::None);
+        let (first, third) = (cons(w), cons(w));
+        vec![
+            (first, true),
+            (second, true),
+            (third, false),
+            (wild(), false),
+        ]
+    }));
     // An element is still read.
-    assert_eq!(
-        None,
-        gives_up(1, &|w| {
-            let second = array(vec![wild(), TypedPat::Bind(w.name())], PatRest::None);
-            let last = array(vec![TypedPat::Bind(w.name())], PatRest::Discard);
-            let (first, third) = (cons(w), cons(w));
-            let guarded = [first, second, third].map(|p| (p, true));
-            let mut arms: Vec<(TypedPat, bool)> = guarded.into();
-            arms.extend([(last, false), (wild(), false)]);
-            arms
-        })
-    );
+    assert!(!gives_up(1, &|w| {
+        let second = array(vec![wild(), TypedPat::Bind(w.name())], PatRest::None);
+        let last = array(vec![TypedPat::Bind(w.name())], PatRest::Discard);
+        let (first, third) = (cons(w), cons(w));
+        let guarded = [first, second, third].map(|p| (p, true));
+        let mut arms: Vec<(TypedPat, bool)> = guarded.into();
+        arms.extend([(last, false), (wild(), false)]);
+        arms
+    }));
     // Nothing names the tail any more.
-    assert_eq!(
-        None,
-        gives_up(1, &|w| {
-            let second = array(vec![wild(), TypedPat::Bind(w.name())], PatRest::None);
-            vec![(cons(w), true), (second, true), (wild(), false)]
-        })
-    );
+    assert!(!gives_up(1, &|w| {
+        let second = array(vec![wild(), TypedPat::Bind(w.name())], PatRest::None);
+        vec![(cons(w), true), (second, true), (wild(), false)]
+    }));
     // Its length is asked for too.
-    assert_eq!(
-        Some(true),
-        gives_up(2, &|w| {
-            let second = array(vec![TypedPat::Bind(w.name()); 3], PatRest::Discard);
-            let third = array(vec![wild()], PatRest::Discard);
-            let fourth = array(vec![wild()], PatRest::None);
-            let (first, fifth) = (cons(w), cons(w));
-            vec![
-                (first, true),
-                (second, true),
-                (third, true),
-                (fourth, true),
-                (fifth, false),
-                (wild(), false),
-            ]
-        })
-    );
+    assert!(gives_up(2, &|w| {
+        let second = array(vec![TypedPat::Bind(w.name()); 3], PatRest::Discard);
+        let third = array(vec![wild()], PatRest::Discard);
+        let fourth = array(vec![wild()], PatRest::None);
+        let (first, fifth) = (cons(w), cons(w));
+        vec![
+            (first, true),
+            (second, true),
+            (third, true),
+            (fourth, true),
+            (fifth, false),
+            (wild(), false),
+        ]
+    }));
 }
 
 /// A length and a tail that was put off are all that is read of the array behind the
@@ -1490,11 +1470,11 @@ fn a_length_and_a_tail_that_was_put_off_hold_no_array() {
         (array(vec![wild()], PatRest::Bind(u)), false),
         (wild(), false),
     ];
-    let core = w.dropped(arms).to_string();
+    let core = w.counted(arms).to_string();
     let first = core.find("call fn#0").expect("the first guard");
     let second = core.find("call fn#1(").expect("the second");
     let between = &core[first..second];
-    for read in ["ArrayLen(%0)", "ArrayUncons(%0)", "drop %0"] {
+    for read in ["ArrayLen(%0)", "ArrayUncons(%0)"] {
         assert!(between.contains(read), "{read}\n{core}");
     }
 }
@@ -1643,7 +1623,7 @@ fn a_tail_that_was_put_off_is_taken_in_front_of_a_size() {
         ),
         (wild(), false),
     ];
-    let core = w.dropped(arms).to_string();
+    let core = w.counted(arms).to_string();
     let first = core.find("call fn#0").expect("the guard");
     let size = core.find("call fn#1000").expect("a size");
     assert!(first < size, "{core}");
@@ -1661,9 +1641,9 @@ fn a_tail_is_taken_behind_what_else_is_read() {
     let one = array(vec![TypedPat::Bind(a)], PatRest::Bind(at));
     let two = array(vec![TypedPat::Bind(b)], PatRest::Bind(bt));
     let all = tuple(vec![one, two, TypedPat::Bind(n)]);
-    let core = w.dropped(vec![(all, false), (wild(), false)]).to_string();
+    let core = w.counted(vec![(all, false), (wild(), false)]).to_string();
     let fields = core.rfind("TupleField").expect("it reads them");
-    let drop = core.find("drop %0").expect("the tuple is given up");
+    let drop = core.find("give %0").expect("the tuple is given up");
     let tails: Vec<usize> = core.match_indices("| hit(_, ").map(|(at, _)| at).collect();
     assert_eq!(tails.len(), 2, "{core}");
     assert!(fields < tails[0] && drop < tails[0], "{core}");
@@ -1879,7 +1859,7 @@ fn a_constructor_is_taken_apart_in_front_of_what_is_asked_of_its_fields() {
             true => (tuple(vec![p]), false),
             false => (p, false),
         });
-        let core = w.dropped(rows.into()).to_string();
+        let core = w.counted(rows.into()).to_string();
         assert_eq!(core.matches("open").count(), 1, "{core}");
         assert!(!core.contains(" Field("), "{core}");
     }

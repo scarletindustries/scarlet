@@ -21,12 +21,9 @@
 //! - A local is put in place of another only when its type says as much. What has
 //!   another type is copied to a local of its own.
 //!
-//! It runs between `immediates` and `perceus`.
-
-use std::collections::BTreeSet;
+//! It runs between `immediates` and `rc`.
 
 use scarlet_ir::core_ir::{Rule, Simplified};
-use scarlet_ir::rty::Prim;
 use scarlet_ir::tivec::{Idx, TiVec};
 
 use super::{CoreBind, CoreExpr, JoinId, LocalId};
@@ -109,14 +106,10 @@ pub(crate) fn simplify(
         mut boxes,
         ..
     } = simplifier;
-    let deep = host.as_ref().and_then(Host::deep);
     let has = host.map(Host::has).unwrap_or_default();
     let as_it_was = has.holds.is_empty() && !has.clones;
     let full = if as_it_was { FULL } else { full };
     f.core.body = body.expr(&mut boxes);
-    if let Some(first) = deep {
-        give_up_ints(around.pool, f, first)?;
-    }
     let many = f
         .locals
         .next_idx()
@@ -126,21 +119,6 @@ pub(crate) fn simplify(
     } else {
         Outcome::Done(Done { rules: done, has })
     })
-}
-
-/// Note that an Int is given up where it dies, when that is in front of a call of `f` by
-/// itself and it is `first` or a later local, which `f` had none of at first. Each frame of a
-/// deep recursion would hold it else.
-fn give_up_ints(pool: &ResolvedPool, f: &mut Lowered, first: LocalId) -> R<()> {
-    for l in held::dead_at_turns(&f.core) {
-        let ty = f.locals.get(l).copied();
-        let ty = ty.ok_or(InternalLinkError::UntypedLocal(l))?;
-        let prim = pool.prim_of(ty).map_err(InternalLinkError::from)?;
-        if l >= first && prim == Some(Prim::Int) {
-            f.dropped.insert(l);
-        }
-    }
-    Ok(())
 }
 
 /// `f` as the first walk forward would have it, which starts with a walk back.
@@ -182,7 +160,6 @@ impl<'s> Simplifier<'s> {
             body,
             locals: &mut f.locals,
             joins: &mut f.joins,
-            dropped: &mut f.dropped,
             ret: f.core.ret_ty,
             host,
             done: Simplified::default(),
@@ -232,8 +209,6 @@ struct Cx<'s> {
     locals: &'s mut TiVec<LocalId, RTy>,
     /// How many joins have been made.
     joins: &'s mut u32,
-    /// [`Lowered::dropped`].
-    dropped: &'s mut BTreeSet<LocalId>,
     /// The type of what the function gives.
     ret: RTy,
     /// What may be put in the places of calls.
@@ -281,23 +256,6 @@ impl Cx<'_> {
     fn ty(&self, l: LocalId) -> R<RTy> {
         let ty = self.locals.get(l).copied();
         Ok(ty.ok_or(InternalLinkError::UntypedLocal(l))?)
-    }
-
-    /// Note that `l` is given up where it dies, when it is a string.
-    fn give_up(&mut self, l: LocalId) -> R<()> {
-        let prim = self.around.pool.prim_of(self.ty(l)?);
-        if prim.map_err(InternalLinkError::from)? == Some(Prim::String) {
-            self.dropped.insert(l);
-        }
-        Ok(())
-    }
-
-    /// Note that `l` is in the place of `of` from here on, and is given up where that was.
-    fn in_place_of(&mut self, l: LocalId, of: LocalId) -> R<()> {
-        let prim = self.around.pool.prim_of(self.ty(of)?);
-        let kept = prim.map_err(InternalLinkError::from)? == Some(Prim::String)
-            && !self.dropped.contains(&of);
-        if kept { Ok(()) } else { self.give_up(l) }
     }
 
     /// Whether `l` may be where a local of type `ty` is.

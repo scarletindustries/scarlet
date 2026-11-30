@@ -3,8 +3,8 @@ use super::super::live::settle;
 use super::super::tests::programs::every_draft;
 use super::super::tests::random::random_function;
 use super::super::tests::{body, copy_of, draft, named, of, program};
-use super::super::translate::translate;
-use super::super::{Source, Tables, load};
+use super::super::tests::{load, translate};
+use super::super::{Source, Tables};
 use super::*;
 use crate::Audit;
 use scarlet_ir::core_ir::FuncIdx;
@@ -691,11 +691,17 @@ fn meet(a: &State, b: &State) -> State {
     out
 }
 
-/// Whether every way from step `at` of `d` comes to a return, or to a tail call of
-/// a function value, past nothing but steps that make no cell and call nothing.
-/// Those that `idle` says do nothing do not count.
-fn returns_soon(d: &Draft, idle: &[bool], at: usize) -> bool {
+/// Whether every way from step `at` of `d`, which drops `v`, comes to a return, or to a tail
+/// call of a function value, past nothing but steps that make no cell and call nothing.
+/// Those that `idle` says do nothing do not count. For a string or an Int it need only call
+/// nothing, append to nothing and wait for nothing, whatever it comes to.
+fn returns_soon(d: &Draft, idle: &[bool], at: usize, v: VReg) -> bool {
+    let closes_nothing = d.closes_nothing[v.0 as usize];
     let brief = |name: &str| {
+        if closes_nothing {
+            let calls = name.starts_with("Call") || ["Concat", "Bits"].contains(&name);
+            return !calls;
+        }
         let plain = ["Const", "Move", "Not", "Field", "Jump", "JumpIfFalse"];
         let families = ["Open", "Float", "JumpUnlessInt", "JumpUnlessFloat"];
         let int = ["IntEq", "IntNe", "IntLt", "IntLe", "IntGt", "IntGe"];
@@ -712,7 +718,10 @@ fn returns_soon(d: &Draft, idle: &[bool], at: usize) -> bool {
         let step = &d.steps[at];
         if !idle[at] {
             let name = kind(step);
-            if name.starts_with("Ret") || name.starts_with("TailCallValue") {
+            if name.starts_with("Ret")
+                || name.starts_with("TailCall")
+                    && (closes_nothing || name.starts_with("TailCallValue"))
+            {
                 continue;
             }
             if !brief(name) {
@@ -781,7 +790,7 @@ fn wrong_register(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
             // A drop that is left out does nothing, and the register may be
             // another value's by then. A return gives up every register.
             if role == Role::Drop && idle[i] {
-                if returns_soon(d, idle, i) {
+                if returns_soon(d, idle, i, v) {
                     return;
                 }
                 for (r, held) in now.iter() {

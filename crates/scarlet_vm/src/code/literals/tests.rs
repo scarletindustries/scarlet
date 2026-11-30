@@ -1,6 +1,11 @@
 use super::*;
-use crate::code::tests::program;
-use scarlet_ir::core_ir::{LoweredFn, ProbeOp, Program};
+use crate::code::tests::{copied, program};
+use scarlet_ir::core_ir::{LoweredFn, ProbeOp, Program, verify};
+
+/// Some types.
+fn pool() -> ResolvedPool {
+    program("pub fn main() { Nil }\n").pool
+}
 
 fn function<'p>(program: &'p Program, name: &str) -> &'p LoweredFn {
     let mut all = (&program.fns).into_iter();
@@ -8,7 +13,7 @@ fn function<'p>(program: &'p Program, name: &str) -> &'p LoweredFn {
 }
 
 /// The right-hand sides of `e`'s straight run that make an array or a text,
-/// with how many operands each has, and where each local is dropped.
+/// with how many operands each has, and where a local is dropped.
 fn made(e: &CoreExpr) -> Vec<String> {
     let mut out = Vec::new();
     let mut e = e;
@@ -45,8 +50,25 @@ fn pieces(src: &str, name: &str) -> Option<Vec<String>> {
 }
 
 fn cut(src: &str, name: &str, cuts: Cuts) -> Option<Vec<String>> {
-    let program = program(src);
-    in_pieces(&function(&program, name).core, cuts).map(|core| made(&core.body))
+    cut_up(src, name, cuts).map(|core| made(&core.body))
+}
+
+/// The function `name` with its literals in pieces, where every count balances.
+fn cut_up(src: &str, name: &str, cuts: Cuts) -> Option<CoreFn> {
+    let mut program = program(src);
+    let core = in_pieces(&function(&program, name).core, &program.pool, cuts)?;
+    program.fns = program
+        .fns
+        .into_iter()
+        .map(|mut f| {
+            if f.name == name {
+                f.core = core.clone();
+            }
+            f
+        })
+        .collect();
+    verify(&program).unwrap_or_else(|why| panic!("{why}\n{core}"));
+    Some(core)
 }
 
 fn count(of: &[String], what: &str) -> usize {
@@ -69,12 +91,11 @@ fn a_short_literal_is_left_alone() {
     };
     assert_eq!(pieces(&src(32), "f"), None);
     let found = pieces(&src(33), "f").expect("two pieces");
-    assert_eq!(found, ["MakeArray 32", "ArrayAppend 2", "drop"]);
+    assert_eq!(found, ["MakeArray 32", "ArrayAppend 2"]);
 }
 
 /// Every element is in exactly one piece, in order, and each piece but the
-/// last has as many as a leaf holds. What was made so far is dropped once the next
-/// piece is on its end, though that has taken it.
+/// last has as many as a leaf holds. What was made so far is given to the next.
 #[test]
 fn a_long_array_is_made_a_piece_at_a_time() {
     let src = format!(
@@ -85,18 +106,16 @@ fn a_long_array_is_made_a_piece_at_a_time() {
     let want = [
         "MakeArray 32",
         "ArrayAppend 33",
-        "drop",
         "ArrayAppend 33",
-        "drop",
         "ArrayAppend 5",
-        "drop",
     ];
     assert_eq!(found, want);
+    let text = cut_up(&src, "f", Cuts::Long).expect("pieces").to_string();
+    assert!(!text.contains("copy"), "{text}");
 }
 
 /// The elements after a spread go on its end a piece at a time. Those before
-/// one are made into an array a piece at a time, which is joined to it and then
-/// given up.
+/// one are made into an array a piece at a time, which is joined to it.
 #[test]
 fn the_elements_beside_a_spread_are_made_a_piece_at_a_time() {
     let src = |literal: String| {
@@ -109,24 +128,19 @@ fn the_elements_beside_a_spread_are_made_a_piece_at_a_time() {
     let before = |n| pieces(&src(format!("[{}, ..xs]", ints(n))), "f");
     assert_eq!(after(32), None);
     assert_eq!(before(32), None);
-    // The spread's own drop is the last thing in each.
     let found = after(33).expect("two pieces");
-    assert_eq!(found, ["ArrayAppend 33", "ArrayAppend 2", "drop", "drop"]);
+    assert_eq!(found, ["ArrayAppend 33", "ArrayAppend 2"]);
     let found = before(33).expect("two pieces");
-    let made = ["MakeArray 32", "ArrayAppend 2", "drop", "ArrayConcat 2"];
-    assert_eq!(found[..4], made);
-    assert_eq!(found[4..], ["drop", "drop"]);
+    assert_eq!(found, ["MakeArray 32", "ArrayAppend 2", "ArrayConcat 2"]);
     let found = after(96).expect("three pieces");
-    let (next, drop) = ("ArrayAppend 33", "drop");
-    assert_eq!(found, [next, next, drop, next, drop, drop]);
+    let next = "ArrayAppend 33";
+    assert_eq!(found, [next, next, next]);
     let found = before(96).expect("three pieces");
-    assert_eq!(found[..5], ["MakeArray 32", next, drop, next, drop]);
-    assert_eq!(found[5..], ["ArrayConcat 2", "drop", "drop"]);
+    assert_eq!(found, ["MakeArray 32", next, next, "ArrayConcat 2"]);
 }
 
-/// Each element of an array of tuples dies where its piece is made, so that
-/// its register is free for the next, and is dropped nowhere else. Each piece is
-/// dropped too, once the next one is made.
+/// Each element of an array of tuples is given to its piece, so that its register is free for
+/// the next. One that is read again is copied there and ends where it did.
 #[test]
 fn what_a_piece_holds_is_given_up_with_it() {
     let pairs: Vec<String> = (0..64).map(|i| format!(r#"({i}, "x")"#)).collect();
@@ -139,39 +153,35 @@ fn what_a_piece_holds_is_given_up_with_it() {
          pub fn main() {{ println(f(1)) }}\n",
         pairs.join(", ")
     );
-    let before = made(&function(&program(&src), "f").core.body);
+    let text = |src: &str| cut_up(src, "f", Cuts::Long).expect("pieces").to_string();
     let found = pieces(&src, "f").expect("two pieces");
-    assert!(count(&before, "drop") >= 64, "{before:?}");
-    assert_eq!(count(&found, "drop"), count(&before, "drop") + 1);
     assert_eq!(count(&found, "MakeTuple 2"), 64);
-    // The first piece's elements are dropped before the next tuple is made.
+    assert_eq!(count(&found, "drop"), 0, "{found:?}");
+    assert!(!text(&src).contains("copy"), "{}", text(&src));
+    // The first piece is made before the next tuple.
     let first = found.iter().position(|s| s == "MakeArray 32");
-    let after = &found[first.expect("a piece") + 1..];
-    let next = after.iter().position(|s| s == "MakeTuple 2");
-    assert_eq!(count(&after[..next.expect("a tuple")], "drop"), 32);
+    assert_eq!(first, Some(32));
 
-    // One that is read again is dropped where it was.
-    let src = src
-        .replace("println(n)", "println(xs)")
+    // One that is read again is copied to its piece.
+    let again = src
+        .replace("println(n)", "println(t)")
         .replace("xs = [", "t = (n, \"y\")\n\txs = [t, ");
-    let src = src.replace("println(xs)", "println(t)");
-    let found = pieces(&src, "f").expect("three pieces");
-    let first = found.iter().position(|s| s == "MakeArray 32");
-    let after = &found[first.expect("a piece") + 1..];
-    let next = after.iter().position(|s| s == "MakeTuple 2");
-    assert_eq!(count(&after[..next.expect("a tuple")], "drop"), 31);
+    let got = text(&again);
+    assert_eq!(got.matches("copy").count(), 1, "{got}");
+    assert!(got.contains("MakeArray(copy"), "{got}");
 
+    // Here one is in every piece, and ends in the last.
     let parts = "${n} ".repeat(70);
     let src = format!("fn f(n Int) String {{ \"{parts}\" }}\npub fn main() {{ println(f(1)) }}\n",);
     let found = pieces(&src, "f").expect("some pieces");
     let joins = found.iter().filter(|s| s.starts_with("StringConcatMany"));
-    let joins: Vec<_> = joins.collect();
-    assert!(joins.len() > 3, "{found:?}");
-    assert_eq!(count(&found, "drop"), joins.len() - 1, "{found:?}");
+    assert!(joins.count() > 3, "{found:?}");
+    let got = text(&src);
+    assert_eq!(got.matches("give %0").count(), 1, "{got}");
 }
 
 /// When every join is cut, each part of one is joined to those before it as soon as it
-/// is there, and what that was joined from is given up. A join of two is as it was, and so
+/// is there, and what that was joined from is given to it. A join of two is as it was, and so
 /// is an array of one piece.
 #[test]
 fn a_join_is_cut_a_part_at_a_time() {
@@ -187,15 +197,20 @@ fn a_join_is_cut_a_part_at_a_time() {
     assert_eq!(all("\"${n}a\""), None);
     let (first, next) = ("StringConcatMany 2", "StringConcatMany 2");
     let found = all("g(n) + g(2) + g(3)").expect("two pieces");
-    assert_eq!(found, [first, next, "drop", "MakeArray 1"]);
+    assert_eq!(found, [first, next, "MakeArray 1"]);
     let found = all("g(1) + \"${n}, ${n}\", \"${g(7)}\"").expect("pieces");
-    let want = [first, next, "drop", next, "drop", "MakeArray 2"];
+    let want = [first, next, next, "MakeArray 2"];
     assert_eq!(found, want);
     assert_eq!(pieces(&src("g(n) + g(2) + g(3)"), "f"), None);
 
     // The first two are joined before the third is computed.
     let program = program(&src("g(n) + g(2) + g(3)"));
-    let core = in_pieces(&function(&program, "f").core, Cuts::EveryJoin).expect("pieces");
+    let core = in_pieces(
+        &function(&program, "f").core,
+        &program.pool,
+        Cuts::EveryJoin,
+    )
+    .expect("pieces");
     let text = core.to_string();
     let place = |what: &str, n: usize| text.match_indices(what).nth(n).expect("it is there").0;
     assert!(place("StringConcatMany", 0) < place("call", 2), "{text}");
@@ -204,10 +219,10 @@ fn a_join_is_cut_a_part_at_a_time() {
     // Long ones are cut no more than that, and arrays as they are without.
     let many = vec!["g(n)"; 40].join(" + ");
     let found = all(&many).expect("pieces");
-    assert_eq!((count(&found, next), count(&found, "drop")), (39, 38));
+    assert_eq!((count(&found, next), count(&found, "drop")), (39, 0));
     let ints = vec!["g(n)"; 40].join(", ");
     let found = all(&ints).expect("two pieces");
-    assert_eq!(found[..], ["MakeArray 32", "ArrayAppend 9", "drop"]);
+    assert_eq!(found[..], ["MakeArray 32", "ArrayAppend 9"]);
 }
 
 /// When nested joins are cut, one is joined up to where another is made between two of its
@@ -238,29 +253,26 @@ fn a_join_is_cut_where_another_is_made() {
     let (end, three, four) = ("MakeArray 3", &*many(3), &*many(4));
     wants(
         "g(1) + g(2) + s + h(s + \"a\")",
-        &[three, two, &many(2), "drop", end],
+        &[three, two, &many(2), end],
     );
     // There is no piece of one part.
     wants(
         "s + h(s + \"a\") + g(1) + h(s + \"b\")",
-        &[two, three, two, &many(2), "drop", end],
+        &[two, three, two, &many(2), end],
     );
     let after = "s + \"c\" + h(s + \"a\") + g(1) + \"b\" + h(s + \"b\") + s";
-    wants(
-        after,
-        &[&many(2), two, four, "drop", two, three, "drop", end],
-    );
+    wants(after, &[&many(2), two, four, two, three, end]);
     // What a branch does may be a join.
     wants(
         "s + \"c\" + { if n == 1 { g(1) } else { s } } + s",
-        &[&many(2), three, "drop", end],
+        &[&many(2), three, end],
     );
     // One that has a name is made where it is named.
     let named = "s + \"c\" + { x = s + \"a\"\n h(x) + g(1) }";
-    wants(named, &[&many(2), two, three, "drop", end]);
+    wants(named, &[&many(2), two, three, end]);
     // Long ones are cut as they are without.
     let long = vec!["g(n)"; 40].join(" + ");
-    wants(&long, &[&many(32), &many(9), "drop", end]);
+    wants(&long, &[&many(32), &many(9), end]);
 }
 
 /// Every local a function's straight run reads or drops has its value by then.
@@ -294,7 +306,8 @@ fn a_piece_goes_after_its_last_element() {
 /// then, once its literals are in pieces. Gives how many locals it binds.
 fn in_order(src: &str) -> usize {
     let program = program(src);
-    let core = in_pieces(&function(&program, "f").core, Cuts::Long).expect("some pieces");
+    let core =
+        in_pieces(&function(&program, "f").core, &program.pool, Cuts::Long).expect("some pieces");
     let mut bound: std::collections::BTreeSet<u32> = core.params.iter().map(|p| p.id.0).collect();
     let mut e = &core.body;
     let mut lets = 0;
@@ -306,8 +319,9 @@ fn in_order(src: &str) -> usize {
                 lets += 1;
                 e = body;
             }
-            CoreExpr::Drop { local, body, .. } => {
-                assert!(bound.contains(&local.0), "{local} dropped");
+            CoreExpr::Drop { locals, body, .. } => {
+                let there = locals.iter().all(|l| bound.contains(&l.0));
+                assert!(there, "{locals:?} dropped");
                 e = body;
             }
             CoreExpr::Ret(_) | CoreExpr::TailCall { .. } => break,
@@ -340,7 +354,8 @@ fn a_literal_is_cut_wherever_it_is() {
         a = ints(40)
     );
     let program = program(&src);
-    let core = in_pieces(&function(&program, "f").core, Cuts::Long).expect("some pieces");
+    let core =
+        in_pieces(&function(&program, "f").core, &program.pool, Cuts::Long).expect("some pieces");
     let text = core.to_string();
     assert_eq!(text.matches("ArrayAppend(").count(), 2, "{text}");
     let mut names = Locals::default();
@@ -356,15 +371,15 @@ fn a_literal_in_the_arms_of_a_probe_is_cut() {
     let local = LocalId;
     let literal = |first: u32| CoreExpr::Let {
         bind: CoreBind::new(local(3), ty),
-        rhs: Atom::prim(
-            PrimOp::MakeArray,
-            [&[local(first)][..], &[local(0); 39]].concat(),
-        ),
-        body: Box::new(CoreExpr::Ret(local(3))),
+        rhs: Atom::PrimOp {
+            op: PrimOp::MakeArray,
+            args: [&[copied(first)][..], &[copied(0); 39]].concat(),
+        },
+        body: Box::new(CoreExpr::Ret(copied(3))),
     };
     let body = CoreExpr::Probe {
         op: ProbeOp::ArrayGet,
-        args: vec![local(0), local(1)],
+        args: vec![copied(0), copied(1)],
         binds: vec![Some(CoreBind::new(local(90), ty))],
         hit: Box::new(literal(90)),
         miss: Box::new(literal(1)),
@@ -379,12 +394,12 @@ fn a_literal_in_the_arms_of_a_probe_is_cut() {
         body,
         ret_ty: ty,
     };
-    let text = in_pieces(&core, Cuts::Long)
+    let text = in_pieces(&core, &pool(), Cuts::Long)
         .expect("some pieces")
         .body
         .to_string();
     assert_eq!(text.matches("ArrayAppend(").count(), 2, "{text}");
-    assert!(text.contains("let %91:0 = MakeArray(%90"), "{text}");
+    assert!(text.contains("let %91:0 = MakeArray(copy %90"), "{text}");
 }
 
 /// What a piece needs may have its value before a join that every way comes past,
@@ -396,17 +411,20 @@ fn a_piece_goes_past_a_join_that_is_always_reached() {
     let local = LocalId;
     let jump = || CoreExpr::Jump {
         to: JoinId(0),
-        args: vec![local(0)],
+        args: vec![copied(0)],
     };
     let first = |other: CoreExpr| {
         let bind = CoreBind::new(local(2), ty);
         let literal = CoreExpr::Let {
             bind,
-            rhs: Atom::prim(PrimOp::MakeArray, vec![local(0); 40]),
-            body: Box::new(CoreExpr::Ret(bind.id)),
+            rhs: Atom::PrimOp {
+                op: PrimOp::MakeArray,
+                args: vec![copied(0); 40],
+            },
+            body: Box::new(CoreExpr::Ret(copied(bind.id.0))),
         };
         let body = CoreExpr::If {
-            cond: local(0),
+            cond: copied(0),
             then: Box::new(jump()),
             els: Box::new(other),
         };
@@ -420,7 +438,7 @@ fn a_piece_goes_past_a_join_that_is_always_reached() {
             },
             ret_ty: ty,
         };
-        let text = in_pieces(&core, Cuts::Long)
+        let text = in_pieces(&core, &pool(), Cuts::Long)
             .expect("two pieces")
             .body
             .to_string();
@@ -431,5 +449,23 @@ fn a_piece_goes_past_a_join_that_is_always_reached() {
         at("MakeArray") < at("join")
     };
     assert!(first(jump()));
-    assert!(!first(CoreExpr::Ret(local(0))));
+    assert!(!first(CoreExpr::Ret(copied(0))));
+}
+
+/// A local of a type with no cells is in no drop, however often a piece has it.
+#[test]
+fn what_has_no_cells_is_not_given_up_behind_a_literal() {
+    let src = format!(
+        "fn f(a Bool, b String) Array((Bool, String)) {{ [{}] }}\n\
+         pub fn main() {{ println(f(True, \"x\")) }}\n",
+        vec!["(a, b)"; 40].join(", ")
+    );
+    assert!(cut_up(&src, "f", Cuts::Long).is_some());
+    let src = format!(
+        "fn f(a Bool) Array(Bool) {{ [{}, False, True] }}\n\
+         pub fn main() {{ println(f(True)) }}\n",
+        vec!["a"; 34].join(", ")
+    );
+    let core = cut_up(&src, "f", Cuts::Long).expect("two pieces");
+    assert_eq!(count(&made(&core.body), "drop"), 0, "{core}");
 }

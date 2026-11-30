@@ -1,12 +1,12 @@
 use super::tree::{Apart, Boxes};
 use super::*;
-use crate::perceus::perceus;
+use crate::rc::count;
 use crate::testkit::{
     bind, bound, func, iff, join, jump, local, ownership, probe, ret, switch_on, tail_call, vref,
 };
 use crate::{
-    Atom, Callee, CaptureIdx, Cases, Const, ConstId, CoreFn, FloatKey, FuncIdx, GlobalSlot, Load,
-    PrimOp, ProbeOp, VariantRef,
+    Atom, Callee, CaptureIdx, Cases, Const, ConstId, CoreFn, Counted, FloatKey, FuncIdx,
+    GlobalSlot, Load, PrimOp, ProbeOp, VariantRef,
 };
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
@@ -16,14 +16,14 @@ mod programs;
 mod random;
 
 /// Simplify `f` with what `host` gives, and give `each` the function after each walk over
-/// it, with the type of every local and what `Lowered::dropped` says.
+/// it, with the type of every local.
 fn walks(
     around: Around<'_>,
     consts: &mut Consts,
     f: &mut Lowered,
     body: Body,
     host: Option<Host<'_>>,
-    each: &mut impl FnMut(&CoreFn, &TiVec<LocalId, RTy>, &BTreeSet<LocalId>),
+    each: &mut impl FnMut(&CoreFn, &TiVec<LocalId, RTy>),
 ) -> Done {
     let (params, ret_ty) = (f.core.params.clone(), f.core.ret_ty);
     let mut simplifier = Simplifier::new(around, consts, f, body, host).expect("it is well made");
@@ -37,19 +37,14 @@ fn walks(
             body,
             ret_ty,
         };
-        each(&core, simplifier.cx.locals, simplifier.cx.dropped);
+        each(&core, simplifier.cx.locals);
         if !more {
             break;
         }
     }
     let Cx { done, host, .. } = simplifier.cx;
-    let deep = host.as_ref().and_then(Host::deep);
     let has = host.map(Host::has).unwrap_or_default();
     f.core.body = simplifier.body.expr(&mut simplifier.boxes);
-    if let Some(first) = deep {
-        give_up_ints(around.pool, f, first).expect("it is well made");
-        each(&f.core, &f.locals, &f.dropped);
-    }
     Done { rules: done, has }
 }
 
@@ -299,29 +294,26 @@ fn lowered(core: CoreFn) -> Lowered {
         core,
         locals: types.into_iter().collect(),
         joins,
-        dropped: BTreeSet::new(),
         walked_back: false,
     }
 }
 
-/// `core` with its drops, which has to pass the ownership checker.
+/// `core` with its counts, which have to pass the checker.
 fn counted(
     pool: &ResolvedPool,
     locals: &TiVec<LocalId, RTy>,
-    dropped: &BTreeSet<LocalId>,
     core: &CoreFn,
     body: Body,
-) -> CoreFn {
+) -> CoreFn<Counted> {
     let reached = core.body.always_reached();
     let core = core.clone();
-    let core = perceus(pool, &shapes(), locals, &reached, dropped, core);
-    let core = core.expect("it has drops");
+    let core = count(pool, &shapes(), locals, &reached, core);
+    let core = core.expect("it is well made");
     let body = match body {
         Body::Function => ownership::Body::Function,
         Body::Toplevel => ownership::Body::Toplevel,
     };
-    let drops = ownership::Drops::Needed(dropped);
-    let checked = ownership::check(pool, &fields, &core, body, drops);
+    let checked = ownership::check(pool, &fields, &core, body);
     assert_eq!(checked, Ok(()), "{core}");
     core
 }
@@ -339,8 +331,8 @@ fn simple_as(core: CoreFn, body: Body) -> Simple {
         shapes: &shapes,
     };
     let mut f = lowered(core);
-    let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<LocalId>| {
-        counted(&pool, locals, dropped, core, body);
+    let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
+        counted(&pool, locals, core, body);
     };
     let done = walks(around, &mut consts, &mut f, body, None, &mut check).rules;
     let core = f.core;
@@ -1331,12 +1323,12 @@ fn a_tuple_that_is_taken_apart_is_passed_in_parts() {
     // Too many parts are left in their tuple.
     for (n, flat) in [(16u16, true), (17, false), (40, false)] {
         let all_of = vec![2; usize::from(n)];
-        let wide = |id| all(vec![(id, PAIR, tuple(&all_of))], jump(0, &[id]));
+        let wide = |id| all(vec![(id, ANY, tuple(&all_of))], jump(0, &[id]));
         let reads = (0..n).map(|i| (100 + u32::from(i), INT, elem(5, i)));
         let passed: Vec<u32> = (0..n).map(|i| 100 + u32::from(i)).collect();
         let reads = reads.chain([(99, ANY, call(0, &passed))]).collect();
         let body = iff(0, wide(10), wide(11));
-        let body = join(0, vec![bind(5, PAIR)], body, all(reads, ret(99)));
+        let body = join(0, vec![bind(5, ANY)], body, all(reads, ret(99)));
         let text = simple(&params, body, ANY).core.body.to_string();
         assert_eq!(!text.contains("MakeTuple"), flat, "{n}");
     }
@@ -1570,7 +1562,7 @@ fn a_join_has_few_ways_past_it() {
     let params = vec![bind(1, ANY), bind(2, INT)];
     let mut f = lowered(func(params, body, ANY));
     let mut first = None;
-    let mut each = |core: &CoreFn, _: &TiVec<LocalId, RTy>, _: &BTreeSet<LocalId>| {
+    let mut each = |core: &CoreFn, _: &TiVec<LocalId, RTy>| {
         first.get_or_insert_with(|| core.body.to_string());
     };
     walks(around, &mut consts, &mut f, Body::Function, None, &mut each);
@@ -2166,21 +2158,12 @@ fn what_is_put_at_a_jump_is_no_deep_nest() {
 
 #[test]
 fn a_function_that_is_not_well_made_is_refused() {
-    let (pool, shapes, mut consts) = (pool(), shapes(), consts());
+    let (pool, shapes) = (pool(), shapes());
     let around = Around {
         pool: &pool,
         shapes: &shapes,
     };
-    let drop = CoreExpr::Drop {
-        local: local(0),
-        body: Box::new(ret(1)),
-    };
-    let mut f = lowered(func(vec![bind(0, ANY), bind(1, ANY)], drop, ANY));
-    let got = simplify(around, &mut consts, &mut f, Body::Function, None);
-    let why = got.err().expect("it is refused");
-    assert_eq!(why, InternalLinkError::DropsGiven(local(0)).into());
-    // So is one with a jump that nothing takes, or that passes something else than what
-    // is taken.
+    // One with a jump that nothing takes, or that passes something else than what is taken.
     let refused = |f: &mut Lowered| {
         let mut consts = super::tests::consts();
         let got = simplify(around, &mut consts, f, Body::Function, None);
@@ -2213,9 +2196,8 @@ fn a_function_that_is_not_well_made_is_refused() {
     // So is one with a local that has no type.
     let body = all(vec![(1, ANY, Atom::Local(local(77)))], ret(1));
     let mut f = lowered(func(vec![bind(0, ANY)], body, ANY));
-    let got = simplify(around, &mut consts, &mut f, Body::Function, None);
-    let why = got.err().expect("it is refused");
-    assert_eq!(why, InternalLinkError::UntypedLocal(local(77)).into());
+    let untyped = InternalLinkError::UntypedLocal(local(77));
+    assert_eq!(refused(&mut f), untyped.into());
 }
 
 /// A probe's arms know what is in front of it, and not what is in each other.

@@ -3,7 +3,7 @@ use crate::OsHost;
 use crate::bigint;
 use crate::code::{
     Args, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeHit, Pc, PlaceList,
-    ReadsClosure, Shared, Shares, Split, SplitWide, Table, Why, WhyId,
+    ReadsClosure, Shared, Split, SplitWide, Table, Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
@@ -21,6 +21,7 @@ mod bits;
 mod copies;
 mod maps;
 mod probes;
+mod sig;
 mod texts;
 mod update;
 
@@ -54,7 +55,11 @@ fn cells_left_after_in(
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{:?}", result.diagnostics());
     let program = result.into_runnable().expect("a clean compile is runnable");
-    let code = crate::code::load(&program, Audit::Never).expect("the program loads");
+    let code = crate::code::load(
+        crate::checked(&program).expect("its counts balance"),
+        Audit::Never,
+    )
+    .expect("the program loads");
     let mut host = OsHost::new(argv, env, Vec::new());
     let mut m = Machine::new(&code, &mut host);
     let ended = m.run().expect("the program runs");
@@ -477,7 +482,11 @@ fn after_running(src: &str, check: impl FnOnce(&mut Machine<'_, '_>, Ended)) {
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{:?}", result.diagnostics());
     let program = result.into_runnable().expect("a clean compile is runnable");
-    let code = crate::code::load(&program, Audit::Never).expect("the program loads");
+    let code = crate::code::load(
+        crate::checked(&program).expect("its counts balance"),
+        Audit::Never,
+    )
+    .expect("the program loads");
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let mut m = Machine::new(&code, &mut host);
     let ended = m.run().expect("the program runs");
@@ -731,21 +740,17 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
         heap.release(cell).expect("a live cell");
         Some(Value::cell(cell))
     };
-    let one = || Args::new(&[r(0)]).expect("room for one");
-    let held = || Shares::new(&[r(0)]).expect("room for one");
+    let one = || Args::new(&shared(&[r(0)])).expect("room for one");
+    let held = || Args::new(&shared(&[r(0)])).expect("room for one");
     let shares = [
         mv(1, 0, false),
         Ins::Tuple {
             dst: Dst(r(1)),
             elements: held(),
         },
-        Ins::Tuple2 {
+        Ins::TupleWide {
             dst: Dst(r(1)),
-            elements: [r(1), r(0)].map(Shared),
-        },
-        Ins::Tuple3 {
-            dst: Dst(r(1)),
-            elements: [r(1), r(1), r(0)].map(Shared),
+            elements: crate::code::ArgList(2),
         },
         Ins::Closure {
             dst: Dst(r(1)),
@@ -760,12 +765,12 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
         array_of(1, &[0]),
         Ins::SetGlobal {
             slot: GlobalSlot(0),
-            src: Shared(r(0)),
+            src: Arg::shared(r(0)),
         },
         Ins::Ctor {
             dst: Dst(r(1)),
             ctor: ctors().1[0],
-            fields: Args::new(&[r(0)]).expect("room for one"),
+            fields: Args::new(&shared(&[r(0)])).expect("room for one"),
         },
         Ins::Call {
             dst: Dst(r(1)),
@@ -848,6 +853,11 @@ fn a_register_holding_a_freed_cell_stops_the_instruction_that_gives_it_up() {
         assert_eq!(win.rewrite(heap, Room(3), &[Value::NIL]), Err(DeadCell));
         assert_eq!(Stop::from(DeadCell), Stop::broken(Broken::DeadCell));
     });
+}
+
+/// Each of `regs`, shared.
+fn shared(regs: &[Reg]) -> Vec<Arg<Reg>> {
+    regs.iter().copied().map(Arg::shared).collect()
 }
 
 /// The register a test calls `r<n>`, which is the one for value `n` of a
@@ -1035,7 +1045,7 @@ fn array_of(dst: u8, elements: &[u8]) -> Ins<Reg> {
     let elements: Vec<Reg> = elements.iter().copied().map(r).collect();
     Ins::Array {
         dst: Dst(r(dst)),
-        elements: Args::new(&elements).expect("a few elements"),
+        elements: Args::new(&shared(&elements)).expect("a few elements"),
     }
 }
 
@@ -1211,7 +1221,11 @@ fn a_json_built_in_on_another_constructor_stops_the_run() {
     let src = "import scarlet/json\npub fn main() {\n\tprintln(json::parse(\"1\"))\n}\n";
     let result = scarlet_core::compile::compile_text(src, None);
     let program = result.into_runnable().expect("a clean compile is runnable");
-    let code = crate::code::load(&program, Audit::Never).expect("it loads");
+    let code = crate::code::load(
+        crate::checked(&program).expect("its counts balance"),
+        Audit::Never,
+    )
+    .expect("it loads");
     let json = code.abi.json.expect("the json types");
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let mut m = Machine::new(&code, &mut host);
@@ -1401,7 +1415,11 @@ fn json_and_headers_are_written_out_of_an_array_of_cells() {
                }\n";
     let result = scarlet_core::compile::compile_text(src, None);
     let program = result.into_runnable().expect("a clean compile is runnable");
-    let code = crate::code::load(&program, Audit::Never).expect("it loads");
+    let code = crate::code::load(
+        crate::checked(&program).expect("its counts balance"),
+        Audit::Never,
+    )
+    .expect("it loads");
     let json = code.abi.json.expect("the json types");
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let mut m = Machine::new(&code, &mut host);
@@ -1760,8 +1778,8 @@ fn what_an_instruction_takes_leaves_its_register() {
     let (some, args) = (crate::code::ArgList(1), crate::code::ArgList(0));
     let (a, b, c) = (Taken(r(0)), Taken(r(2)), Taken(r(3)));
     let all_moved = [whole, value, Arg::moved(r(3))];
-    let three = Args::new(&[r(0), r(2), r(3)]).expect("three");
-    let callee = Shared(r(6));
+    let three = Args::new(&shared(&[r(0), r(2), r(3)])).expect("three");
+    let callee = Arg::shared(r(6));
     let mut takers: Vec<Ins<Reg>> = vec![
         Ins::Move { dst, src: whole },
         move_all_of(&[5, 7], &[0, 2]),
@@ -2031,7 +2049,7 @@ fn what_an_instruction_takes_leaves_its_register() {
 /// enter the callee with fewer, or with none.
 #[test]
 fn a_tail_call_with_too_many_arguments_stops() {
-    let (callee, own) = (Shared(r(1)), Room(7));
+    let (callee, own) = (Arg::shared(r(1)), Room(7));
     let call = Ins::TailCallValueWide {
         callee,
         args: crate::code::ArgList(0),
@@ -2363,7 +2381,7 @@ fn a_literal_is_taken_for_nothing_else() {
         assert!(v.as_cell().is_none() && v.as_func().is_none() && v.small_int().is_none());
         let no_int = || Stop::missing(Missing::IntOperation(view));
         let no_float = || Stop::broken(Broken::FloatOperation(view));
-        let args = Args::new(&[]).expect("none");
+        let args = Args::new(&shared(&[])).expect("none");
         let wants = [
             (Ins::IntAdd { dst, a, b: a }, no_int()),
             (Ins::IntNeg { dst, a }, no_int()),
@@ -2406,7 +2424,7 @@ fn a_literal_is_taken_for_nothing_else() {
             (
                 Ins::CallValue {
                     dst,
-                    callee: Shared(r(0)),
+                    callee: Arg::shared(r(0)),
                     own: Room(7),
                     args,
                 },
@@ -2630,11 +2648,11 @@ fn a_literal_string_is_a_string() {
         Ins::Audit,
         Ins::SetGlobal {
             slot,
-            src: Shared(r(2)),
+            src: Arg::shared(r(2)),
         },
         Ins::SetGlobal {
             slot,
-            src: Shared(r(0)),
+            src: Arg::shared(r(0)),
         },
         drop_of(0),
         drop_of(0),
@@ -2729,7 +2747,7 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
         int(1, 1),
         Ins::SetGlobal {
             slot: GlobalSlot(0),
-            src: Shared(r(1)),
+            src: Arg::shared(r(1)),
         },
     ];
     let calls = [
@@ -2761,8 +2779,8 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
 /// or takes another number of arguments stops and says so.
 #[test]
 fn a_call_of_a_value_that_cannot_be_called_so_stops() {
-    let (dst, callee, own) = (Dst(r(2)), Shared(r(1)), Room(7));
-    let args = |n: u8| Args::new(&vec![r(0); usize::from(n)]).expect("a few");
+    let (dst, callee, own) = (Dst(r(2)), Arg::shared(r(1)), Room(7));
+    let args = |n: u8| Args::new(&shared(&vec![r(0); usize::from(n)])).expect("a few");
     let call = |f: Value, n: u8| {
         let calls = [
             Ins::CallValue {
@@ -3855,7 +3873,8 @@ fn loaded(src: &str, audit: Audit) -> &'static Code {
     assert!(result.success(), "{src}: {:?}", result.diagnostics());
     let program = result.into_runnable().expect("a clean compile is runnable");
     Box::leak(Box::new(
-        crate::code::load(&program, audit).expect("the program loads"),
+        crate::code::load(crate::checked(&program).expect("its counts balance"), audit)
+            .expect("the program loads"),
     ))
 }
 
@@ -4113,7 +4132,7 @@ fn runs_twice(reads: ReadsClosure, first: &[Ins<Reg>], second: &[Ins<Reg>]) -> &
         int(1, 1),
         Ins::SetGlobal {
             slot: GlobalSlot(0),
-            src: Shared(r(1)),
+            src: Arg::shared(r(1)),
         },
     ];
     let body = [&told_apart[..], second, &set, first].concat();
@@ -4123,8 +4142,11 @@ fn runs_twice(reads: ReadsClosure, first: &[Ins<Reg>], second: &[Ins<Reg>]) -> &
 /// The calls of the value in `r0`, each of which passes it to itself and leaves
 /// its result in `r2`, when it is one that comes back.
 fn calls_of_a_value() -> [Ins<Reg>; 4] {
-    let (dst, callee, own) = (Dst(r(2)), Shared(r(0)), Room(7));
-    let (args, list) = (Args::new(&[r(0)]).expect("one"), crate::code::ArgList(2));
+    let (dst, callee, own) = (Dst(r(2)), Arg::shared(r(0)), Room(7));
+    let (args, list) = (
+        Args::new(&shared(&[r(0)])).expect("one"),
+        crate::code::ArgList(2),
+    );
     [
         Ins::CallValue {
             dst,
@@ -4208,6 +4230,38 @@ fn a_frame_holds_its_closure_when_its_function_keeps_it() {
                 assert_eq!(m.rest.release(v), Ok(()));
                 assert_eq!(m.rest.heap.live(), 0, "{call:?} {reads:?}");
             });
+        }
+    }
+}
+
+/// A call that takes the value it calls leaves nothing in the register. What the frame keeps
+/// is the closure with that reference, and one that keeps nothing has given it up.
+#[test]
+fn a_call_takes_the_value_that_it_calls() {
+    for reads in [ReadsClosure::Nothing, ReadsClosure::Captures] {
+        for moved in [true, false] {
+            let code = runs_twice(reads, &[back(reads, 2)], &[back(reads, 2)]);
+            let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+            let mut m = Machine::new(code, &mut host);
+            m.grow(0).expect("room");
+            let closure = closure_over(&mut m.rest.heap, &[Value::NIL]);
+            let mut win = window(&mut m.stack, 0).expect("a window");
+            win.run_as(closure);
+            let callee = Arg {
+                reg: CLOSURE,
+                moved,
+            };
+            let (_, runs_as) = m.rest.callee(win.lend(), callee, 1).expect("it is called");
+            let left = win.get(CLOSURE).as_cell().is_some();
+            assert_eq!(left, !moved, "{reads:?}");
+            let kept = runs_as.as_cell().is_some();
+            assert_eq!(kept, reads.keeps(), "{moved}");
+            let holders = usize::from(left) + usize::from(kept);
+            assert_eq!(m.rest.heap.live(), holders.min(1), "{reads:?} {moved}");
+            for v in [left, kept].into_iter().filter(|held| *held) {
+                assert!(v && m.rest.release(closure).is_ok());
+            }
+            assert_eq!(m.rest.heap.live(), 0, "{reads:?} {moved}");
         }
     }
 }
@@ -4356,39 +4410,15 @@ fn makers(dst: Reg, regs: &[Reg]) -> Vec<Maker> {
             given: given.to_vec(),
         });
     };
-    let shared: Vec<_> = regs.iter().copied().map(Arg::shared).collect();
-    if let Some(elements) = Shares::new(regs) {
-        add(Ins::Tuple { dst, elements }, Kind::Tuple, &shared);
-    }
-    if let Ok(two) = <[Reg; 2]>::try_from(regs) {
-        let elements = two.map(Shared);
-        add(Ins::Tuple2 { dst, elements }, Kind::Tuple, &shared);
-    }
-    if let Ok(three) = <[Reg; 3]>::try_from(regs) {
-        let elements = three.map(Shared);
-        add(Ins::Tuple3 { dst, elements }, Kind::Tuple, &shared);
-    }
-    let elements = crate::code::ShareList(0);
-    add(Ins::TupleWide { dst, elements }, Kind::Tuple, &shared);
     if n == 0 {
+        let elements = Args::new(&[]).expect("room for none");
+        add(Ins::Tuple { dst, elements }, Kind::Tuple, &[]);
+        let elements = crate::code::ArgList(0);
+        add(Ins::TupleWide { dst, elements }, Kind::Tuple, &[]);
         return made;
     }
-    if let Some(captures) = Shares::new(regs) {
-        let closure = Ins::Closure {
-            dst,
-            func,
-            captures,
-        };
-        add(closure, Kind::Closure, &shared);
-    }
-    let closure = Ins::ClosureWide {
-        dst,
-        func,
-        captures: crate::code::ShareList(0),
-    };
-    add(closure, Kind::Closure, &shared);
-    // The constructors, with every field taken that may be, none, and each in
-    // turn with the ones around it the other way.
+    // Each with every operand taken that may be, none, and each in turn with the
+    // ones around it the other way.
     let ctor = as_wide_as_you_like().1[n];
     let last = |i: usize| regs.iter().rposition(|r| *r == regs[i]) == Some(i);
     let taking = [
@@ -4406,18 +4436,34 @@ fn makers(dst: Reg, regs: &[Reg]) -> Vec<Maker> {
             .collect();
         let fields = crate::code::ArgList(0);
         add(Ins::CtorWide { dst, ctor, fields }, Kind::Ctor, &given);
-        let few = Args::new(regs).map(|fields| Ins::Ctor { dst, ctor, fields });
         let elements = crate::code::ArgList(0);
-        let array = Args::new(regs).map(|elements| Ins::Array { dst, elements });
+        add(Ins::TupleWide { dst, elements }, Kind::Tuple, &given);
+        let captures = crate::code::ArgList(0);
+        let closure = Ins::ClosureWide {
+            dst,
+            func,
+            captures,
+        };
+        add(closure, Kind::Closure, &given);
+        let few = Args::new(&given).map(|fields| Ins::Ctor { dst, ctor, fields });
+        let tuple = Args::new(&given).map(|elements| Ins::Tuple { dst, elements });
+        let closure = Args::new(&given).map(|captures| Ins::Closure {
+            dst,
+            func,
+            captures,
+        });
+        let elements = crate::code::ArgList(0);
+        let array = Args::new(&given).map(|elements| Ins::Array { dst, elements });
         if n <= flat::MOST {
             add(Ins::ArrayWide { dst, elements }, Kind::ArrayFlat, &given);
         }
-        for (ins, kind) in [(few, Kind::Ctor), (array, Kind::ArrayFlat)] {
-            if let Some(mut ins) = ins {
-                let mut moved = given.iter().map(|a| a.moved);
-                ins.decide(&mut Lists::default(), &mut |_| {
-                    moved.next().expect("as many as there are")
-                });
+        for (ins, kind) in [
+            (few, Kind::Ctor),
+            (tuple, Kind::Tuple),
+            (closure, Kind::Closure),
+            (array, Kind::ArrayFlat),
+        ] {
+            if let Some(ins) = ins {
                 add(ins, kind, &given);
             }
         }
@@ -4431,6 +4477,15 @@ fn makers(dst: Reg, regs: &[Reg]) -> Vec<Maker> {
             };
         }
         form!(Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6 Ctor7 Ctor8);
+        macro_rules! tuple {
+            ($($name:ident)*) => {
+                $(if let Ok(elements) = regs.try_into() && given.iter().all(|a| a.moved) {
+                    let elements = <[Reg; _]>::map(elements, Taken);
+                    add(Ins::$name { dst, elements }, Kind::Tuple, &given);
+                })*
+            };
+        }
+        tuple!(Tuple2 Tuple3);
     }
     made
 }

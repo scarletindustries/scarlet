@@ -1,12 +1,15 @@
 fn main.small(%0:t0) -> :t0
   switch %0
     | 0, 1 ->
+      drop %0
       let %1:t0 = c0
       ret %1
     | 2, 3, 4 ->
+      drop %0
       let %2:t0 = c1
       ret %2
     | _ ->
+      drop %0
       let %3:t0 = c2
       ret %3
 

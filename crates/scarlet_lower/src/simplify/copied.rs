@@ -59,7 +59,6 @@ pub(super) fn copy(
         let ty = copy.ty(param.ty)?;
         if copy.cx.stands_for(*arg, ty)? {
             copy.names.set(param.id, Some(*arg));
-            copy.cx.give_up(*arg)?;
         } else {
             let bind = copy.bind(*param)?;
             copy.uses.gain(*arg, 1);
@@ -119,7 +118,6 @@ impl Copy<'_, '_> {
     fn bind(&mut self, bind: CoreBind) -> R<CoreBind> {
         let ty = self.ty(bind.ty)?;
         let own = self.cx.fresh(ty)?;
-        self.cx.give_up(own.id)?;
         self.names.set(bind.id, Some(own.id));
         Ok(own)
     }
@@ -161,9 +159,7 @@ impl Copy<'_, '_> {
                 CoreExpr::SetGlobal { .. } => {
                     return Err(InternalLinkError::ToplevelCopied.into());
                 }
-                CoreExpr::Drop { local, .. } | CoreExpr::Open { cell: local, .. } => {
-                    return Err(InternalLinkError::DropsGiven(*local).into());
-                }
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Ret(value) => break self.gives(&Atom::Local(*value), &mut lines)?,
                 CoreExpr::TailCall { callee, args } => match self.to {
                     None => {

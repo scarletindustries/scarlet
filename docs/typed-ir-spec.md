@@ -93,7 +93,7 @@ fn is_heap(t: RTy) -> bool {
 }
 ```
 
-That is the function as it was planned. Whether a value can be a heap cell is now `ResolvedPool::repr`, which answers it from what the node itself holds and says yes of a type variable (`docs/core-ir-spec.md`). `ResolvedPool::gets_drop` is what Perceus asks: the same, but for an Int and a String, which are left to the frame that holds them.
+That is the function as it was planned. Whether a value can be a heap cell is now `ResolvedPool::repr`, which answers it from what the node itself holds and says yes of a type variable (`docs/core-ir-spec.md`). That is all `rc` asks, the pass that states the counts: an Int, a String and a value of any type are counted like the rest.
 
 This codebase has done it before. `types: phantom-tag ArenaSlice by pool so cross-pool index is a type error` made `ArenaSlice<P>` carry which pool it indexes. `Ty` was the index that never got the same treatment, and it was the one that mattered.
 

@@ -35,13 +35,13 @@ use scarlet_types::name::{CtorName, ModuleKey, Name, TypeName, ValueName};
 use scarlet_types::ty::Type;
 
 use crate::immediates::Immediates;
-use crate::inline::{Code, Host, Parts, Passes};
+use crate::inline::{Cloned, Code, Host, Parts, Passes};
 use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
 use crate::simplify::{Body, Done, Outcome};
-use crate::specialise::{Key, Shape};
+use crate::specialise::Shape;
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, inline, lower, perceus, simplify, tail_args};
+use crate::{immediates, inline, lower, rc, simplify, tail_args};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -139,6 +139,8 @@ pub enum InternalLinkError {
     ProbeOperands(ProbeOp),
     /// Core IR reads a local `lower` never gave a type.
     UntypedLocal(LocalId),
+    /// Nothing says what becomes of the local where it is read.
+    Unmarked(LocalId),
     /// A jump goes to a join that nothing around it declares.
     UnboundJoin(JoinId),
     /// A jump passes something else than the join that it goes to takes.
@@ -160,10 +162,8 @@ pub enum InternalLinkError {
     NoAny(usize),
     /// A match finds this arm, which it does not have.
     NoMatchArm(usize),
-    /// Perceus came out of a join's body that it had not gone into.
+    /// The pass that states counts came out of a join's body that it had not gone into.
     NotAround(JoinId),
-    /// Perceus was given a function that already has drops.
-    DropsGiven(LocalId),
     /// A body that is put in the place of a call reads this capture, which the closure that
     /// is called does not hold.
     NoCapture(CaptureIdx),
@@ -257,6 +257,7 @@ impl fmt::Display for InternalLinkError {
             }
             E::ProbeOperands(op) => write!(f, "{op:?} of nothing"),
             E::UntypedLocal(l) => write!(f, "local {l} has no type"),
+            E::Unmarked(l) => write!(f, "nothing says what becomes of local {l} where it is read"),
             E::JumpArgs(j) => write!(f, "a jump to join {j} that passes what it does not take"),
             E::UnboundJoin(j) => write!(f, "a jump to join {j}, which nothing declares"),
             E::OddLiteral(c) => write!(f, "a pattern's literal, {c}, is no number and no text"),
@@ -268,7 +269,6 @@ impl fmt::Display for InternalLinkError {
             E::NoAny(i) => write!(f, "or-pattern {i} of a match does not come together"),
             E::NoMatchArm(i) => write!(f, "a match finds arm {i}, which it does not have"),
             E::NotAround(j) => write!(f, "the body of join {j} ended and never began"),
-            E::DropsGiven(l) => write!(f, "a drop of local {l}, before any is worked out"),
             E::NoCapture(i) => write!(f, "capture {} of a closure that has no such", i.0),
             E::SelfCopied => write!(f, "a body that calls itself, in the place of a call"),
             E::ToplevelCopied => write!(f, "a toplevel, in the place of a call"),
@@ -842,7 +842,7 @@ impl Typed<'_> {
         Ok((lowered, Done::default()))
     }
 
-    /// `perceus`, then `tail_args`, of what was simplified.
+    /// `tail_args`, then `rc`, of what was simplified.
     fn finish(
         &self,
         shapes: &Shapes,
@@ -851,20 +851,15 @@ impl Typed<'_> {
         lowered: Lowered,
         done: Done,
     ) -> Result<LoweredFn, LinkError> {
-        let Lowered {
-            core,
-            locals,
-            dropped,
-            ..
-        } = lowered;
+        let Lowered { core, locals, .. } = lowered;
         let Done { rules, has } = done;
         let pool = self.pool();
         let reached = core.body.always_reached();
-        let core = perceus::perceus(pool, shapes, &locals, &reached, &dropped, core)?;
+        let core = tail_args::schedule(pool, &reached, core)?;
         Ok(LoweredFn {
             module: module.as_str().to_string(),
             name,
-            core: tail_args::schedule(pool, &reached, core)?,
+            core: rc::count(pool, shapes, &locals, &reached, core)?,
             simplified: rules,
             holds: has.holds,
             clone_of: None,
@@ -990,17 +985,20 @@ impl Passes for Middle<'_, '_> {
     fn finish_clone(
         &mut self,
         f: FuncIdx,
-        key: &Key,
+        of: &Cloned,
         simple: Lowered,
         done: Done,
     ) -> Result<(), LinkError> {
+        let Cloned { key, deep, .. } = of;
         let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
         let name = self.name_of(key.of, &shapes)?;
         let module = &key.module;
         let body = self.typed.finish(self.shapes, name, module, simple, done)?;
-        let of = key.of;
-        let with = shapes.into_iter().flat_map(Shape::funcs).collect();
-        let clone_of = Some(CloneOf { of, with });
+        let clone_of = Some(CloneOf {
+            of: key.of,
+            with: shapes.into_iter().flat_map(Shape::funcs).collect(),
+            deep: *deep,
+        });
         self.finished.insert(f, LoweredFn { clone_of, ..body });
         Ok(())
     }

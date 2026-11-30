@@ -81,7 +81,7 @@ fn updaters(n: usize, at: &[usize], regs: &[Reg], dst: Reg) -> Vec<Updater> {
         });
         macro_rules! form {
             ($($name:ident)*) => {
-                $(if let Some(sets) = Sets::new(BASE, layout, &listed) {
+                $(if let Some(sets) = Sets::new(Arg::shared(BASE), layout, &listed) {
                     let mut ins = Ins::$name { dst: Dst(dst), sets };
                     let all = sets.each().map(|(_, a)| a.reg).count() + 1;
                     let mut moved = [base.moved].into_iter().chain(listed.iter().map(|s| s.value.moved));

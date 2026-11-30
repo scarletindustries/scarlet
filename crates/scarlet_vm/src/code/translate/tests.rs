@@ -1,6 +1,7 @@
 use super::super::ins::{Ins, Role};
 use super::super::tests::{body, copy_of, entries, instructions, named, program, targets};
-use super::super::{Code, Op, Reg, load};
+use super::super::tests::{copied, load, translate};
+use super::super::{Code, Op, Reg};
 use super::*;
 use crate::Audit;
 use crate::frozen::Freezing;
@@ -471,7 +472,7 @@ fn an_edit_of_a_map_is_one_instruction() {
     let write = |intrinsic: Intrinsic, args: &[u32]| {
         let rhs = Atom::Intrinsic {
             intrinsic,
-            args: args.iter().copied().map(LocalId).collect(),
+            args: args.iter().copied().map(copied).collect(),
         };
         let core = function(3, returning(rhs));
         let program = empty_program();
@@ -601,7 +602,7 @@ fn bind(id: u32) -> CoreBind {
 }
 
 fn gives(l: u32) -> CoreExpr {
-    CoreExpr::Ret(LocalId(l))
+    CoreExpr::Ret(copied(l))
 }
 
 /// Return what `rhs` gives.
@@ -610,14 +611,14 @@ fn returning(rhs: Atom) -> CoreExpr {
     CoreExpr::Let {
         bind,
         rhs,
-        body: Box::new(CoreExpr::Ret(bind.id)),
+        body: Box::new(CoreExpr::Ret(copied(bind.id.0))),
     }
 }
 
 fn jump(to: u32, args: &[u32]) -> CoreExpr {
     CoreExpr::Jump {
         to: JoinId(to),
-        args: args.iter().copied().map(LocalId).collect(),
+        args: args.iter().copied().map(copied).collect(),
     }
 }
 
@@ -685,7 +686,7 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
             n,
             returning(Atom::Ctor {
                 variant,
-                fields: (0..n).map(LocalId).collect(),
+                fields: (0..n).map(copied).collect(),
             }),
         )
     };
@@ -699,6 +700,7 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
         function(
             1,
             CoreExpr::Open {
+                rc: (),
                 cell: LocalId(0),
                 variant,
                 fields: fields.collect(),
@@ -802,12 +804,12 @@ fn a_constant_kept_in_a_global_is_stored() {
     let CoreExpr::SetGlobal { slot, value, .. } = **stored else {
         panic!("and stores it straight after");
     };
-    assert!(value == bind.id && matches!(rhs, Atom::Const(_)));
+    assert!(value.local == bind.id && matches!(rhs, Atom::Const(_)));
     let x = CoreBind::new(LocalId(bind.id.0 + 1), bind.ty);
     let loaded_with = |keeps: bool| -> Vec<Op> {
         let sum = Atom::PrimOp {
             op: PrimOp::IntAdd,
-            args: vec![x.id, bind.id],
+            args: vec![copied(x.id.0), copied(bind.id.0)],
         };
         let mut rest = returning(sum);
         if keeps {
@@ -903,6 +905,115 @@ fn a_branch_on_a_comparison_is_one_jump() {
         ops["between"][..3],
         [Op::IntLt, Op::IntAdd, Op::JumpIfFalse]
     );
+}
+
+/// So is one on Ints that end there and are given up, which is done behind it. A clone that goes
+/// on behind a call of itself gives up its Ints in front of that. The way that takes another turn
+/// leaves them to be written over, and so does any other clone.
+#[test]
+fn a_branch_on_what_ends_is_one_jump() {
+    let ops = loaded(
+        "import scarlet/array\n\
+         fn g(n Int) Int { if n < 1 { 0 } else { 1 + g(n - 1) } }\n\
+         fn f(xs Array(Int), k Int) Int {\n\
+         \tarray::fold(xs, 0, fn(a, x) if x * x < a - k { a + g(a) } else { g(k) * 2 })\n\
+         }\n\
+         fn walk(n Int, f fn(Int) Bool) Int {\n\
+         \tif n < 1 { 0 } else {\n\
+         \t\tif f(n) { 1 + walk(n - 1, f) } else { walk(n - 2, f) }\n\
+         \t}\n}\n\
+         pub fn main() {\n\
+         \tprintln(f([1, 2, 3], 2))\n\
+         \tprintln(walk(9, fn(x) x * x < x - 5))\n}\n",
+    );
+    assert!(!ops["fold[fn]"].contains(&Op::Drop), "{ops:?}");
+    let clone = &ops["walk[fn]"];
+    let at = clone.iter().position(|op| *op == Op::JumpUnlessIntLt);
+    let behind = at.map(|at| &clone[at + 1..]).unwrap_or_default();
+    assert!(!clone.contains(&Op::IntLt), "{clone:?}");
+    let drops = |ops: &[Op]| ops.iter().filter(|op| **op == Op::Drop).count();
+    assert_eq!((drops(behind), drops(clone)), (2, 2), "{clone:?}");
+}
+
+/// A comparison that is an instruction of its own gives up what it compared straight behind
+/// it, by writing over it or by a drop, and not on both ways of the branch that follows.
+#[test]
+fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
+    let ops = loaded(
+        "type R { R(a Int) }\n\
+         fn contains(xs Array(a), x a, i Int) Bool {\n\
+         \tmatch xs[i] {\n\
+         \t\tSome(y) -> if y == x { True } else { contains(xs, x, i + 1) }\n\
+         \t\tNone -> False\n\t}\n}\n\
+         fn same(xs Array(R), ys Array(R), n Int) Int {\n\
+         \tmatch xs {\n\
+         \t\t[x, ..xr] -> match ys {\n\
+         \t\t\t[y, ..yr] -> if x == y { same(xr, yr, n + 1) } else { same(xr, yr, n) }\n\
+         \t\t\t[] -> n\n\t\t}\n\
+         \t\t[] -> n\n\t}\n}\n\
+         pub fn main() {\n\
+         \tprintln(contains([1], 2, 0))\n\
+         \tprintln(same([R(1)], [R(2)], 0))\n}\n",
+    );
+    let turn = [
+        Op::ArrayGet,
+        Op::Equal,
+        Op::JumpIfFalse,
+        Op::Const,
+        Op::Ret,
+        Op::IntAddK,
+        Op::Jump,
+    ];
+    let contains = &ops["contains"];
+    assert!(contains.starts_with(&turn), "{contains:?}");
+    // It writes over one of the two, and gives up the other. What is not the same goes
+    // straight to the next turn.
+    let turn = [
+        Op::ArrayUncons,
+        Op::ArrayUncons,
+        Op::Equal,
+        Op::Drop,
+        Op::JumpIfFalse,
+        Op::IntAddK,
+        Op::Jump,
+        Op::Ret,
+        Op::Ret,
+    ];
+    assert_eq!(ops["same"], turn);
+}
+
+/// A string that ends gets no instruction where the function then returns and does nothing in
+/// between that calls a function, adds to a string or waits.
+#[test]
+fn a_string_that_a_return_gives_up_gets_no_drop() {
+    let ops = loaded(
+        "import scarlet/int\n\
+         import scarlet/process\n\
+         import scarlet/string\n\
+         fn g(n Int) Int { if n < 1 { 0 } else { 1 + g(n - 1) } }\n\
+         fn brief(s String, n Int) Int { if n > 3 { n * 2 } else { string::length(s) } }\n\
+         fn built(s String, n Int) String { if n > 3 { int::to_string(n) } else { s + s } }\n\
+         fn calls(s String, n Int) Int { if n > 3 { g(n) + 1 } else { string::length(s) } }\n\
+         fn joins(s String, n Int) String { if n > 3 { \"${n}a\" } else { s } }\n\
+         fn first(s String, n Int) String {\n\
+         \tif n > 3 { int::to_string(n) } else { \"${g(string::length(s)) + 1}\" }\n\
+         }\n\
+         fn past(s String, n Int) Int {\n\
+         \tk = if n > 3 { 5 } else { string::length(s) }\n\
+         \tg(k) + 1\n\
+         }\n\
+         fn sleeps(s String, n Int) Nil {\n\
+         \tk = if n > 3 { 5 } else { string::length(s) }\n\
+         \tprocess::sleep(k)\n\
+         }\n\
+         pub fn main() { Nil }\n",
+    );
+    let drops = |name: &str| ops[name].iter().filter(|op| **op == Op::Drop).count();
+    let all = [
+        "brief", "built", "calls", "joins", "past", "first", "sleeps",
+    ]
+    .map(drops);
+    assert_eq!(all, [0, 0, 1, 1, 1, 0, 1], "{ops:?}");
 }
 
 /// An `if` right after a branch that gives its condition is not the branch's
@@ -1007,6 +1118,9 @@ fn translator<'c>(
         tables,
         values: 0,
         kinds: Vec::new(),
+        closes_nothing: Vec::new(),
+        ints: Ints::Stay,
+        compared: Vec::new(),
         steps: Vec::new(),
         lists: Lists::default(),
         labels: Vec::new(),
@@ -1031,7 +1145,7 @@ fn a_comparison_something_jumps_past_is_kept() {
     let mut tables = Tables::default();
     let mut t = translator(&source, &mut tables, HashMap::from([(LocalId(2), 1)]));
     let compare = |t: &mut Translator<'_, '_>| {
-        let (a, b) = (src(LocalId(0)), src(LocalId(1)));
+        let (a, b) = (src(copied(0)), src(copied(1)));
         t.push(int_compare(Compare::LT, Dst(VReg(2)), a, b));
     };
     let to = t.label().expect("a label");
@@ -1086,7 +1200,7 @@ fn a_comparison_something_jumps_past_is_kept() {
 
 fn switch(scrut: u32, cases: Cases, default: Option<CoreExpr>) -> CoreExpr {
     CoreExpr::Switch {
-        scrut: LocalId(scrut),
+        scrut: copied(scrut),
         cases,
         default: default.map(Box::new),
     }
@@ -1684,12 +1798,17 @@ fn a_constructor_of_any_number_of_fields_is_taken_apart() {
             if fields.is_empty() {
                 continue;
             }
-            let kept = fields.iter().map(|(_, b)| b.id).collect();
+            let args = fields.iter().map(|(_, b)| copied(b.id.0)).collect();
+            let kept = Atom::PrimOp {
+                op: PrimOp::MakeTuple,
+                args,
+            };
             let open = CoreExpr::Open {
+                rc: (),
                 cell: LocalId(0),
                 variant: with_fields(n as usize),
                 fields,
-                body: Box::new(returning(Atom::prim(PrimOp::MakeTuple, kept))),
+                body: Box::new(returning(kept)),
             };
             let draft = drafted(&function(1, open));
             let got = shown(&instructions(&draft)[0], &draft.lists);
@@ -1715,14 +1834,14 @@ fn a_constructor_of_any_number_of_fields_is_taken_apart() {
 /// list, and reads the same ones.
 #[test]
 fn operands_that_do_not_fit_are_in_a_list() {
-    let list = |n: usize| (0..n).map(|i| LocalId(i as u32 % 5)).collect::<Vec<_>>();
-    let prim = |op: PrimOp, n: usize| Atom::prim(op, list(n));
+    let list = |n: usize| (0..n).map(|i| copied(i as u32 % 5)).collect::<Vec<_>>();
+    let prim = |op: PrimOp, n: usize| Atom::PrimOp { op, args: list(n) };
     let ctor = |n: usize| Atom::Ctor {
         variant: with_fields(n),
         fields: list(n),
     };
     let update = |n: usize| Atom::Update {
-        base: LocalId(4),
+        base: copied(4),
         variant: with_fields(10),
         sets: (0..).zip(list(n)).collect(),
     };
@@ -1737,8 +1856,8 @@ fn operands_that_do_not_fit_are_in_a_list() {
     let cases = [
         (prim(PrimOp::MakeTuple, 0), Op::Tuple),
         (prim(PrimOp::MakeTuple, 1), Op::Tuple),
-        (prim(PrimOp::MakeTuple, 2), Op::Tuple2),
-        (prim(PrimOp::MakeTuple, 3), Op::Tuple3),
+        (prim(PrimOp::MakeTuple, 2), Op::Tuple),
+        (prim(PrimOp::MakeTuple, 3), Op::Tuple),
         (prim(PrimOp::MakeTuple, 4), Op::Tuple),
         (prim(PrimOp::MakeTuple, 8), Op::Tuple),
         (prim(PrimOp::MakeTuple, 9), Op::TupleWide),
@@ -1764,8 +1883,8 @@ fn operands_that_do_not_fit_are_in_a_list() {
         (update(10), Op::UpdateWide),
         (closure(8), Op::Closure),
         (closure(9), Op::ClosureWide),
-        (call(Callee::Local(LocalId(0)), 6), Op::CallValue),
-        (call(Callee::Local(LocalId(0)), 7), Op::CallValueWide),
+        (call(Callee::Local(copied(0)), 6), Op::CallValue),
+        (call(Callee::Local(copied(0)), 7), Op::CallValueWide),
     ];
     for (atom, want) in cases {
         let mut reads = Vec::new();
@@ -1789,7 +1908,7 @@ fn operands_that_do_not_fit_are_in_a_list() {
     }
     // In tail position too.
     let tail = |n| {
-        let callee = Callee::Local(LocalId(0));
+        let callee = Callee::Local(copied(0));
         let args = list(n);
         function(5, CoreExpr::TailCall { callee, args })
     };
@@ -1811,7 +1930,7 @@ fn a_call_that_cannot_be_right_stops_the_run() {
         tables.whys.remove(0)
     };
     let call = |callee, n: u32| {
-        let args = (0..n).map(LocalId).collect();
+        let args = (0..n).map(copied).collect();
         function(n, CoreExpr::TailCall { callee, args })
     };
     let missing = FuncIdx(10_000);
@@ -1864,7 +1983,7 @@ fn a_call_that_cannot_be_right_stops_the_run() {
 #[test]
 fn a_built_in_with_the_wrong_arguments_is_missing() {
     let call = |intrinsic, n: u32| {
-        let args = (0..n).map(LocalId).collect();
+        let args = (0..n).map(copied).collect();
         translated(&function(n, returning(Atom::Intrinsic { intrinsic, args })))
     };
     let missing = |i| Err(Unfit::Missing(Missing::Intrinsic(i)));
@@ -2045,17 +2164,16 @@ fn a_new_cell_has_an_instruction_for_what_it_is_given() {
         };
         assert_eq!(made(format!("same{n}")), same);
         let closure = if n > 8 { "ClosureWide" } else { "Closure" };
-        let shared = vec![Role::Share; n];
-        let over = (closure.to_string(), shared.clone());
+        let over = (closure.to_string(), vec![pass; n]);
         assert_eq!(made(format!("over{n}")), over);
         if n > 1 {
-            let tuple = match n {
-                2 => "Tuple2",
-                3 => "Tuple3",
-                9 => "TupleWide",
-                _ => "Tuple",
+            let (tuple, role) = match n {
+                2 => ("Tuple2", Role::Take),
+                3 => ("Tuple3", Role::Take),
+                9 => ("TupleWide", pass),
+                _ => ("Tuple", pass),
             };
-            assert_eq!(made(format!("pair{n}")), (tuple.to_string(), shared));
+            assert_eq!(made(format!("pair{n}")), (tuple.to_string(), vec![role; n]));
         }
     }
 }
@@ -2068,11 +2186,11 @@ fn an_update_that_names_no_field_does_not_load() {
     let program = program_with_fields();
     let source = Source::new(&program).expect("a whole program");
     let load = |variant, sets: &[u16]| {
-        let sets = sets.iter().map(|field| (*field, LocalId(1))).collect();
+        let sets = sets.iter().map(|field| (*field, copied(1))).collect();
         let core = function(
             2,
             returning(Atom::Update {
-                base: LocalId(0),
+                base: copied(0),
                 variant,
                 sets,
             }),
@@ -2174,9 +2292,9 @@ fn a_base_that_is_set_in_itself_is_not_taken() {
     let mut core = function(
         2,
         returning(Atom::Update {
-            base: LocalId(0),
+            base: copied(0),
             variant: with_fields(3),
-            sets: vec![(0, LocalId(0)), (2, LocalId(0))],
+            sets: vec![(0, copied(0)), (2, copied(0))],
         }),
     );
     core.ret_ty = RTy(0);
@@ -2207,7 +2325,7 @@ fn a_long_chain_of_joins_is_gone_over_in_a_loop() {
                 body: Box::new(jump(i, &[at])),
             };
             let body = CoreExpr::If {
-                cond: LocalId(1),
+                cond: copied(1),
                 then: Box::new(branch(then)),
                 els: Box::new(branch(els)),
             };
@@ -2268,19 +2386,22 @@ fn a_jump_gives_each_parameter_its_value() {
         (made, left.collect())
     };
     let tuple = |of: &[u32]| {
-        returning(Atom::prim(
-            PrimOp::MakeTuple,
-            of.iter().copied().map(LocalId).collect(),
-        ))
+        returning(Atom::PrimOp {
+            op: PrimOp::MakeTuple,
+            args: of.iter().copied().map(copied).collect(),
+        })
     };
     let branch = |then: CoreExpr, els: CoreExpr| CoreExpr::If {
-        cond: LocalId(2),
+        cond: copied(2),
         then: Box::new(then),
         els: Box::new(els),
     };
     let make = |dst: u32, rest: CoreExpr| CoreExpr::Let {
         bind: bind(dst),
-        rhs: Atom::prim(PrimOp::ToString, vec![LocalId(0)]),
+        rhs: Atom::PrimOp {
+            op: PrimOp::ToString,
+            args: vec![copied(0)],
+        },
         body: Box::new(rest),
     };
     // Each branch makes the two values.
@@ -2337,7 +2458,7 @@ fn probe(
 ) -> CoreExpr {
     CoreExpr::Probe {
         op,
-        args: args.iter().copied().map(LocalId).collect(),
+        args: args.iter().copied().map(copied).collect(),
         binds: binds.iter().map(|found| found.map(bind)).collect(),
         hit: Box::new(hit),
         miss: Box::new(miss),
@@ -2459,7 +2580,7 @@ fn a_built_in_that_is_a_probe_is_no_call() {
         (Intrinsic::ArraySet, 3),
         (Intrinsic::ArrayPut, 3),
     ] {
-        let args = (0..n).map(LocalId).collect();
+        let args = (0..n).map(copied).collect();
         let core = function(3, returning(Atom::Intrinsic { intrinsic, args }));
         let got = translate(&source, &core, None, &mut Tables::default()).map(|_| ());
         assert_eq!(got, Err(Unfit::Missing(Missing::Intrinsic(intrinsic))));
@@ -2718,7 +2839,7 @@ fn what_cannot_miss_has_one_place_to_go() {
             CoreExpr::NoArm,
         )
     };
-    let core = function(1, one(5, one(7, returning(Atom::Local(LocalId(5))))));
+    let core = function(1, one(5, one(7, returning(Atom::Local(copied(5))))));
     let draft = drafted(&core);
     let all = instructions(&draft);
     let kinds: Vec<&str> = all.iter().map(|i| i.op().name()).collect();
@@ -2909,16 +3030,16 @@ fn what_runs_is_what_the_compiler_is_told() {
         if probes.contains(&intrinsic) {
             continue;
         }
-        let ids = || (0..u32::try_from(n).expect("a few")).map(LocalId);
-        let params = ids().map(|id| CoreBind::new(id, RTy(0))).collect();
+        let ids = || 0..u32::try_from(n).expect("a few");
+        let params = ids().map(bind).collect();
         let bind = CoreBind::new(LocalId(u32::try_from(n).expect("a few")), RTy(0));
         let call = CoreExpr::Let {
             bind,
             rhs: Atom::Intrinsic {
                 intrinsic,
-                args: ids().collect(),
+                args: ids().map(copied).collect(),
             },
-            body: Box::new(CoreExpr::Ret(bind.id)),
+            body: Box::new(gives(bind.id.0)),
         };
         let core = CoreFn {
             params,

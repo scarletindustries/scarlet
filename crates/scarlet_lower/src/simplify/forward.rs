@@ -335,7 +335,6 @@ impl<'s> Forward<'_, 's> {
         if let Atom::Local(of) = rhs {
             if self.cx.stands_for(of, bind.ty)? {
                 self.known.call(bind.id, of);
-                self.cx.in_place_of(of, bind.id)?;
                 let more = self.uses.all(bind.id);
                 self.uses.gain(of, more);
                 if was_name {
@@ -417,7 +416,7 @@ impl<'s> Forward<'_, 's> {
         // It may go in the body of a join.
         let room = DEEP.saturating_sub(depth.saturating_add(1));
         let put = self.put_for(*callee, args, room);
-        let Some(put) = put.filter(|put| self.gives_up(put, *callee, args, room)) else {
+        let Some(put) = put.filter(|put| self.gives_way(put, *callee, args, room)) else {
             return Ok(None);
         };
         let to = self.cx.fresh_join()?;
@@ -458,10 +457,11 @@ impl<'s> Forward<'_, 's> {
         }
     }
 
-    /// Whether what `put` calls last is given up by then when `put` goes on behind that. A
-    /// frame that calls a value keeps it until the call is over, and one that calls it last
-    /// does not. So each has to be known here, and be put there too or be called by name.
-    fn gives_up(&self, put: &Put<'s>, callee: Callee, args: &[LocalId], room: u32) -> bool {
+    /// Whether `put` may go on behind what it calls last. A frame that calls a value last
+    /// gives way to the one of what it calls, and one that goes on is there until that is
+    /// over, with all that it holds. What is not known may come back here, again and again.
+    /// So each has to be known here, and be put there too or be called by name.
+    fn gives_way(&self, put: &Put<'s>, callee: Callee, args: &[LocalId], room: u32) -> bool {
         let Some(host) = &self.cx.host else {
             return false;
         };
@@ -1136,7 +1136,6 @@ impl<'s> Forward<'_, 's> {
     fn enter(&mut self, way: &Way) -> R<()> {
         for (param, own) in &way.others {
             self.known.call(*param, own.id);
-            self.cx.in_place_of(own.id, *param)?;
         }
         let parts = way.parts.iter().map(|(at, bind)| (*at, bind.id));
         self.known.say(way.of, Said::Parts(parts.collect()));

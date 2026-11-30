@@ -9,13 +9,10 @@ fn main.g(%0:t0) -> :t1
 
 fn main.f(%0:t2) -> :t1
   let %1:t0 = Field(0)(%0)
-  let %2:t0 = Field(1)(%0)
-  drop %0
+  let %2:t0 = Field(1)(give %0)
   let %3:t1 = call fn#0(%1)
-  drop %1
   let %4:t1 = call fn#0(%2)
-  drop %2
-  let %5:t1 = IntAdd(%3, %4)
+  let %5:t1 = IntAdd(give %3, give %4)
   ret %5
 
 fn main.main() -> :t1

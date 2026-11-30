@@ -113,9 +113,8 @@ impl Outline {
                     }
                     work.push((body, depth, halves));
                 }
-                CoreExpr::SetGlobal { body, .. }
-                | CoreExpr::Drop { body, .. }
-                | CoreExpr::Open { body, .. } => work.push((body, depth, halves)),
+                CoreExpr::SetGlobal { body, .. } => work.push((body, depth, halves)),
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Join { cont, body, .. } => {
                     node = 0;
                     work.push((cont, depth, halves));
@@ -252,13 +251,7 @@ impl Reads {
                     read(*value);
                     work.push(body);
                 }
-                CoreExpr::Drop { local, body }
-                | CoreExpr::Open {
-                    cell: local, body, ..
-                } => {
-                    read(*local);
-                    work.push(body);
-                }
+                CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
                 CoreExpr::Switch {
                     scrut,

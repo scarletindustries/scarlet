@@ -1,7 +1,7 @@
 //! These tests run programs end to end. Each is compiled from Scarlet source
 //! and run by the VM, and the test checks exactly what it prints.
 
-use scarlet_core::core_ir::{Atom, CoreExpr, FuncIdx};
+use scarlet_core::core_ir::{Atom, CoreExpr, Counted, FuncIdx};
 use scarlet_ir::rty::RTy;
 use scarlet_vm::{Audit, OsHost, Stop};
 
@@ -2211,7 +2211,6 @@ fn a_record_update_sets_a_map_it_holds_in_place() {
 /// and is as it was. The stdlib's loops make the map, the pairs they go over and no more.
 #[test]
 fn a_map_that_nothing_else_holds_is_edited_in_place() {
-    // How many cells that takes depends on whether a closure holds the list.
     let want = |twice: u32| {
         format!(
             "set 0 100 Some(7)\n\
@@ -2311,7 +2310,7 @@ fn a_map_that_nothing_else_holds_is_edited_in_place() {
          }\n\
          ",
         &want(67),
-        &want(71),
+        &want(69),
     );
 }
 
@@ -3386,7 +3385,7 @@ fn a_frame_of_a_copy_does_not_hold_the_ints_of_its_lambda() {
              }}\n\
              pub fn main() {{\n\
              \tbig = 9223372036854775807 * 9223372036854775807\n\
-             \tprintln(sum(50, 0, fn(x) {{\n\
+             \tprintln(sum(5000, 0, fn(x) {{\n\
              \t\ta = big + x\n\
              \t\tb = big - x\n\
              \t\t{{ a * b + a }} % 1000\n\
@@ -3394,22 +3393,45 @@ fn a_frame_of_a_copy_does_not_hold_the_ints_of_its_lambda() {
              }}\n"
         )
     };
-    for (sum, drops, want) in [
-        ("f(n) + sum(n - 1, acc, f)", 4, "22850\n"),
-        ("sum(n - 1, acc + f(n), f)", 0, "22850\n"),
+    for sum in [
+        "f(n) + sum(n - 1, acc, f)",
+        "sum(n - 1, acc + f(n), f)",
         // What is passed on is the next frame's.
-        ("n + sum(n - 1, f(acc), f)", 4, "1275\n"),
+        "n + sum(n - 1, f(acc), f)",
         // One frame at a time works these out, and goes no deeper.
-        ("f(sum(n - 1, acc, f)) + n", 0, "878\n"),
+        "f(sum(n - 1, acc, f)) + n",
+        // The frame that takes another turn goes deeper in that.
+        "if n % 2 == 0 { sum(n - 1 - f(n) / 1000, acc, f) } else { 1 + sum(n - 1, acc, f) }",
     ] {
         let src = src(sum);
         let program = compile(&src);
         let mut all = (&program.fns).into_iter();
-        let clone = all.find(|f| f.clone_of.is_some()).expect("there is one");
-        let text = clone.core.to_string();
-        assert_eq!(text.matches("drop ").count(), drops, "{text}");
-        prints(&src, want);
+        assert!(all.any(|f| f.clone_of.is_some()), "{sum}");
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let counts = scarlet_vm::run_counted(&program, &mut host, Audit::AtEnd);
+        let counts = counts.unwrap_or_else(|why| panic!("{sum}: {why:?}"));
+        // Each of the three is four words at least.
+        assert!(counts.heap_words < 5000, "{sum}: {counts:?}");
     }
+}
+
+/// A function that works out big Ints and then calls a value last is not in the frame of a
+/// caller that goes on behind that, where the Ints would stay under each call.
+#[test]
+fn a_frame_does_not_hold_the_ints_of_what_gives_way() {
+    let src = "pub type Rec {\n\tRec(f fn(Rec, Int, Int) Int)\n}\n\
+         fn step(r Rec, n Int, b Int) Int {\n\
+         \tm = b * b\n\
+         \tk = r.f\n\
+         \tk(r, if m > m - n { n - 1 } else { n - 2 }, b)\n\
+         }\n\
+         fn go(r Rec, n Int, b Int) Int { if n <= 0 { 0 } else { 1 + step(r, n, b) } }\n\
+         pub fn main() {\n\
+         \tprintln(go(Rec(go), N, 9223372036854775807 * 9223372036854775807))\n\
+         }\n";
+    let (made, words) = cells_and_words(src, 10, "10\n");
+    let (more, same) = cells_and_words(src, 1000, "1000\n");
+    assert_eq!((more - made, same), (2 * 990, words));
 }
 
 /// What stops in a lambda stops the loop that has it in it, at the same turn.
@@ -4749,16 +4771,18 @@ fn a_value_is_what_its_type_says_at_run_time() {
 }
 
 /// A type that says a value is no cell when it is one is found where the value
-/// is written, and where a function starts with it.
+/// is written, and where a function starts with it. Where a function takes apart what
+/// its type says is no cell, it is refused before it runs.
 #[test]
 fn a_type_that_says_what_is_not_so_is_found() {
     let src = "type Shade {\n\tDark\n\tLight\n}\n\
         fn make(n Int) Option(Int) { if n < 0 { make(0) } else { Some(n) } }\n\
+        fn keep(o Option(Int), n Int) Option(Int) { if n < 0 { keep(o, 0) } else { o } }\n\
         fn take(o Option(Int), s Shade, n Int) Int {\n\
         \tif n < 0 { take(o, s, 0) } else { match o {\n\t\tSome(m) -> if s == Dark { m } else { n }\n\t\tNone -> n\n\t} }\n}\n\
         pub fn main() {\n\
         \tmade = make(1)\n\
-        \tprintln(take(made, Light, 2))\n\
+        \tprintln(take(keep(made, 3), Light, 2))\n\
         }\n";
     let ran = |program: &scarlet_core::core_ir::Program| {
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
@@ -4774,35 +4798,181 @@ fn a_type_that_says_what_is_not_so_is_found() {
     let [_, shade, int] = params("take")[..] else {
         panic!("three parameters");
     };
-    for lie in [shade, int] {
+    let no_cell = "says there is no such cell";
+    for (lie, name, want) in [
         // What `make` gives, where `main` binds it.
-        let mut bound = program.clone();
-        // What `take` is given.
-        let mut given = program.clone();
-        for (program, name) in [(&mut bound, "main"), (&mut given, "take")] {
-            let fns = std::mem::take(&mut program.fns);
-            let changed = fns.into_iter().map(|mut f| {
-                if f.name == name && name == "take" {
-                    f.core.params[0].ty = lie;
-                } else if f.name == name {
-                    retype_calls(&mut f.core.body, lie);
-                }
-                f
-            });
-            program.fns = changed.collect();
-        }
-        for program in [bound, given] {
-            let Err(Stop::BadProgram(why)) = ran(&program) else {
-                panic!("the check finds it");
-            };
-            let why = why.to_string();
-            assert!(why.contains("says there is no such cell"), "{why}");
-        }
+        (shade, "main", no_cell),
+        (int, "main", no_cell),
+        // What a function is given, and hands on.
+        (shade, "keep", no_cell),
+        (int, "keep", no_cell),
+        // What one is given and takes apart.
+        (int, "take", no_cell),
+        (shade, "take", "main.take: %0 is given up and is not owned"),
+    ] {
+        let mut lies = program.clone();
+        let changed = lies.fns.into_iter().map(|mut f| {
+            if f.name == name && name == "main" {
+                retype_calls(&mut f.core.body, lie);
+            } else if f.name == name {
+                f.core.params[0].ty = lie;
+            }
+            f
+        });
+        lies.fns = changed.collect();
+        let Err(Stop::BadProgram(why)) = ran(&lies) else {
+            panic!("the check finds it in {name}");
+        };
+        let why = why.to_string();
+        assert!(why.contains(want), "{name}: {why}");
     }
 }
 
+/// One value may be two operands of one instruction, read for the last time there or not. Each
+/// of the two is what the instruction does with it, and the value ends once.
+#[test]
+fn a_value_that_is_two_operands_ends_once() {
+    let src = "import scarlet/array\n\
+        import scarlet/map\n\
+        type Two {\n\tTwo(a String, b String)\n}\n\
+        fn big(n Int) Int { if n < 0 { big(0) } else { 9223372036854775807 * n } }\n\
+        fn text(n Int) String { if n < 0 { text(0) } else { \"t${n}\" } }\n\
+        fn list(n Int) Array(Int) { if n < 0 { list(0) } else { [big(n), n] } }\n\
+        fn put(i Int) Array(Int) { array::put([big(2), 1, 2], i, i) }\n\
+        fn set(k Int) map::Map(Int, Int) { map::set(map::new(), k, k) }\n\
+        fn again(k String) map::Map(String, String) {\n\
+        \tmap::set(map::set(map::new(), k, k), k, k)\n\
+        }\n\
+        fn join(s String) String { s + s }\n\
+        fn many(s String) String { \"${s}-${s}${s}\" }\n\
+        fn square(n Int) Int { n * n }\n\
+        fn same(xs Array(Int)) Bool { xs == xs }\n\
+        fn twice(xs Array(Int)) Array(Int) { [..xs, ..xs] }\n\
+        fn both(xs Array(Int)) Array(Array(Int)) { [xs, xs] }\n\
+        fn pair(s String) (String, String) { (s, s) }\n\
+        fn made(s String) Two { Two(a: s, b: s) }\n\
+        fn set_both(t Two, s String) Two { Two(..t, a: s, b: s) }\n\
+        fn passed(s String) String { joined(s, s) }\n\
+        fn joined(a String, b String) String { if a == \"\" { joined(b, a) } else { a + b } }\n\
+        fn applied(f fn(String, String) String, s String) String { f(s, s) }\n\
+        fn kept(s String) (String, String) {\n\tt = s + s\n\t(s, t)\n}\n\
+        fn captured(s String) String {\n\tf = fn(n) if n == 0 { s } else { s + s }\n\tf(1) + f(0)\n}\n\
+        pub fn main() {\n\
+        \tprintln((put(1), put(big(1))))\n\
+        \tprintln((set(big(3)), again(text(1))))\n\
+        \tprintln((join(text(2)), many(text(3)), square(big(1))))\n\
+        \tprintln((same(list(1)), twice(list(1)), both(list(2))))\n\
+        \tprintln((pair(text(4)), made(text(5)), set_both(made(text(6)), text(7))))\n\
+        \tprintln((passed(text(8)), applied(joined, text(9)), kept(text(1)), captured(text(2))))\n\
+        }\n";
+    let want = "\
+        (\n\
+        \x20\x20[18446744073709551614, 1, 2],\n\
+        \x20\x20[18446744073709551614, 1, 2]\n\
+        )\n\
+        (\n\
+        \x20\x20{27670116110564327421: 27670116110564327421},\n\
+        \x20\x20{t1: t1}\n\
+        )\n\
+        (t2t2, t3-t3t3, 85070591730234615847396907784232501249)\n\
+        (\n\
+        \x20\x20True,\n\
+        \x20\x20[9223372036854775807, 1, 9223372036854775807, 1],\n\
+        \x20\x20[\n\
+        \x20\x20\x20\x20[18446744073709551614, 2],\n\
+        \x20\x20\x20\x20[18446744073709551614, 2]\n\
+        \x20\x20]\n\
+        )\n\
+        (\n\
+        \x20\x20(t4, t4),\n\
+        \x20\x20Two{ a: t5, b: t5 },\n\
+        \x20\x20Two{ a: t7, b: t7 }\n\
+        )\n\
+        (\n\
+        \x20\x20t8t8,\n\
+        \x20\x20t9t9,\n\
+        \x20\x20(t1, t1t1),\n\
+        \x20\x20t2t2t2\n\
+        )\n";
+    prints_audited(src, want);
+}
+
+/// A program with a count that is wrong is refused before any of it runs, whichever way it
+/// would be run, and the stop says which function it is in and what is wrong with what.
+#[test]
+fn a_program_whose_counts_do_not_balance_is_not_run() {
+    let mut program = compile(
+        "fn id(n Int, s String) Int { if n < 0 { id(n + 1, s) } else { n } }\n\
+         pub fn main() {\n\tprintln(\"printed\")\n\tprintln(id(1, \"s\"))\n}\n",
+    );
+    let mut left = 0;
+    let fns = std::mem::take(&mut program.fns).into_iter().map(|mut f| {
+        if f.name == "id" {
+            left += without_drops(&mut f.core.body);
+        }
+        f
+    });
+    program.fns = fns.collect();
+    assert_eq!(left, 1);
+    let host = || OsHost::new(Vec::new(), Vec::new(), Vec::new());
+    let mut hosts = [host(), host(), host()];
+    let [first, second, third] = &mut hosts;
+    let stops = [
+        scarlet_vm::run(&program, first, Audit::Never).err(),
+        scarlet_vm::run_counted(&program, second, Audit::AtEnd).err(),
+        scarlet_vm::run_showing(&program, third).err(),
+        scarlet_vm::listing(&program).err(),
+    ];
+    for stop in stops {
+        let Some(Stop::BadProgram(why)) = stop else {
+            panic!("{stop:?}");
+        };
+        assert_eq!(
+            why.to_string(),
+            "main.id: %1 is never given up on a way to an end"
+        );
+    }
+    for host in &mut hosts {
+        assert!(host.out().is_empty());
+    }
+}
+
+/// Take every drop out of `e`. Gives how many there were.
+fn without_drops(e: &mut CoreExpr<Counted>) -> usize {
+    let mut drops = 0;
+    let mut work = vec![e];
+    while let Some(e) = work.pop() {
+        while let CoreExpr::Drop { body, .. } = e {
+            *e = std::mem::replace(&mut **body, CoreExpr::NoArm);
+            drops += 1;
+        }
+        match e {
+            CoreExpr::Let { body, .. }
+            | CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::Drop { body, .. }
+            | CoreExpr::Open { body, .. } => work.push(body),
+            CoreExpr::Join { cont, body, .. } => work.extend([&mut **cont, &mut **body]),
+            CoreExpr::Switch { cases, default, .. } => {
+                work.extend(cases.arms_mut());
+                work.extend(default.as_deref_mut());
+            }
+            CoreExpr::If {
+                then: a, els: b, ..
+            }
+            | CoreExpr::Probe {
+                hit: a, miss: b, ..
+            } => work.extend([&mut **a, &mut **b]),
+            CoreExpr::NoArm
+            | CoreExpr::Ret(_)
+            | CoreExpr::TailCall { .. }
+            | CoreExpr::Jump { .. } => {}
+        }
+    }
+    drops
+}
+
 /// Say that the first call in `e` gives a `ty`.
-fn retype_calls(mut e: &mut CoreExpr, ty: RTy) {
+fn retype_calls(mut e: &mut CoreExpr<Counted>, ty: RTy) {
     while let CoreExpr::Let { bind, rhs, body } = e {
         if matches!(rhs, Atom::Call { .. }) {
             bind.ty = ty;

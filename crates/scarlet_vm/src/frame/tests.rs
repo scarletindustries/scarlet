@@ -76,9 +76,6 @@ fn each_way_to_a_register_counts_what_it_does() {
     let shared = win.pass(heap, arg(false)).map(Value::as_cell);
     assert_eq!((shared, heap.unique(a)), (Ok(Some(a)), Ok(false)));
     assert_eq!(heap.release(a), Ok(()));
-    let shared = win.share(heap, Shared(Reg(2))).map(Value::as_cell);
-    assert_eq!((shared, heap.unique(a)), (Ok(Some(a)), Ok(false)));
-    assert_eq!(heap.release(a), Ok(()));
     let moved = win.pass(heap, arg(true)).map(Value::as_cell);
     assert_eq!((moved, heap.unique(a)), (Ok(Some(a)), Ok(true)));
     assert!(win.look(Src(Reg(2))).as_cell().is_none());

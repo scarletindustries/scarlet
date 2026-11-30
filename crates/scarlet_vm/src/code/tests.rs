@@ -1,14 +1,16 @@
 use super::ins::{Label, MaybeDst, MaybeHit, VReg};
-use super::translate::{Draft, Step, TailTo};
+use super::translate::{Draft, Ints, Step, TailTo};
 use super::*;
 use crate::array::End;
 use crate::frozen::Lit;
 use crate::heap::{Ctor, Numbering};
 use crate::text;
-use scarlet_ir::core_ir::{Const, VariantRef};
+use scarlet_ir::core_ir::{Const, LocalId, Use, VariantRef};
 
+mod mutants;
 pub(super) mod programs;
 pub(super) mod random;
+mod stated;
 
 /// A program with calls, a loop by tail call, matches on a variant and on an Int
 /// with a few arms and with many, an `if` and a map lookup that jumps, so its
@@ -76,6 +78,43 @@ pub(super) fn program(src: &str) -> Program {
     result.into_runnable().expect("a clean compile is runnable")
 }
 
+/// Load `program` whether or not its counts balance.
+pub(super) fn load(program: &Program, audit: Audit) -> Result<Code, Stop> {
+    load_as(
+        program,
+        &|_, _, _| Ok(()),
+        emit::Extra { count: None, audit },
+    )
+}
+
+/// [`load`], counted.
+pub(super) fn load_counted(program: &Program, audit: Audit) -> Result<CountedCode, Stop> {
+    let mut blocks = Vec::new();
+    let count = Some(&mut blocks);
+    let code = load_as(program, &|_, _, _| Ok(()), emit::Extra { count, audit })?;
+    Ok(CountedCode { code, blocks })
+}
+
+/// [`translate::translate`] of a function that is no clone.
+pub(super) fn translate<'c, 'p>(
+    source: &'c Source<'p>,
+    core: &'c CoreFn,
+    this: Option<FuncIdx>,
+    tables: &'c mut Tables<'p>,
+) -> Result<Draft, Unfit> {
+    translate::translate(source, core, this, Ints::Stay, tables)
+}
+
+/// Each of `regs`, shared.
+pub(super) fn shared<R: Copy>(regs: &[R]) -> Vec<Arg<R>> {
+    regs.iter().copied().map(Arg::shared).collect()
+}
+
+/// The local `l` as an operand that does not end there.
+pub(super) fn copied(l: u32) -> Use {
+    Use::copy(LocalId(l))
+}
+
 /// A constructor of one field, for an instruction to name.
 pub(super) fn a_ctor() -> Ctor {
     let v = VariantRef {
@@ -124,6 +163,8 @@ pub(super) fn draft(
         params: (0..params).map(VReg).collect(),
         words: Vec::new(),
         kinds: vec![Some(Makes::Any); values as usize],
+        closes_nothing: vec![false; values as usize],
+        ints: Ints::Stay,
         closure: ReadsClosure::Nothing,
         misses: Vec::new(),
     }
@@ -163,6 +204,8 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
         labels: d.labels.clone(),
         values: d.values,
         params: d.params.clone(),
+        closes_nothing: d.closes_nothing.clone(),
+        ints: d.ints,
         words: d.words.clone(),
         kinds: d.kinds.clone(),
         closure: d.closure,
@@ -215,8 +258,8 @@ pub(super) mod of {
     /// Leave for the function that `f` holds. It gives up every register.
     pub(crate) fn leave(f: u32) -> Ins<VReg> {
         Ins::TailCallValue {
-            callee: Shared(VReg(f)),
-            args: Args::new(&[]).expect("room for none"),
+            callee: Arg::shared(VReg(f)),
+            args: Args::new(&shared(&[])).expect("room for none"),
             own: OwnRoom,
         }
     }
@@ -277,7 +320,7 @@ pub(super) mod of {
         let parts: Vec<VReg> = parts.iter().copied().map(VReg).collect();
         Ins::Concat {
             dst: Dst(VReg(dst)),
-            parts: Joins::asking(&parts).expect("a few parts"),
+            parts: Joins::asking(&parts, false).expect("a few parts"),
         }
     }
 
@@ -286,7 +329,7 @@ pub(super) mod of {
         Ins::Bits {
             dst: Dst(VReg(dst)),
             op: BitsOp::Append,
-            args: Joins::asking(&[a, b].map(VReg)).expect("two"),
+            args: Joins::asking(&[a, b].map(VReg), false).expect("two"),
         }
     }
 
@@ -375,7 +418,7 @@ pub(super) mod of {
         Ins::Call {
             dst: Dst(VReg(dst)),
             to: super::super::ins::Callee(FuncIdx(0)),
-            args: Args::new(&args).expect("a few arguments"),
+            args: Args::new(&shared(&args)).expect("a few arguments"),
             own: OwnRoom,
         }
     }

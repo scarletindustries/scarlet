@@ -60,6 +60,7 @@ fn tail_call(params: u32, values: u32, step: Step) -> Body {
         kinds: vec![Some(Makes::Any); values as usize],
         params: (0..params).map(VReg).collect(),
         words: Vec::new(),
+        ints: Ints::Stay,
         own: room(values as usize + 2),
         closure: ReadsClosure::Nothing,
     };
@@ -322,6 +323,40 @@ fn the_way_out_of_a_loop_gives_up_what_its_turns_left() {
     assert_eq!(out[5..], ["Enter", "Jump -> 0"]);
 }
 
+/// Where Ints are given up, a turn gives up those that the next may call a function over, and
+/// leaves what each writes before it calls.
+#[test]
+fn a_turn_gives_up_the_ints_that_a_call_would_hold() {
+    // How many registers a turn and what is behind it give up. What the call gives is the
+    // second argument. Only the first test comes to `out`.
+    let given_up = |front: &[u32], behind: &[u32], ints: Ints, out: Step| {
+        let made =
+            |of: &[u32]| -> Vec<Step> { of.iter().map(|v| of::add(*v, 0, 1).into()).collect() };
+        let mut steps: Vec<Step> = vec![of::unless(0, 0).into()];
+        steps.extend(made(front));
+        steps.push(of::call(1, &[0]).into());
+        steps.extend(made(behind));
+        let read = front.iter().chain(behind);
+        steps.extend(read.map(|v| Step::from(of::unless(*v, 1))));
+        steps.extend([of::again(&[0, 1]), out, of::ret(0).into()]);
+        let end = steps.len() - 1;
+        let mut d = draft(5, 2, steps, &[end - 1, end]);
+        d.ints = ints;
+        let lines = shown(&expanded(d).expect("it fits"));
+        let drops = lines.iter().filter(|line| line.starts_with("Drop"));
+        drops.map(|line| line.split(' ').count() - 1).sum::<usize>()
+    };
+    let ret = || Step::from(of::ret(0));
+    assert_eq!(given_up(&[2], &[3, 4], Ints::Stay, ret()), 0);
+    assert_eq!(given_up(&[2], &[3, 4], Ints::Drop, ret()), 2);
+    assert_eq!(given_up(&[2, 3, 4], &[], Ints::Drop, ret()), 0);
+    assert_eq!(given_up(&[], &[2, 3, 4], Ints::Drop, ret()), 3);
+    // A way out to another function gives up what a turn left, and no more.
+    let enter = || of::enter(1, &[0, 1]);
+    assert_eq!(given_up(&[2, 3], &[], Ints::Drop, enter()), 2);
+    assert_eq!(given_up(&[], &[2, 3], Ints::Drop, enter()), 2);
+}
+
 /// More than a few registers are given up by one instruction, from the top
 /// down, and tail calls that give up the same ones name the same list.
 #[test]
@@ -365,6 +400,7 @@ fn a_tail_call_with_an_argument_that_has_no_place_is_refused() {
             kinds: vec![Some(Makes::Any); 2],
             params: vec![VReg(0), VReg(1)],
             words: Vec::new(),
+            ints: Ints::Stay,
             own: room(4),
             closure: ReadsClosure::Nothing,
         };

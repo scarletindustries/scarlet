@@ -1,5 +1,23 @@
 use super::*;
 
+// Counted bodies, which have every node.
+type Atom = super::Atom<Counted>;
+type Cases = super::Cases<CoreExpr>;
+type CoreExpr = super::CoreExpr<Counted>;
+type CoreFn = super::CoreFn<Counted>;
+
+fn give(id: u32) -> Use {
+    Use::give(LocalId(id))
+}
+
+fn lend(id: u32) -> Use {
+    Use::lend(LocalId(id))
+}
+
+fn copy(id: u32) -> Use {
+    Use::copy(LocalId(id))
+}
+
 fn bind(id: u32, ty: RTy) -> CoreBind {
     CoreBind::new(LocalId(id), ty)
 }
@@ -13,16 +31,20 @@ fn vref(tid: i32, idx: u16) -> VariantRef {
 
 #[test]
 fn atom_forms() {
-    assert_eq!(Atom::Local(LocalId(3)).to_string(), "%3");
+    assert_eq!(Atom::Local(give(3)).to_string(), "%3");
     assert_eq!(Atom::Const(ConstId(7)).to_string(), "c7");
     assert_eq!(
-        Atom::prim(PrimOp::IntAdd, vec![LocalId(0), LocalId(1)]).to_string(),
+        Atom::PrimOp {
+            op: PrimOp::IntAdd,
+            args: vec![lend(0), lend(1)],
+        }
+        .to_string(),
         "IntAdd(%0, %1)"
     );
     assert_eq!(
         Atom::PrimOp {
             op: PrimOp::TupleField(2),
-            args: vec![LocalId(0)],
+            args: vec![lend(0)],
         }
         .to_string(),
         "TupleField(2)(%0)"
@@ -30,7 +52,7 @@ fn atom_forms() {
     assert_eq!(
         Atom::Closure {
             func_idx: FuncIdx(5),
-            captures: vec![LocalId(1)],
+            captures: vec![give(1)],
         }
         .to_string(),
         "closure fn#5(%1)"
@@ -38,7 +60,7 @@ fn atom_forms() {
     assert_eq!(
         Atom::Ctor {
             variant: vref(7, 1),
-            fields: vec![LocalId(2)],
+            fields: vec![give(2)],
         }
         .to_string(),
         "ctor 7.1(%2)"
@@ -46,16 +68,16 @@ fn atom_forms() {
     assert_eq!(
         Atom::Ctor {
             variant: vref(7, 1),
-            fields: vec![LocalId(2), LocalId(3)],
+            fields: vec![give(2), give(3)],
         }
         .to_string(),
         "ctor 7.1(%2, %3)"
     );
     assert_eq!(
         Atom::Update {
-            base: LocalId(2),
+            base: give(2),
             variant: vref(7, 1),
-            sets: vec![(0, LocalId(3)), (4, LocalId(5))],
+            sets: vec![(0, give(3)), (4, give(5))],
         }
         .to_string(),
         "update 7.1(..%2, 0: %3, 4: %5)"
@@ -63,7 +85,7 @@ fn atom_forms() {
     assert_eq!(
         Atom::Call {
             callee: Callee::Known(FuncIdx(9)),
-            args: vec![LocalId(0)],
+            args: vec![give(0)],
         }
         .to_string(),
         "call fn#9(%0)"
@@ -78,8 +100,8 @@ fn atom_forms() {
     );
     assert_eq!(
         Atom::Call {
-            callee: Callee::Local(LocalId(4)),
-            args: vec![LocalId(5), LocalId(6)],
+            callee: Callee::Local(give(4)),
+            args: vec![give(5), give(6)],
         }
         .to_string(),
         "call %4(%5, %6)"
@@ -111,16 +133,20 @@ fn a_float_key_is_what_double_equals_sees() {
 fn let_drop_spine_is_flat() {
     let e = CoreExpr::Let {
         bind: bind(2, RTy(10)),
-        rhs: Atom::prim(PrimOp::IntAdd, vec![LocalId(0), LocalId(1)]),
+        rhs: Atom::PrimOp {
+            op: PrimOp::IntAdd,
+            args: vec![lend(0), lend(1)],
+        },
         body: Box::new(CoreExpr::Drop {
-            local: LocalId(0),
+            rc: (),
+            locals: vec![LocalId(0)],
             body: Box::new(CoreExpr::Let {
                 bind: bind(3, RTy(11)),
                 rhs: Atom::Ctor {
                     variant: vref(7, 1),
-                    fields: vec![LocalId(2)],
+                    fields: vec![give(2)],
                 },
-                body: Box::new(CoreExpr::Ret(LocalId(3))),
+                body: Box::new(CoreExpr::Ret(give(3))),
             }),
         }),
     };
@@ -135,8 +161,8 @@ ret %3
     );
 }
 
-fn locals(ids: &[u32]) -> Vec<LocalId> {
-    ids.iter().copied().map(LocalId).collect()
+fn locals(ids: &[u32]) -> Vec<Use> {
+    ids.iter().copied().map(give).collect()
 }
 
 fn jump(to: u32, args: &[u32]) -> CoreExpr {
@@ -157,19 +183,19 @@ fn join(id: u32, params: Vec<CoreBind>, body: CoreExpr, cont: CoreExpr) -> CoreE
 
 fn iff(then: CoreExpr, els: CoreExpr) -> CoreExpr {
     CoreExpr::If {
-        cond: LocalId(1),
+        cond: lend(1),
         then: Box::new(then),
         els: Box::new(els),
     }
 }
 
 fn ret() -> CoreExpr {
-    CoreExpr::Ret(LocalId(0))
+    CoreExpr::Ret(give(0))
 }
 
 fn switch(cases: Cases, default: Option<CoreExpr>) -> CoreExpr {
     CoreExpr::Switch {
-        scrut: LocalId(0),
+        scrut: lend(0),
         cases,
         default: default.map(Box::new),
     }
@@ -179,6 +205,7 @@ fn switch(cases: Cases, default: Option<CoreExpr>) -> CoreExpr {
 #[test]
 fn if_and_switch_indent() {
     let opened = CoreExpr::Open {
+        rc: (),
         cell: LocalId(0),
         variant: vref(4, 1),
         fields: vec![(0, bind(5, RTy(2))), (2, bind(6, RTy(3)))],
@@ -234,6 +261,7 @@ else
 #[test]
 fn a_switch_and_an_open_mention_their_variants() {
     let open = |idx, body| CoreExpr::Open {
+        rc: (),
         cell: LocalId(0),
         variant: vref(7, idx),
         fields: vec![(0, bind(1, RTy(0)))],
@@ -254,7 +282,7 @@ fn a_switch_and_an_open_mention_their_variants() {
 /// `arms_mut` go over the same.
 #[test]
 fn cases_go_over_their_arms_in_order() {
-    let numbered = |n| CoreExpr::Ret(LocalId(n));
+    let numbered = |n| CoreExpr::Ret(give(n));
     let all = [
         Cases::Variant {
             ty: TypeId(1),
@@ -297,7 +325,7 @@ fn a_join_prints_in_the_order_it_runs() {
     );
     let stored = CoreExpr::SetGlobal {
         slot: GlobalSlot(7),
-        value: LocalId(3),
+        value: give(3),
         body: Box::new(ret()),
     };
     let e = join(1, vec![bind(3, RTy(0)), bind(4, RTy(5))], inner, stored);
@@ -374,13 +402,15 @@ fn a_join_is_always_reached_when_no_way_leaves_its_body() {
         rhs: Atom::Nil,
         body: Box::new(CoreExpr::SetGlobal {
             slot: GlobalSlot(0),
-            value: LocalId(9),
+            value: give(9),
             body: Box::new(CoreExpr::Open {
+                rc: (),
                 cell: LocalId(8),
                 variant: vref(0, 0),
                 fields: Vec::new(),
                 body: Box::new(CoreExpr::Drop {
-                    local: LocalId(9),
+                    rc: (),
+                    locals: vec![LocalId(9)],
                     body: Box::new(e),
                 }),
             }),
@@ -397,7 +427,7 @@ fn a_join_is_always_reached_when_no_way_leaves_its_body() {
 fn core_fn_header_and_body() {
     let f = CoreFn {
         params: vec![bind(0, RTy(1)), bind(1, RTy(1))],
-        body: CoreExpr::Ret(LocalId(1)),
+        body: CoreExpr::Ret(give(1)),
         ret_ty: RTy(3),
     };
     assert_eq!(
@@ -414,9 +444,9 @@ fn(%0:1, %1:1) -> :3
 #[test]
 fn an_update_reads_its_base_and_builds_its_constructor() {
     let update = |idx| Atom::Update {
-        base: LocalId(2),
+        base: give(2),
         variant: vref(7, idx),
-        sets: vec![(0, LocalId(3)), (4, LocalId(2))],
+        sets: vec![(0, give(3)), (4, give(2))],
     };
     let mut reads = Vec::new();
     update(1).for_each_operand(|l| reads.push(l.0));
@@ -447,7 +477,7 @@ fn a_probe_builds_what_its_arms_do() {
     };
     let probe = CoreExpr::Probe {
         op: ProbeOp::ArrayGet,
-        args: vec![LocalId(0), LocalId(1)],
+        args: vec![lend(0), lend(1)],
         binds: vec![None],
         hit: Box::new(made(1)),
         miss: Box::new(made(2)),
@@ -456,4 +486,104 @@ fn a_probe_builds_what_its_arms_do() {
     probe.for_each_variant(|v| built.push(v.variant_idx));
     built.sort_unstable();
     assert_eq!(built, [1, 2]);
+}
+
+/// An operand prints what becomes of it where that is not what becomes of most there: a
+/// place that looks is mostly lent to, and one that keeps is mostly given to.
+#[test]
+fn an_operand_prints_its_mark_where_it_says_something() {
+    let prim = |op, args| Atom::PrimOp { op, args }.to_string();
+    let mixed = || vec![copy(0), give(1)];
+    assert_eq!(prim(PrimOp::MakeTuple, mixed()), "MakeTuple(copy %0, %1)");
+    let looks = vec![lend(0), give(0)];
+    assert_eq!(prim(PrimOp::IntMul, looks), "IntMul(%0, give %0)");
+    // The first of two strings is kept, and a longer join only looks.
+    let joined = || vec![give(0), give(1)];
+    assert_eq!(
+        prim(PrimOp::StringConcat, joined()),
+        "StringConcat(%0, give %1)"
+    );
+    let many = prim(PrimOp::StringConcatMany, joined());
+    assert_eq!(many, "StringConcatMany(give %0, give %1)");
+    let set = Atom::Intrinsic {
+        intrinsic: Intrinsic::MapDelete,
+        args: vec![copy(0), give(1)],
+    };
+    assert_eq!(set.to_string(), "MapDelete(copy %0, give %1)");
+    let call = Atom::Call {
+        callee: Callee::Local(copy(4)),
+        args: vec![give(4), copy(6)],
+    };
+    assert_eq!(call.to_string(), "call copy %4(%4, copy %6)");
+    let probe = CoreExpr::Probe {
+        op: ProbeOp::ArraySet,
+        args: vec![give(0), lend(1), copy(2)],
+        binds: vec![None],
+        hit: Box::new(CoreExpr::Drop {
+            rc: (),
+            locals: vec![LocalId(3), LocalId(2)],
+            body: Box::new(ret()),
+        }),
+        miss: Box::new(ret()),
+    };
+    assert_eq!(
+        probe.to_string(),
+        "\
+probe ArraySet(%0, %1, copy %2)
+  | hit(_) ->
+    drop %3, %2
+    ret %0
+  | miss ->
+    ret %0
+"
+    );
+    // A mark that cannot be right is printed too.
+    assert_eq!(prim(PrimOp::MakeArray, vec![lend(0)]), "MakeArray(lend %0)");
+    let wrong = prim(PrimOp::ArrayLen, vec![copy(0)]);
+    assert_eq!(wrong, "ArrayLen(copy %0)");
+}
+
+/// A raw body has no marks, and no `drop` and no `open` can be put in one.
+#[test]
+fn a_raw_body_prints_its_locals() {
+    let add = super::Atom::prim(PrimOp::MakeTuple, vec![LocalId(0), LocalId(0)]);
+    assert_eq!(add.to_string(), "MakeTuple(%0, %0)");
+    assert_eq!(
+        super::CoreExpr::<Raw>::Ret(LocalId(1)).to_string(),
+        "ret %1\n"
+    );
+}
+
+/// An atom's operands are passed in the order a handler reads them. What is called comes
+/// first, and the base of an update.
+#[test]
+fn operands_are_passed_in_the_order_they_are_read() {
+    let order = |atom: &Atom| {
+        let mut all = Vec::new();
+        atom.for_each_use(|x, takes| all.push((x.local.0, takes)));
+        all
+    };
+    let call = Atom::Call {
+        callee: Callee::Local(give(9)),
+        args: locals(&[1, 2]),
+    };
+    let keeps =
+        |ids: &[u32]| -> Vec<(u32, Takes)> { ids.iter().map(|id| (*id, Takes::Keeps)).collect() };
+    assert_eq!(order(&call), keeps(&[9, 1, 2]));
+    let update = Atom::Update {
+        base: give(5),
+        variant: vref(7, 0),
+        sets: vec![(0, give(3)), (4, give(1))],
+    };
+    assert_eq!(order(&update), keeps(&[5, 3, 1]));
+    // `map` asks in the same order.
+    let mut n = 0;
+    let mut numbered = |_: Use| {
+        n += 1;
+        LocalId(n)
+    };
+    let raw: super::Atom<Raw> = call.map(&mut numbered);
+    assert_eq!(raw.to_string(), "call %1(%2, %3)");
+    let raw: super::Atom<Raw> = update.map(&mut numbered);
+    assert_eq!(raw.to_string(), "update 7.0(..%4, 0: %5, 4: %6)");
 }

@@ -92,7 +92,8 @@ fn live(e: &CoreExpr, joins: &Joins) -> Live {
         CoreExpr::Ret(v) => {
             out.insert(*v);
         }
-        CoreExpr::Drop { .. } | CoreExpr::Open { .. } | CoreExpr::SetGlobal { .. } => {
+        CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
+        CoreExpr::SetGlobal { .. } => {
             panic!("{e} is of a later pass")
         }
     }
@@ -231,10 +232,8 @@ fn reads(e: &CoreExpr, xs: LocalId, joins: &BTreeMap<JoinId, Reads>) -> Reads {
                 out.other |= *v == xs;
                 return out;
             }
-            CoreExpr::NoArm
-            | CoreExpr::Drop { .. }
-            | CoreExpr::Open { .. }
-            | CoreExpr::SetGlobal { .. } => return out,
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
+            CoreExpr::NoArm | CoreExpr::SetGlobal { .. } => return out,
         }
     }
 }
@@ -352,9 +351,8 @@ fn walk(e: &CoreExpr, at: &mut At, conts: &BTreeMap<JoinId, (CoreExpr, Joins)>, 
         | CoreExpr::TailCall { .. }
         | CoreExpr::Ret(_)
         | CoreExpr::NoArm
-        | CoreExpr::Drop { .. }
-        | CoreExpr::Open { .. }
         | CoreExpr::SetGlobal { .. } => {}
+        CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
     }
 }
 

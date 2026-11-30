@@ -17,14 +17,15 @@
 //! is enough because every jump so far goes forward. The jump back at a tail
 //! call to self is made here, after everything that counts on that. What it
 //! brings to the start beside the parameters is only big Ints, and a walk of its
-//! own finds those ([`left_by_turns`]). The walk also finds the `Drop`s of
-//! registers that can hold no cell, which are left out.
+//! own finds those ([`left_by_turns`]). Where there may be a great many frames it
+//! brings none that would be held under a call ([`under_calls`]). The walk also finds
+//! the `Drop`s of registers that can hold no cell, which are left out.
 
 use std::collections::BTreeMap;
 
 use super::alloc::{Assigned, RegSet, param, room};
 use super::ins::{Arg, Callee, Dead, DeadList, Dst, Ins, Label, Lists, Makes, Role, Taken, VReg};
-use super::translate::{Step, TailTo};
+use super::translate::{Ints, Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit, WhyId, add};
 use crate::frame::{CLOSURE, FIRST, WINDOW};
 use crate::stop::{Broken, Stop};
@@ -84,8 +85,12 @@ impl Fitted {
 
 /// Make every tail call in `f` the instructions that do it.
 pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
+    let under = match f.ints {
+        Ints::Stay => RegSet::default(),
+        Ints::Drop => under_calls(&f),
+    };
     let mut at = Walk::new(&f)?;
-    at.held.ints.add_all(&left_by_turns(&f)?);
+    at.held.ints.add_all(&left_by_turns(&f, &under)?);
     let mut out = Out {
         ins: Vec::with_capacity(f.steps.len()),
         lists: f.lists,
@@ -113,10 +118,12 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
             Step::TailCall { to, args } => (to, args),
         };
         let mut gone = at.held.cells;
+        let mut ints = at.held.ints;
         match to {
-            TailTo::Own => {}
-            TailTo::Func(_) => gone.add_all(&at.held.ints),
+            TailTo::Own => ints.keep(&under),
+            TailTo::Func(_) => {}
         }
+        gone.add_all(&ints);
         out.pass(gone, &args)?;
         match to {
             TailTo::Own => {
@@ -155,8 +162,8 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
 /// until the register is next written or the frame ends, which is an instruction
 /// fewer for each number a turn works out and drops. But a frame that another
 /// function takes over gives up no more than that function's registers, so every
-/// way out to one gives up what any turn left.
-fn left_by_turns(f: &Assigned) -> Result<RegSet, Unfit> {
+/// way out to one gives up what any turn left. Those in `given_up` each turn gives up.
+fn left_by_turns(f: &Assigned, given_up: &RegSet) -> Result<RegSet, Unfit> {
     let (mut turns, mut leaves) = (false, false);
     for step in &f.steps {
         match step {
@@ -184,6 +191,7 @@ fn left_by_turns(f: &Assigned) -> Result<RegSet, Unfit> {
             Step::TailCall { to, args } => {
                 if *to == TailTo::Own {
                     let mut ints = at.held.ints;
+                    ints.remove_all(given_up);
                     for (i, v) in args.iter().enumerate() {
                         let src = f.regs.get(v.0 as usize).copied().flatten();
                         for r in param(i).into_iter().chain(src) {
@@ -197,6 +205,49 @@ fn left_by_turns(f: &Assigned) -> Result<RegSet, Unfit> {
         }
     }
     Ok(left)
+}
+
+/// The registers that a call the function goes on behind may be made with as they were where
+/// the function started. The parameters' are written by each turn.
+fn under_calls(f: &Assigned) -> RegSet {
+    let reg = |v: VReg| f.regs.get(v.0 as usize).copied().flatten();
+    let mut as_they_were = RegSet::default();
+    f.regs.iter().flatten().for_each(|r| as_they_were.add(*r));
+    let params = (0..f.params.len()).filter_map(param);
+    params.for_each(|r| as_they_were.remove(r));
+    let mut under = RegSet::default();
+    let mut brought = vec![RegSet::default(); f.labels.len()];
+    let mut labels = labels_by_place(&f.labels);
+    for (i, step) in f.steps.iter().enumerate() {
+        while let Some((_, Label(l))) = labels.pop_if(|(at, _)| *at <= i) {
+            if let Some(brought) = brought.get(l as usize) {
+                as_they_were.add_all(brought);
+            }
+        }
+        // A jump writes nothing.
+        step.targets(&f.lists, &mut |Label(l)| {
+            if let Some(brought) = brought.get_mut(l as usize) {
+                brought.add_all(&as_they_were);
+            }
+        });
+        if let Step::Ins(ins) = step
+            && ins.calls()
+        {
+            under.add_all(&as_they_were);
+        }
+        step.operands(&f.lists, &mut |v, role| match role {
+            Role::Write | Role::WriteOnHit => {
+                if let Some(r) = reg(v) {
+                    as_they_were.remove(r);
+                }
+            }
+            Role::Look | Role::Share | Role::Pass { .. } | Role::Take | Role::Drop => {}
+        });
+        if !step.falls_through() {
+            as_they_were = RegSet::default();
+        }
+    }
+    under
 }
 
 /// Every label of `labels` with where it stands, the last first.

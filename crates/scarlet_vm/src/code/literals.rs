@@ -12,13 +12,19 @@
 //! same way. Joins of strings inside one another can be too much for a frame
 //! when none of them is long, because each holds its parts while the next is
 //! made. [`Cuts`] says how those are cut.
+//!
+//! Every count stays stated. A piece is made in front of what it is a piece of, so an element
+//! that ends there ends in the piece when nothing else names it. One that something else names
+//! is copied to the piece, or lent to it, and dropped where the whole is made.
 
 use std::collections::{BTreeSet, HashMap};
 
 use scarlet_ir::core_ir::{
-    Atom, CoreBind, CoreExpr, CoreFn, GlobalSlot, JoinId, LocalId, PrimOp, VariantRef,
+    CoreBind, GlobalSlot, JoinId, LocalId, Pass, PrimOp, Takes, Use, VariantRef,
 };
-use scarlet_ir::rty::RTy;
+use scarlet_ir::rty::{RTy, Repr, ResolvedPool};
+
+use super::{Atom, CoreExpr, CoreFn};
 
 /// How many elements a piece has. It is what one leaf of an array holds.
 const PIECE: usize = 32;
@@ -43,12 +49,13 @@ impl Cuts {
 }
 
 /// `f` with every literal of more than one piece made in pieces, or `None`
-/// when it has none.
-pub(super) fn in_pieces(f: &CoreFn, cuts: Cuts) -> Option<CoreFn> {
+/// when it has none. `pool` is what its types are of.
+pub(super) fn in_pieces(f: &CoreFn, pool: &ResolvedPool, cuts: Cuts) -> Option<CoreFn> {
     let mut names = Locals::default();
-    f.params.iter().for_each(|p| names.name(p.id));
+    f.params.iter().for_each(|p| names.bind(p));
     names.walk(&f.body);
     let mut cut = Cut {
+        pool,
         cuts,
         names,
         reached: f.body.always_reached(),
@@ -65,10 +72,10 @@ pub(super) fn in_pieces(f: &CoreFn, cuts: Cuts) -> Option<CoreFn> {
 /// A literal of more than one piece.
 struct Literal<'a> {
     /// What its elements go on the end of, when it spells that.
-    onto: Option<LocalId>,
-    elements: &'a [LocalId],
+    onto: Option<Use>,
+    elements: &'a [Use],
     /// What comes after its elements, when it spells that.
-    before: Option<LocalId>,
+    before: Option<Use>,
     /// What makes the first piece, when there is nothing to put it on.
     first: PrimOp,
     /// What puts a piece on the end of those before it.
@@ -110,7 +117,7 @@ impl<'a> Literal<'a> {
     }
 
     /// The elements of each piece.
-    fn pieces(&self, cuts: Cuts, places: &Places) -> Vec<&'a [LocalId]> {
+    fn pieces(&self, cuts: Cuts, places: &Places) -> Vec<&'a [Use]> {
         let mut pieces = Vec::new();
         let mut rest = self.elements;
         let mut joins = 0;
@@ -118,8 +125,8 @@ impl<'a> Literal<'a> {
             // There is nothing to join to before the first.
             let least = if pieces.is_empty() { 2 } else { 1 };
             let mut len: usize = 0;
-            for l in rest.iter().take(PIECE) {
-                let before = joins.max(places.joins_before(*l));
+            for x in rest.iter().take(PIECE) {
+                let before = joins.max(places.joins_before(x.local));
                 let ends = match cuts {
                     Cuts::Long => false,
                     Cuts::Nested => before > joins,
@@ -138,15 +145,31 @@ impl<'a> Literal<'a> {
         pieces
     }
 
-    /// What makes `piece`, on the end of `so_far`.
-    fn piece(&self, so_far: Option<LocalId>, piece: &[LocalId]) -> Atom {
-        match so_far {
-            None => Atom::prim(self.first, piece.to_vec()),
-            Some(l) => {
-                let args = std::iter::once(l).chain(piece.iter().copied());
-                Atom::prim(self.next, args.collect())
-            }
+    /// What makes `piece`, on the end of `so_far`. With each is whether it ends there.
+    fn piece(&self, so_far: Option<(LocalId, bool)>, piece: Vec<(LocalId, bool)>) -> Atom {
+        let op = match so_far {
+            None => self.first,
+            Some(_) => self.next,
+        };
+        let all: Vec<(LocalId, bool)> = so_far.into_iter().chain(piece).collect();
+        let n = all.len();
+        let mut args = Vec::with_capacity(n);
+        for (i, (l, ends)) in all.into_iter().enumerate() {
+            args.push(match (op.takes(i, n), ends) {
+                (_, true) => Use::give(l),
+                (Takes::Keeps, false) => Use::copy(l),
+                (Takes::Looks | Takes::Shares, false) => Use::lend(l),
+            });
         }
+        Atom::PrimOp { op, args }
+    }
+}
+
+/// Whether `x` ends where it is.
+fn ends(x: Use) -> bool {
+    match x.pass {
+        Pass::Give => true,
+        Pass::Lend | Pass::Copy => false,
     }
 }
 
@@ -156,11 +179,13 @@ struct Locals {
     highest: u32,
     /// How often each is read or dropped.
     times: HashMap<LocalId, u32>,
+    types: HashMap<LocalId, RTy>,
 }
 
 impl Locals {
-    fn name(&mut self, l: LocalId) {
-        self.highest = self.highest.max(l.0);
+    fn bind(&mut self, b: &CoreBind) {
+        self.highest = self.highest.max(b.id.0);
+        self.types.insert(b.id, b.ty);
     }
 
     fn read(&mut self, l: LocalId) {
@@ -177,29 +202,29 @@ impl Locals {
         while let Some(e) = todo.pop() {
             match e {
                 CoreExpr::Let { bind, rhs, body } => {
-                    self.name(bind.id);
+                    self.bind(bind);
                     self.atom(rhs);
                     todo.push(body);
                 }
                 CoreExpr::SetGlobal { value, body, .. } => {
-                    self.read(*value);
+                    self.read(value.local);
                     todo.push(body);
                 }
                 CoreExpr::Join {
                     params, cont, body, ..
                 } => {
-                    params.iter().for_each(|p| self.name(p.id));
+                    params.iter().for_each(|p| self.bind(p));
                     todo.extend([&**cont, &**body]);
                 }
-                CoreExpr::Drop { local, body } => {
-                    self.read(*local);
+                CoreExpr::Drop { locals, body, .. } => {
+                    locals.iter().for_each(|l| self.read(*l));
                     todo.push(body);
                 }
                 CoreExpr::Open {
                     cell, fields, body, ..
                 } => {
                     self.read(*cell);
-                    fields.iter().for_each(|(_, b)| self.name(b.id));
+                    fields.iter().for_each(|(_, b)| self.bind(b));
                     todo.push(body);
                 }
                 CoreExpr::Switch {
@@ -207,7 +232,7 @@ impl Locals {
                     cases,
                     default,
                 } => {
-                    self.read(*scrut);
+                    self.read(scrut.local);
                     todo.extend(cases.arms());
                     todo.extend(default.as_deref());
                 }
@@ -219,20 +244,20 @@ impl Locals {
                     miss,
                     ..
                 } => {
-                    args.iter().for_each(|l| self.read(*l));
-                    binds.iter().flatten().for_each(|b| self.name(b.id));
+                    args.iter().for_each(|x| self.read(x.local));
+                    binds.iter().flatten().for_each(|b| self.bind(b));
                     todo.extend([&**hit, &**miss]);
                 }
                 CoreExpr::If { cond, then, els } => {
-                    self.read(*cond);
+                    self.read(cond.local);
                     todo.extend([&**then, &**els]);
                 }
-                CoreExpr::Ret(value) => self.read(*value),
+                CoreExpr::Ret(value) => self.read(value.local),
                 CoreExpr::TailCall { callee, args } => {
-                    callee.local().into_iter().for_each(|f| self.read(f));
-                    args.iter().for_each(|l| self.read(*l));
+                    let all = callee.operand().into_iter().chain(args.iter().copied());
+                    all.for_each(|x| self.read(x.local));
                 }
-                CoreExpr::Jump { args, .. } => args.iter().for_each(|l| self.read(*l)),
+                CoreExpr::Jump { args, .. } => args.iter().for_each(|x| self.read(x.local)),
             }
         }
     }
@@ -241,9 +266,9 @@ impl Locals {
 /// One node of a spine.
 enum Step {
     Let(CoreBind, Atom),
-    SetGlobal(GlobalSlot, LocalId),
+    SetGlobal(GlobalSlot, Use),
     Join(JoinId, Vec<CoreBind>, CoreExpr),
-    Drop(LocalId),
+    Drop(Vec<LocalId>),
     Open(LocalId, VariantRef, Vec<(u16, CoreBind)>),
 }
 
@@ -268,8 +293,13 @@ impl Step {
                 cont: rest,
                 body: Box::new(body),
             },
-            Step::Drop(local) => CoreExpr::Drop { local, body: rest },
+            Step::Drop(locals) => CoreExpr::Drop {
+                rc: (),
+                locals,
+                body: rest,
+            },
             Step::Open(cell, variant, fields) => CoreExpr::Open {
+                rc: (),
                 cell,
                 variant,
                 fields,
@@ -334,7 +364,8 @@ impl Places {
     }
 }
 
-struct Cut {
+struct Cut<'p> {
+    pool: &'p ResolvedPool,
     cuts: Cuts,
     names: Locals,
     /// The joins that every way through their body comes to.
@@ -343,7 +374,7 @@ struct Cut {
     pieces: usize,
 }
 
-impl Cut {
+impl Cut<'_> {
     fn fresh(&mut self, ty: RTy) -> Option<CoreBind> {
         self.names.highest = self.names.highest.checked_add(1)?;
         Some(CoreBind::new(LocalId(self.names.highest), ty))
@@ -368,7 +399,7 @@ impl Cut {
                     let body = self.expr(body);
                     (Step::Join(*id, params.clone(), body), cont)
                 }
-                CoreExpr::Drop { local, body } => (Step::Drop(*local), body),
+                CoreExpr::Drop { locals, body, .. } => (Step::Drop(locals.clone()), body),
                 CoreExpr::If { cond, then, els } => {
                     break CoreExpr::If {
                         cond: *cond,
@@ -396,6 +427,7 @@ impl Cut {
                     variant,
                     fields,
                     body,
+                    ..
                 } => (Step::Open(*cell, *variant, fields.clone()), body),
                 CoreExpr::Switch {
                     scrut,
@@ -430,22 +462,30 @@ impl Cut {
         })
     }
 
+    /// Whether the frame holds a reference to `l`.
+    fn counted(&self, l: LocalId) -> bool {
+        let repr = self.names.types.get(&l).map(|ty| self.pool.repr(*ty));
+        repr == Some(Ok(Repr::Counted))
+    }
+
+    /// `x` for a piece, with whether it ends in it. When it ends where the whole is made
+    /// and may not end before, it is put in `later`.
+    fn early(&self, x: Use, later: &mut Vec<LocalId>) -> (LocalId, bool) {
+        let alone = self.names.times.get(&x.local) == Some(&1);
+        if ends(x) && !alone && self.counted(x.local) {
+            later.push(x.local);
+        }
+        (x.local, ends(x) && alone)
+    }
+
     /// A straight run of code with its literals in pieces. Each piece goes as
     /// early as it can, straight after the last of its elements.
     fn run(&mut self, steps: Vec<Step>) -> Vec<Step> {
         let places = Places::of(&steps);
-        // The step that drops each local.
-        let mut dropped = HashMap::new();
-        for (i, step) in steps.iter().enumerate() {
-            if let Step::Drop(l) = step {
-                dropped.insert(*l, i);
-            }
-        }
         // What goes after each step, with what goes before the first in front.
         let mut after: Vec<Vec<Step>> = Vec::new();
         after.resize_with(steps.len().saturating_add(1), Vec::new);
-        // The drops that were moved, and what each literal became.
-        let mut moved = vec![false; steps.len()];
+        // What each literal became.
         let mut became: HashMap<usize, Atom> = HashMap::new();
         for (i, step) in steps.iter().enumerate() {
             let Step::Let(bind, rhs) = step else { continue };
@@ -458,54 +498,44 @@ impl Cut {
             }
             let mut pieces = pieces.into_iter().peekable();
             let mut place = 0;
-            let mut so_far = literal.onto;
-            // The piece before, which is not needed once it is in this one.
-            let mut spent: Option<LocalId> = None;
+            let mut later = Vec::new();
+            let mut so_far = literal.onto.map(|x| self.early(x, &mut later));
             while let Some(piece) = pieces.next() {
-                let made = literal.piece(so_far, piece);
-                let dead = spent.map(Step::Drop);
                 // The last piece is the literal, unless something comes after
                 // its elements.
                 if pieces.peek().is_none() && literal.before.is_none() {
-                    became.insert(i, made);
-                    if let Some(here) = after.get_mut(i.saturating_add(1)) {
-                        here.extend(dead);
-                    }
+                    let here = piece.iter().map(|x| (x.local, ends(*x)));
+                    became.insert(i, literal.piece(so_far, here.collect()));
                     continue;
                 }
+                let early = piece.iter().map(|x| self.early(*x, &mut later));
+                let made = literal.piece(so_far, early.collect());
                 let Some(part) = self.fresh(bind.ty) else {
                     return steps;
                 };
                 let needed = literal.onto.iter().chain(piece);
-                place = needed.fold(place, |p, l| p.max(places.after(*l)));
+                place = needed.fold(place, |p, x| p.max(places.after(x.local)));
                 let Some(here) = after.get_mut(place) else {
                     return steps;
                 };
-                so_far = Some(part.id);
-                spent = so_far;
+                // Nothing but the next piece reads it.
+                so_far = Some((part.id, true));
                 here.push(Step::Let(part, made));
-                here.extend(dead);
-                // An element that is only here and then dropped can be given
-                // up now, and its register with it.
-                for l in piece {
-                    if self.names.times.get(l) == Some(&2)
-                        && let Some(d) = dropped.get(l).filter(|d| **d > i)
-                        && let Some(Step::Drop(l)) = steps.get(*d)
-                        && let Some(moved) = moved.get_mut(*d)
-                        && !*moved
-                    {
-                        *moved = true;
-                        here.push(Step::Drop(*l));
-                    }
-                }
                 self.pieces = self.pieces.saturating_add(1);
             }
             // The elements are an array of their own by now.
-            if let (Some(front), Some(back)) = (so_far, literal.before) {
-                became.insert(i, Atom::prim(PrimOp::ArrayConcat, vec![front, back]));
-                if let Some(here) = after.get_mut(i.saturating_add(1)) {
-                    here.push(Step::Drop(front));
-                }
+            if let (Some((front, _)), Some(back)) = (so_far, literal.before) {
+                let op = PrimOp::ArrayConcat;
+                let args = vec![Use::give(front), back];
+                became.insert(i, Atom::PrimOp { op, args });
+            }
+            // A local may be an element twice.
+            later.sort_unstable();
+            later.dedup();
+            if let Some(here) = after.get_mut(i.saturating_add(1))
+                && !later.is_empty()
+            {
+                here.push(Step::Drop(later));
             }
         }
         let mut out = Vec::new();
@@ -516,7 +546,7 @@ impl Cut {
                 && let Step::Let(bind, _) = step
             {
                 out.push(Step::Let(bind, made));
-            } else if moved.get(i) != Some(&true) {
+            } else {
                 out.push(step);
             }
             out.extend(then);

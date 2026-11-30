@@ -17,7 +17,7 @@
 //! the running frame's never hold one, and neither does register 1 of a frame
 //! that keeps no closure.
 
-use crate::code::{Arg, Dead, Dst, Hit, Last, Reg, Room, Shared, Src, Taken};
+use crate::code::{Arg, Dead, Dst, Hit, Last, Reg, Room, Src, Taken};
 use crate::heap::{DeadCell, Heap};
 use crate::value::Value;
 use crate::word::{low_byte, low_u16, low_u32};
@@ -152,12 +152,6 @@ impl Window<'_> {
     #[inline(always)]
     pub(crate) fn look(&self, r: Src<Reg>) -> Value {
         self.get(r.0)
-    }
-
-    /// The value in `r`, with one more reference.
-    #[inline(always)]
-    pub(crate) fn share(&self, heap: &mut Heap, r: Shared<Reg>) -> Result<Value, DeadCell> {
-        heap.own(self.get(r.0))
     }
 
     /// The value in `r`, moved out. The register is emptied and gives up

@@ -1,12 +1,16 @@
 fn main.clamp(%0:t0, %1:t0, %2:t0) -> :t0
   let %3:t1 = IntLt(%0, %1)
   if %3
+    drop %0, %2
     ret %1
   else
+    drop %1
     let %4:t1 = IntGt(%0, %2)
     if %4
+      drop %0
       ret %2
     else
+      drop %2
       ret %0
 
 fn main.main() -> :t0

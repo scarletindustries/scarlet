@@ -13,17 +13,15 @@ fn main.f(%0:t2) -> :t1
       let %1:t1 = c1
       let %2:t0 = ctor 10.1()
       let %3:t0 = ctor 10.0(%1, %2)
-      drop %2
-      let %4:t1 = call fn#0(%3)
+      let %4:t1 = call fn#0(copy %3)
       let %5:t1 = call fn#0(%3)
-      drop %3
-      let %6:t1 = IntAdd(%4, %5)
+      let %6:t1 = IntAdd(give %4, give %5)
       jump j0(%6)
     else
       let %7:t1 = c0
       jump j0(%7)
   let %9:t1 = c1
-  let %10:t1 = IntAdd(%9, %8)
+  let %10:t1 = IntAdd(give %9, give %8)
   ret %10
 
 fn main.main() -> :t1

@@ -66,7 +66,7 @@ fn dis_instrs_adds_the_loaded_instructions() {
         .split("\n; fn#")
         .find(|f| f.contains("fn main.square("))
         .expect("square is listed");
-    assert!(square.contains("IntMul(%0, %0)"), "{square}");
+    assert!(square.contains("IntMul(%0, give %0)"), "{square}");
     assert!(
         square.contains("; loaded: 3 registers, parameter in r2\n"),
         "{square}"
@@ -176,7 +176,7 @@ fn dis_lists_a_chain_as_one_join() {
         .find(|f| f.contains("fn main.row("))
         .expect("row is listed");
     assert_eq!(row.matches("StringConcat").count(), 1, "{row}");
-    assert_eq!(row.matches("IntAdd(%1").count(), 1, "{row}");
+    assert_eq!(row.matches("IntAdd(give %1,").count(), 1, "{row}");
     assert!(!row.contains("ToString"), "{row}");
     let join = row
         .split_once("StringConcatMany(")
@@ -184,5 +184,7 @@ fn dis_lists_a_chain_as_one_join() {
         .expect("a join")
         .0;
     let parts: Vec<&str> = join.split(", ").collect();
-    assert_eq!((parts.len(), parts[1], parts[4]), (6, "%0", "%0"), "{row}");
+    // The last of the two is where the name ends.
+    let names = (parts.len(), parts[1], parts[4]);
+    assert_eq!(names, (6, "%0", "give %0"), "{row}");
 }

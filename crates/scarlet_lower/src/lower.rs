@@ -38,8 +38,6 @@
 //! cursor, are pooled when the typed IR is made, so the pool is already final
 //! when `lower` runs.
 
-use std::collections::BTreeSet;
-
 use super::spine::Frame;
 use super::{
     Atom, Callee, Const, ConstId, CoreBind, CoreExpr, CoreFn, JoinId, Load, LocalId, PrimOp,
@@ -51,7 +49,7 @@ use crate::typed_ir::{
     TypedExpr, TypedFn, TypedInterpPart, ValueRef, each_read,
 };
 use scarlet_ir::intrinsic::Intrinsic;
-use scarlet_ir::rty::{Prim, ResolvedPool};
+use scarlet_ir::rty::{ForeignRTy, Prim, Repr, ResolvedPool};
 use scarlet_ir::tivec::TiVec;
 
 mod arms;
@@ -74,12 +72,6 @@ pub(crate) struct Lowered {
     pub locals: TiVec<LocalId, RTy>,
     /// How many joins were made.
     pub joins: u32,
-    /// The strings that get a drop where they die, and the Ints. Others are left to the
-    /// frame, which gives up what it holds when it ends. Where a function is put in the
-    /// place of a call its frame would have ended there. A string that it held to its end
-    /// may be one that is added to behind the call, which is done in place when nothing
-    /// else holds it. An Int is here where a great many frames may hold one each.
-    pub dropped: BTreeSet<LocalId>,
     /// Whether the simplifier has walked back over it.
     pub walked_back: bool,
 }
@@ -122,7 +114,6 @@ pub(crate) fn lower_fn(around: Around<'_>, f: &TypedFn) -> R<Lowered> {
         },
         locals: lo.tys,
         joins: lo.joins,
-        dropped: BTreeSet::new(),
         walked_back: false,
     })
 }
@@ -677,7 +668,7 @@ impl<'a> Lower<'a> {
     /// `[a, b, ..xs, c]`. Each run of plain elements becomes `MakeArray`,
     /// `ArrayPrepend` or `ArrayAppend`, and each spread becomes `ArrayConcat`,
     /// folded left to right. Every step in between carries the literal's `ty`
-    /// too, so Perceus drops the halves of a concat chain that get thrown away.
+    /// too, so that the halves of a concat chain that get thrown away have one.
     fn array(&mut self, elems: &[TypedArrayElem], ty: RTy) -> R<Atom> {
         let has_spread = elems.iter().any(|e| matches!(e, TypedArrayElem::Spread(_)));
         if !has_spread {
@@ -755,8 +746,8 @@ impl<'a> Lower<'a> {
     /// one of these too, its parts are here in its place, so nothing on the way to the
     /// whole string is made.
     ///
-    /// A part that is no string is turned into one when the whole is made, unless it gets
-    /// a `Drop`. That has to stay where it is, as dropping it may close a handle.
+    /// A part that is no string is turned into one when the whole is made, when it is a
+    /// number or has no cells. Any other ends where it is shown, which may close a handle.
     fn parts(&mut self, e: &TypedExpr) -> R<Vec<LocalId>> {
         enum Part<'e> {
             Literal(ConstId),
@@ -793,15 +784,21 @@ impl<'a> Lower<'a> {
             } else {
                 let part = self.operand(e)?;
                 let ty = self.bind_ty(part)?;
-                let shown = self.around.pool.gets_drop(ty);
-                parts.push(if shown.map_err(InternalLinkError::from)? {
-                    self.let_(string, Atom::prim(PrimOp::ToString, vec![part]))?
-                } else {
+                let late = self.joined_late(ty).map_err(InternalLinkError::from)?;
+                parts.push(if late {
                     part
+                } else {
+                    self.let_(string, Atom::prim(PrimOp::ToString, vec![part]))?
                 });
             }
         }
         Ok(parts)
+    }
+
+    /// Whether a part of a join of type `ty` may be shown when the whole is made.
+    fn joined_late(&self, ty: RTy) -> Result<bool, ForeignRTy> {
+        let pool = self.around.pool;
+        Ok(pool.repr(ty)? == Repr::Word || pool.prim_of(ty)?.is_some())
     }
 
     fn is_string(&self, l: LocalId) -> R<bool> {

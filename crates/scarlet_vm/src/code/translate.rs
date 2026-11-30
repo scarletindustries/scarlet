@@ -25,8 +25,8 @@ use std::collections::{HashMap, HashSet};
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Arms, Atom, Callee, Cases, Const, ConstId, CoreBind, CoreExpr, CoreFn, FloatKey, FuncIdx,
-    JoinId, Load, LocalId, MAX_PARAMS, PrimOp, ProbeOp, VariantRef,
+    CloneOf, Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Load, LocalId, LoweredFn,
+    MAX_PARAMS, Pass, PrimOp, ProbeOp, Takes, Use, VariantRef,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::rty::{ForeignRTy, Prim, RTy, Repr, ResolvedPool};
@@ -36,10 +36,13 @@ use super::forms::Form;
 use super::ins::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, Dead, Dst, DstList, Hit, HitList, Hits, Ins,
     IntTable, Joins, Label, LastReg, Length, Lists, LookList, Looks, Makes, MaybeDst, MaybeHit,
-    Near, Newline, OwnEntry, OwnRoom, PlaceList, Role, Sets, ShareList, Shared, Shares, Split,
-    SplitWide, Src, Table, Taken, VReg,
+    Near, Newline, OwnEntry, OwnRoom, PlaceList, Role, Sets, Shared, Split, SplitWide, Src, Table,
+    Taken, VReg,
 };
-use super::{ReadsClosure, Source, Tables, Unfit, Why, add, built};
+use super::{
+    Arms, Atom, Callee, Cases, CoreExpr, CoreFn, ReadsClosure, Source, Tables, Unfit, Why, add,
+    built,
+};
 use crate::array::End;
 use crate::heap::{Ctor, Layout};
 use crate::ops::{Arith, Compare, NumOp, Order};
@@ -108,11 +111,37 @@ pub(super) struct Draft {
     /// What each value may be by its type, by the value's number. A number
     /// that no value has says nothing.
     pub(super) kinds: Vec<Option<Makes>>,
+    /// Whether each value, by its number, is a string or an Int. No handle closes where one
+    /// of those ends.
+    pub(super) closes_nothing: Vec<bool>,
+    /// What became of its Ints.
+    pub(super) ints: Ints,
     /// What it reads of the closure it runs as.
     pub(super) closure: ReadsClosure,
     /// The misses of its probes that have the steps of a join or of another miss
     /// behind them.
     pub(super) misses: Vec<Miss>,
+}
+
+/// What becomes of an Int that has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ints {
+    /// It stays in its register until that is written or the frame ends, which is an
+    /// instruction fewer for each number that is worked out and not handed on.
+    Stay,
+    /// It is given up like any other value. A great many frames of a clone that goes on behind
+    /// a call of itself may hold one each.
+    Drop,
+}
+
+impl Ints {
+    /// Those of `f`.
+    pub(super) fn of(f: &LoweredFn) -> Ints {
+        match f.clone_of {
+            Some(CloneOf { deep: true, .. }) => Ints::Drop,
+            Some(CloneOf { deep: false, .. }) | None => Ints::Stay,
+        }
+    }
 }
 
 /// The steps of a probe's miss. Nothing but the probe goes to them.
@@ -129,6 +158,7 @@ pub(super) fn translate<'c, 'p>(
     source: &'c Source<'p>,
     core: &'c CoreFn,
     this: Option<FuncIdx>,
+    ints: Ints,
     tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
     let survey = survey(core);
@@ -137,12 +167,15 @@ pub(super) fn translate<'c, 'p>(
         Some(h) => h.checked_add(1).ok_or(Unfit::TooMany(Limit::Values))?,
     };
     let kinds = survey.kinds(&source.program.pool, values)?;
+    let closes_nothing = survey.closes_nothing(&source.program.pool, values)?;
     let mut t = Translator {
         source,
         this,
+        ints,
         tables,
         values,
         kinds,
+        closes_nothing,
         steps: Vec::new(),
         lists: Lists::default(),
         labels: Vec::new(),
@@ -154,6 +187,7 @@ pub(super) fn translate<'c, 'p>(
         numbers: HashMap::new(),
         literals: HashSet::new(),
         misses: Vec::new(),
+        compared: Vec::new(),
         no_arm: None,
     };
     t.expr(&core.body, None)?;
@@ -171,6 +205,8 @@ pub(super) fn translate<'c, 'p>(
         params: core.params.iter().map(|p| of(p.id)).collect(),
         words: t.words,
         kinds: t.kinds,
+        closes_nothing: t.closes_nothing,
+        ints: t.ints,
         closure: t.closure,
         misses: t.misses,
     })
@@ -180,8 +216,21 @@ fn of(local: LocalId) -> VReg {
     VReg(local.0)
 }
 
-fn src(local: LocalId) -> Src<VReg> {
-    Src(of(local))
+fn src(x: Use) -> Src<VReg> {
+    Src(of(x.local))
+}
+
+/// `x`, for an instruction that hands it on. Whether the register's reference goes too is
+/// what the compiler says for now, and [`live`](super::live) finds it out again.
+fn arg(x: Use) -> Arg<VReg> {
+    let moved = match x.pass {
+        Pass::Give => true,
+        Pass::Lend | Pass::Copy => false,
+    };
+    Arg {
+        reg: of(x.local),
+        moved,
+    }
 }
 
 /// A number the program spells, which an operator's instruction can hold.
@@ -202,11 +251,14 @@ struct Join<'c> {
 struct Translator<'c, 'p> {
     source: &'c Source<'p>,
     this: Option<FuncIdx>,
+    ints: Ints,
     tables: &'c mut Tables<'p>,
     /// [`Draft::values`].
     values: u32,
     /// [`Draft::kinds`].
     kinds: Vec<Option<Makes>>,
+    /// [`Draft::closes_nothing`].
+    closes_nothing: Vec<bool>,
     steps: Vec<Step>,
     lists: Lists<VReg>,
     /// Where each label is, once it is placed.
@@ -227,20 +279,22 @@ struct Translator<'c, 'p> {
     literals: HashSet<LocalId>,
     /// [`Draft::misses`].
     misses: Vec<Miss>,
+    /// What ends at a comparison that the next branch is on.
+    compared: Vec<LocalId>,
     /// Where the probes that cannot miss go when they do, behind everything else.
     no_arm: Option<Label>,
 }
 
 impl<'c, 'p> Translator<'c, 'p> {
-    fn small(&self, l: LocalId) -> Option<SmallInt> {
-        match self.numbers.get(&l)? {
+    fn small(&self, x: Use) -> Option<SmallInt> {
+        match self.numbers.get(&x.local)? {
             Number::Int(n) => Some(*n),
             Number::Float(_) => None,
         }
     }
 
-    fn float(&self, l: LocalId) -> Option<Float> {
-        match self.numbers.get(&l)? {
+    fn float(&self, x: Use) -> Option<Float> {
+        match self.numbers.get(&x.local)? {
             Number::Float(x) => Some(*x),
             Number::Int(_) => None,
         }
@@ -249,7 +303,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// `a op b` on two Ints into `dst`. The instruction holds `b` when it is
     /// a constant, or else `a` when it is one, if there is an instruction that
     /// holds that side.
-    fn int_arith(&self, dst: Dst<VReg>, op: Arith, a: LocalId, b: LocalId) -> Ins<VReg> {
+    fn int_arith(&self, dst: Dst<VReg>, op: Arith, a: Use, b: Use) -> Ins<VReg> {
         let held = match (self.small(a), self.small(b)) {
             (_, Some(k)) => Some(int_arith_k(op, dst, src(a), k)),
             (Some(k), None) if op.commutes() => Some(int_arith_k(op, dst, src(b), k)),
@@ -259,7 +313,7 @@ impl<'c, 'p> Translator<'c, 'p> {
         held.unwrap_or_else(|| int_arith(op, dst, src(a), src(b)))
     }
 
-    fn int_compare(&self, dst: Dst<VReg>, op: Compare, a: LocalId, b: LocalId) -> Ins<VReg> {
+    fn int_compare(&self, dst: Dst<VReg>, op: Compare, a: Use, b: Use) -> Ins<VReg> {
         match (self.small(a), self.small(b)) {
             (_, Some(k)) => int_compare_k(op, dst, src(a), k),
             (Some(k), None) => int_compare_k(op.swapped(), dst, src(b), k),
@@ -268,7 +322,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     }
 
     /// [`Self::int_arith`], on two Floats.
-    fn float_arith(&self, dst: Dst<VReg>, op: Arith, a: LocalId, b: LocalId) -> Ins<VReg> {
+    fn float_arith(&self, dst: Dst<VReg>, op: Arith, a: Use, b: Use) -> Ins<VReg> {
         let held = match (self.float(a), self.float(b)) {
             (_, Some(k)) => float_arith_k(op, dst, src(a), k),
             (Some(k), None) if op.commutes() => float_arith_k(op, dst, src(b), k),
@@ -278,7 +332,7 @@ impl<'c, 'p> Translator<'c, 'p> {
         held.unwrap_or_else(|| float_arith(op, dst, src(a), src(b)))
     }
 
-    fn float_order(&self, dst: Dst<VReg>, op: Order, a: LocalId, b: LocalId) -> Ins<VReg> {
+    fn float_order(&self, dst: Dst<VReg>, op: Order, a: Use, b: Use) -> Ins<VReg> {
         match (self.float(a), self.float(b)) {
             (_, Some(k)) => float_order_k(op, dst, src(a), k),
             (Some(k), None) => float_order_k(op.swapped(), dst, src(b), k),
@@ -322,18 +376,17 @@ impl<'c, 'p> Translator<'c, 'p> {
         self.bad(Why::Broken(why))
     }
 
-    /// `locals` held in the instruction, or as a list when they do not fit.
-    fn args<const N: usize>(&mut self, locals: &[LocalId]) -> Result<Passed<N>, Unfit> {
-        let regs: Vec<VReg> = locals.iter().copied().map(of).collect();
-        Ok(match Args::new(&regs) {
+    /// `uses` held in the instruction, or as a list when they do not fit.
+    fn args<const N: usize>(&mut self, uses: &[Use]) -> Result<Passed<N>, Unfit> {
+        let args: Vec<Arg<VReg>> = uses.iter().copied().map(arg).collect();
+        Ok(match Args::new(&args) {
             Some(args) => Fit::Inline(args),
-            None => Fit::Listed(self.arg_list(&regs)?),
+            None => Fit::Listed(self.arg_list(args)?),
         })
     }
 
-    fn arg_list(&mut self, regs: &[VReg]) -> Result<ArgList, Unfit> {
-        let args = regs.iter().copied().map(Arg::shared).collect();
-        add(&mut self.lists.args, args).map(ArgList)
+    fn arg_list(&mut self, args: Vec<Arg<VReg>>) -> Result<ArgList, Unfit> {
+        add(&mut self.lists.args, args.into()).map(ArgList)
     }
 
     fn reg_list(&mut self, regs: &[VReg]) -> Result<u32, Unfit> {
@@ -356,12 +409,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     }
 
     /// The call of `callee` that puts its result in `dst`.
-    fn call(
-        &mut self,
-        dst: Dst<VReg>,
-        callee: &Callee,
-        args: &[LocalId],
-    ) -> Result<Ins<VReg>, Unfit> {
+    fn call(&mut self, dst: Dst<VReg>, callee: &Callee, args: &[Use]) -> Result<Ins<VReg>, Unfit> {
         let own = OwnRoom;
         Ok(match self.calls(callee, args.len())? {
             Calls::Func(func) => self.call_by_name(dst, func, args)?,
@@ -392,7 +440,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     }
 
     /// The call of `callee` that takes over the frame.
-    fn tail_call(&mut self, callee: &Callee, args: &[LocalId]) -> Result<Step, Unfit> {
+    fn tail_call(&mut self, callee: &Callee, args: &[Use]) -> Result<Step, Unfit> {
         let own = OwnRoom;
         let to = match self.calls(callee, args.len())? {
             Calls::Func(func) => TailTo::Func(func),
@@ -405,7 +453,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             }
             Calls::Bad(bad) => return Ok(Step::Ins(bad)),
         };
-        let args = args.iter().copied().map(of).collect();
+        let args = args.iter().map(|x| of(x.local)).collect();
         Ok(Step::TailCall { to, args })
     }
 
@@ -420,7 +468,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             (Callee::Self_, None) => {
                 return self.broken(Broken::ToplevelCallsSelf).map(Calls::Bad);
             }
-            (Callee::Local(f), _) => return Ok(Calls::Value(Shared(of(f)))),
+            (Callee::Local(f), _) => return Ok(Calls::Value(arg(f))),
         };
         let bad = self.bad_call(func, got)?;
         Ok(bad.map_or(calls, Calls::Bad))
@@ -431,10 +479,9 @@ impl<'c, 'p> Translator<'c, 'p> {
         &mut self,
         dst: Dst<VReg>,
         func: FuncIdx,
-        args: &[LocalId],
+        args: &[Use],
     ) -> Result<Ins<VReg>, Unfit> {
         let (own, to) = (OwnRoom, super::ins::Callee(func));
-        let arg = |l: LocalId| Arg::shared(of(l));
         Ok(match *args {
             [] => Ins::Call0 { dst, own, to },
             [a] => {
@@ -487,6 +534,16 @@ impl<'c, 'p> Translator<'c, 'p> {
         jump
     }
 
+    /// Whether the last instruction is one that [`Self::take_comparison`] will make one with
+    /// the branch on `cond` that `body` starts with.
+    fn joins_branch(&self, cond: LocalId, body: &CoreExpr) -> bool {
+        let compares = match self.steps.last() {
+            Some(Step::Ins(ins)) => jump_unless(ins, of(cond), Label(0)).is_some(),
+            Some(Step::TailCall { .. }) | None => false,
+        };
+        compares && self.reads.get(&cond) == Some(&1) && branches_on(body, cond)
+    }
+
     /// Write `e`. The steps of a join or of a miss come behind it, at `behind`, when it
     /// says where.
     fn expr(&mut self, e: &'c CoreExpr, behind: Option<Label>) -> Result<(), Unfit> {
@@ -503,16 +560,28 @@ impl<'c, 'p> Translator<'c, 'p> {
                             self.literals.insert(bind.id);
                         }
                     }
+                    let from = self.steps.len();
                     self.atom(of(bind.id), rhs)?;
+                    let mut given = Vec::new();
+                    rhs.for_each_use(|x, _| given.extend(self.ends(x)));
+                    self.left(from, &mut given);
+                    // A comparison of numbers and the branch on it are one instruction, and
+                    // what it compares is given up behind that.
+                    match self.joins_branch(bind.id, body) {
+                        true => self.compared = given,
+                        false => self.give_up_all(&given),
+                    }
                     e = body;
                 }
                 CoreExpr::SetGlobal { slot, value, body } => {
-                    let src = Shared(of(*value));
+                    let src = arg(*value);
                     self.push(Ins::SetGlobal { slot: *slot, src });
                     e = body;
                 }
-                CoreExpr::Drop { local, body } => {
-                    self.give_up(*local);
+                CoreExpr::Drop { locals, body, .. } => {
+                    let counted = locals.iter().filter(|l| self.holds(**l));
+                    let counted: Vec<LocalId> = counted.copied().collect();
+                    self.give_up_all(&counted);
                     e = body;
                 }
                 // Every path through `body` ends in a return or a jump, so
@@ -533,7 +602,8 @@ impl<'c, 'p> Translator<'c, 'p> {
                 }
                 CoreExpr::If { cond, then, els } => {
                     let to = self.label()?;
-                    let jump = match self.take_comparison(*cond, to) {
+                    let compared = std::mem::take(&mut self.compared);
+                    let jump = match self.take_comparison(cond.local, to) {
                         Some(jump) => jump,
                         None => Ins::JumpIfFalse {
                             cond: src(*cond),
@@ -541,8 +611,10 @@ impl<'c, 'p> Translator<'c, 'p> {
                         },
                     };
                     self.push(jump);
+                    self.give_up_all(&compared);
                     self.expr(then, None)?;
                     self.place(to);
+                    self.give_up_all(&compared);
                     e = els;
                 }
                 CoreExpr::Probe {
@@ -552,17 +624,24 @@ impl<'c, 'p> Translator<'c, 'p> {
                     hit,
                     miss,
                 } => {
+                    let from = self.steps.len();
+                    let mut given: Vec<LocalId> =
+                        args.iter().filter_map(|x| self.ends(*x)).collect();
                     // Where it cannot miss, the hit has nothing behind it.
                     if matches!(**miss, CoreExpr::NoArm) {
                         let to = self.no_arm()?;
                         let probe = self.probe(*op, args, binds, to)?;
                         self.push(probe);
+                        self.left(from, &mut given);
+                        self.give_up_all(&given);
                         e = hit;
                         continue;
                     }
                     let to = self.label()?;
                     let probe = self.probe(*op, args, binds, to)?;
                     self.push(probe);
+                    self.left(from, &mut given);
+                    self.give_up_all(&given);
                     self.expr(hit, Some(to))?;
                     self.place(to);
                     if let Some(behind) = behind {
@@ -578,6 +657,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                     variant,
                     fields,
                     body,
+                    ..
                 } => {
                     self.open(*cell, *variant, fields)?;
                     e = body;
@@ -613,7 +693,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                     return Ok(());
                 }
                 CoreExpr::Ret(value) => {
-                    let (src, last) = (Taken(of(*value)), LastReg);
+                    let (src, last) = (Taken(of(value.local)), LastReg);
                     self.push(if self.closure.keeps() {
                         Ins::RetClosure { src, last }
                     } else {
@@ -633,7 +713,7 @@ impl<'c, 'p> Translator<'c, 'p> {
 
     /// Give a join's parameters their values and go on with it. No parameter is
     /// among `args`, because a join's own are not in scope where it is jumped to.
-    fn jump(&mut self, to: JoinId, args: &[LocalId]) -> Result<(), Unfit> {
+    fn jump(&mut self, to: JoinId, args: &[Use]) -> Result<(), Unfit> {
         let Some(Join { to, params }) = self.joins.get(&to).copied() else {
             let bad = self.broken(Broken::UndeclaredJoin)?;
             self.push(bad);
@@ -645,31 +725,69 @@ impl<'c, 'p> Translator<'c, 'p> {
             self.push(bad);
             return Ok(());
         }
-        for (param, arg) in params.iter().zip(args) {
+        for (param, x) in params.iter().zip(args) {
             self.push(Ins::Move {
                 dst: Dst(of(param.id)),
-                src: Arg::shared(of(*arg)),
+                src: arg(*x),
             });
         }
         self.push(Ins::Jump { to });
         Ok(())
     }
 
-    /// The value of `local` in a register of its own, for an instruction that takes it.
-    fn handed(&mut self, local: LocalId) -> Result<Taken<VReg>, Unfit> {
+    /// `x` in a register of its own, for an instruction that takes it.
+    fn handed(&mut self, x: Use) -> Result<Taken<VReg>, Unfit> {
         let own = VReg(self.values);
         self.values = own.0.checked_add(1).ok_or(Unfit::TooMany(Limit::Values))?;
         self.kinds.push(Some(Makes::Any));
+        self.closes_nothing.push(false);
         self.push(Ins::Move {
             dst: Dst(own),
-            src: Arg::shared(of(local)),
+            src: arg(x),
         });
         Ok(Taken(own))
     }
 
-    fn give_up(&mut self, local: LocalId) {
-        let reg = Dead(of(local));
-        self.push(Ins::Drop { reg });
+    /// Whether `l` may be a cell of the heap that the frame gives up where it ends.
+    fn holds(&self, l: LocalId) -> bool {
+        match self.kinds.get(l.0 as usize).copied().flatten() {
+            Some(Makes::NoCell) | None => false,
+            Some(Makes::Int) => self.ints == Ints::Drop && !self.numbers.contains_key(&l),
+            Some(Makes::Any) => !self.literals.contains(&l),
+        }
+    }
+
+    /// The local of `x`, when it ends there and the frame may hold a cell for it.
+    fn ends(&self, x: Use) -> Option<LocalId> {
+        match x.pass {
+            Pass::Give => self.holds(x.local).then_some(x.local),
+            Pass::Lend | Pass::Copy => None,
+        }
+    }
+
+    /// Leave those of `given` that none of the steps from `from` on hands on, in order.
+    fn left(&self, from: usize, given: &mut Vec<LocalId>) {
+        if given.is_empty() {
+            return;
+        }
+        let mut handed = Vec::new();
+        for step in self.steps.get(from..).unwrap_or_default() {
+            step.operands(&self.lists, &mut |v, role| match role {
+                Role::Pass { moved: true } | Role::Take => handed.push(v),
+                Role::Pass { moved: false } | Role::Look | Role::Share => {}
+                Role::Drop | Role::Write | Role::WriteOnHit => {}
+            });
+        }
+        handed.sort_unstable();
+        given.retain(|l| handed.binary_search(&of(*l)).is_err());
+        given.sort_unstable();
+    }
+
+    fn give_up_all(&mut self, locals: &[LocalId]) {
+        for l in locals {
+            let reg = Dead(of(*l));
+            self.push(Ins::Drop { reg });
+        }
     }
 
     /// The instruction that asks for `op` of `args`, and goes on at `miss` where it is
@@ -677,7 +795,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     fn probe(
         &mut self,
         op: ProbeOp,
-        args: &[LocalId],
+        args: &[Use],
         binds: &[Option<CoreBind>],
         miss: Label,
     ) -> Result<Ins<VReg>, Unfit> {
@@ -690,16 +808,16 @@ impl<'c, 'p> Translator<'c, 'p> {
         Ok(match (op, args, binds) {
             (ProbeOp::ArraySlice, [xs, start, end], [bind]) => Ins::ArraySlice {
                 dst: MaybeHit::new(to(bind)),
-                src: Arg::shared(of(*xs)),
+                src: arg(*xs),
                 start: src(*start),
                 end: src(*end),
                 miss,
             },
             (ProbeOp::ArraySet, [xs, i, x], [Some(bind)]) => Ins::ArraySet {
                 dst: Hit(of(bind.id)),
-                src: Arg::shared(of(*xs)),
+                src: arg(*xs),
                 index: src(*i),
-                value: Arg::shared(of(*x)),
+                value: arg(*x),
                 miss,
             },
             // A write that nothing reads asks whether the array has the index.
@@ -720,7 +838,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             (ProbeOp::ArrayUncons, [xs], [head, Some(tail)]) => Ins::ArrayUncons {
                 head: MaybeHit::new(to(head)),
                 tail: Hit(of(tail.id)),
-                src: Arg::shared(of(*xs)),
+                src: arg(*xs),
                 miss,
             },
             (ProbeOp::ArrayUncons, [xs], [head, None]) => {
@@ -760,14 +878,14 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// local.
     fn split(
         &mut self,
-        xs: LocalId,
+        xs: Use,
         split: Split,
         elements: &[Option<CoreBind>],
         tail: Option<VReg>,
         miss: Label,
     ) -> Result<Ins<VReg>, Unfit> {
         let (src_of, tail) = (src(xs), MaybeHit::new(tail));
-        let src = Arg::shared(of(xs));
+        let src = arg(xs);
         let hit = |bind: &Option<CoreBind>| MaybeHit::new(bind.as_ref().map(|b| of(b.id)));
         // What nothing reads is not found.
         let used = elements.iter().rposition(Option::is_some);
@@ -858,7 +976,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// Go on by which variant of `ty` `scrut` is. Gives the arm that is written last.
     fn by_variant(
         &mut self,
-        scrut: LocalId,
+        scrut: Use,
         ty: TypeId,
         arms: &'c Arms<u16>,
         default: Option<&'c CoreExpr>,
@@ -920,7 +1038,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                 self.expr(yes.e, None)?;
                 self.place(to);
                 if no.plain {
-                    self.words.push((to, of(scrut)));
+                    self.words.push((to, of(scrut.local)));
                 }
                 return Ok(no.e);
             }
@@ -934,7 +1052,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             for outcome in &outcomes {
                 let to = self.label()?;
                 if outcome.plain {
-                    self.words.push((to, of(scrut)));
+                    self.words.push((to, of(scrut.local)));
                 }
                 all.push((to, outcome.e));
             }
@@ -955,7 +1073,7 @@ impl<'c, 'p> Translator<'c, 'p> {
 
     /// A test of whether `scrut` is variant `v` of `ty`, and the label that it jumps to
     /// when it is not.
-    fn test_variant(&mut self, scrut: LocalId, ty: TypeId, v: u16) -> Result<Label, Unfit> {
+    fn test_variant(&mut self, scrut: Use, ty: TypeId, v: u16) -> Result<Label, Unfit> {
         let form = self.source.forms.get(VariantRef {
             type_id: ty,
             variant_idx: v,
@@ -973,7 +1091,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// order. Gives the arm that is written last.
     fn by_int(
         &mut self,
-        scrut: LocalId,
+        scrut: Use,
         arms: &'c Arms<i64>,
         numbers: &[i64],
         default: Option<&'c CoreExpr>,
@@ -1081,10 +1199,10 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// gives the label that a test jumps to when it fails.
     fn each_test<K>(
         &mut self,
-        scrut: LocalId,
+        scrut: Use,
         arms: &'c Arms<K>,
         default: Option<&'c CoreExpr>,
-        test: &mut impl FnMut(&mut Self, LocalId, &K) -> Result<Label, Unfit>,
+        test: &mut impl FnMut(&mut Self, Use, &K) -> Result<Label, Unfit>,
     ) -> Result<&'c CoreExpr, Unfit> {
         for (keys, arm) in arms {
             self.tested(scrut, keys, arm, test)?;
@@ -1096,10 +1214,10 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// What is none of them comes to the next step.
     fn tested<K>(
         &mut self,
-        scrut: LocalId,
+        scrut: Use,
         keys: &[K],
         arm: &'c CoreExpr,
-        test: &mut impl FnMut(&mut Self, LocalId, &K) -> Result<Label, Unfit>,
+        test: &mut impl FnMut(&mut Self, Use, &K) -> Result<Label, Unfit>,
     ) -> Result<(), Unfit> {
         let Some((last, others)) = keys.split_last() else {
             return Ok(());
@@ -1117,21 +1235,21 @@ impl<'c, 'p> Translator<'c, 'p> {
         Ok(())
     }
 
-    fn is_int(&mut self, scrut: LocalId, n: &i64) -> Result<Label, Unfit> {
+    fn is_int(&mut self, scrut: Use, n: &i64) -> Result<Label, Unfit> {
         let to = self.label()?;
         let (src, n) = (src(scrut), *n);
         self.push(Ins::JumpUnlessInt { src, n, to });
         Ok(to)
     }
 
-    fn is_float(&mut self, scrut: LocalId, x: &FloatKey) -> Result<Label, Unfit> {
+    fn is_float(&mut self, scrut: Use, x: &FloatKey) -> Result<Label, Unfit> {
         let to = self.label()?;
         let (src, x) = (src(scrut), x.get());
         self.push(Ins::JumpUnlessFloat { src, x, to });
         Ok(to)
     }
 
-    fn is_text(&mut self, scrut: LocalId, c: &ConstId) -> Result<Label, Unfit> {
+    fn is_text(&mut self, scrut: Use, c: &ConstId) -> Result<Label, Unfit> {
         let to = self.label()?;
         let text = match self.source.program.consts.get(c.index()) {
             Some(Const::String(text)) => text,
@@ -1151,7 +1269,7 @@ impl<'c, 'p> Translator<'c, 'p> {
         let ins = match atom {
             Atom::Local(local) => Ins::Move {
                 dst,
-                src: Arg::shared(of(*local)),
+                src: arg(*local),
             },
             Atom::Const(c) => match self.source.program.consts.get(c.index()) {
                 Some(Const::Int(n)) => match Value::int(*n) {
@@ -1184,7 +1302,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             }
             Atom::Closure { func_idx, captures } => {
                 let func = *func_idx;
-                match self.shares(captures.iter().copied())? {
+                match self.args(captures)? {
                     Fit::Inline(captures) => Ins::Closure {
                         dst,
                         func,
@@ -1231,16 +1349,16 @@ impl<'c, 'p> Translator<'c, 'p> {
                 args,
             } if let [m, k, v] = args.as_slice() => Ins::MapSet {
                 dst,
-                map: Arg::shared(of(*m)),
-                key: Arg::shared(of(*k)),
-                value: Arg::shared(of(*v)),
+                map: arg(*m),
+                key: arg(*k),
+                value: arg(*v),
             },
             Atom::Intrinsic {
                 intrinsic: Intrinsic::MapDelete,
                 args,
             } if let [m, k] = args.as_slice() => Ins::MapDelete {
                 dst,
-                map: Arg::shared(of(*m)),
+                map: arg(*m),
                 key: src(*k),
             },
             Atom::Intrinsic {
@@ -1248,7 +1366,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                 args,
             } if args.is_empty() => Ins::StackDepth { dst },
             Atom::Intrinsic { intrinsic, args } => {
-                let regs: Vec<VReg> = args.iter().copied().map(of).collect();
+                let regs: Vec<VReg> = args.iter().map(|x| of(x.local)).collect();
                 match Looks::new(&regs) {
                     Some(args) if built(*intrinsic, regs.len()) => Ins::Builtin {
                         dst,
@@ -1262,8 +1380,8 @@ impl<'c, 'p> Translator<'c, 'p> {
                 match self.source.forms.of(*variant, fields.len())? {
                     Form::Plain(variant) => constant(Value::nullary(variant)),
                     Form::Fields { ctor, .. } => {
-                        let fields: Vec<VReg> = fields.iter().copied().map(of).collect();
-                        self.ctor(dst, ctor, &fields)?
+                        let fields: Vec<Arg<VReg>> = fields.iter().copied().map(arg).collect();
+                        self.ctor(dst, ctor, fields)?
                     }
                 }
             }
@@ -1277,8 +1395,13 @@ impl<'c, 'p> Translator<'c, 'p> {
         Ok(())
     }
 
-    fn ctor(&mut self, dst: Dst<VReg>, ctor: Ctor, fields: &[VReg]) -> Result<Ins<VReg>, Unfit> {
-        Ok(match Args::new(fields) {
+    fn ctor(
+        &mut self,
+        dst: Dst<VReg>,
+        ctor: Ctor,
+        fields: Vec<Arg<VReg>>,
+    ) -> Result<Ins<VReg>, Unfit> {
+        Ok(match Args::new(&fields) {
             Some(fields) => Ins::Ctor { dst, ctor, fields },
             None => Ins::CtorWide {
                 dst,
@@ -1291,9 +1414,9 @@ impl<'c, 'p> Translator<'c, 'p> {
     fn update(
         &mut self,
         dst: Dst<VReg>,
-        base: LocalId,
+        base: Use,
         variant: VariantRef,
-        sets: &[(u16, LocalId)],
+        sets: &[(u16, Use)],
     ) -> Result<Ins<VReg>, Unfit> {
         let odd = || Unfit::Broken(Broken::UpdateFields(variant));
         let Form::Fields { ctor, fields } = self.source.forms.get(variant)? else {
@@ -1306,10 +1429,10 @@ impl<'c, 'p> Translator<'c, 'p> {
         }
         let sets = sets.iter().map(|(field, local)| Assign {
             field: *field,
-            value: Arg::shared(of(*local)),
+            value: arg(*local),
         });
         let sets: Box<[_]> = sets.collect();
-        let (base, layout) = (of(base), Layout::new(ctor, fields));
+        let (base, layout) = (arg(base), Layout::new(ctor, fields));
         // The form with as many fields.
         macro_rules! one_of {
             ($($name:ident)*) => {
@@ -1323,35 +1446,24 @@ impl<'c, 'p> Translator<'c, 'p> {
             Some(update) => update,
             None => Ins::UpdateWide {
                 dst,
-                base: Arg::shared(base),
+                base,
                 layout,
                 sets: add(&mut self.lists.sets, sets).map(AssignList)?,
             },
         })
     }
 
-    /// `locals`, for an instruction that shares each.
-    fn shares<const N: usize>(
-        &mut self,
-        locals: impl Iterator<Item = LocalId>,
-    ) -> Result<Fit<Shares<VReg, N>, ShareList>, Unfit> {
-        let regs: Vec<VReg> = locals.map(of).collect();
-        Ok(match Shares::new(&regs) {
-            Some(few) => Fit::Inline(few),
-            None => Fit::Listed(ShareList(self.reg_list(&regs)?)),
-        })
-    }
-
     /// The instruction that joins `parts` in `dst`. Only one of two strings whose first is no
     /// literal asks to take that. A longer join seldom has room behind its first part, and to
     /// look costs more than it saves.
-    fn join(&mut self, dst: Dst<VReg>, parts: &[LocalId]) -> Result<Ins<VReg>, Unfit> {
-        let regs: Vec<VReg> = parts.iter().copied().map(of).collect();
-        let is_literal = parts.first().is_some_and(|l| self.literals.contains(l));
-        let asks =
-            parts.len() == 2 && !is_literal && parts.iter().all(|l| self.is_joined_string(*l));
+    fn join(&mut self, dst: Dst<VReg>, op: PrimOp, parts: &[Use]) -> Result<Ins<VReg>, Unfit> {
+        let regs: Vec<VReg> = parts.iter().map(|x| of(x.local)).collect();
+        let first = parts.first().copied();
+        let is_literal = first.is_some_and(|x| self.literals.contains(&x.local));
+        let keeps = op.takes(0, parts.len()) == Takes::Keeps;
+        let asks = parts.len() == 2 && keeps && !is_literal;
         let parts = if asks {
-            Joins::asking(&regs)
+            Joins::asking(&regs, first.is_some_and(|x| arg(x).moved))
         } else {
             Joins::looking(&regs)
         };
@@ -1364,23 +1476,17 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
-    /// Whether `l`, a part of a join, is a string. A part may be of a type with no cells, and
-    /// an Int, and of every other type it is made a string before (`Lower::parts`).
-    fn is_joined_string(&self, l: LocalId) -> bool {
-        self.kinds.get(l.0 as usize) == Some(&Some(Makes::Any))
-    }
-
     /// The instruction that puts `xs` with `items` at `end` in `dst`.
     fn pushes(
         &mut self,
         dst: Dst<VReg>,
-        xs: LocalId,
-        items: &[LocalId],
+        xs: Use,
+        items: &[Use],
         end: End,
     ) -> Result<Ins<VReg>, Unfit> {
-        let src = Arg::shared(of(xs));
+        let src = arg(xs);
         if let [item] = items {
-            let item = Arg::shared(of(*item));
+            let item = arg(*item);
             return Ok(Ins::ArrayPush {
                 dst,
                 src,
@@ -1388,20 +1494,23 @@ impl<'c, 'p> Translator<'c, 'p> {
                 end,
             });
         }
-        let items: Vec<VReg> = items.iter().copied().map(of).collect();
+        let items: Vec<Arg<VReg>> = items.iter().copied().map(arg).collect();
         Ok(Ins::ArrayExtend {
             dst,
             src,
-            items: self.arg_list(&items)?,
+            items: self.arg_list(items)?,
             end,
         })
     }
 
-    fn bits(&mut self, dst: Dst<VReg>, op: BitsOp, args: &[LocalId]) -> Result<Ins<VReg>, Unfit> {
-        let regs: Vec<VReg> = args.iter().copied().map(of).collect();
-        let is_literal = args.first().is_some_and(|l| self.literals.contains(l));
+    fn bits(&mut self, dst: Dst<VReg>, op: BitsOp, args: &[Use]) -> Result<Ins<VReg>, Unfit> {
+        let regs: Vec<VReg> = args.iter().map(|x| of(x.local)).collect();
+        let first = args.first().copied();
+        let is_literal = first.is_some_and(|x| self.literals.contains(&x.local));
         let args = match op {
-            BitsOp::Append if !is_literal && regs.len() == 2 => Joins::asking(&regs),
+            BitsOp::Append if !is_literal && regs.len() == 2 => {
+                Joins::asking(&regs, first.is_some_and(|x| arg(x).moved))
+            }
             BitsOp::Append
             | BitsOp::FromInt
             | BitsOp::Take
@@ -1422,7 +1531,7 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
-    fn prim(&mut self, dst: Dst<VReg>, op: PrimOp, args: &[LocalId]) -> Result<Ins<VReg>, Unfit> {
+    fn prim(&mut self, dst: Dst<VReg>, op: PrimOp, args: &[Use]) -> Result<Ins<VReg>, Unfit> {
         let arity = |want| Unfit::from(Missing::Arity { op, want });
         let one = || match args {
             [a] => Ok(src(*a)),
@@ -1479,7 +1588,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             PrimOp::FloatNeg => one().map(|a| Ins::FloatNeg { dst, a }),
             PrimOp::Neg => one().map(|a| Ins::Neg { dst, a }),
             PrimOp::ToString => one().map(|Src(a)| Ins::ToString { dst, a: Shared(a) }),
-            PrimOp::StringConcat | PrimOp::StringConcatMany => self.join(dst, args),
+            PrimOp::StringConcat | PrimOp::StringConcatMany => self.join(dst, op, args),
             PrimOp::Eq => both().map(|(a, b)| Ins::Equal { dst, a, b }),
             PrimOp::Ne => both().map(|(a, b)| Ins::NotEqual { dst, a, b }),
             PrimOp::Not => one().map(|a| Ins::Not { dst, a }),
@@ -1516,19 +1625,9 @@ impl<'c, 'p> Translator<'c, 'p> {
                 let [a, b] = [self.handed(a)?, self.handed(b)?];
                 Ok(Ins::ArrayJoin { dst, a, b })
             }
-            PrimOp::MakeTuple => Ok(match *args {
-                [a, b] => Ins::Tuple2 {
-                    dst,
-                    elements: [a, b].map(of).map(Shared),
-                },
-                [a, b, c] => Ins::Tuple3 {
-                    dst,
-                    elements: [a, b, c].map(of).map(Shared),
-                },
-                _ => match self.shares(args.iter().copied())? {
-                    Fit::Inline(elements) => Ins::Tuple { dst, elements },
-                    Fit::Listed(elements) => Ins::TupleWide { dst, elements },
-                },
+            PrimOp::MakeTuple => Ok(match self.args(args)? {
+                Fit::Inline(elements) => Ins::Tuple { dst, elements },
+                Fit::Listed(elements) => Ins::TupleWide { dst, elements },
             }),
             PrimOp::TupleField(index) | PrimOp::Field(index) => {
                 one().map(|src| Ins::Field { dst, src, index })
@@ -1601,7 +1700,7 @@ enum Calls {
     /// The running function, which is this one, as the same closure.
     Own(FuncIdx),
     /// The function value here.
-    Value(Shared<VReg>),
+    Value(Arg<VReg>),
     /// Nothing. The call cannot be right, and this stops the run in its place.
     Bad(Ins<VReg>),
 }
@@ -1722,6 +1821,20 @@ fn kind_of(pool: &ResolvedPool, ty: RTy) -> Result<Makes, ForeignRTy> {
     })
 }
 
+/// Whether the next thing `e` does, past the constants it makes first, is to branch on
+/// `cond`.
+fn branches_on(mut e: &CoreExpr, cond: LocalId) -> bool {
+    while let CoreExpr::Let {
+        rhs: Atom::Const(_),
+        body,
+        ..
+    } = e
+    {
+        e = body;
+    }
+    matches!(e, CoreExpr::If { cond: on, .. } if on.local == cond)
+}
+
 /// What one walk over a function's body finds out.
 #[derive(Default)]
 struct Survey<'e> {
@@ -1756,6 +1869,21 @@ impl<'e> Survey<'e> {
         Ok(kinds)
     }
 
+    /// [`Draft::closes_nothing`] of the same.
+    fn closes_nothing(&self, pool: &ResolvedPool, values: u32) -> Result<Vec<bool>, Unfit> {
+        let mut all = vec![false; values as usize];
+        for b in &self.binds {
+            if let Some(closes_nothing) = all.get_mut(b.id.0 as usize) {
+                let prim = pool.prim_of(b.ty).map_err(|_| Broken::NoType)?;
+                *closes_nothing = match prim {
+                    Some(Prim::Int | Prim::String) => true,
+                    Some(Prim::Float) | None => false,
+                };
+            }
+        }
+        Ok(all)
+    }
+
     fn read(&mut self, l: LocalId) {
         let n = self.reads.entry(l).or_default();
         *n = n.saturating_add(1);
@@ -1786,7 +1914,7 @@ fn survey(f: &CoreFn) -> Survey<'_> {
                 stack.push(body);
             }
             CoreExpr::SetGlobal { value, body, .. } => {
-                out.read(*value);
+                out.read(value.local);
                 stack.push(body);
             }
             CoreExpr::Join {
@@ -1796,8 +1924,8 @@ fn survey(f: &CoreFn) -> Survey<'_> {
                 stack.push(cont);
                 stack.push(body);
             }
-            CoreExpr::Drop { local, body } => {
-                out.read(*local);
+            CoreExpr::Drop { locals, body, .. } => {
+                locals.iter().for_each(|l| out.read(*l));
                 stack.push(body);
             }
             CoreExpr::Open {
@@ -1812,7 +1940,7 @@ fn survey(f: &CoreFn) -> Survey<'_> {
                 cases,
                 default,
             } => {
-                out.read(*scrut);
+                out.read(scrut.local);
                 stack.extend(cases.arms());
                 stack.extend(default.as_deref());
             }
@@ -1824,22 +1952,22 @@ fn survey(f: &CoreFn) -> Survey<'_> {
                 miss,
                 ..
             } => {
-                args.iter().for_each(|x| out.read(*x));
+                args.iter().for_each(|x| out.read(x.local));
                 binds.iter().flatten().for_each(|b| out.bind(b));
                 stack.push(hit);
                 stack.push(miss);
             }
             CoreExpr::If { cond, then, els } => {
-                out.read(*cond);
+                out.read(cond.local);
                 stack.push(then);
                 stack.push(els);
             }
-            CoreExpr::Ret(value) => out.read(*value),
+            CoreExpr::Ret(value) => out.read(value.local),
             CoreExpr::TailCall { callee, args } => {
-                callee.local().into_iter().for_each(|f| out.read(f));
-                args.iter().for_each(|x| out.read(*x));
+                let all = callee.operand().into_iter().chain(args.iter().copied());
+                all.for_each(|x| out.read(x.local));
             }
-            CoreExpr::Jump { args, .. } => args.iter().for_each(|x| out.read(*x)),
+            CoreExpr::Jump { args, .. } => args.iter().for_each(|x| out.read(x.local)),
         }
     }
     out

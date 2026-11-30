@@ -13,7 +13,6 @@ fn main.f(%0:t2) -> :t1
       let %1:t1 = c1
       let %2:t0 = ctor 10.1()
       let %3:t0 = ctor 10.0(%1, %2)
-      drop %2
       jump j0(%3)
     else
       let %4:t0 = ctor 10.1()

@@ -371,13 +371,6 @@ impl ResolvedPool {
             }
         })
     }
-
-    /// Whether a value of type `t` gets a `Drop` where it dies: one that can be a
-    /// cell does. An Int and a String are left to the frame that holds them, but for a
-    /// String that the simplifier says is to get one.
-    pub fn gets_drop(&self, t: RTy) -> Result<bool, ForeignRTy> {
-        Ok(self.repr(t)? == Repr::Counted && self.prim_of(t)?.is_none())
-    }
 }
 
 #[cfg(test)]

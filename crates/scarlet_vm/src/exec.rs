@@ -10,10 +10,12 @@
 //! Reference counting follows one rule. Every register, global and argument
 //! holds one reference to its value. So copying a value into a register adds
 //! a reference, and overwriting a register, or leaving a frame, gives one up.
-//! Where the loader saw that nothing reads a register again, the copy takes
-//! the register's reference instead of adding one (`code::live`).
-//! Perceus's `Drop` gives one up early. This alone keeps every count right,
-//! whatever Perceus did or did not insert (`docs/vm-design.md`, "Memory").
+//! Where the compiler says that a value ends at an operand, the copy takes
+//! the register's reference instead of adding one, and where it says that a
+//! value ends with no operand a `Drop` gives one up. A register that the
+//! loader left neither for (a small Int seldom has a cell, so it gets no
+//! `Drop`) is given up when it is written over or its frame is left. This
+//! alone keeps every count right (`docs/vm-design.md`, "Memory").
 //! If a count is wrong all the same, the instruction that takes or gives up
 //! a reference to a cell already freed stops the run with `Broken::DeadCell`.
 
@@ -23,8 +25,8 @@ use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
 use crate::bigint;
 use crate::binary;
 use crate::code::{
-    Arg, AssignList, BitsOp, Code, Counted, Dead, Dst, Entry, Hands, Hit, Hits, Ins, Joins, Makes,
-    MaybeDst, MaybeHit, Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
+    Arg, AssignList, BitsOp, Code, CountedCode, Dead, Dst, Entry, Hands, Hit, Hits, Ins, Joins,
+    Makes, MaybeDst, MaybeHit, Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
@@ -228,7 +230,7 @@ impl<'c, 'h> Machine<'c, 'h> {
     }
 
     /// A machine for a counted load, which counts each run of each block.
-    pub(crate) fn counting(counted: &'c Counted, host: &'h mut dyn Host) -> Self {
+    pub(crate) fn counting(counted: &'c CountedCode, host: &'h mut dyn Host) -> Self {
         let mut machine = Machine::new(&counted.code, host);
         machine.rest.ran = vec![0; counted.blocks.len()];
         machine
@@ -348,7 +350,7 @@ impl<'c, 'h> Machine<'c, 'h> {
     /// [`Self::counting`] made for it. The run reached its end, so every
     /// block that was entered ran to its last instruction, and each
     /// instruction in it ran as often as the block did.
-    pub(crate) fn counts(&self, counted: &Counted, _: &Ended) -> Result<Counts, Stop> {
+    pub(crate) fn counts(&self, counted: &CountedCode, _: &Ended) -> Result<Counts, Stop> {
         let mut ran = [0u64; Op::ALL.len()];
         for (block, times) in counted.blocks.iter().zip(&self.rest.ran) {
             for op in block {
@@ -484,7 +486,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 win.put(&mut rest.heap, dst, v)?;
             }
             Ins::SetGlobal { slot, src } => {
-                let v = win.share(&mut rest.heap, src)?;
+                let v = win.pass(&mut rest.heap, src)?;
                 if let Some(g) = global(slot).and_then(|i| rest.globals.get_mut(i)) {
                     let old = std::mem::replace(g, v);
                     rest.release(old)?;
@@ -870,7 +872,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 ref args,
             } => {
                 let up = room!(own);
-                let (entry, closure) = rest.callee(win.get(callee.0), args.len())?;
+                let (entry, closure) = rest.callee(win.lend(), callee, args.len())?;
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
                 open!(up, own, dst);
@@ -886,7 +888,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             } => {
                 let up = room!(own);
                 let args = args.args(&code.lists);
-                let (entry, closure) = rest.callee(win.get(callee.0), args.len())?;
+                let (entry, closure) = rest.callee(win.lend(), callee, args.len())?;
                 pass_all(stack, rest, base, up, args)?;
                 open!(up, own, dst);
                 win.run_as(closure);
@@ -905,7 +907,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 ref args,
                 own,
             } => {
-                let (entry, closure) = rest.callee(win.get(callee.0), args.len())?;
+                let (entry, closure) = rest.callee(win.lend(), callee, args.len())?;
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
                 win.rewrite(&mut rest.heap, own, values)?;
@@ -914,7 +916,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             }
             Ins::TailCallValueWide { callee, args, own } => {
                 let args = args.args(&code.lists);
-                let (entry, closure) = rest.callee(win.get(callee.0), args.len())?;
+                let (entry, closure) = rest.callee(win.lend(), callee, args.len())?;
                 rewrite_wide(win.lend(), rest, own, args)?;
                 win.set(&mut rest.heap, CLOSURE, closure)?;
                 pc = entry.pc.index();
@@ -923,7 +925,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 dst,
                 func,
                 ref captures,
-            } => new_cell_apart(win.lend(), rest, dst, Shape::closure(func), captures.regs())?,
+            } => new_cell_apart(win.lend(), rest, dst, Shape::closure(func), captures)?,
             Ins::ClosureWide {
                 dst,
                 func,
@@ -933,7 +935,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 rest,
                 dst,
                 Shape::closure(func),
-                captures.regs(&code.lists),
+                captures.args(&code.lists),
             )?,
             Ins::GetCapture { dst, index } => {
                 let closure = win.closure().as_cell();
@@ -1012,7 +1014,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 new_cell(win.lend(), rest, dst, Shape::TUPLE, elements)?
             }
             Ins::Tuple { dst, ref elements } => {
-                new_cell_apart(win.lend(), rest, dst, Shape::TUPLE, elements.regs())?
+                new_cell_apart(win.lend(), rest, dst, Shape::TUPLE, elements)?
             }
             Ins::TupleWide { dst, elements } => {
                 new_cell_apart(
@@ -1020,7 +1022,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                     rest,
                     dst,
                     Shape::TUPLE,
-                    elements.regs(&code.lists),
+                    elements.args(&code.lists),
                 )?;
             }
             Ins::Array { dst, ref elements } => array_apart(win.lend(), rest, dst, elements)?,

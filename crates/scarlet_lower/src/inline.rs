@@ -127,16 +127,15 @@ impl Asks {
 
 /// A clone for some lambdas.
 #[derive(Clone)]
-struct Cloned {
-    key: Key,
+pub(crate) struct Cloned {
+    pub key: Key,
     /// Where what it takes came from.
     takes: Vec<Origin>,
     /// The lambdas that it made where it started.
     makes: Vec<LocalId>,
     generation: u32,
-    /// The first local that it did not have when it was made, where it goes on behind a call
-    /// of itself.
-    deep: Option<LocalId>,
+    /// Whether it goes on behind a call of itself.
+    pub deep: bool,
 }
 
 /// A function that calls itself, and lambdas that it is handed.
@@ -427,12 +426,12 @@ pub(crate) trait Passes {
     /// Do the rest, of what came of it.
     fn finish(&mut self, code: Code, simple: Lowered, done: Done) -> Result<(), Self::Error>;
 
-    /// Do the rest of `f`, which is the clone that `key` says. What it is a clone of, and
+    /// Do the rest of `f`, which is the clone that `of` says. What it is a clone of, and
     /// the clones in front of it, are done.
     fn finish_clone(
         &mut self,
         f: FuncIdx,
-        key: &Key,
+        of: &Cloned,
         simple: Lowered,
         done: Done,
     ) -> Result<(), Self::Error>;
@@ -584,7 +583,7 @@ fn settle<P: Passes>(
         if refused.is_empty() {
             for (f, simple, done) in clones {
                 if let Some(of) = parts.get(f).and_then(|part| part.cloned.as_ref()) {
-                    passes.finish_clone(f, &of.key, simple, done)?;
+                    passes.finish_clone(f, of, simple, done)?;
                 }
             }
             return Ok(Settled {
@@ -716,15 +715,15 @@ impl<'p> Host<'p> {
             return FULL;
         };
         // There may be a great many frames of a clone that goes on behind a call of itself.
-        let few = if self.deep().is_some() { 0 } else { FEW };
+        let few = if self.deep() { 0 } else { FEW };
         part.most.saturating_mul(2).clamp(few, FULL)
     }
 
-    /// The first local that it did not have when it was made, where it is a clone that goes on
-    /// behind a call of itself.
-    pub(crate) fn deep(&self) -> Option<LocalId> {
-        let part = self.of.and_then(|of| self.parts.get(of))?;
-        part.cloned.as_ref()?.deep
+    /// Whether it is a clone that goes on behind a call of itself.
+    fn deep(&self) -> bool {
+        let part = self.of.and_then(|of| self.parts.get(of));
+        part.and_then(|part| part.cloned.as_ref())
+            .is_some_and(|cloned| cloned.deep)
     }
 
     /// What was put in it.
@@ -871,16 +870,13 @@ impl<'p> Host<'p> {
         let Some(clone) = specialise::body(pool, of, key, &lambda)? else {
             return Ok(None);
         };
-        let Ok(next) = clone.body.locals.next_idx() else {
-            return Ok(None);
-        };
         let outline = Outline::of(&clone.body.core);
         let cloned = Cloned {
             key: key.clone(),
             takes: clone.takes,
             makes: clone.makes,
             generation: generation.saturating_add(1),
-            deep: deep.then_some(next),
+            deep,
         };
         let part = Part {
             may_turn: true,
@@ -932,14 +928,14 @@ impl<'p> Host<'p> {
             let calls = (*turning.turns.params.get(*i)?)?;
             // Where it goes on behind the call, what the lambda calls last has to be known.
             let last = &self.parts.get(shape.func)?.last;
-            let gives_up = |last: &Last| match last {
+            let gives_way = |last: &Last| match last {
                 Last::Capture(i) => {
                     let at = usize::try_from(i.0).ok();
                     at.is_some_and(|at| matches!(shape.captures.get(at), Some(Some(_))))
                 }
                 Last::Param(..) | Last::Other => false,
             };
-            if shape.depth() > DEPTH || calls.goes_on && !last.iter().all(gives_up) {
+            if shape.depth() > DEPTH || calls.goes_on && !last.iter().all(gives_way) {
                 return None;
             }
             let funcs = shape.funcs().into_iter();

@@ -671,10 +671,8 @@ fn record_update_of_a_name_lowers_the_same_wherever_the_spread_is() {
             .unwrap_or_else(|| panic!("no `{what}` in:\n{first}"))
     };
     assert!(
-        at("Field(2)") < at("Field(0)")
-            && at("Field(0)") < at("drop %0")
-            && at("drop %0") < at("ArrayAppend"),
-        "the kept field is read first, and the record is dropped before the append:\n{first}"
+        at("Field(2)") < at("Field(0)(give %0)") && at("Field(0)") < at("ArrayAppend(%"),
+        "the kept field is read first, and the record ends before the append:\n{first}"
     );
 }
 
@@ -973,11 +971,18 @@ fn g(l L) Int {\n\
 \t}\n\
 }\n";
 
-/// A destructured heap field must get its own `drop`. The bind's type has to
+/// How many locals of a function end in its text: the scrutinee, where it is read last, and
+/// what is read out of it, which a call is given.
+fn ends(body: &str) -> usize {
+    let given = body.matches("(give %0)").count();
+    given + body.matches("call fn#0(%").count()
+}
+
+/// A destructured heap field must end by itself. The bind's type has to
 /// come from the constructor's fn type, because a `fresh_var()` is never
 /// heap-shaped.
 #[test]
-fn ctor_destructure_drops_each_heap_field() {
+fn ctor_destructure_ends_each_heap_field() {
     let core = lower(&format!(
         "{HEAP_PAIR_SRC}\
          fn f(p P) Int {{\n\
@@ -989,20 +994,17 @@ fn ctor_destructure_drops_each_heap_field() {
          }}\n"
     ));
     let body = fn_body(&core, 1);
-    let drops = body
-        .lines()
-        .filter(|l| l.trim_start().starts_with("drop "))
-        .count();
-    assert!(
-        drops >= 3,
-        "want a drop for the scrutinee and each of the 2 heap fields, got {drops}:\n{body}"
+    assert_eq!(
+        ends(&body),
+        3,
+        "the scrutinee and each of the 2 fields end:\n{body}"
     );
 }
 
 /// The same for tuple destructuring. Element types come from the scrutinee's
 /// `Tuple` node, not a fresh var.
 #[test]
-fn tuple_destructure_drops_each_heap_element() {
+fn tuple_destructure_ends_each_heap_element() {
     let core = lower(&format!(
         "{HEAP_PAIR_SRC}\
          fn f(p (L, L)) Int {{\n\
@@ -1014,13 +1016,10 @@ fn tuple_destructure_drops_each_heap_element() {
          }}\n"
     ));
     let body = fn_body(&core, 1);
-    let drops = body
-        .lines()
-        .filter(|l| l.trim_start().starts_with("drop "))
-        .count();
-    assert!(
-        drops >= 3,
-        "want a drop for the scrutinee and each of the 2 heap elements, got {drops}:\n{body}"
+    assert_eq!(
+        ends(&body),
+        3,
+        "the scrutinee and each of the 2 elements end:\n{body}"
     );
 }
 
@@ -1037,11 +1036,8 @@ fn destructure_binding_matches_match_spelling() {
     let binding = mk("\tP(x, y) = p\n\tg(x) + g(y)\n");
     let matched = mk("\tmatch p {\n\t\tP(x, y) -> g(x) + g(y)\n\t}\n");
     let count = |c: &str| {
-        fn_body(c, 1)
-            .lines()
-            .map(str::trim_start)
-            .filter(|l| l.starts_with("drop ") || l.starts_with("open "))
-            .count()
+        let body = fn_body(c, 1);
+        ends(&body) + body.matches("open %0").count()
     };
     assert_eq!(
         count(&binding),
@@ -1484,7 +1480,10 @@ fn a_put_is_a_probe_whose_miss_is_the_array() {
          pub fn main() { println(f([1], 0)) }\n",
     );
     assert_eq!(f.matches("probe ArraySet(").count(), 3, "{f}");
-    assert!(f.contains("| miss ->\n        jump j0(%0)"), "{f}");
+    assert!(
+        f.contains("| miss ->\n        drop %2\n        jump j0(%0)"),
+        "{f}"
+    );
     let joins = f.lines().filter(|l| l.contains("join j"));
     let depths: Vec<usize> = joins.map(|l| l.len() - l.trim_start().len()).collect();
     assert_eq!(depths, [2, 2], "{f}");

@@ -1,9 +1,10 @@
 use super::super::ins::{
-    ArgList, Assign, AssignList, Callee, HitList, Length, MaybeHit, OwnEntry, OwnRoom, Shared,
-    Split, SplitWide,
+    ArgList, Assign, AssignList, Callee, HitList, Length, MaybeHit, OwnEntry, OwnRoom, Split,
+    SplitWide,
 };
 use super::super::tests::{SHAPES, a_ctor, body, entries, named, of, program, targets};
-use super::super::{Arg, Args, Code, Dst, Entry, ReadsClosure, load, load_counted};
+use super::super::tests::{load, load_counted};
+use super::super::{Arg, Args, Code, Dst, Entry, ReadsClosure};
 use super::*;
 use crate::heap::Layout;
 
@@ -220,7 +221,7 @@ fn a_call_holds_where_its_callee_starts() {
         \tif a == 0 { many(b, a, c, d, e, f, g) } else {\n\
         \t\tif a == 1 { over(g, f, e, d, c, b, a) } else { many(a, b, c, d, e, f, g) + a }\n\t}\n}\n\
         fn over(a Int, b Int, c Int, d Int, e Int, f Int, g Int) Int {\n\
-        \tmany(b, a, c, d, e, f, g) + 1\n}\n\
+        \tmany(b, a, c, d, e, f, g) + two(c + 1, d + 2)\n}\n\
         fn round(n Int) Int { if n == 0 { 0 } else { round(n - 1) } }\n\
         fn value(f fn(Int) Int, n Int) Int { if n == 0 { f(n) } else { f(n) + 1 } }\n\
         fn wide(f fn(Int, Int, Int, Int, Int, Int, Int) Int, n Int) Int {\n\
@@ -337,7 +338,7 @@ fn each_functions_lists_are_its_own() {
         f.body.lists.regs.push(Box::new([VReg(v), VReg(0)]));
         f.body.lists.args.push(Box::new([Arg::shared(VReg(v))]));
         f.body.ins.push(Ins::TailCallValueWide {
-            callee: Shared(VReg(0)),
+            callee: Arg::shared(VReg(0)),
             args: ArgList(0),
             own: OwnRoom,
         });
@@ -470,7 +471,7 @@ fn what_has_no_place_is_refused() {
                     parts: super::super::LookList(regs),
                 },
                 Ins::TailCallValueWide {
-                    callee: Shared(VReg(0)),
+                    callee: Arg::shared(VReg(0)),
                     args: ArgList(args),
                     own: OwnRoom,
                 },
@@ -494,7 +495,10 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
     let (dst, own, to) = (Dst(VReg(0)), OwnRoom, Callee(FuncIdx(1)));
     let (a, b, c) = (Taken(VReg(0)), Taken(VReg(0)), Taken(VReg(0)));
     let shared = Arg::shared(VReg(0));
-    let (few, wide) = (Args::new(&[VReg(0)]).expect("room for one"), ArgList(0));
+    let (few, wide) = (
+        Args::new(&super::super::tests::shared(&[VReg(0)])).expect("room for one"),
+        ArgList(0),
+    );
     let by_name: [Ins<VReg>; 10] = [
         Ins::Call0 { dst, own, to },
         Ins::Call1 { dst, own, to, a },

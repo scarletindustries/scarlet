@@ -2,9 +2,7 @@
 //! jump. A pass walks it in a loop, so a long one costs no stack depth, and puts
 //! it together again. What comes after a join on it is the join's continuation.
 
-use super::{
-    Atom, Callee, Cases, CoreBind, CoreExpr, GlobalSlot, JoinId, LocalId, ProbeOp, VariantRef,
-};
+use super::{Atom, Callee, Cases, CoreBind, CoreExpr, GlobalSlot, JoinId, LocalId, ProbeOp};
 
 /// One node peeled off a spine, waiting for what comes after it.
 pub(crate) enum Frame {
@@ -20,14 +18,6 @@ pub(crate) enum Frame {
         id: JoinId,
         params: Vec<CoreBind>,
         body: Box<CoreExpr>,
-    },
-    Drop {
-        local: LocalId,
-    },
-    Open {
-        cell: LocalId,
-        variant: VariantRef,
-        fields: Vec<(u16, CoreBind)>,
     },
 }
 
@@ -51,17 +41,6 @@ impl Frame {
                 params,
                 cont: rest,
                 body,
-            },
-            Frame::Drop { local } => CoreExpr::Drop { local, body: rest },
-            Frame::Open {
-                cell,
-                variant,
-                fields,
-            } => CoreExpr::Open {
-                cell,
-                variant,
-                fields,
-                body: rest,
             },
         }
     }
@@ -150,20 +129,6 @@ pub(crate) fn peel(e: CoreExpr) -> Result<(Frame, CoreExpr), End> {
             cont,
             body,
         } => Ok((Frame::Join { id, params, body }, *cont)),
-        CoreExpr::Drop { local, body } => Ok((Frame::Drop { local }, *body)),
-        CoreExpr::Open {
-            cell,
-            variant,
-            fields,
-            body,
-        } => Ok((
-            Frame::Open {
-                cell,
-                variant,
-                fields,
-            },
-            *body,
-        )),
         CoreExpr::Ret(value) => Err(End::Ret(value)),
         CoreExpr::TailCall { callee, args } => Err(End::TailCall { callee, args }),
         CoreExpr::Jump { to, args } => Err(End::Jump { to, args }),
