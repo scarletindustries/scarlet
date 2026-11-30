@@ -352,7 +352,12 @@ impl Session {
         let Some(program) = result.into_runnable() else {
             return;
         };
-        match crate::dis::listing(&program, crate::dis::Filter::Named(needle), None) {
+        let shows = crate::dis::Shows {
+            filter: crate::dis::Filter::Named(needle),
+            loaded: None,
+            stats: false,
+        };
+        match crate::dis::listing(&program, shows) {
             Some(text) => print!("{text}"),
             None => eprintln!("no function matching '{needle}'"),
         }

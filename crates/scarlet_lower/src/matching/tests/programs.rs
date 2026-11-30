@@ -2,49 +2,19 @@
 //! that they import.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
-use scarlet_core::build::Analysis;
 use scarlet_core::compile::{Compiled, compile_text};
 use scarlet_ir::core_ir::FuncIdx;
-use scarlet_types::def::TypeDef;
-use scarlet_types::name::TypeName;
 
-use super::oracle::{BODIES, Dice, SIZES};
+use super::oracle::{BODIES, SIZES};
 use super::{Case, agrees, usual_and_none};
-use crate::program::{TypeDefs, typed};
+use crate::program::typed;
+use crate::testkit::Dice;
+use crate::testkit::programs::{Defs, files};
 use crate::typed_ir::{
     BindingId, Gives, RTy, TypedArm, TypedBinPatSeg, TypedBind, TypedCallee, TypedExpr, TypedFn,
     TypedPat, ValueRef, each_expr, each_read, pat_binds,
 };
-
-struct Defs<'a>(&'a Analysis);
-
-impl TypeDefs for Defs<'_> {
-    fn type_def(&self, name: &TypeName) -> Option<&TypeDef> {
-        let module = self.0.module(name.module())?;
-        module.checked.interface.types.get(name.name())
-    }
-}
-
-/// The programs that are one file.
-fn files() -> Vec<PathBuf> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut files = Vec::new();
-    for dir in ["examples", "crates/scarlet/tests/programs"] {
-        let all = std::fs::read_dir(root.join(dir)).expect("a directory");
-        files.extend(all.map(|f| f.expect("a file").path()));
-    }
-    let benches = std::fs::read_dir(root.join("benches")).expect("a directory");
-    for dir in benches.map(|f| f.expect("a file").path()) {
-        if let Some(name) = dir.file_name() {
-            files.push(dir.join(name).with_extension("sca"));
-        }
-    }
-    files.retain(|f| f.extension().is_some_and(|e| e == "sca") && f.exists());
-    files.sort();
-    files
-}
 
 /// A match by itself: a function of the matched value, with a call in place of each
 /// guard, body and size, which is given the names that were read there.

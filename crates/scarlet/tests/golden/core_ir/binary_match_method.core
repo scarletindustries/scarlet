@@ -5,8 +5,7 @@ fn main.to_method(%0:t0) -> :t1
     let %3:t3 = BinaryMatchPrefix(%0, %1, %2)
     drop %2
     if %3
-      let %4:t2 = c2
-      let %5:t2 = IntAdd(%1, %4)
+      let %5:t2 = c2
       let %6:t2 = BinaryBitSize(%0)
       let %7:t3 = IntEq(%5, %6)
       if %7
@@ -23,8 +22,7 @@ fn main.to_method(%0:t0) -> :t1
     let %11:t3 = BinaryMatchPrefix(%0, %9, %10)
     drop %10
     if %11
-      let %12:t2 = c4
-      let %13:t2 = IntAdd(%9, %12)
+      let %13:t2 = c4
       let %14:t2 = BinaryBitSize(%0)
       let %15:t3 = IntEq(%13, %14)
       if %15
@@ -41,8 +39,7 @@ fn main.to_method(%0:t0) -> :t1
     let %19:t3 = BinaryMatchPrefix(%0, %17, %18)
     drop %18
     if %19
-      let %20:t2 = c2
-      let %21:t2 = IntAdd(%17, %20)
+      let %21:t2 = c2
       let %22:t2 = BinaryBitSize(%0)
       let %23:t3 = IntEq(%21, %22)
       if %23
@@ -59,8 +56,7 @@ fn main.to_method(%0:t0) -> :t1
     let %27:t3 = BinaryMatchPrefix(%0, %25, %26)
     drop %26
     if %27
-      let %28:t2 = c7
-      let %29:t2 = IntAdd(%25, %28)
+      let %29:t2 = c7
       let %30:t2 = BinaryBitSize(%0)
       let %31:t3 = IntEq(%29, %30)
       if %31
@@ -76,13 +72,12 @@ fn main.to_method(%0:t0) -> :t1
   ret %33
 
 fn main.main() -> :t1
-  let %0:t4 = c8
-  let %1:t0 = BinaryFromString(%0)
+  let %1:t0 = c5
   tail call fn#0(%1)
 
 toplevel:
-fn main.__main__() -> :t5
-  let %0:t5 = nil
+fn main.__main__() -> :t4
+  let %0:t4 = nil
   ret %0
 where
   c0 = Int(0)
@@ -93,4 +88,3 @@ where
   c5 = Binary { bytes: [80, 85, 84], bit_len: 24 }
   c6 = Binary { bytes: [68, 69, 76, 69, 84, 69], bit_len: 48 }
   c7 = Int(48)
-  c8 = String("PUT")

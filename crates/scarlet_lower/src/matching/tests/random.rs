@@ -6,7 +6,8 @@ use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{Const, ConstId, FuncIdx, ProbeOp, VariantRef};
 use scarlet_ir::rty::{PrimIds, RTy, Repr, ResolvedPool};
 
-use super::oracle::{BODIES, Dice, SIZES};
+use super::oracle::{BODIES, SIZES};
+use crate::testkit::Dice;
 use crate::typed_ir::{
     BindingId, Gives, PatRest, Shapes, TempTys, TypedArm, TypedBinPatSeg, TypedBind, TypedCallee,
     TypedExpr, TypedFn, TypedPat, ValueRef, pat_binds,

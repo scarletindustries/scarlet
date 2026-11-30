@@ -6,7 +6,7 @@
 //! the variant itself. A variadic operation takes its count from `args.len()`.
 
 /// One primitive operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrimOp {
     // --- Int ---
     /// `a + b`.

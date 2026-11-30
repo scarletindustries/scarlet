@@ -4,6 +4,10 @@ use scarlet_ir::TypeId;
 
 #[path = "perceus/tests/ownership.rs"]
 pub(crate) mod ownership;
+pub(crate) mod programs;
+
+mod dice;
+pub(crate) use dice::Dice;
 
 pub(crate) fn bind(id: u32, ty: RTy) -> CoreBind {
     CoreBind::new(LocalId(id), ty)

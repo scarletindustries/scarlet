@@ -360,8 +360,9 @@ fn a_loop_has_the_space_of_the_cell_its_last_turn_made() {
     let src = "type Pair {\n\
          \tPair(a Int, b Int)\n\
          }\n\
+         fn pair(n Int) Pair { Pair(n, n + 1) }\n\
          fn go(n Int, acc Int) Int {\n\
-         \tp = Pair(n, n + 1)\n\
+         \tp = pair(n)\n\
          \ts = match p {\n\
          \t\tPair(a, b) -> a + b\n\
          \t}\n\
@@ -655,11 +656,11 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
         "alone: <<0, 1, 9>> 2\n\
          turn: <<0, 1, 9, 9, 9, 9, 9, 9>> 2\n\
          full: <<0, 1, 9, 9, 9, 9, 9, 9, 9>> 3\n\
-         bits: <<32, 64, 129, 2, 4, 1:size(5)>> 3\n\
-         named: <<0, 2>> <<0, 2, 9>> <<0, 2, 7>> 8\n\
+         bits: <<32, 64, 129, 2, 4, 1:size(5)>> 2\n\
+         named: <<0, 2>> <<0, 2, 9>> <<0, 2, 7>> 7\n\
          turns: [<<0, 3>>, <<0, 3, 3>>, <<0, 3, 3, 2>>] <<0, 3, 3, 2, 1>> 12\n\
          record: <<0, 4>> <<0, 4, 9>> 7\n\
-         taken apart: <<0, 5, 9>> 4\n\
+         taken apart: <<0, 5, 9>> 3\n\
          closure: <<0, 6>> <<0, 6, 9>> 6\n\
          key: <<0, 7>> <<0, 7, 9>> 1 7\n\
          sliced: <<16>> <<1, 2, 9>> 7\n\
@@ -670,7 +671,7 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
          generic: <<0, 1, 9>> 2\n\
          literal: <<9, 9, 9>> 2\n\
          nothing: <<0, 1>> 2\n\
-         spelt: <<1, 2>> <<1, 2, 3>> 9\n",
+         spelt: <<1, 2>> <<1, 2, 3>> 3\n",
     );
 }
 
@@ -696,7 +697,7 @@ fn a_binary_grows_in_place_across_the_end_of_the_arena() {
          \tprintln(\"${binary::byte_size(t)} ${binary::byte_size(u.0)} ${binary::byte_size(u.1)}\")\n\
          \tprintln(binary::append(u.0, <<1>>) == u.1)\n\
          }\n",
-        "6\n\
+        "4\n\
          2006 2037\n\
          -1 98\n\
          2037 2038 2039\n\
@@ -2327,11 +2328,12 @@ fn a_record_that_nothing_else_holds_is_updated_where_it_is() {
              fn pick(i Int) Int {{\n\
              \tif i > 5 {{ 1 }} else {{ 2 }}\n\
              }}\n\
+             fn all(i Int) P {{ P(i, i, i) }}\n\
              fn spin(i Int, acc Int) Int {{\n\
              \tif i == 0 {{\n\
              \t\tacc\n\
              \t}} else {{\n\
-             \t\tt = P(i, i, i)\n\
+             \t\tt = all(i)\n\
              \t\tu = P(..t, c: {field})\n\
              \t\tspin(i - 1, acc + u.c + u.a)\n\
              \t}}\n\
@@ -2395,10 +2397,11 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
     prints(
         "import scarlet/internal\n\
          type P {\n\ta Int\n\tb String\n\tc Array(Int)\n}\n\
+         fn of(p P) Int { p.a }\n\
          fn go(n Int, p P, acc Int) Int {\n\
          \tif n == 0 {\n\t\tacc\n\t} else {\n\
          \t\tq = P(..p, a: n)\n\
-         \t\tgo(n - 1, p, acc + q.a + p.a)\n\t}\n\
+         \t\tgo(n - 1, p, acc + of(q) + p.a)\n\t}\n\
          }\n\
          pub fn main() {\n\
          \tp = P(1, \"b\", [2])\n\
@@ -2651,12 +2654,23 @@ fn an_update_closes_a_handle_in_a_field_it_sets() {
 
 /// A field written after the new one that reads the old record keeps it,
 /// and what it holds, until then. So the first connection is still open
-/// while `redial` runs, and the peer's read of it runs out of time.
+/// while `redial` runs, and the peer's read of it runs out of time. One that was read
+/// before is not read again, and keeps nothing.
 #[test]
 fn a_record_update_keeps_a_handle_a_later_field_still_reads() {
-    assert!(!first_connection_ends_before_the_new_field_runs(
+    let ends = |update: &str, wait: u64| {
+        first_connection_ends_before_the_new_field_runs(
+            update,
+            std::time::Duration::from_millis(wait),
+        )
+    };
+    assert!(!ends(
+        "Held(..h, conn: redial(h.port), port: match h.conn {\n\t\tSome(_) -> 1\n\t\tNone -> 2\n\t})",
+        200
+    ));
+    assert!(ends(
         "Held(..h, conn: redial(h.port), port: h.port + 1)",
-        std::time::Duration::from_millis(200),
+        10_000
     ));
 }
 
@@ -2673,6 +2687,13 @@ fn a_match_closes_a_handle_in_a_field_it_leaves_out_before_the_arm_runs() {
     ));
     assert!(first_connection_ends_before_the_new_field_runs(
         "second(Both(h.conn, h.port))",
+        wait
+    ));
+    // A match that asks nothing of a value keeps it for nothing.
+    assert!(first_connection_ends_before_the_new_field_runs(
+        "port = h.port\n\t_both = Both(h, 1)\n\tnew = redial(port)\n\
+         \tif port < 0 {\n\t\tmatch h {\n\t\t\tHeld(_, _) -> Held(new, 2)\n\t\t}\n\
+         \t} else {\n\t\tHeld(new, port)\n\t}",
         wait
     ));
 }
@@ -4913,6 +4934,78 @@ fn a_function_may_hold_254_values_at_once() {
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let ran = scarlet_vm::run(&compile(&uncalled), &mut host, Audit::AtEnd);
     assert_eq!(ran, Ok(()));
+}
+
+/// A function that would hold too many values once it is simplified is left as it was.
+/// Here the tuples of 260 values are all made before any is read.
+#[test]
+fn a_function_that_tuples_keep_small_keeps_its_tuples() {
+    let tuples = each_of(26, |t| {
+        let parts = each_of(10, |i| format!("c(x + {})", 10 * t + i));
+        format!("\tt{t} = ({})\n", parts.join(", "))
+    });
+    let sums = each_of(26, |t| {
+        let parts = each_of(10, |i| format!("t{t}.{i} * c(t{t}.{i})"));
+        format!("\ts{} = s{t} + {}\n", t + 1, parts.join(" + "))
+    });
+    let src = format!(
+        "fn c(n Int) Int {{ n + 1 }}\n\
+         fn f(x Int) Int {{\n{}\ts0 = 0\n{}\ts26\n}}\n\
+         pub fn main() {{ println(f(3)) }}\n",
+        tuples.concat(),
+        sums.concat()
+    );
+    prints(&src, "6133140\n");
+    let program = compile(&src);
+    let f = program.fns.into_iter().find(|f| f.name == "f");
+    let done = f.expect("f is there").simplified.to_string();
+    assert_eq!(done, "nothing");
+}
+
+/// A match on a name for what may not be there makes no `Option`, in a function that is
+/// left as it was too.
+#[test]
+fn a_match_on_a_name_makes_no_option_however_much_is_held() {
+    for n in [10, 190, 197, 240] {
+        let lets = each_of(n, |i| format!("\tv{i} = i + {i}\n")).concat();
+        let sum = each_of(n, |i| format!("\t\t\ts{} = s{i} + v{i}\n", i + 1)).concat();
+        let sum = format!("{{\n\t\t\ts0 = 0\n{sum}");
+        let cells = |times: usize| {
+            let (out, counts) = counted(&format!(
+                "fn f(xs Array(Int), i Int) Int {{\n{lets}\
+                 \to = xs[i % 3]\n\
+                 \tmatch o {{\n\t\tSome(x) -> {sum}\t\t\ts{n} + x\n\t\t}}\n\
+                 \t\tNone -> {sum}\t\t\ts{n}\n\t\t}}\n\t}}\n}}\n\
+                 fn go(xs Array(Int), i Int, acc Int) Int {{\n\
+                 \tif i == {times} {{ acc }} else {{ go(xs, i + 1, acc + f(xs, i)) }}\n}}\n\
+                 pub fn main() {{ println(go([1, 2], 0, 0) > 0) }}\n"
+            ));
+            assert_eq!(out, "True\n");
+            counts.cells_made
+        };
+        assert_eq!(cells(1000), cells(10), "{n}");
+    }
+}
+
+/// Arms that share a body which is a local go straight to it, and one that does not fit
+/// its guard goes there with one test.
+#[test]
+fn arms_that_share_a_local_are_gone_to_by_the_branch() {
+    let src = "type T {\n\tA(n Int)\n\tB(m Int)\n}\n\
+         fn go(t T, i Int, acc Int) Int {\n\
+         \tif i == N { acc } else {\n\
+         \t\ty = match t {\n\
+         \t\t\tA(n) if n > 900000 -> n\n\
+         \t\t\tA(_) | B(_) -> i\n\
+         \t\t}\n\
+         \t\tgo(t, i + 1, acc + y)\n\t}\n}\n\
+         pub fn main() {\n\tprintln(go(A(3), 0, 0) > 0)\n}\n";
+    let all = |n: usize| {
+        let (out, counts) = counted(&src.replace('N', &n.to_string()));
+        assert_eq!(out, "True\n");
+        counts.ops.iter().map(|(_, n)| n).sum::<u64>()
+    };
+    assert_eq!(all(1010) - all(10), 8 * 1000);
 }
 
 /// A closure called in tail position reads its captures, however many arguments

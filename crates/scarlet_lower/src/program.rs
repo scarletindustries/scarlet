@@ -20,12 +20,12 @@ use scarlet_check::CleanModule;
 use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Abi, AddressTypes, Const, ConstId, CoreFn, FuncIdx, GlobalSlot, HttpTypes, IoErrors, JoinId,
-    JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program, Radix, TlsTypes,
+    Abi, AddressTypes, Const, ConstId, FuncIdx, GlobalSlot, HttpTypes, IoErrors, JoinId, JsonTypes,
+    LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program, Radix, Simplified, TlsTypes,
     TypeNames, VariantNames, VariantRef,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
-use scarlet_ir::tivec::TiVec;
+use scarlet_ir::tivec::{Idx, TiVec};
 use scarlet_types::def::{TypeBody, TypeDef, VariantDef};
 use scarlet_types::engine::NotInEngine;
 use scarlet_types::known::Known;
@@ -35,8 +35,9 @@ use scarlet_types::ty::Type;
 use crate::immediates::Immediates;
 use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
+use crate::simplify::{Body, Outcome};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, lower, perceus, tail_args};
+use crate::{immediates, lower, perceus, simplify, tail_args};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -132,6 +133,8 @@ pub enum InternalLinkError {
     UntypedLocal(LocalId),
     /// A jump goes to a join that nothing around it declares.
     UnboundJoin(JoinId),
+    /// A jump passes something else than the join that it goes to takes.
+    JumpArgs(JoinId),
     /// A pattern asks for a constant that is no number and no text.
     OddLiteral(ConstId),
     /// A range pattern has an end that is no Int.
@@ -237,6 +240,7 @@ impl fmt::Display for InternalLinkError {
             }
             E::ProbeOperands(op) => write!(f, "{op:?} of nothing"),
             E::UntypedLocal(l) => write!(f, "local {l} has no type"),
+            E::JumpArgs(j) => write!(f, "a jump to join {j} that passes what it does not take"),
             E::UnboundJoin(j) => write!(f, "a jump to join {j}, which nothing declares"),
             E::OddLiteral(c) => write!(f, "a pattern's literal, {c}, is no number and no text"),
             E::OddBound(c) => write!(f, "an end of a range pattern, {c}, is no Int"),
@@ -269,8 +273,36 @@ pub(crate) struct Ids<'a> {
     /// Each type's name, by `TypeId`, from 1.
     type_names: Vec<TypeName>,
     rtys: HashMap<Type, RTy>,
-    consts: Vec<Const>,
-    const_ids: HashMap<Const, ConstId>,
+    consts: Consts,
+}
+
+/// The constants handed out. Each is there once.
+#[derive(Default)]
+pub(crate) struct Consts {
+    all: Vec<Const>,
+    ids: HashMap<Const, ConstId>,
+}
+
+impl Consts {
+    pub fn all(&self) -> &[Const] {
+        &self.all
+    }
+
+    pub fn get(&self, c: ConstId) -> Option<&Const> {
+        self.all.get(c.index())
+    }
+
+    pub fn add(&mut self, c: Const) -> Result<ConstId, LinkError> {
+        if let Some(&id) = self.ids.get(&c) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.all.len())
+            .map(ConstId)
+            .map_err(|_| LinkError::TooMany(Table::Constants))?;
+        self.all.push(c.clone());
+        self.ids.insert(c, id);
+        Ok(id)
+    }
 }
 
 impl<'a> Ids<'a> {
@@ -300,8 +332,7 @@ impl<'a> Ids<'a> {
             type_ids,
             type_names,
             rtys: HashMap::new(),
-            consts: Vec::new(),
-            const_ids: HashMap::new(),
+            consts: Consts::default(),
         }
     }
 
@@ -403,18 +434,10 @@ impl<'a> Ids<'a> {
     }
 
     pub fn constant(&mut self, c: Const) -> Result<ConstId, LinkError> {
-        if let Some(&id) = self.const_ids.get(&c) {
-            return Ok(id);
-        }
-        let id = u32::try_from(self.consts.len())
-            .map(ConstId)
-            .map_err(|_| LinkError::TooMany(Table::Constants))?;
-        self.consts.push(c.clone());
-        self.const_ids.insert(c, id);
-        Ok(id)
+        self.consts.add(c)
     }
 
-    /// Everything handed out, once nothing more will be.
+    /// Everything handed out, once no more types will be.
     fn freeze(self) -> Frozen<'a> {
         Frozen {
             defs: self.defs,
@@ -438,12 +461,12 @@ fn repr_of(def: &TypeDef) -> Option<Repr> {
     }
 }
 
-/// The ids once lowering stops handing them out.
+/// The ids once no more types are handed out.
 struct Frozen<'a> {
     defs: &'a dyn TypeDefs,
     pool: ResolvedPool,
     type_names: Vec<TypeName>,
-    consts: Vec<Const>,
+    consts: Consts,
 }
 
 impl Frozen<'_> {
@@ -703,13 +726,55 @@ impl Typed<'_> {
             temps: self.prelude.temps,
             ctors: self.prelude.ctors,
             shapes,
-            consts: &self.frozen.consts,
+            consts: self.frozen.consts.all(),
             allowance: Allowance::USUAL,
         }
     }
 
     pub(crate) fn shapes(&self) -> Shapes {
         self.frozen.shapes()
+    }
+
+    /// Typed IR to the Core IR a backend runs: `lower`, then `immediates`, then
+    /// `simplify`, then `perceus`, then `tail_args`. This is the only place they
+    /// run, so they can't run out of order.
+    fn finish(
+        &mut self,
+        shapes: &Shapes,
+        f: &TypedFn,
+        module: String,
+        name: String,
+        body: Body,
+    ) -> Result<LoweredFn, LinkError> {
+        let mut lowered = self.lowered(shapes, f)?;
+        let around = simplify::Around {
+            pool: &self.frozen.pool,
+            shapes,
+        };
+        let consts = &mut self.frozen.consts;
+        let simplified = match simplify::simplify(around, consts, &mut lowered, body)? {
+            Outcome::Done(simplified) => simplified,
+            Outcome::Full => {
+                lowered = self.lowered(shapes, f)?;
+                Simplified::default()
+            }
+        };
+        let Lowered { core, locals, .. } = lowered;
+        let pool = self.pool();
+        let reached = core.body.always_reached();
+        let core = perceus::perceus(pool, shapes, &locals, &reached, core)?;
+        Ok(LoweredFn {
+            module,
+            name,
+            core: tail_args::schedule(pool, &reached, core)?,
+            simplified,
+        })
+    }
+
+    pub(crate) fn lowered(&self, shapes: &Shapes, f: &TypedFn) -> Result<Lowered, LinkError> {
+        let mut lowered = lower::lower_fn(self.around(shapes), f)?;
+        immediates::rewrite(&mut lowered.core, &self.prelude.ctors.immediates());
+        Ok(lowered)
     }
 }
 
@@ -776,26 +841,23 @@ pub fn build_program(
     main: Option<&ValueName>,
 ) -> Result<Program, LinkError> {
     let modules: Vec<&TypedModule> = modules.iter().map(|m| m.module()).collect();
-    let typed = typed(&modules, defs, main)?;
+    let mut typed = typed(&modules, defs, main)?;
     let shapes = typed.shapes();
-    let (around, im) = (typed.around(&shapes), typed.prelude.ctors.immediates());
-    let finish = |f: &TypedFn, module: String, name: String| {
-        let core = core_fn(around, &im, typed.pool(), f)?;
-        Ok(LoweredFn { module, name, core })
-    };
-    let fns: TiVec<FuncIdx, LoweredFn> = typed
-        .fns
-        .iter()
-        .map(|n| finish(&n.body, n.module.clone(), n.name.clone()))
+    let bodies = std::mem::take(&mut typed.fns);
+    let fns: TiVec<FuncIdx, LoweredFn> = bodies
+        .into_iter()
+        .map(|n| typed.finish(&shapes, &n.body, n.module, n.name, Body::Function))
         .collect::<Result<_, LinkError>>()?;
     // The entry's top level is named for what it is; each import's, for its
     // module.
+    let tops = std::mem::take(&mut typed.tops);
     let mut inits: Vec<LoweredFn> = modules
         .iter()
-        .zip(&typed.tops)
+        .zip(&tops)
         .map(|(m, f)| {
             let key = m.key.as_str();
-            finish(f, key.to_string(), key.to_string())
+            let (module, name) = (key.to_string(), key.to_string());
+            typed.finish(&shapes, f, module, name, Body::Toplevel)
         })
         .collect::<Result<_, LinkError>>()?;
     let mut toplevel = inits.pop().ok_or(InternalLinkError::NoEntryModule)?;
@@ -821,7 +883,7 @@ pub fn build_program(
     let Frozen { pool, consts, .. } = frozen;
     Ok(Program {
         fns,
-        consts,
+        consts: consts.all,
         inits,
         toplevel,
         main,
@@ -830,22 +892,6 @@ pub fn build_program(
         abi,
         pool,
     })
-}
-
-/// Typed IR to the Core IR a backend runs: `lower`, then `immediates`, then
-/// `perceus`, then `tail_args`. This is the only place they run, so they can't
-/// run out of order.
-fn core_fn(
-    around: Around<'_>,
-    im: &Immediates,
-    pool: &ResolvedPool,
-    f: &TypedFn,
-) -> Result<CoreFn, LinkError> {
-    let Lowered { mut core, locals } = lower::lower_fn(around, f)?;
-    immediates::rewrite(&mut core, im);
-    let reached = core.body.always_reached();
-    let core = perceus::perceus(pool, around.shapes, &locals, &reached, core)?;
-    Ok(tail_args::schedule(pool, &reached, core)?)
 }
 
 /// Why a stdlib type's constructors can't be listed.

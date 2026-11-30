@@ -9,9 +9,7 @@ fn main.abs(%0:t0) -> :t0
     ret %0
 
 fn main.main() -> :t0
-  let %0:t0 = c0
-  let %1:t0 = c1
-  let %2:t0 = IntSub(%0, %1)
+  let %2:t0 = c1
   tail call fn#0(%2)
 
 toplevel:
@@ -20,4 +18,4 @@ fn main.__main__() -> :t2
   ret %0
 where
   c0 = Int(0)
-  c1 = Int(5)
+  c1 = Int(-5)

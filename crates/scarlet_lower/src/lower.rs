@@ -69,6 +69,8 @@ fn idx16(i: usize) -> R<u16> {
 pub(crate) struct Lowered {
     pub core: CoreFn,
     pub locals: TiVec<LocalId, RTy>,
+    /// How many joins were made.
+    pub joins: u32,
 }
 
 /// What a function's types and constants are, and how its matches are lowered.
@@ -108,6 +110,7 @@ pub(crate) fn lower_fn(around: Around<'_>, f: &TypedFn) -> R<Lowered> {
             ret_ty: f.ret,
         },
         locals: lo.tys,
+        joins: lo.joins,
     })
 }
 

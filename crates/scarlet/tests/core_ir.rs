@@ -199,10 +199,13 @@ macro_rules! core_golden {
 // A chain of lets binding PrimOps.
 core_golden!(
     let_primop,
-    "pub fn main() {\n\
-     \tx = 1 + 2\n\
+    "fn f(n Int) Int {\n\
+     \tx = n + 2\n\
      \ty = x * 3\n\
      \ty - x\n\
+     }\n\
+     pub fn main() {\n\
+     \tf(1)\n\
      }\n"
 );
 
@@ -273,12 +276,31 @@ core_golden!(
      }\n"
 );
 
+// A tuple that each arm of an `if` makes and that is taken apart behind it is passed in
+// parts, and the two Bools are branches.
+core_golden!(
+    tuple_out_of_an_if,
+    "type Ball {\n\tat Int\n\tspeed Int\n}\n\
+     fn step(b Ball) Int {\n\
+     \t(at, speed) = if b.at + b.speed > 9 && b.speed > 0 {\n\
+     \t\t(9, -b.speed)\n\
+     \t} else {\n\
+     \t\t(b.at, b.speed)\n\
+     \t}\n\
+     \tat * 10 + speed\n\
+     }\n\
+     pub fn main() {\n\
+     \tstep(Ball(8, 2))\n\
+     }\n"
+);
+
 // A product type: a Ctor with several fields, then field projection.
 core_golden!(
     ctor_fields,
     "type Point {\n\tx Int\n\ty Int\n}\n\
+     fn at(x Int) Point { Point(x: x, y: 2) }\n\
      pub fn main() {\n\
-     \tp = Point(x: 1, y: 2)\n\
+     \tp = at(1)\n\
      \tp.x + p.y\n\
      }\n"
 );
@@ -480,13 +502,14 @@ fn a_record_update_is_one_where_holding_its_base_cannot_be_seen() {
         "P(..p, o: p.xs[i + 1])",
         // What is set before the base runs is of a field of it too.
         "P(conn: r.conn, ..copy(p), n: work(i))",
-        // Nothing is set.
-        "P(..p)",
     ] {
         let f = of_p(body);
         assert_eq!(updates(&f), 0, "{body}:\n{f}");
         assert!(f.contains("ctor"), "{body}:\n{f}");
     }
+    // With nothing set it is the base.
+    let same = of_p("P(..p)");
+    assert!(!same.contains("ctor") && same.contains("ret %0"), "{same}");
     // An update that a field is set to may write in place, so it is not brief.
     let nested = of_p(r#"P(..p, q: Q(..p.q, s: "x"))"#);
     assert_eq!(updates(&nested), 1, "{nested}");
@@ -524,8 +547,9 @@ fn a_record_update_is_one_where_holding_its_base_cannot_be_seen() {
             2,
         ),
         (
+            // It is not asked again, so one arm is left of the inner match.
             "match v { A(..) -> match v { A(..) -> A(..v, n: 1)\n B(..) -> B(..v, n: 2) }\n B(..) -> w }",
-            2,
+            1,
         ),
         (
             "match v { A(n, ..) if n > 0 -> A(..v, n: i)\n A(..) | B(..) -> v }",
@@ -842,13 +866,15 @@ core_golden!(
 );
 
 // Nothing in the source states this match's scrutinee type, which comes from
-// `Some(Boxed(3))` alone. The snapshot pins the `drop` and the `AddInt`, which
+// `some(boxed(3))` alone. The snapshot pins the `drop` and the `AddInt`, which
 // both need `b`'s real type rather than an unbound var.
 core_golden!(
     inferred_scrutinee_drops_heap_payload,
     "type Boxed { Boxed(n Int) }\n\
+     fn boxed(n Int) { Boxed(n) }\n\
+     fn some(x a) { if 1 == 1 { Some(x) } else { None } }\n\
      fn f() Int {\n\
-     \tmatch Some(Boxed(3)) {\n\
+     \tmatch some(boxed(3)) {\n\
      \t\tNone -> 0\n\
      \t\tSome(b) -> {\n\
      \t\t\tx = b.n\n\
@@ -1218,17 +1244,20 @@ fn an_arm_that_matches_in_one_place_takes_no_names() {
     );
     let body = fn_body(&core, 0);
     let joins = body.lines().filter(|l| l.contains("join j"));
-    // The one is the value of the `&&`.
     let taking = joins.filter(|l| !l.contains("()")).count();
-    assert_eq!(taking, 1, "{body}");
+    assert_eq!(taking, 0, "{body}");
 }
 
-/// A chain of `&&` or `||` is joins one after another and not one in the next, so
-/// its length is no depth. What a branch is on is worked out in the body of its
-/// join, beside it.
+/// A branch on a chain of `&&` or `||` is a branch on each, beside what it is on, and
+/// makes no Bool. A long one is a nest of a few dozen and then joins one after another,
+/// so that its length is no depth.
 #[test]
 fn a_chain_of_short_circuits_is_no_nest() {
-    for op in ["&&", "||"] {
+    let depth = |f: &str| {
+        let tabs = f.lines().map(|l| l.len() - l.trim_start().len());
+        tabs.max().unwrap_or(0) / 2
+    };
+    for (op, known) in [("&&", "false"), ("||", "true")] {
         let f = f_of(&format!(
             "fn f(a Int, b Int, c Int, d Int) Int {{\n\
              \tx = a < 1 {op} b < 2 {op} c < 3 {op} d < 4\n\
@@ -1236,13 +1265,24 @@ fn a_chain_of_short_circuits_is_no_nest() {
              }}\n\
              pub fn main() {{ println(f(1, 2, 3, 4)) }}\n"
         ));
-        let joins = f.lines().filter(|l| l.contains("join j"));
-        let depths: Vec<usize> = joins.map(|l| l.len() - l.trim_start().len()).collect();
-        assert_eq!(depths, [2, 2, 2], "{f}");
-        let body = f.lines().skip_while(|l| !l.contains("join j")).nth(2);
-        assert!(body.is_some_and(|l| l.contains("IntLt(")), "{f}");
+        assert_eq!(f.matches("join j").count(), 1, "{f}");
+        assert!(!f.contains(&format!("= {known}")), "{f}");
+        let lines: Vec<&str> = f.lines().map(str::trim).collect();
+        let ifs = lines.windows(2).filter(|w| w[1].starts_with("if %"));
+        let ifs: Vec<bool> = ifs.map(|w| w[0].contains("IntLt(")).collect();
+        assert_eq!(ifs, [true; 4], "{f}");
+        let long: String = (0..100).map(|i| format!(" {op} b < {i}")).collect();
+        let f = f_of(&format!(
+            "fn f(a Int, b Int) Int {{\n\
+             \tx = a < 1{long}\n\
+             \tif x {{ 1 }} else {{ 2 }}\n\
+             }}\n\
+             pub fn main() {{ println(f(1, 2)) }}\n"
+        ));
+        let deep = depth(&f);
+        assert!((20..=80).contains(&deep), "{deep}");
     }
-    // Where it is returned there is a join for each but the last.
+    // Where it is returned there is a join for each but the last, and they are one.
     let f = f_of(
         "fn f(a Int, b Int, c Int) Bool { a < 1 && b < 2 && c < 3 }\n\
          pub fn main() { println(f(1, 2, 3)) }\n",

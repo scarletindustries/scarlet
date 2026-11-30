@@ -1,49 +1,35 @@
 fn main.f(%0:t0, %1:t0, %2:t1) -> :t0
-  let %3:t2 = MakeTuple(%0, %1)
-  drop %0
-  drop %1
   join j2() after
     join j1(%8:t0) after
       join j0(%4:t1, %5:t0) after
-        let %10:t0 = TupleField(0)(%3)
-        switch %10
+        switch %0
           | 10.0 ->
-            open %10 10.0(0: %11:t1, 1: %12:t0)
-            join j3() after
-              let %13:t3 = IntGt(%11, %2)
-              if %13
-                drop %3
-                jump j0(%11, %12)
-              else
-                drop %12
-                jump j3()
-            let %14:t0 = TupleField(1)(%3)
-            drop %3
-            switch %14
-              | 10.0 ->
-                open %14 10.0(0: %15:t1, 1: %16:t0)
-                join j4() after
-                  let %17:t3 = IntGt(%15, %2)
+            open %0 10.0(0: %11:t1, 1: %12:t0)
+            let %13:t2 = IntGt(%11, %2)
+            if %13
+              drop %1
+              jump j0(%11, %12)
+            else
+              drop %12
+              switch %1
+                | 10.0 ->
+                  open %1 10.0(0: %15:t1, 1: %16:t0)
+                  let %17:t2 = IntGt(%15, %2)
                   if %17
                     jump j0(%15, %16)
                   else
-                    jump j4()
-                jump j1(%16)
-              | 10.1 ->
-                jump j2()
+                    jump j1(%16)
+                | 10.1 ->
+                  jump j2()
           | 10.1 ->
-            let %18:t0 = TupleField(1)(%3)
-            drop %3
-            switch %18
+            switch %1
               | 10.0 ->
-                open %18 10.0(0: %19:t1, 1: %20:t0)
-                join j5() after
-                  let %21:t3 = IntGt(%19, %2)
-                  if %21
-                    jump j0(%19, %20)
-                  else
-                    jump j5()
-                jump j1(%20)
+                open %1 10.0(0: %19:t1, 1: %20:t0)
+                let %21:t2 = IntGt(%19, %2)
+                if %21
+                  jump j0(%19, %20)
+                else
+                  jump j1(%20)
               | 10.1 ->
                 jump j2()
       let %6:t1 = IntAdd(%4, %2)
@@ -64,8 +50,8 @@ fn main.main() -> :t0
   tail call fn#0(%0, %3, %4)
 
 toplevel:
-fn main.__main__() -> :t4
-  let %0:t4 = nil
+fn main.__main__() -> :t3
+  let %0:t3 = nil
   ret %0
 where
   c0 = Int(1)

@@ -235,6 +235,22 @@ impl ResolvedPool {
         })
     }
 
+    /// The nominal id of `t`, or `None` for a type that has none.
+    pub fn con_id(&self, t: RTy) -> Result<Option<TypeId>, ForeignRTy> {
+        Ok(match self.node(t)? {
+            ResolvedNode::Con { id, .. } => Some(id),
+            ResolvedNode::Bound(_) | ResolvedNode::Fun { .. } | ResolvedNode::Tuple { .. } => None,
+        })
+    }
+
+    /// How many elements a tuple has, or `None` for a type that is no tuple.
+    pub fn tuple_len(&self, t: RTy) -> Result<Option<usize>, ForeignRTy> {
+        Ok(match self.node(t)? {
+            ResolvedNode::Tuple { elems } => Some(self.children(t, elems)?.len()),
+            ResolvedNode::Con { .. } | ResolvedNode::Bound(_) | ResolvedNode::Fun { .. } => None,
+        })
+    }
+
     /// [`PrimIds::prim_of`] against this pool's ids.
     fn as_prim(&self, id: TypeId) -> Option<Prim> {
         self.prims.prim_of(id)

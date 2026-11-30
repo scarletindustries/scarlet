@@ -4,14 +4,15 @@ use scarlet_ir::rty::{PrimIds, Repr, ResolvedPool};
 use crate::immediates;
 use crate::lower::{Around, Lowered, lower_fn};
 use crate::perceus::perceus;
-use crate::program::{LinkError, PreludeCtors};
-use crate::testkit::{ownership, vref};
+use crate::program::{Consts, LinkError, PreludeCtors};
+use crate::testkit::{Dice, ownership, vref};
 use crate::typed_ir::{
     BindingId, Gives, TypedBinPatSeg, TypedCallee, TypedExpr, TypedFn, ValueRef,
 };
-use crate::{CoreExpr, CoreFn, tail_args};
-use oracle::{Answers, Dice, Machine, Meaning, Val, World, value};
+use crate::{CoreExpr, CoreFn, LocalId, simplify, tail_args};
+use oracle::{Answers, Machine, Meaning, Val, World, value};
 use random::{BOOL, Kind, Match, NIL, OPTION, RESULT, make};
+use scarlet_ir::tivec::TiVec;
 
 mod held;
 mod oracle;
@@ -80,9 +81,10 @@ impl Case<'_> {
         }
     }
 
-    /// What it is lowered to, and what the passes behind that make of it, which has to
-    /// pass the ownership checker.
-    fn lowered(&self, allowance: Allowance) -> [CoreFn; 2] {
+    /// What it is lowered to, what the passes behind that make of it, with and without
+    /// the simplifier, which have to pass the ownership checker, and the constants there
+    /// are then.
+    fn lowered(&self, allowance: Allowance) -> ([CoreFn; 3], Vec<Const>) {
         let around = Around {
             pool: self.pool,
             temps: self.temps,
@@ -91,13 +93,42 @@ impl Case<'_> {
             consts: self.consts,
             allowance,
         };
-        let lowered = lower_fn(around, self.f);
-        let Lowered { core, locals } = lowered.unwrap_or_else(|why| panic!("{why}: {:#?}", self.f));
+        let lower = || {
+            let lowered = lower_fn(around, self.f);
+            lowered.unwrap_or_else(|why| panic!("{why}: {:#?}", self.f))
+        };
+        let Lowered { core, locals, .. } = lower();
         let first = core.clone();
         let mut core = core;
         immediates::rewrite(&mut core, &self.ctors.immediates());
+        let plain = self.counted(&locals, core);
+        let mut lowered = lower();
+        immediates::rewrite(&mut lowered.core, &self.ctors.immediates());
+        let mut consts = Consts::default();
+        for c in self.consts {
+            consts.add(c.clone()).expect("there is room");
+        }
+        // A constant that is there twice would have another number.
+        if consts.all() != self.consts {
+            return ([first, plain.clone(), plain], self.consts.to_vec());
+        }
+        let around = simplify::Around {
+            pool: self.pool,
+            shapes: self.shapes,
+        };
+        let body = simplify::Body::Function;
+        let outcome = simplify::simplify(around, &mut consts, &mut lowered, body);
+        let last = match outcome.expect("it is well made") {
+            simplify::Outcome::Done(_) => self.counted(&lowered.locals, lowered.core),
+            simplify::Outcome::Full => plain.clone(),
+        };
+        ([first, plain, last], consts.all().to_vec())
+    }
+
+    /// `core` with its drops and its tail calls in order.
+    fn counted(&self, locals: &TiVec<LocalId, RTy>, core: CoreFn) -> CoreFn {
         let reached = core.body.always_reached();
-        let core = perceus(self.pool, self.shapes, &locals, &reached, core);
+        let core = perceus(self.pool, self.shapes, locals, &reached, core);
         let core = tail_args::schedule(self.pool, &reached, core.expect("it has drops"));
         let core = core.expect("it is in order");
         let fields = |ty| match self.shapes.of(ty) {
@@ -115,7 +146,7 @@ impl Case<'_> {
             ownership::Drops::Needed,
         );
         assert_eq!(checked, Ok(()), "{core}");
-        [first, core]
+        core
     }
 }
 
@@ -134,12 +165,12 @@ fn agrees(
     what: &str,
 ) -> BTreeSet<u32> {
     let mut found = BTreeSet::new();
+    let (all, consts) = m.lowered(allowance);
     let world = World {
-        consts: m.consts,
+        consts: &consts,
         true_: m.ctors.true_,
         nil: m.ctors.nil,
     };
-    let [first, last] = m.lowered(allowance);
     let mut pats: Vec<&TypedPat> = m.arms().iter().map(|a| &a.pat).collect();
     for _ in 0..values {
         // The first says most about what the value is like.
@@ -172,9 +203,15 @@ fn agrees(
             world: &world,
             answers: &answers,
         };
-        for f in [&first, &last] {
+        for f in &all {
             let got = machine.run(f, &v);
-            assert_eq!(got, want, "{what}: {v:?}\n{:#?}\n{first}{last}", m.arms());
+            let [first, plain, last] = &all;
+            assert_eq!(
+                got,
+                want,
+                "{what}: {v:?}\n{:#?}\n{first}{plain}{last}",
+                m.arms()
+            );
         }
         if want.found {
             found.extend(want.calls.last().map(|(f, _)| *f));
@@ -244,7 +281,7 @@ fn holds_no_array_that_nothing_reads_again(sizes: usize) {
             arrays: 2,
         };
         let m = make(&mut dice, kind);
-        let [first, _] = Case::of(&m).lowered(Allowance::USUAL);
+        let ([first, ..], _) = Case::of(&m).lowered(Allowance::USUAL);
         // The checker refuses a match with an arm that nothing comes to.
         let core = first.to_string();
         let mut bodies = (oracle::BODIES..).take(Case::of(&m).arms().len());
@@ -452,7 +489,7 @@ impl Write {
             pool.mk_tuple(&[INT, INT]),
         ];
         assert_eq!(all, [INT, OF_T, BOOL_TY, TUPLE].map(Ok));
-        let Lowered { core, locals } = self.tried(arms).expect("it is lowered");
+        let Lowered { core, locals, .. } = self.tried(arms).expect("it is lowered");
         let reached = core.body.always_reached();
         perceus(&pool, &shapes(), &locals, &reached, core).expect("it has drops")
     }

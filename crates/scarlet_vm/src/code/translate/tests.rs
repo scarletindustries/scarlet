@@ -2159,7 +2159,8 @@ fn an_update_takes_what_is_not_read_again() {
     assert_eq!(updates(".shared"), [(vec![true, false], true)]);
     assert_eq!(updates(".twice"), [(vec![true, false, true], true)]);
     assert_eq!(updates(".own"), [all(2)]);
-    assert_eq!(updates(".chain"), [all(2), all(2)]);
+    // The two are one.
+    assert_eq!(updates(".chain"), [all(3)]);
     assert_eq!(updates(".branch"), [all(2)]);
     assert_eq!(updates(".loops"), [all(2)]);
 }

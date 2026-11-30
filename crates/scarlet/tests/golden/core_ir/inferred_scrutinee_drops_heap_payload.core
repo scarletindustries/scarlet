@@ -1,7 +1,16 @@
+fn main.boxed(%0:t0) -> :t1
+  let %1:t1 = ctor 10.0(%0)
+  ret %1
+
+fn main.some(%0:t2) -> :t3
+  let %4:t3 = ctor 7.0(%0)
+  drop %0
+  ret %4
+
 fn main.f() -> :t0
   let %0:t0 = c0
-  let %1:t1 = ctor 10.0(%0)
-  let %2:t2 = ctor 7.0(%1)
+  let %1:t1 = call fn#0(%0)
+  let %2:t4 = call fn#1(%1)
   drop %1
   switch %2
     | 7.1 ->
@@ -16,11 +25,11 @@ fn main.f() -> :t0
       ret %7
 
 fn main.main() -> :t0
-  tail call fn#0()
+  tail call fn#2()
 
 toplevel:
-fn main.__main__() -> :t3
-  let %0:t3 = nil
+fn main.__main__() -> :t5
+  let %0:t5 = nil
   ret %0
 where
   c0 = Int(3)

@@ -81,6 +81,8 @@ struct State {
     gone: Set,
     /// Those that are this constructor.
     known: BTreeMap<LocalId, VariantRef>,
+    /// The constructors that a value can be, when a switch has left some out.
+    can_be: BTreeMap<LocalId, BTreeSet<u16>>,
 }
 
 impl State {
@@ -407,6 +409,16 @@ impl Walk<'_> {
         let arms = arms.iter().map(|(v, e)| (v.as_slice(), e));
         for (variants, e) in arms.chain(default) {
             let mut at = at.clone();
+            let mut can_be: BTreeSet<u16> = variants.iter().copied().collect();
+            if let Some(left) = at.can_be.get(&scrut) {
+                can_be.retain(|v| left.contains(v));
+            }
+            // A switch around this one has found that the value is none of these, so
+            // nothing runs the case.
+            if can_be.is_empty() {
+                continue;
+            }
+            at.can_be.insert(scrut, can_be);
             let plain = variants.iter().all(|v| fields[usize::from(*v)] == 0);
             if plain && at.owned.remove(&scrut) {
                 at.plain.insert(scrut);

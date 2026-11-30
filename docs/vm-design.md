@@ -32,7 +32,7 @@ A body is already in A-normal form: every operand is a local, and nested express
 - **Memory hints from Perceus**: `Drop x` at the last use of `x`, and `Open x`, which reads fields out of a constructor that is used no more and gives it up.
 - **Bool and Nil are never constructors.** In the source, `True`, `False` and `Nil` are the prelude's constructors. A compiler pass (`crates/scarlet_lower/src/immediates.rs`) turns each one into the `bool` or `nil` value and turns a `Switch` on a Bool into an `If`, so the VM never needs to know which type is the prelude's `Bool`.
 
-`scarlet dis FILE` prints all of this for any program. `scarlet dis --instrs FILE` also prints, after each function, the register instructions the VM loads it as ("Running code").
+`scarlet dis FILE` prints all of this for any program. `scarlet dis --instrs FILE` also prints, after each function, the register instructions the VM loads it as ("Running code"), and `scarlet dis --stats FILE` says in front of each how often the simplifier used each of its rules.
 
 ## The rule the VM keeps
 
@@ -236,6 +236,8 @@ A move is made only when nothing still reads the register it writes. Two or thre
 
 What a register may hold is found in one walk over the function's instructions. Each says whether it makes no cell, a number or anything (`Ins::makes`), and the type of the value it writes says the same (`Draft::kinds`), so the walk takes whichever says more. A parameter is what its type says, and past a `JumpUnlessTag` or in the arm of a `Switch` for variants with no fields the value tested is no cell. The walk also leaves out the `Drop` of a register that can hold no cell. An Int that a turn worked out and did not pass, which is a cell when it is big, is not given up at the end of the turn. It goes when its register is next written, when the function returns, when it makes a tail call through a value, or when it makes one to another function that is known. That last one has to give it up itself, because the callee's frame may be smaller, and the registers above a frame hold no cell. So the walk is made twice for a function that has both kinds of tail call. The first finds the registers any turn may leave an Int in, and at each way out those are given up too. A loop's exit pays for them once and its turns pay nothing. A frame never has to ask for room: every function's registers and 250 parameters are inside the window.
 
+**Built: a function is simplified before its counts are put in** (`simplify` in `scarlet_lower`, `docs/core-ir-spec.md`, "Simplifying"). A tuple that a branch makes and the code behind it takes apart is never made, what is known is not asked again, a field is read once, and a branch on `a && b` is two branches and no Bool. The VM sees the same nodes as before and fewer of them. It may see a `Switch` with a case that cannot be, and a `Let` that is a copy of a local with another type. Such a case is mostly a `NoArm`. It still has its body where the type has more than 64 constructors, or where no walk of the simplifier was left to take it out, and nothing runs it.
+
 **Built: the arguments of a tail call are computed in the order that moves the fewest** (`tail_args` in `scarlet_lower`, after Perceus). `go(n - 1, acc + n)` computes `n - 1` while `acc + n` still reads `n`, so one of the two would need a move. The pass puts an argument after the last read of what it replaces. It moves only a constant, or an Int or Float operation, which is total, reads only numbers and has no effect, so nothing a program does changes places. None of those is ever dropped, so no drop has to be worked out again, and an argument goes behind the drops of the line it follows. Two arguments that each read what the other replaces stay as written, and so does a call whose new order would hold so many more values that the function might not fit. What is held inside a join is not known there, so around one no more may be held at any point of it: whichever of the join's reads are still to come, what is held for them or past the join may not be more than it was.
 
 **Built: a tail call of a function value** (`TailCallValue`) cannot be moves, because which function it enters, and whether that keeps its closure, is known only as it runs. It reads its arguments into values of its own, gives up what the frame holds and writes the parameters (`Window::rewrite`).
@@ -244,7 +246,7 @@ What a register may hold is found in one walk over the function's instructions. 
 
 ## Where the VM lives
 
-**Decided: a new `scarlet_ir` crate holds the Program types, and `scarlet_vm` depends only on it.** That's the Core IR, `PrimOp`, `Const`, `Intrinsic`, `TypeId` and the type pool. The passes (`lower`, `perceus`) live in `scarlet_lower`, which depends on `scarlet_ir` too.
+**Decided: a new `scarlet_ir` crate holds the Program types, and `scarlet_vm` depends only on it.** That's the Core IR, `PrimOp`, `Const`, `Intrinsic`, `TypeId` and the type pool. The passes (`lower`, `simplify`, `perceus`) live in `scarlet_lower`, which depends on `scarlet_ir` too.
 
 Everything the VM can see is then in one crate, which is the whole contract between the compiler and the VM. Moving the types took a few PRs with no change in behaviour.
 

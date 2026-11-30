@@ -77,6 +77,9 @@ struct DisArgs {
     /// After each function's Core IR, print the register instructions the VM loads it as.
     #[arg(long)]
     instrs: bool,
+    /// Say how often the compiler's simplifier used each of its rules
+    #[arg(long)]
+    stats: bool,
 }
 
 #[derive(Args)]
@@ -435,7 +438,12 @@ fn main() -> process::ExitCode {
                 Ok(loaded) => loaded,
                 Err(stop) => die(scarlet::stop::message(&stop).unwrap_or_default()),
             });
-            match dis::listing(&program, filter, loaded.as_ref()) {
+            let shows = dis::Shows {
+                filter,
+                loaded: loaded.as_ref(),
+                stats: args.stats,
+            };
+            match dis::listing(&program, shows) {
                 Some(text) => print!("{text}"),
                 None => die(format!(
                     "no function matching '{}'",

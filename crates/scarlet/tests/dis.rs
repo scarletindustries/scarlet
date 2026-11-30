@@ -77,6 +77,27 @@ fn dis_instrs_adds_the_loaded_instructions() {
     assert!(toplevel.contains("; loaded: "), "{toplevel}");
 }
 
+/// `--stats` says what the simplifier did, and the listing is the same otherwise.
+#[test]
+fn dis_stats_adds_what_the_simplifier_did() {
+    let p = Project::new("dis_stats");
+    p.write("sq.sca", SQUARE);
+    let plain = run_al("dis", &p.dir.join("sq.sca"));
+    let out = Command::new(env!("CARGO_BIN_EXE_scarlet"))
+        .arg("dis")
+        .arg("--stats")
+        .arg(p.dir.join("sq.sca"))
+        .output()
+        .expect("spawn scarlet");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines = || stdout.lines().filter(|l| l.contains("; simplified"));
+    assert_eq!(lines().count(), 4, "{stdout}");
+    let rest = stdout.lines().filter(|l| !l.contains("; simplified"));
+    let rest: Vec<&str> = rest.collect();
+    assert_eq!(rest.join("\n").trim_end(), plain.stdout.trim_end());
+}
+
 /// A chain of `+`, with the interpolations in it, is listed as one join of its parts, a
 /// number among them, and a sum in one is a sum.
 #[test]

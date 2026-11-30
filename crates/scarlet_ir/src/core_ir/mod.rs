@@ -5,8 +5,10 @@
 //! running it means.
 
 mod prim;
+mod simplified;
 
 pub use prim::PrimOp;
+pub use simplified::{Rule, Simplified};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -455,6 +457,14 @@ impl Callee {
             Callee::Known(_) | Callee::Self_ => None,
         }
     }
+
+    /// The same, with `f` of the local it reads in its place.
+    pub fn renamed(self, f: impl FnOnce(LocalId) -> LocalId) -> Self {
+        match self {
+            Callee::Local(l) => Callee::Local(f(l)),
+            Callee::Known(_) | Callee::Self_ => self,
+        }
+    }
 }
 
 /// A slot in the entry (module) frame, where a module-scope binding lives. A
@@ -543,6 +553,26 @@ impl Atom {
         }
     }
 
+    /// Put `f` of each local this atom reads in its place.
+    pub fn rename(&mut self, mut f: impl FnMut(LocalId) -> LocalId) {
+        match self {
+            Atom::Local(x) => *x = f(*x),
+            Atom::Const(_) | Atom::Load(_) | Atom::Nil | Atom::Bool(_) => {}
+            Atom::Ctor { fields: all, .. }
+            | Atom::PrimOp { args: all, .. }
+            | Atom::Intrinsic { args: all, .. }
+            | Atom::Closure { captures: all, .. } => all.iter_mut().for_each(|x| *x = f(*x)),
+            Atom::Update { base, sets, .. } => {
+                *base = f(*base);
+                sets.iter_mut().for_each(|(_, x)| *x = f(*x));
+            }
+            Atom::Call { callee, args } => {
+                args.iter_mut().for_each(|x| *x = f(*x));
+                *callee = callee.renamed(f);
+            }
+        }
+    }
+
     /// Call `f` with each local this atom reads, in push order.
     pub fn for_each_operand(&self, mut f: impl FnMut(LocalId)) {
         match self {
@@ -583,18 +613,18 @@ impl FloatKey {
 /// The cases of a [`CoreExpr::Switch`]. Each is the values it is for and what is
 /// done for them. No value is there twice, and no case is for none.
 #[derive(Debug, Clone)]
-pub enum Cases {
+pub enum Cases<E = CoreExpr> {
     /// By which variant of `ty` it is, as [`VariantRef::variant_idx`].
     Variant {
         ty: TypeId,
-        arms: Arms<u16>,
+        arms: Arms<u16, E>,
     },
     /// By the value of an Int, which may be a big one.
-    Int(Arms<i64>),
-    Float(Arms<FloatKey>),
+    Int(Arms<i64, E>),
+    Float(Arms<FloatKey, E>),
     /// By the text of a String. A constant is there once in the pool, so its id
     /// says which text it is.
-    Text(Arms<ConstId>),
+    Text(Arms<ConstId, E>),
 }
 
 /// The expressions of a [`Cases`], by whatever its values are.
@@ -609,16 +639,31 @@ macro_rules! each_arm {
     };
 }
 
-impl Cases {
+impl<E> Cases<E> {
     /// What is done in each case, in order.
-    pub fn arms(&self) -> Vec<&CoreExpr> {
+    pub fn arms(&self) -> Vec<&E> {
         each_arm!(self, arms => arms.iter().map(|(_, e)| e).collect())
     }
 
-    pub fn arms_mut(&mut self) -> Vec<&mut CoreExpr> {
+    pub fn arms_mut(&mut self) -> Vec<&mut E> {
         each_arm!(self, arms => arms.iter_mut().map(|(_, e)| e).collect())
     }
 
+    /// The same cases, with what `f` makes of what is done in each.
+    pub fn try_map<F, X>(self, mut f: impl FnMut(E) -> Result<F, X>) -> Result<Cases<F>, X> {
+        Ok(match self {
+            Cases::Variant { ty, arms } => Cases::Variant {
+                ty,
+                arms: try_map_arms(arms, &mut f)?,
+            },
+            Cases::Int(arms) => Cases::Int(try_map_arms(arms, &mut f)?),
+            Cases::Float(arms) => Cases::Float(try_map_arms(arms, &mut f)?),
+            Cases::Text(arms) => Cases::Text(try_map_arms(arms, &mut f)?),
+        })
+    }
+}
+
+impl Cases {
     /// The same cases, with `f` of each in place of what is done in it.
     pub fn map(&self, mut f: impl FnMut(&CoreExpr) -> CoreExpr) -> Cases {
         match self {
@@ -634,10 +679,19 @@ impl Cases {
 }
 
 /// What each case is for, and what is done in it.
-pub type Arms<K> = Vec<(Vec<K>, CoreExpr)>;
+pub type Arms<K, E = CoreExpr> = Vec<(Vec<K>, E)>;
 
 fn map_arms<K: Clone>(arms: &Arms<K>, f: &mut impl FnMut(&CoreExpr) -> CoreExpr) -> Arms<K> {
     arms.iter().map(|(keys, e)| (keys.clone(), f(e))).collect()
+}
+
+fn try_map_arms<K, E, F, X>(
+    arms: Arms<K, E>,
+    f: &mut impl FnMut(E) -> Result<F, X>,
+) -> Result<Arms<K, F>, X> {
+    arms.into_iter()
+        .map(|(keys, e)| Ok((keys, f(e)?)))
+        .collect()
 }
 
 /// What a [`CoreExpr::Probe`] asks for. It is there or it is not, and asking changes
@@ -881,6 +935,8 @@ pub struct LoweredFn {
     /// `scarlet/array` and `scarlet/option` both have a `map`.
     pub name: String,
     pub core: CoreFn,
+    /// What the simplifier did to it.
+    pub simplified: Simplified,
 }
 
 /// A whole compiled program in core IR: what a backend runs.

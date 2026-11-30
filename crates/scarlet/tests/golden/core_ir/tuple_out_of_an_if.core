@@ -1,0 +1,45 @@
+fn main.step(%0:t0) -> :t1
+  join j3(%24:t1, %25:t1) after
+    join j2() after
+      let %1:t1 = Field(0)(%0)
+      let %2:t1 = Field(1)(%0)
+      let %3:t1 = IntAdd(%1, %2)
+      let %4:t1 = c0
+      let %5:t2 = IntGt(%3, %4)
+      if %5
+        let %7:t1 = c1
+        let %8:t2 = IntGt(%2, %7)
+        if %8
+          drop %0
+          let %11:t1 = c0
+          let %13:t1 = IntNeg(%2)
+          jump j3(%11, %13)
+        else
+          jump j2()
+      else
+        jump j2()
+    let %15:t1 = Field(0)(%0)
+    let %16:t1 = Field(1)(%0)
+    drop %0
+    jump j3(%15, %16)
+  let %21:t1 = c2
+  let %22:t1 = IntMul(%24, %21)
+  let %23:t1 = IntAdd(%22, %25)
+  ret %23
+
+fn main.main() -> :t1
+  let %0:t1 = c3
+  let %1:t1 = c4
+  let %2:t0 = ctor 10.0(%0, %1)
+  tail call fn#0(%2)
+
+toplevel:
+fn main.__main__() -> :t3
+  let %0:t3 = nil
+  ret %0
+where
+  c0 = Int(9)
+  c1 = Int(0)
+  c2 = Int(10)
+  c3 = Int(8)
+  c4 = Int(2)

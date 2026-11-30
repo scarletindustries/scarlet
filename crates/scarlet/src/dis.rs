@@ -8,13 +8,15 @@
 //! the VM loads it as. Those are what the VM runs and what `scarlet run --counters` counts. A
 //! counted run also counts each imported module's toplevel, which a listing does not show: it
 //! has the entry file's toplevel only.
+//!
+//! `scarlet dis --stats` also says how often the compiler's simplifier used each of its rules.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use scarlet_vm::Listing;
 
-use crate::core_ir::{CoreExpr, Program};
+use crate::core_ir::{CoreExpr, LoweredFn, Program, Simplified};
 use crate::module::ModuleKey;
 
 /// Which functions a listing shows.
@@ -26,17 +28,40 @@ pub enum Filter<'a> {
     Named(&'a str),
 }
 
-/// The listing, or `None` when `filter` matches no function.
+/// What a listing shows.
+#[derive(Clone, Copy)]
+pub struct Shows<'a> {
+    pub filter: Filter<'a>,
+    /// The instructions of each function too.
+    pub loaded: Option<&'a Listing>,
+    /// How often each rule of the simplifier was used.
+    pub stats: bool,
+}
+
+/// The listing, or `None` when the filter matches no function.
 ///
 /// Each function is preceded by its `fn#N`, the number a `call fn#N` or
 /// `closure fn#N` elsewhere in the listing refers to. The listing ends with
 /// the names of the constructors it shows, so `ctor 512.0(%1)` can be read.
 ///
 /// With `loaded`, each function's Core IR is followed by the instructions the
-/// VM loaded it as.
-pub fn listing(program: &Program, filter: Filter<'_>, loaded: Option<&Listing>) -> Option<String> {
+/// VM loaded it as. With `stats`, a line in front of each function says how often
+/// each rule was used in it, and one at the end says it of all that are listed.
+pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
+    let Shows {
+        filter,
+        loaded,
+        stats,
+    } = shows;
     let entry = ModuleKey::main();
     let mut out = summary(program, &entry);
+    let mut in_all = Simplified::default();
+    let mut stat = |out: &mut String, f: &LoweredFn| {
+        if stats {
+            in_all.add(&f.simplified);
+            let _ = writeln!(out, "; simplified: {}", f.simplified);
+        }
+    };
     let mut shown: Vec<&CoreExpr> = Vec::new();
     for (i, f) in (&program.fns).into_iter().enumerate() {
         let keep = match filter {
@@ -44,7 +69,9 @@ pub fn listing(program: &Program, filter: Filter<'_>, loaded: Option<&Listing>) 
             Filter::Named(needle) => f.name.contains(needle),
         };
         if keep {
-            let _ = write!(out, "\n; fn#{i}\n{f}");
+            let _ = writeln!(out, "\n; fn#{i}");
+            stat(&mut out, f);
+            let _ = write!(out, "{f}");
             if let Some(instrs) = loaded.and_then(|l| l.function(i)) {
                 out.push_str(instrs);
             }
@@ -52,7 +79,9 @@ pub fn listing(program: &Program, filter: Filter<'_>, loaded: Option<&Listing>) 
         }
     }
     if let Filter::Entry = filter {
-        let _ = write!(out, "\n; toplevel\n{}", program.toplevel);
+        out.push_str("\n; toplevel\n");
+        stat(&mut out, &program.toplevel);
+        let _ = write!(out, "{}", program.toplevel);
         if let Some(loaded) = loaded {
             out.push_str(loaded.toplevel());
         }
@@ -62,6 +91,9 @@ pub fn listing(program: &Program, filter: Filter<'_>, loaded: Option<&Listing>) 
         return None;
     }
     types(program, &shown, &mut out);
+    if stats {
+        let _ = writeln!(out, "\n; simplified in all: {in_all}");
+    }
     Some(out)
 }
 
