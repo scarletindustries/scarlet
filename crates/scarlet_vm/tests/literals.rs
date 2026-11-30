@@ -4,6 +4,8 @@
 
 use scarlet_vm::{Audit, OsHost, Stop};
 
+mod common;
+
 fn compile(src: &str) -> scarlet_core::core_ir::Program {
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{:?}", result.diagnostics());
@@ -16,9 +18,12 @@ fn run(src: &str, audit: Audit) -> Result<String, Stop> {
     Ok(String::from_utf8(std::mem::take(host.out())).expect("println writes UTF-8"))
 }
 
+/// `src` prints `want`, as it is and with no function in the place of a call of it.
 fn prints(src: &str, want: &str) {
-    for audit in [Audit::AtEnd, Audit::EachInstruction] {
-        assert_eq!(run(src, audit).as_deref(), Ok(want), "{src}");
+    for src in [src, &common::apart(src)] {
+        for audit in [Audit::AtEnd, Audit::EachInstruction] {
+            assert_eq!(run(src, audit).as_deref(), Ok(want), "{src}");
+        }
     }
 }
 
@@ -321,8 +326,10 @@ fn a_listing_shows_literals() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tprintln(f(\"漢\\n\", <<>>))\n\
-         \tprintln(f(\"\", <<1>>))\n\
+         \tprintln(\"漢\\n\")\n\
+         \tprintln(\"\")\n\
+         \tprintln(<<>>)\n\
+         \tprintln(f(\"one \\\"x\\\"\", <<1>>))\n\
          }\n",
     );
     let listing = scarlet_vm::listing(&program).expect("it loads");

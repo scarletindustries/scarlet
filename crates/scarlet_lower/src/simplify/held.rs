@@ -1,12 +1,43 @@
 //! How many values a function holds at once.
 
+use std::collections::BTreeMap;
+
+use scarlet_ir::core_ir::FuncIdx;
+
 use super::Each;
-use crate::{CoreExpr, CoreFn, LocalId};
+use crate::{Atom, Callee, CoreExpr, CoreFn, LocalId};
 
 /// The most that can be held at any point of `f`, or a few more than that. Laid out as
 /// a backend does, a local is held at most from where it is bound to the last place that
 /// names it.
 pub(super) fn most(f: &CoreFn) -> usize {
+    Held::of(f).most
+}
+
+/// How many values a function holds.
+pub(crate) struct Held {
+    pub most: usize,
+    /// How many it holds across where it calls each function or makes a closure of it,
+    /// the last place of each.
+    pub across: BTreeMap<FuncIdx, usize>,
+}
+
+impl Held {
+    pub(crate) fn of(f: &CoreFn) -> Held {
+        let mut places = BTreeMap::new();
+        let spans = spans(f, |f, at| {
+            places.insert(f, at);
+        });
+        let (held, most) = spans.held();
+        let across = places.into_iter();
+        let across = across.map(|(f, at)| (f, held.get(at).copied().unwrap_or(0)));
+        let across = across.collect();
+        Held { most, across }
+    }
+}
+
+/// Where each local of `f` is held. `named` is told of each place that names a function.
+fn spans(f: &CoreFn, mut named: impl FnMut(FuncIdx, usize)) -> Spans {
     let mut spans = Spans::default();
     f.params.iter().for_each(|p| spans.bind(p.id));
     let mut work = vec![&f.body];
@@ -16,6 +47,26 @@ pub(super) fn most(f: &CoreFn) -> usize {
             CoreExpr::Let { bind, rhs, body } => {
                 rhs.for_each_operand(|l| spans.read(l));
                 spans.bind(bind.id);
+                match rhs {
+                    Atom::Closure { func_idx: f, .. }
+                    | Atom::Call {
+                        callee: Callee::Known(f),
+                        ..
+                    } => named(*f, spans.at),
+                    Atom::Call {
+                        callee: Callee::Self_ | Callee::Local(_),
+                        ..
+                    }
+                    | Atom::Local(_)
+                    | Atom::Const(_)
+                    | Atom::Nil
+                    | Atom::Bool(_)
+                    | Atom::Load(_)
+                    | Atom::Ctor { .. }
+                    | Atom::Update { .. }
+                    | Atom::PrimOp { .. }
+                    | Atom::Intrinsic { .. } => {}
+                }
                 work.push(body);
             }
             CoreExpr::SetGlobal { value, body, .. } => {
@@ -69,11 +120,14 @@ pub(super) fn most(f: &CoreFn) -> usize {
             CoreExpr::TailCall { callee, args } => {
                 callee.local().into_iter().for_each(|f| spans.read(f));
                 args.iter().for_each(|l| spans.read(*l));
+                if let Callee::Known(f) = callee {
+                    named(*f, spans.at);
+                }
             }
             CoreExpr::Jump { args, .. } => args.iter().for_each(|l| spans.read(*l)),
         }
     }
-    spans.most()
+    spans
 }
 
 /// Where each local is held.
@@ -96,24 +150,35 @@ impl Spans {
         }
     }
 
-    fn most(&self) -> usize {
+    /// How many are held across each place, from in front of it to behind it, and the most
+    /// that are held anywhere.
+    fn held(&self) -> (Vec<usize>, usize) {
         // How many more are held from each place on than before it, and how many
         // are held no more behind it.
         let places = self.at.saturating_add(1);
         let (mut more, mut fewer) = (vec![0usize; places], vec![0usize; places]);
+        // Those that are bound and held no more at one place are both there.
+        let mut across = vec![0usize; places];
         for (from, to) in self.of.0.iter().flatten() {
             for (counts, at) in [(&mut more, from), (&mut fewer, to)] {
                 if let Some(n) = counts.get_mut(*at) {
                     *n = n.saturating_add(1);
                 }
             }
+            if from == to
+                && let Some(n) = across.get_mut(*from)
+            {
+                *n = n.saturating_add(1);
+            }
         }
         let (mut held, mut most) = (0usize, 0usize);
-        for (more, fewer) in more.into_iter().zip(fewer) {
-            held = held.saturating_add(more);
-            most = most.max(held);
-            held = held.saturating_sub(fewer);
+        for ((more, fewer), across) in more.into_iter().zip(fewer).zip(&mut across) {
+            let here = held.saturating_add(more);
+            most = most.max(here);
+            held = here.saturating_sub(fewer);
+            // Not those that end here, and not those that start, but for what does both.
+            *across = held.saturating_add(*across).saturating_sub(more);
         }
-        most
+        (across, most)
     }
 }

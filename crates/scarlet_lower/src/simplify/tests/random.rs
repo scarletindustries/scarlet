@@ -6,7 +6,7 @@ use super::*;
 use crate::testkit::Dice;
 
 #[derive(Debug, Clone, PartialEq)]
-enum Val {
+pub(super) enum Val {
     Int(i64),
     Float(u64),
     Bool(bool),
@@ -14,28 +14,71 @@ enum Val {
     Any(u64),
     Ctor(VariantRef, Vec<Val>),
     Tuple(Vec<Val>),
+    Closure(u32, Vec<Val>),
 }
 
-/// What a run did: each call with what it was given, and what it gave in the end.
+/// What a run did: each call of what the program does not have, with what it was given, and
+/// what the run gave in the end.
 #[derive(Debug, Default, PartialEq)]
-struct Run {
+pub(super) struct Run {
     calls: Vec<(u32, Vec<Val>)>,
     gave: Option<Val>,
 }
 
 struct Machine<'m> {
     consts: &'m Consts,
+    /// The functions of the program.
+    fns: &'m [CoreFn],
     run: Run,
     /// How many cells were made, with one for each update, which may make one.
     cells: usize,
+    /// How many frames there are, and the most there were.
+    frames: usize,
+    most: usize,
+    /// What the function that runs captured.
+    captured: Vec<Val>,
 }
 
 enum Next {
     Jump(JoinId, Vec<Val>),
+    /// It calls this last.
+    Call(Val, Vec<Val>),
     Done,
 }
 
 impl Machine<'_> {
+    /// Call `f`, and give what it gives.
+    fn call(&mut self, f: Val, args: Vec<Val>, ty: RTy) -> Val {
+        let outer = std::mem::take(&mut self.captured);
+        self.frames += 1;
+        self.most = self.most.max(self.frames);
+        let (mut f, mut args) = (f, args);
+        let gave = loop {
+            let Val::Closure(i, captures) = f else {
+                panic!("a call of {f:?}")
+            };
+            let Some(body) = self.fns.get(usize::try_from(i).unwrap()) else {
+                let mut seed = u64::from(i);
+                for b in format!("{args:?}").bytes() {
+                    seed = seed.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
+                }
+                self.run.calls.push((i, args));
+                break value(&mut Dice(seed), ty);
+            };
+            assert_eq!(body.params.len(), args.len());
+            self.captured = captures;
+            let mut env = body.params.iter().map(|p| p.id).zip(args).collect();
+            match self.expr(&body.body, &mut env) {
+                Next::Done => break self.run.gave.take().expect("it gave something"),
+                Next::Call(to, with) => (f, args) = (to, with),
+                Next::Jump(to, _) => panic!("a jump out to {to}"),
+            }
+        };
+        self.frames -= 1;
+        self.captured = outer;
+        gave
+    }
+
     fn expr(&mut self, mut e: &CoreExpr, env: &mut HashMap<LocalId, Val>) -> Next {
         loop {
             match e {
@@ -55,7 +98,7 @@ impl Machine<'_> {
                         env.extend(params.iter().map(|p| p.id).zip(args));
                         e = cont;
                     }
-                    out @ (Next::Jump(..) | Next::Done) => return out,
+                    out @ (Next::Jump(..) | Next::Call(..) | Next::Done) => return out,
                 },
                 CoreExpr::If { cond, then, els } => {
                     e = match env[cond] == Val::Bool(true) {
@@ -83,13 +126,9 @@ impl Machine<'_> {
                     self.run.gave = Some(env[l].clone());
                     return Next::Done;
                 }
-                CoreExpr::TailCall {
-                    callee: Callee::Known(f),
-                    args,
-                } => {
+                CoreExpr::TailCall { callee, args } => {
                     let args = args.iter().map(|l| env[l].clone()).collect();
-                    self.run.calls.push((f.0, args));
-                    return Next::Done;
+                    return Next::Call(called(*callee, env), args);
                 }
                 CoreExpr::Jump { to, args } => {
                     return Next::Jump(*to, args.iter().map(|l| env[l].clone()).collect());
@@ -129,17 +168,16 @@ impl Machine<'_> {
                 }
                 Val::Ctor(is, fields)
             }
-            Atom::Call {
-                callee: Callee::Known(f),
-                args,
-            } => {
+            Atom::Call { callee, args } => {
                 let args = all(args);
-                let mut seed = u64::from(f.0);
-                for b in format!("{args:?}").bytes() {
-                    seed = seed.wrapping_mul(0x100_0000_01b3) ^ u64::from(b);
-                }
-                self.run.calls.push((f.0, args));
-                value(&mut Dice(seed), ty)
+                self.call(called(*callee, env), args, ty)
+            }
+            Atom::Closure { func_idx, captures } => {
+                self.cells += usize::from(!captures.is_empty());
+                Val::Closure(func_idx.0, all(captures))
+            }
+            Atom::Load(Load::Capture(i)) => {
+                self.captured[usize::try_from(i.0).expect("one of them")].clone()
             }
             Atom::PrimOp { op, args } => {
                 if *op == PrimOp::MakeTuple {
@@ -149,6 +187,15 @@ impl Machine<'_> {
             }
             other => panic!("{other}"),
         }
+    }
+}
+
+/// What `callee` is.
+fn called(callee: Callee, env: &HashMap<LocalId, Val>) -> Val {
+    match callee {
+        Callee::Known(f) => Val::Closure(f.0, Vec::new()),
+        Callee::Local(l) => env[&l].clone(),
+        Callee::Self_ => panic!("a call to itself"),
     }
 }
 
@@ -171,7 +218,7 @@ fn prim_of(op: PrimOp, args: &[Val]) -> Val {
 }
 
 /// A value of type `ty`.
-fn value(dice: &mut Dice, ty: RTy) -> Val {
+pub(super) fn value(dice: &mut Dice, ty: RTy) -> Val {
     let any = |dice: &mut Dice| Val::Any(u64::try_from(dice.below(1000)).unwrap());
     let int = |dice: &mut Dice| Val::Int(i64::try_from(dice.below(5)).unwrap() - 2);
     match ty {
@@ -195,14 +242,19 @@ fn value(dice: &mut Dice, ty: RTy) -> Val {
 }
 
 /// Makes a function.
-struct Maker {
-    dice: Dice,
-    next: u32,
+pub(super) struct Maker {
+    pub(super) dice: Dice,
+    pub(super) next: u32,
     joins: u32,
     /// How much may still be made.
     left: usize,
     /// What is in scope.
-    scope: Vec<(u32, RTy)>,
+    pub(super) scope: Vec<(u32, RTy)>,
+    /// The functions of the program that it may call, and the lambdas that it may make.
+    pub(super) calls: Vec<u32>,
+    pub(super) lambdas: Vec<u32>,
+    /// Those that take a lambda, an Int and anything.
+    pub(super) takers: Vec<u32>,
     /// What is known to be a constructor where it is.
     known: BTreeMap<u32, u16>,
     /// Which constructors a local can be where it is, when that is not all of them.
@@ -247,7 +299,9 @@ impl Maker {
             INT if simple => constant(u32::try_from(self.dice.below(3)).unwrap()),
             BOOL if simple => Atom::Bool(self.dice.one_in(2)),
             FLOAT if simple => constant(3),
-            _ if simple => call(u32::try_from(self.dice.below(3)).unwrap(), &[]),
+            _ if simple && ty != FUN => {
+                call(FOREIGN + u32::try_from(self.dice.below(3)).unwrap(), &[])
+            }
             INT => match self.dice.below(8) {
                 0 => constant(u32::try_from(self.dice.below(3)).unwrap()),
                 1 => {
@@ -272,21 +326,49 @@ impl Maker {
             },
             FLOAT => match self.dice.below(3) {
                 0 => constant(3),
-                1 => call(5, &[]),
+                1 => call(FOREIGN + 5, &[]),
                 _ => {
                     let args = [self.local(FLOAT, out), self.local(FLOAT, out)];
                     prim(PrimOp::FloatMul, &args)
                 }
             },
+            FUN => {
+                let of = *self.dice.pick(&self.lambdas.clone());
+                let captures = LAMBDA_HOLDS.map(|ty| self.local(ty, out));
+                Atom::Closure {
+                    func_idx: FuncIdx(of),
+                    captures: locals(&captures),
+                }
+            }
+            ANY if !self.calls.is_empty() && self.dice.one_in(3) => {
+                let f = *self.dice.pick(&self.calls.clone());
+                let args = PARAMS.map(|(_, ty)| self.local(ty, out));
+                call(f, &args)
+            }
+            ANY if !self.lambdas.is_empty() && self.dice.one_in(3) => {
+                let f = self.local(FUN, out);
+                let arg = self.local(INT, out);
+                Atom::Call {
+                    callee: Callee::Local(local(f)),
+                    args: locals(&[arg]),
+                }
+            }
+            ANY if !self.takers.is_empty() && self.dice.one_in(3) => {
+                let f = *self.dice.pick(&self.takers.clone());
+                let args = TAKES.map(|ty| self.local(ty, out));
+                call(f, &args)
+            }
             ANY => match self.dice.below(6) {
                 0 => part(self.local(S, out), 1),
                 1 => elem(self.local(PAIR, out), 1),
                 2 => elem(self.local(TRIPLE, out), 2),
-                3 => call(2, &[self.local(INT, out)]),
-                _ => self.part_of_known(ANY).unwrap_or_else(|| call(1, &[])),
+                3 => call(FOREIGN + 2, &[self.local(INT, out)]),
+                _ => self
+                    .part_of_known(ANY)
+                    .unwrap_or_else(|| call(FOREIGN + 1, &[])),
             },
             V => match self.dice.below(7) {
-                0 => call(6, &[self.local(INT, out)]),
+                0 => call(FOREIGN + 6, &[self.local(INT, out)]),
                 1 => {
                     known = Some(1);
                     made(v(1), &[])
@@ -308,7 +390,7 @@ impl Maker {
                         };
                         update(base, v(variant), &[set])
                     }
-                    None => call(6, &[]),
+                    None => call(FOREIGN + 6, &[]),
                 },
                 _ => {
                     known = Some(0);
@@ -317,7 +399,7 @@ impl Maker {
                 }
             },
             S => match self.dice.below(6) {
-                0 => call(7, &[]),
+                0 => call(FOREIGN + 7, &[]),
                 4 | 5 => {
                     let of = self.local(S, out);
                     let parts = [(0, INT), (1, ANY)].map(|(i, ty)| {
@@ -339,7 +421,7 @@ impl Maker {
             },
             PAIR => tuple(&[self.local(INT, out), self.local(ANY, out)]),
             _ => match self.dice.below(4) {
-                0 => call(8, &[]),
+                0 => call(FOREIGN + 8, &[]),
                 _ => {
                     let parts = [INT, BOOL, ANY].map(|ty| self.local(ty, out));
                     tuple(&parts)
@@ -385,7 +467,7 @@ impl Maker {
     }
 
     /// What goes in a branch, where what is made in it is not in scope behind it.
-    fn branch(&mut self, depth: usize) -> CoreExpr {
+    pub(super) fn branch(&mut self, depth: usize) -> CoreExpr {
         let (scope, known) = (self.scope.len(), self.known.clone());
         let e = self.expr(depth);
         self.scope.truncate(scope);
@@ -421,7 +503,7 @@ impl Maker {
             if self.dice.one_in(3) {
                 let arg = self.local(ty, &mut out);
                 let b = self.bind(INT);
-                out.push((b.id.0, INT, call(9, &[arg])));
+                out.push((b.id.0, INT, call(FOREIGN + 9, &[arg])));
                 self.scope.push((b.id.0, INT));
             }
         }
@@ -513,11 +595,21 @@ impl Maker {
         if open.is_empty() || self.dice.one_in(6) {
             let ty = self.ty();
             let arg = self.local(ty, out);
+            if !self.calls.is_empty() && self.dice.one_in(3) {
+                let f = *self.dice.pick(&self.calls.clone());
+                let args = PARAMS.map(|(_, ty)| self.local(ty, out));
+                return tail_call(Callee::Known(FuncIdx(f)), &args);
+            }
+            if !self.lambdas.is_empty() && self.dice.one_in(3) {
+                let f = self.local(FUN, out);
+                let arg = self.local(INT, out);
+                return tail_call(Callee::Local(local(f)), &[arg]);
+            }
             if self.dice.one_in(3) {
-                return tail_call(Callee::Known(FuncIdx(11)), &[arg]);
+                return tail_call(Callee::Known(FuncIdx(FOREIGN + 11)), &[arg]);
             }
             let b = self.bind(ANY);
-            out.push((b.id.0, ANY, call(10, &[arg])));
+            out.push((b.id.0, ANY, call(FOREIGN + 10, &[arg])));
             return ret(b.id.0);
         }
         let back = self.dice.below(2).min(open.len() - 1);
@@ -527,23 +619,57 @@ impl Maker {
     }
 }
 
-const PARAMS: [(u32, RTy); 5] = [(1, INT), (2, ANY), (3, V), (4, S), (5, TRIPLE)];
+/// What a lambda holds.
+pub(super) const LAMBDA_HOLDS: [RTy; 2] = [INT, ANY];
+
+/// What a function takes that takes a lambda.
+pub(super) const TAKES: [RTy; 3] = [FUN, INT, ANY];
+
+/// The first function that the program does not have.
+const FOREIGN: u32 = 1000;
+
+pub(super) const PARAMS: [(u32, RTy); 5] = [(1, INT), (2, ANY), (3, V), (4, S), (5, TRIPLE)];
+
+impl Maker {
+    pub(super) fn new(dice: Dice, left: usize) -> Maker {
+        Maker {
+            dice,
+            next: 5,
+            joins: 0,
+            left,
+            scope: PARAMS.to_vec(),
+            calls: Vec::new(),
+            lambdas: Vec::new(),
+            takers: Vec::new(),
+            known: BTreeMap::new(),
+            can_be: BTreeMap::new(),
+            open: Vec::new(),
+        }
+    }
+}
 
 fn function(seed: u64) -> CoreFn {
-    let mut m = Maker {
-        dice: Dice(seed << 20),
-        next: 5,
-        joins: 0,
-        left: 120,
-        scope: PARAMS.to_vec(),
-        known: BTreeMap::new(),
-        can_be: BTreeMap::new(),
-        open: Vec::new(),
-    };
+    let mut m = Maker::new(Dice(seed << 20), 120);
     let depth = 2 + m.dice.below(4);
     let body = m.branch(depth);
     let params = PARAMS.iter().map(|(id, ty)| bind(*id, *ty)).collect();
     func(params, body, ANY)
+}
+
+/// Run the first of `fns` with `args`, and say what it did and how many cells it made.
+pub(super) fn run(fns: &[CoreFn], consts: &Consts, args: &[Val]) -> (Run, usize, usize) {
+    let mut machine = Machine {
+        consts,
+        fns,
+        run: Run::default(),
+        cells: 0,
+        frames: 0,
+        most: 0,
+        captured: Vec::new(),
+    };
+    let gave = machine.call(Val::Closure(0, Vec::new()), args.to_vec(), ANY);
+    machine.run.gave = Some(gave);
+    (machine.run, machine.cells, machine.most)
 }
 
 /// Whatever the function, after each walk it makes the same calls in the same order with
@@ -566,17 +692,8 @@ fn a_function_does_the_same_after_each_walk() {
             .collect();
         let before_consts = consts();
         let run = |core: &CoreFn, consts: &Consts, args: &[Val]| {
-            let mut machine = Machine {
-                consts,
-                run: Run::default(),
-                cells: 0,
-            };
-            let params = core.params.iter().map(|p| p.id);
-            let mut env = params.zip(args.iter().cloned()).collect();
-            if let Next::Jump(to, _) = machine.expr(&core.body, &mut env) {
-                panic!("a jump out to {to}");
-            }
-            (machine.run, machine.cells)
+            let (did, cells, _) = run(std::slice::from_ref(core), consts, args);
+            (did, cells)
         };
         let want: Vec<_> = given
             .iter()
@@ -589,17 +706,19 @@ fn a_function_does_the_same_after_each_walk() {
             shapes: &shapes,
         };
         let mut after = Vec::new();
-        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
-            counted(&pool, locals, core, Body::Function);
+        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, strings: &BTreeSet<_>| {
+            counted(&pool, locals, strings, core, Body::Function);
             after.push(core.clone());
         };
-        done.add(&walks(
+        let walked_over = walks(
             around,
             &mut all_consts,
             &mut f,
             Body::Function,
+            None,
             &mut each,
-        ));
+        );
+        done.add(&walked_over.rules);
         for now in &after {
             walked += 1;
             for (args, (want, cells)) in given.iter().zip(&want) {

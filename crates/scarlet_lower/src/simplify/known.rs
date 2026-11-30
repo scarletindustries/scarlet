@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::{Around, Each, R};
 use crate::program::InternalLinkError;
 use crate::typed_ir::RTy;
-use crate::{CaptureIdx, ConstId, GlobalSlot, LocalId, PrimOp, VariantRef};
+use crate::{CaptureIdx, ConstId, FuncIdx, GlobalSlot, LocalId, PrimOp, VariantRef};
 
 /// A part of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +60,10 @@ pub(super) enum Made {
         sets: Vec<(u16, LocalId)>,
         /// The stretch it was made in ([`super::forward`]).
         stretch: u32,
+    },
+    Closure {
+        func: FuncIdx,
+        captures: Vec<LocalId>,
     },
     Part {
         of: LocalId,
@@ -220,6 +224,7 @@ impl<'a> Known<'a> {
                 | Made::Not(_)
                 | Made::Built(..)
                 | Made::Update { .. }
+                | Made::Closure { .. }
                 | Made::Part { .. },
             )
             | None => None,
@@ -238,6 +243,7 @@ impl<'a> Known<'a> {
                 | Made::Const(_)
                 | Made::Built(..)
                 | Made::Update { .. }
+                | Made::Closure { .. }
                 | Made::Part { .. },
             )
             | None => None,
@@ -256,6 +262,23 @@ impl<'a> Known<'a> {
                 | Made::Bool(_)
                 | Made::Not(_)
                 | Made::Const(_)
+                | Made::Closure { .. }
+                | Made::Part { .. },
+            )
+            | None => None,
+        }
+    }
+
+    /// The function and the captures of the closure that `l` is.
+    pub(super) fn closure(&self, l: LocalId) -> Option<(FuncIdx, &[LocalId])> {
+        match self.made(l) {
+            Some(Made::Closure { func, captures }) => Some((*func, captures)),
+            Some(
+                Made::Bool(_)
+                | Made::Not(_)
+                | Made::Const(_)
+                | Made::Built(..)
+                | Made::Update { .. }
                 | Made::Part { .. },
             )
             | None => None,
@@ -268,6 +291,11 @@ impl<'a> Known<'a> {
             Said::Among(all) => Some(all),
             Said::Bool(_) | Said::Variant(_) | Said::Parts(_) => None,
         }
+    }
+
+    /// Whether `l` is not there, and only its parts are.
+    pub(super) fn is_apart(&self, l: LocalId) -> bool {
+        matches!(self.said(l), Some(Said::Parts(_)))
     }
 
     /// Whether every part of `l` is in a local.
@@ -316,6 +344,7 @@ impl<'a> Known<'a> {
                     | Made::Bool(_)
                     | Made::Not(_)
                     | Made::Const(_)
+                    | Made::Closure { .. }
                     | Made::Part { .. },
                     At::Field(_) | At::Elem(_),
                 ) => return None,

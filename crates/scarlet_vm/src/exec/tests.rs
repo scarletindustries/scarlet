@@ -3727,7 +3727,7 @@ const DEEP_STACK: usize = 1 << 16;
 const DEEP: [(&[&str], &str, &str); 12] = [
     (
         &["Call1", "Call0"],
-        "fn leaf() String { \"${N}\" }\n\
+        "fn leaf() String { if N < 0 { leaf() } else { \"${N}\" } }\n\
          fn down(n Int) String { if n == 0 { \"${leaf()}\" } else { \"${down(n - 1)}.\" } }\n\
          pub fn main() { println(string::length(down(N))) }\n",
         "32\n",

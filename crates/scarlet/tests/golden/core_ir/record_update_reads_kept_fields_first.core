@@ -12,15 +12,11 @@ fn main.push(%0:t0, %1:t1) -> :t0
 fn main.main() -> :t1
   let %0:t2 = MakeArray()
   let %1:t1 = c0
-  let %2:t1 = c0
-  let %3:t0 = ctor 10.0(%0, %1, %2)
-  drop %0
   let %4:t1 = c1
-  let %5:t0 = call fn#0(%3, %4)
-  drop %3
-  let %6:t1 = Field(1)(%5)
-  drop %5
-  ret %6
+  let %10:t2 = ArrayAppend(%0, %4)
+  drop %0
+  drop %10
+  ret %1
 
 toplevel:
 fn main.__main__() -> :t3

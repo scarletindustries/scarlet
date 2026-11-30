@@ -11,8 +11,8 @@ fn main.small(%0:t0) -> :t0
       ret %3
 
 fn main.main() -> :t0
-  let %0:t0 = c3
-  tail call fn#0(%0)
+  let %2:t0 = c1
+  ret %2
 
 toplevel:
 fn main.__main__() -> :t1
@@ -22,4 +22,3 @@ where
   c0 = Int(1)
   c1 = Int(2)
   c2 = Int(0)
-  c3 = Int(3)

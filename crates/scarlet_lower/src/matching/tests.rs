@@ -117,7 +117,7 @@ impl Case<'_> {
             shapes: self.shapes,
         };
         let body = simplify::Body::Function;
-        let outcome = simplify::simplify(around, &mut consts, &mut lowered, body);
+        let outcome = simplify::simplify(around, &mut consts, &mut lowered, body, None);
         let last = match outcome.expect("it is well made") {
             simplify::Outcome::Done(_) => self.counted(&lowered.locals, lowered.core),
             simplify::Outcome::Full => plain.clone(),
@@ -128,7 +128,14 @@ impl Case<'_> {
     /// `core` with its drops and its tail calls in order.
     fn counted(&self, locals: &TiVec<LocalId, RTy>, core: CoreFn) -> CoreFn {
         let reached = core.body.always_reached();
-        let core = perceus(self.pool, self.shapes, locals, &reached, core);
+        let core = perceus(
+            self.pool,
+            self.shapes,
+            locals,
+            &reached,
+            &BTreeSet::new(),
+            core,
+        );
         let core = tail_args::schedule(self.pool, &reached, core.expect("it has drops"));
         let core = core.expect("it is in order");
         let fields = |ty| match self.shapes.of(ty) {
@@ -143,7 +150,7 @@ impl Case<'_> {
             &fields,
             &core,
             ownership::Body::Function,
-            ownership::Drops::Needed,
+            ownership::NEEDED,
         );
         assert_eq!(checked, Ok(()), "{core}");
         core
@@ -491,7 +498,7 @@ impl Write {
         assert_eq!(all, [INT, OF_T, BOOL_TY, TUPLE].map(Ok));
         let Lowered { core, locals, .. } = self.tried(arms).expect("it is lowered");
         let reached = core.body.always_reached();
-        perceus(&pool, &shapes(), &locals, &reached, core).expect("it has drops")
+        perceus(&pool, &shapes(), &locals, &reached, &BTreeSet::new(), core).expect("it has drops")
     }
 }
 

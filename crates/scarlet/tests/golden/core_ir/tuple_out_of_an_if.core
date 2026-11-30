@@ -28,10 +28,12 @@ fn main.step(%0:t0) -> :t1
   ret %23
 
 fn main.main() -> :t1
-  let %0:t1 = c3
-  let %1:t1 = c4
-  let %2:t0 = ctor 10.0(%0, %1)
-  tail call fn#0(%2)
+  let %13:t1 = c0
+  let %15:t1 = c3
+  let %23:t1 = c2
+  let %24:t1 = IntMul(%13, %23)
+  let %25:t1 = IntAdd(%24, %15)
+  ret %25
 
 toplevel:
 fn main.__main__() -> :t3
@@ -41,5 +43,4 @@ where
   c0 = Int(9)
   c1 = Int(0)
   c2 = Int(10)
-  c3 = Int(8)
-  c4 = Int(2)
+  c3 = Int(-2)

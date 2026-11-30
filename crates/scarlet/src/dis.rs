@@ -44,6 +44,9 @@ pub struct Shows<'a> {
 /// `closure fn#N` elsewhere in the listing refers to. The listing ends with
 /// the names of the constructors it shows, so `ctor 512.0(%1)` can be read.
 ///
+/// Where functions were put in the places of calls, a line says which, because what they do
+/// is in this one there and names none of them.
+///
 /// With `loaded`, each function's Core IR is followed by the instructions the
 /// VM loaded it as. With `stats`, a line in front of each function says how often
 /// each rule was used in it, and one at the end says it of all that are listed.
@@ -70,6 +73,14 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
         };
         if keep {
             let _ = writeln!(out, "\n; fn#{i}");
+            let held = f.holds.iter().filter_map(|of| {
+                let g = program.fns.get(*of)?;
+                Some(format!("{of} {}.{}", g.module, g.name))
+            });
+            let held: Vec<String> = held.collect();
+            if !held.is_empty() {
+                let _ = writeln!(out, "; inlined: {}", held.join(", "));
+            }
             stat(&mut out, f);
             let _ = write!(out, "{f}");
             if let Some(instrs) = loaded.and_then(|l| l.function(i)) {

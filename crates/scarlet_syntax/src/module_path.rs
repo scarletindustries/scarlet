@@ -65,6 +65,11 @@ impl ModuleKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// [`is_stdlib`], of the module that this is the key of.
+    pub fn is_stdlib(&self) -> bool {
+        self.0.split('/').next() == Some("scarlet")
+    }
 }
 
 impl std::fmt::Display for ModuleKey {

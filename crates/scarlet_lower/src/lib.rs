@@ -30,7 +30,9 @@
     )
 )]
 
+mod callgraph;
 pub mod immediates;
+mod inline;
 pub(crate) mod lower;
 mod matching;
 pub(crate) mod perceus;

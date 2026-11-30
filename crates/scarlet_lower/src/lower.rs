@@ -38,6 +38,8 @@
 //! cursor, are pooled when the typed IR is made, so the pool is already final
 //! when `lower` runs.
 
+use std::collections::BTreeSet;
+
 use super::spine::Frame;
 use super::{
     Atom, Callee, Const, ConstId, CoreBind, CoreExpr, CoreFn, JoinId, Load, LocalId, PrimOp,
@@ -66,11 +68,20 @@ fn idx16(i: usize) -> R<u16> {
 }
 
 /// A lowered function, with the type of every local in it.
+#[derive(Clone)]
 pub(crate) struct Lowered {
     pub core: CoreFn,
     pub locals: TiVec<LocalId, RTy>,
     /// How many joins were made.
     pub joins: u32,
+    /// The locals that are strings and get a drop where they die. Others are left to the
+    /// frame, which gives up what it holds when it ends. Where a function is put in the
+    /// place of a call its frame would have ended there. A string that it held to its end
+    /// may be one that is added to behind the call, which is done in place when nothing
+    /// else holds it.
+    pub strings: BTreeSet<LocalId>,
+    /// Whether the simplifier has walked back over it.
+    pub walked_back: bool,
 }
 
 /// What a function's types and constants are, and how its matches are lowered.
@@ -111,6 +122,8 @@ pub(crate) fn lower_fn(around: Around<'_>, f: &TypedFn) -> R<Lowered> {
         },
         locals: lo.tys,
         joins: lo.joins,
+        strings: BTreeSet::new(),
+        walked_back: false,
     })
 }
 

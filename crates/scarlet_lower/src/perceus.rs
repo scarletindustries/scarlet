@@ -25,7 +25,8 @@ use crate::typed_ir::{RTy, ResolvedPool, Shape, Shapes};
 use scarlet_ir::tivec::TiVec;
 
 /// Run Perceus on one lowered function. `locals` is the type of every local
-/// `lower` made for it, `pool` says which of those types can be cells, `shapes`
+/// `lower` made for it, `strings` which of those that are strings get a drop like other
+/// values do, `pool` says which of those types can be cells, `shapes`
 /// which of their constructors are, and `reached` which joins are
 /// [always reached](CoreExpr::always_reached).
 pub(crate) fn perceus(
@@ -33,6 +34,7 @@ pub(crate) fn perceus(
     shapes: &Shapes,
     locals: &TiVec<LocalId, RTy>,
     reached: &BTreeSet<JoinId>,
+    strings: &BTreeSet<LocalId>,
     f: CoreFn,
 ) -> Result<CoreFn, InternalLinkError> {
     let mut cx = Perceus {
@@ -40,6 +42,7 @@ pub(crate) fn perceus(
         shapes,
         locals,
         reached,
+        strings,
         entered: BTreeMap::new(),
         around: Vec::new(),
         plain: BTreeSet::new(),
@@ -73,6 +76,7 @@ struct Perceus<'p> {
     locals: &'p TiVec<LocalId, RTy>,
     /// The joins that every way through their body comes to.
     reached: &'p BTreeSet<JoinId>,
+    strings: &'p BTreeSet<LocalId>,
     /// What is live where the continuation of each join in scope starts, beside
     /// its parameters and what is in [`Self::around`].
     entered: BTreeMap<JoinId, Live>,
@@ -119,7 +123,8 @@ impl Perceus<'_> {
     fn gets_drop(&self, id: LocalId) -> Result<bool, InternalLinkError> {
         let ty = self.locals.get(id).copied();
         let ty = ty.ok_or(InternalLinkError::UntypedLocal(id))?;
-        Ok(self.pool.gets_drop(ty)? && !self.plain.contains(&id))
+        let drop = self.pool.gets_drop(ty)? || self.strings.contains(&id);
+        Ok(drop && !self.plain.contains(&id))
     }
 
     fn is_around(&self, id: LocalId) -> bool {

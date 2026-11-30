@@ -177,7 +177,7 @@ fn what_a_piece_holds_is_given_up_with_it() {
 fn a_join_is_cut_a_part_at_a_time() {
     let src = |body: &str| {
         format!(
-            "fn g(n Int) String {{ if n == 0 {{ \"a\" }} else {{ \"b\" }} }}\n\
+            "fn g(n Int) String {{ if n == 0 {{ \"a\" }} else {{ if n < -9 {{ g(0) }} else {{ \"b\" }} }} }}\n\
              fn f(n Int) Array(String) {{ [{body}] }}\n\
              pub fn main() {{ println(f(1)) }}\n"
         )
@@ -216,7 +216,7 @@ fn a_join_is_cut_a_part_at_a_time() {
 fn a_join_is_cut_where_another_is_made() {
     let src = |body: &str| {
         format!(
-            "fn g(n Int) String {{ if n == 0 {{ \"a\" }} else {{ \"b\" }} }}\n\
+            "fn g(n Int) String {{ if n == 0 {{ \"a\" }} else {{ if n < -9 {{ g(0) }} else {{ \"b\" }} }} }}\n\
              fn h(s String) String {{ s }}\n\
              fn f(n Int, s String) Array(String) {{ [{body}, g(n), s] }}\n\
              pub fn main() {{ println(f(1, \"a\")) }}\n"

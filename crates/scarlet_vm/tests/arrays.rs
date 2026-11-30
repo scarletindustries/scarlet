@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 
 use scarlet_vm::{Audit, OsHost};
 
+mod common;
+
 /// A source of numbers that look random.
 struct Dice(u64);
 
@@ -666,9 +668,16 @@ fn program(seed: u64) -> (String, String) {
     (src, out)
 }
 
-/// What `src` prints, or `None` when the checker refuses it, as it does when no value
-/// comes to one of its arms.
+/// What `src` prints, which is the same with no function in the place of a call of it, or
+/// `None` when the checker refuses it, as it does when no value comes to one of its arms.
 fn run(src: &str, audit: Audit) -> Option<String> {
+    let out = once(src, audit);
+    let apart = common::apart(src);
+    assert_eq!(once(&apart, audit), out, "{apart}");
+    out
+}
+
+fn once(src: &str, audit: Audit) -> Option<String> {
     let result = scarlet_core::compile::compile_text(src, None);
     if !result.success() {
         let why = format!("{:?}", result.diagnostics());

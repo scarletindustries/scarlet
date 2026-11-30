@@ -357,9 +357,12 @@ fn what_a_tail_call_wants_makes_no_frame_larger() {
     // with many arguments.
     for (params, want) in [(4, 4), (8, 4), (201, 4)] {
         let args = [vec!["n"; params - 1], vec!["n + 1"]].concat().join(", ");
-        let names = (0..params).map(|i| format!("_a{i} Int"));
+        let names = (0..params).map(|i| format!("a{i} Int"));
+        // It calls itself, so it is called and not put in the other.
+        let again = (0..params).map(|i| format!("a{i}"));
+        let again = again.collect::<Vec<_>>().join(", ");
         let src = format!(
-            "fn wide({}) Int {{ 1 }}\n\
+            "fn wide({}) Int {{ if a0 < 0 {{ wide({again}) }} else {{ 1 }} }}\n\
              fn depth(n Int) Int {{ if n == 0 {{ wide({args}) }} else {{ 1 + depth(n - 1) }} }}\n\
              pub fn main() {{ println(depth(3)) }}\n",
             names.collect::<Vec<_>>().join(", ")

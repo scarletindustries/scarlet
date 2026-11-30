@@ -7,19 +7,25 @@
 //! there only once, and the first join is left for the jumps that pass what is not
 //! known.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::Rule;
 
 use super::back::{Found, Uses, first_branch};
+use super::copied::{Call, copy};
 use super::known::{At, Key, Kind, Known, Made, Said};
 use super::tree::{Block, End, Line};
 use super::{Body, Cx, DEEP, Each, R};
+use crate::callgraph::Last;
+use crate::inline::Put;
 use crate::program::InternalLinkError;
 use crate::typed_ir::RTy;
-use crate::{Atom, Cases, Const, ConstId, CoreBind, JoinId, Load, LocalId, PrimOp, VariantRef};
+use crate::{
+    Atom, Callee, Cases, Const, ConstId, CoreBind, FloatKey, JoinId, Load, LocalId, PrimOp,
+    VariantRef,
+};
 
 /// The most joins that the jumps to one are sent to.
 const WAYS: usize = 4;
@@ -52,6 +58,8 @@ pub(super) fn walk(cx: &mut Cx<'_>, body: Block, found: Found) -> R<(Block, Each
         open: BTreeMap::new(),
         jumps: Each::new(),
         stretch: 0,
+        taken: HashMap::new(),
+        made_in: Each::new(),
         branch: 0,
         branches: 0,
     };
@@ -77,9 +85,24 @@ struct Forward<'f, 's> {
     /// The stretch of the spine that is being walked. Within one there is nothing but
     /// what reads and computes, so nothing in it can tell when a value is made.
     stretch: u32,
+    /// The value that each part was last read of, when it was known or had been read, by
+    /// which part it is, and the branch that was in.
+    taken: HashMap<(LocalId, At), Taken>,
+    /// The branch that each value is made in.
+    made_in: Each<u32>,
     /// The branch that is being walked, and how many there were.
     branch: u32,
     branches: u32,
+}
+
+/// The value that a part is of.
+#[derive(Clone, Copy)]
+struct Taken {
+    of: LocalId,
+    /// The branch it was read in.
+    branch: u32,
+    /// Whether the value is there for something else too.
+    there: bool,
 }
 
 /// A join that is to be walked.
@@ -201,16 +224,40 @@ struct Way {
 
 /// What is left to walk of a spine.
 struct Ahead {
-    lines: std::vec::IntoIter<Line>,
+    /// What is in the last comes first. A body that was put in the place of a call is in
+    /// front of what was behind the call.
+    lines: Vec<std::vec::IntoIter<Line>>,
     end: End,
 }
 
 impl Ahead {
     fn of(block: Block) -> Ahead {
         Ahead {
-            lines: block.lines.into_iter(),
+            lines: vec![block.lines.into_iter()],
             end: block.end,
         }
+    }
+
+    fn put(&mut self, lines: Vec<Line>) {
+        self.lines.push(lines.into_iter());
+    }
+
+    fn next(&mut self) -> Option<Line> {
+        while let Some(lines) = self.lines.last_mut() {
+            if let Some(line) = lines.next() {
+                return Some(line);
+            }
+            self.lines.pop();
+        }
+        None
+    }
+
+    fn first(&self) -> Option<&Line> {
+        self.rest().next()
+    }
+
+    fn rest(&self) -> impl Iterator<Item = &Line> {
+        self.lines.iter().rev().flat_map(|lines| lines.as_slice())
     }
 }
 
@@ -220,7 +267,7 @@ enum Next {
     Done(End),
 }
 
-impl Forward<'_, '_> {
+impl<'s> Forward<'_, 's> {
     /// Walk `block`, which is `depth` deep. Recursion goes as deep as bodies nest.
     fn block(&mut self, block: Block, depth: u32) -> R<Block> {
         let mark = self.known.mark();
@@ -230,11 +277,14 @@ impl Forward<'_, '_> {
         let mut out = Vec::with_capacity(block.lines.len());
         let mut ahead = Ahead::of(block);
         let end = loop {
-            while let Some(line) = ahead.lines.next() {
+            while let Some(line) = ahead.next() {
                 match line {
                     Line::Let { bind, mut rhs } => {
                         rhs.rename(|l| self.known.name(l));
-                        self.bind(bind, rhs, &mut out)?;
+                        match self.called(bind, &rhs, depth)? {
+                            Some(lines) => ahead.put(lines),
+                            None => self.bind(bind, rhs, &mut out)?,
+                        }
                     }
                     Line::SetGlobal { slot, value } => {
                         let value = self.known.name(value);
@@ -274,12 +324,16 @@ impl Forward<'_, '_> {
             | Atom::Nil
             | Atom::Bool(_)
             | Atom::Intrinsic { .. }
-            | Atom::Closure { .. }
-            | Atom::Call { .. }) => rhs,
+            | Atom::Closure { .. }) => rhs,
+            Atom::Call { callee, args } => Atom::Call {
+                callee: self.by_name(callee),
+                args,
+            },
         };
         if let Atom::Local(of) = rhs {
-            if self.cx.ty(of)? == bind.ty {
+            if self.cx.stands_for(of, bind.ty)? {
                 self.known.call(bind.id, of);
+                self.cx.in_place_of(of, bind.id)?;
                 let more = self.uses.all(bind.id);
                 self.uses.gain(of, more);
                 if was_name {
@@ -298,6 +352,7 @@ impl Forward<'_, '_> {
             Atom::Ctor { variant, fields } => {
                 let made = Made::Built(Kind::Ctor(*variant), fields.clone());
                 self.known.make(bind.id, made);
+                self.made_in.set(bind.id, self.branch);
             }
             Atom::PrimOp {
                 op: PrimOp::MakeTuple,
@@ -305,6 +360,7 @@ impl Forward<'_, '_> {
             } => {
                 let made = Made::Built(Kind::Tuple, args.clone());
                 self.known.make(bind.id, made);
+                self.made_in.set(bind.id, self.branch);
             }
             Atom::Update {
                 base,
@@ -318,6 +374,7 @@ impl Forward<'_, '_> {
                     stretch: self.stretch,
                 };
                 self.known.make(bind.id, made);
+                self.made_in.set(bind.id, self.branch);
             }
             Atom::PrimOp { op, args } => {
                 if let (PrimOp::Not, [of]) = (*op, args.as_slice()) {
@@ -336,14 +393,140 @@ impl Forward<'_, '_> {
                     self.known.find(key, bind.id);
                 }
             }
-            Atom::Local(_)
-            | Atom::Nil
-            | Atom::Intrinsic { .. }
-            | Atom::Closure { .. }
-            | Atom::Call { .. } => {}
+            Atom::Closure { func_idx, captures } => {
+                let made = Made::Closure {
+                    func: *func_idx,
+                    captures: captures.clone(),
+                };
+                self.known.make(bind.id, made);
+            }
+            Atom::Local(_) | Atom::Nil | Atom::Intrinsic { .. } | Atom::Call { .. } => {}
         }
         out.push(Line::Let { bind, rhs });
         Ok(())
+    }
+
+    /// The lines to walk in place of `let bind = rhs`, when that is a call of what may be
+    /// put there.
+    fn called(&mut self, bind: CoreBind, rhs: &Atom, depth: u32) -> R<Option<Vec<Line>>> {
+        let Atom::Call { callee, args } = rhs else {
+            return Ok(None);
+        };
+        // It may go in the body of a join.
+        let room = DEEP.saturating_sub(depth.saturating_add(1));
+        let put = self.put_for(*callee, args, room);
+        let Some(put) = put.filter(|put| self.gives_up(put, *callee, args, room)) else {
+            return Ok(None);
+        };
+        let to = self.cx.fresh_join()?;
+        let (mut block, ways) = self.put(&put, *callee, args, bind.ty, Some(to))?;
+        if let End::Jump { to: join, args } = &block.end
+            && *join == to
+            && ways == 1
+        {
+            // It is one spine.
+            let [value] = args.as_slice() else {
+                return Err(InternalLinkError::JumpArgs(to).into());
+            };
+            let rhs = Atom::Local(*value);
+            block.lines.push(Line::Let { bind, rhs });
+            return Ok(Some(block.lines));
+        }
+        Ok(Some(vec![Line::Join {
+            id: to,
+            params: vec![bind],
+            body: Box::new(block),
+        }]))
+    }
+
+    /// What to put in the place of a call of `callee` with `args`, nested no deeper than
+    /// `room`.
+    fn put_for(&self, callee: Callee, args: &[LocalId], room: u32) -> Option<Put<'s>> {
+        let host = self.cx.host.as_ref()?;
+        match callee {
+            Callee::Known(f) => {
+                let handed = args.iter().any(|l| self.known.closure(*l).is_some());
+                host.call(f, handed, room)
+            }
+            Callee::Local(l) => {
+                let (f, _) = self.known.closure(l)?;
+                host.lambda(f, self.uses.all(l) == 1, room)
+            }
+            Callee::Self_ => None,
+        }
+    }
+
+    /// Whether what `put` calls last is given up by then when `put` goes on behind that. A
+    /// frame that calls a value keeps it until the call is over, and one that calls it last
+    /// does not. So each has to be known here, and be put there too or be called by name.
+    fn gives_up(&self, put: &Put<'s>, callee: Callee, args: &[LocalId], room: u32) -> bool {
+        let Some(host) = &self.cx.host else {
+            return false;
+        };
+        let captures = callee.local().and_then(|l| self.known.closure(l));
+        let captures = captures.map_or(&[][..], |(_, all)| all);
+        put.last.iter().all(|last| {
+            let (l, reads) = match last {
+                Last::Param(i, reads) => (args.get(*i), *reads),
+                Last::Capture(i) => {
+                    let at = usize::try_from(i.0).ok();
+                    (at.and_then(|at| captures.get(at)), 0)
+                }
+                Last::Other => (None, 0),
+            };
+            let known = l.and_then(|l| Some((l, self.known.closure(*l)?)));
+            known.is_some_and(|(l, (f, holds))| {
+                let once = reads == 1 && self.uses.all(*l) == 1;
+                holds.is_empty() || host.lambda_in(put, f, once, room)
+            })
+        })
+    }
+
+    /// The body that `put` is of, with `args` in place of its parameters, and how many ways
+    /// through it give a value.
+    fn put(
+        &mut self,
+        put: &Put<'s>,
+        callee: Callee,
+        args: &[LocalId],
+        ty: RTy,
+        to: Option<JoinId>,
+    ) -> R<(Block, u32)> {
+        self.cx.count(put.rule);
+        let closure = callee.local();
+        let captures = closure.and_then(|l| self.known.closure(l));
+        let captures = captures.map(|(_, all)| all.to_vec()).unwrap_or_default();
+        closure.iter().chain(args).for_each(|l| self.uses.lose(*l));
+        let call = Call {
+            args,
+            captures: &captures,
+            ty,
+        };
+        if let Some(host) = &mut self.cx.host {
+            host.put(put);
+        }
+        let (block, copied) = copy(self.cx, &mut self.uses, put.body, call, to)?;
+        for (join, height) in copied.heights {
+            self.heights.set(join, height);
+        }
+        for join in copied.branched_to {
+            self.branched_to.set(join, true);
+        }
+        Ok((block, copied.ways))
+    }
+
+    /// `callee`, by its name where it is the closure of a function that captures nothing.
+    fn by_name(&mut self, callee: Callee) -> Callee {
+        let Callee::Local(l) = callee else {
+            return callee;
+        };
+        let (Some((f, [])), Some(host)) = (self.known.closure(l), &mut self.cx.host) else {
+            return callee;
+        };
+        host.named(f);
+        self.cx.count(Rule::ByName);
+        self.uses.lose(l);
+        Callee::Known(f)
     }
 
     /// `op` of `args`, or what it is known to be.
@@ -358,6 +541,13 @@ impl Forward<'_, '_> {
             && let Some(part) = self.known.part(*of, at)
         {
             self.cx.count(Rule::KnownPart);
+            if !self.known.is_apart(*of) {
+                // What is made in front of the branch, and is only read in parts, may be
+                // made for nothing but this.
+                let here = self.made_in.get(*of) == Some(&self.branch);
+                let there = here || !self.uses.only_parts(*of);
+                self.taken(part, at, *of, there);
+            }
             return Ok(Atom::Local(part));
         }
         if let (PrimOp::Not, [of]) = (op, args.as_slice())
@@ -377,6 +567,9 @@ impl Forward<'_, '_> {
             // else reads it.
             if !is_comparison(op) {
                 self.cx.count(Rule::Common);
+                if let (Some(at), [of]) = (At::of(op), args.as_slice()) {
+                    self.taken(same, at, *of, true);
+                }
                 return Ok(Atom::Local(same));
             }
         }
@@ -389,7 +582,7 @@ impl Forward<'_, '_> {
             return Ok(folded);
         }
         if op == PrimOp::MakeTuple
-            && let Some(of) = self.rebuilt(&args, At::Elem)?
+            && let Some(of) = self.rebuilt(&args, At::Elem)
             && let len = self.cx.around.pool.tuple_len(self.cx.ty(of)?)
             && len.map_err(InternalLinkError::from)? == Some(args.len())
         {
@@ -404,7 +597,7 @@ impl Forward<'_, '_> {
         let Some(same) = self.known.common(key) else {
             return Ok(None);
         };
-        Ok((self.cx.ty(same)? == ty).then_some(same))
+        Ok(self.cx.stands_for(same, ty)?.then_some(same))
     }
 
     fn load(&mut self, bind: CoreBind, load: Load) -> R<Atom> {
@@ -480,7 +673,7 @@ impl Forward<'_, '_> {
 
     /// A constructor, or the value that it is the same as.
     fn ctor(&mut self, variant: VariantRef, fields: Vec<LocalId>) -> R<Atom> {
-        if let Some(of) = self.rebuilt(&fields, At::Field)? {
+        if let Some(of) = self.rebuilt(&fields, At::Field) {
             let shape = self.cx.around.shapes.of(variant.type_id);
             let all = shape.and_then(|shape| shape.fields(variant.variant_idx));
             if all == Some(fields.len()) && self.known.can_only_be(of, self.cx.ty(of)?, variant)? {
@@ -492,26 +685,58 @@ impl Forward<'_, '_> {
     }
 
     /// The value that `parts` are the first parts of, all in order. They have to be read
-    /// in this branch: a way that does not make the value again is better off when the
-    /// first is taken apart.
-    fn rebuilt(&self, parts: &[LocalId], at: impl Fn(u16) -> At) -> R<Option<LocalId>> {
-        let mut all = None;
-        for (i, part) in (0..=u16::MAX).zip(parts) {
-            let Some(Made::Part {
+    /// in this branch, or to be known where they were: a way that does not make the value
+    /// again is better off when the first is taken apart.
+    fn rebuilt(&self, parts: &[LocalId], at: impl Fn(u16) -> At) -> Option<LocalId> {
+        let (first, _) = parts.split_first()?;
+        let of = self.read_of(*first, at(0)).into_iter().flatten();
+        let mut of = of.map(|taken| taken.of);
+        of.find(|of| {
+            let mut there = false;
+            let mut all = (0..=u16::MAX).zip(parts);
+            let all = all.all(|(i, part)| {
+                let read = self.read_of(*part, at(i)).into_iter().flatten();
+                let mut read = read.filter(|taken| taken.of == *of).peekable();
+                let found = read.peek().is_some();
+                there |= read.any(|taken| taken.there);
+                found
+            });
+            all && there
+        })
+    }
+
+    /// The values that `part` was read of in this branch as their part `at`: the one it was
+    /// read of here, and the one that has it by what is known.
+    fn read_of(&self, part: LocalId, at: At) -> [Option<Taken>; 2] {
+        let read = match self.known.made(part) {
+            Some(Made::Part {
                 of,
                 at: read,
                 branch,
-            }) = self.known.made(*part)
-            else {
-                return Ok(None);
-            };
-            let here = *branch == self.branch && *read == at(i);
-            if !here || all.is_some_and(|all| all != *of) {
-                return Ok(None);
-            }
-            all = Some(*of);
-        }
-        Ok(all)
+            }) => (*read == at).then_some(Taken {
+                of: *of,
+                branch: *branch,
+                there: true,
+            }),
+            Some(
+                Made::Bool(_)
+                | Made::Not(_)
+                | Made::Const(_)
+                | Made::Built(..)
+                | Made::Update { .. }
+                | Made::Closure { .. },
+            )
+            | None => None,
+        };
+        let known = self.taken.get(&(part, at)).copied();
+        [read, known].map(|of| of.filter(|taken| taken.branch == self.branch))
+    }
+
+    /// Note that `part` took the place of a read of the part `at` of `of`, which is `there`
+    /// whether or not it is taken for what is made of its parts.
+    fn taken(&mut self, part: LocalId, at: At, of: LocalId, there: bool) {
+        let branch = self.branch;
+        self.taken.insert((part, at), Taken { of, branch, there });
     }
 
     /// An update, or what takes its place and that of what it updates, when nothing
@@ -552,6 +777,7 @@ impl Forward<'_, '_> {
                 | Made::Bool(_)
                 | Made::Not(_)
                 | Made::Const(_)
+                | Made::Closure { .. }
                 | Made::Part { .. },
             )
             | None => None,
@@ -645,17 +871,55 @@ impl Forward<'_, '_> {
         Ok(())
     }
 
+    /// Put the constants that are between `join` and a branch on what it gives in front of it,
+    /// so that the branch is what it goes on with. A default that a function is called with
+    /// is one, when the function has been put here.
+    fn constants_in_front(
+        &mut self,
+        join: &Join,
+        ahead: &mut Ahead,
+        out: &mut Vec<Line>,
+        depth: u32,
+    ) -> R<()> {
+        let between = ahead.rest().take_while(|line| is_constant(line)).count();
+        let branches = match ahead.rest().nth(between) {
+            Some(Line::Join { id, body, .. }) => self.belongs(join, *id, body, depth),
+            Some(Line::Let { .. } | Line::SetGlobal { .. }) => false,
+            None => match &ahead.end {
+                End::If { cond: on, .. } | End::Switch { scrut: on, .. } => {
+                    join.params.iter().any(|p| p.id == *on)
+                }
+                End::Ret(_)
+                | End::TailCall { .. }
+                | End::Jump { .. }
+                | End::Probe { .. }
+                | End::NoArm => false,
+            },
+        };
+        if between == 0 || !branches {
+            return Ok(());
+        }
+        for _ in 0..between {
+            if let Some(Line::Let { bind, rhs }) = ahead.next() {
+                self.bind(bind, rhs, out)?;
+            }
+        }
+        self.cx.count(Rule::Moved);
+        Ok(())
+    }
+
     /// Walk a join. What it goes on with is `ahead`.
     fn join(&mut self, join: Join, ahead: &mut Ahead, out: &mut Vec<Line>, depth: u32) -> R<()> {
+        self.constants_in_front(&join, ahead, out, depth)?;
         // Where that is the body of another join, and only that branches on what this one
         // gives, this one belongs in there.
-        if let Some(Line::Join { id, body, .. }) = ahead.lines.as_slice().first()
+        if let Some(Line::Join { id, body, .. }) = ahead.first()
             && self.belongs(&join, *id, body, depth)
             && let Some(Line::Join {
                 id: around,
                 params,
                 mut body,
-            }) = ahead.lines.next()
+            }) = ahead.next()
         {
             self.cx.count(Rule::Moved);
             let Join {
@@ -758,7 +1022,7 @@ impl Forward<'_, '_> {
                     inner = Box::new(Block { lines, end });
                 }
                 for (way, arm) in ways {
-                    self.enter(&way);
+                    self.enter(&way)?;
                     let mut arm = self.block(arm, depth)?;
                     arm.lines.insert(0, way.line(inner));
                     inner = Box::new(arm);
@@ -767,7 +1031,7 @@ impl Forward<'_, '_> {
                 last
             }
         };
-        self.enter(&last);
+        self.enter(&last)?;
         self.stretch = self.stretch.saturating_add(1);
         out.push(last.line(inner));
         Ok(())
@@ -776,7 +1040,7 @@ impl Forward<'_, '_> {
     /// What the join `id` with `params` goes on with. A branch on one of them is taken out of
     /// `ahead`.
     fn onward(&self, id: JoinId, params: &[CoreBind], ahead: &mut Ahead) -> Onward {
-        if !ahead.lines.as_slice().is_empty() {
+        if ahead.first().is_some() {
             return Onward::Parts(None);
         }
         if let End::Jump { to, args } = &ahead.end {
@@ -819,12 +1083,14 @@ impl Forward<'_, '_> {
     }
 
     /// Know what `way` knows of the parameters of the join that it is a way out of.
-    fn enter(&mut self, way: &Way) {
+    fn enter(&mut self, way: &Way) -> R<()> {
         for (param, own) in &way.others {
             self.known.call(*param, own.id);
+            self.cx.in_place_of(own.id, *param)?;
         }
         let parts = way.parts.iter().map(|(at, bind)| (*at, bind.id));
         self.known.say(way.of, Said::Parts(parts.collect()));
+        Ok(())
     }
 
     /// A jump to `way`, which reads each part of the parameter that it takes apart.
@@ -999,7 +1265,7 @@ impl Forward<'_, '_> {
     /// The part `at` of `whole`, as a local of type `ty`.
     fn read(&mut self, whole: LocalId, at: At, ty: RTy, out: &mut Vec<Line>) -> R<LocalId> {
         let rhs = match self.known.part(whole, at) {
-            Some(part) if self.cx.ty(part)? == ty => {
+            Some(part) if self.cx.stands_for(part, ty)? => {
                 self.uses.gain(part, 1);
                 return Ok(part);
             }
@@ -1020,6 +1286,13 @@ impl Forward<'_, '_> {
             End::TailCall { callee, mut args } => {
                 self.rename(&mut args);
                 let callee = callee.renamed(|l| self.known.name(l));
+                let room = DEEP.saturating_sub(depth);
+                if let Some(put) = self.put_for(callee, &args, room) {
+                    let ty = self.cx.ret;
+                    let (block, _) = self.put(&put, callee, &args, ty, None)?;
+                    return Ok(Next::Walk(block));
+                }
+                let callee = self.by_name(callee);
                 End::TailCall { callee, args }
             }
             End::Jump { to, mut args } => {
@@ -1106,6 +1379,13 @@ impl Forward<'_, '_> {
     ) -> R<Next> {
         if let Some(v) = self.known.variant(scrut)
             && let Some(arm) = arm_for(&mut cases, default.as_deref_mut(), v)
+        {
+            self.cx.count(Rule::KnownVariant);
+            return Ok(Next::Walk(arm.take()));
+        }
+        if let Some(c) = self.known.constant(scrut)
+            && let Some(value) = self.cx.consts.get(c)
+            && let Some(arm) = arm_for_constant(&mut cases, default.as_deref_mut(), c, value)
         {
             self.cx.count(Rule::KnownVariant);
             return Ok(Next::Walk(arm.take()));
@@ -1251,6 +1531,16 @@ fn is_quiet(atom: &Atom) -> bool {
     }
 }
 
+fn is_constant(line: &Line) -> bool {
+    matches!(
+        line,
+        Line::Let {
+            rhs: Atom::Const(_) | Atom::Nil | Atom::Bool(_),
+            ..
+        }
+    )
+}
+
 fn is_comparison(op: PrimOp) -> bool {
     matches!(
         op,
@@ -1310,6 +1600,29 @@ fn arm_for<'e, E>(
         .iter_mut()
         .find(|(keys, _)| keys.contains(&v.variant_idx));
     of.map(|(_, arm)| arm).or(default)
+}
+
+/// The arm that a switch takes for the constant `c`, which is `value`, when it has one.
+fn arm_for_constant<'e, E>(
+    cases: &'e mut Cases<E>,
+    default: Option<&'e mut E>,
+    c: ConstId,
+    value: &Const,
+) -> Option<&'e mut E> {
+    fn find<K, E>(arms: &mut [(Vec<K>, E)], is: impl Fn(&K) -> bool) -> Option<&mut E> {
+        let of = arms.iter_mut().find(|(keys, _)| keys.iter().any(&is));
+        of.map(|(_, arm)| arm)
+    }
+    let found = match (cases, value) {
+        (Cases::Int(arms), Const::Int(n)) => find(arms, |k| k == n),
+        (Cases::Float(arms), Const::Float(x)) => find(arms, |k| *k == FloatKey::new(*x)),
+        (Cases::Text(arms), Const::String(_)) => find(arms, |k| *k == c),
+        (
+            Cases::Variant { .. } | Cases::Int(_) | Cases::Float(_) | Cases::Text(_),
+            Const::Int(_) | Const::Float(_) | Const::String(_) | Const::Binary { .. },
+        ) => return None,
+    };
+    found.or(default)
 }
 
 /// The branch that `end` is and the one of `params` that it is on, or `end` when it is no

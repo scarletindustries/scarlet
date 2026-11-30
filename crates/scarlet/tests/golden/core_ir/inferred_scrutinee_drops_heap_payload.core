@@ -25,7 +25,8 @@ fn main.f() -> :t0
       ret %7
 
 fn main.main() -> :t0
-  tail call fn#2()
+  let %7:t0 = c3
+  ret %7
 
 toplevel:
 fn main.__main__() -> :t5
@@ -35,3 +36,4 @@ where
   c0 = Int(3)
   c1 = Int(0)
   c2 = Int(1)
+  c3 = Int(4)

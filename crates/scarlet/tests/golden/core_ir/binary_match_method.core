@@ -73,7 +73,77 @@ fn main.to_method(%0:t0) -> :t1
 
 fn main.main() -> :t1
   let %1:t0 = c5
-  tail call fn#0(%1)
+  join j0() after
+    let %2:t2 = c0
+    let %3:t0 = c1
+    let %4:t3 = BinaryMatchPrefix(%1, %2, %3)
+    drop %3
+    if %4
+      let %6:t2 = c2
+      let %7:t2 = BinaryBitSize(%1)
+      let %8:t3 = IntEq(%6, %7)
+      if %8
+        drop %1
+        let %9:t1 = ctor 10.0()
+        ret %9
+      else
+        jump j0()
+    else
+      jump j0()
+  join j1() after
+    let %10:t2 = c0
+    let %11:t0 = c3
+    let %12:t3 = BinaryMatchPrefix(%1, %10, %11)
+    drop %11
+    if %12
+      let %14:t2 = c4
+      let %15:t2 = BinaryBitSize(%1)
+      let %16:t3 = IntEq(%14, %15)
+      if %16
+        drop %1
+        let %17:t1 = ctor 10.1()
+        ret %17
+      else
+        jump j1()
+    else
+      jump j1()
+  join j2() after
+    let %18:t2 = c0
+    let %19:t0 = c5
+    let %20:t3 = BinaryMatchPrefix(%1, %18, %19)
+    drop %19
+    if %20
+      let %22:t2 = c2
+      let %23:t2 = BinaryBitSize(%1)
+      let %24:t3 = IntEq(%22, %23)
+      if %24
+        drop %1
+        let %25:t1 = ctor 10.2()
+        ret %25
+      else
+        jump j2()
+    else
+      jump j2()
+  join j3() after
+    let %26:t2 = c0
+    let %27:t0 = c6
+    let %28:t3 = BinaryMatchPrefix(%1, %26, %27)
+    drop %27
+    if %28
+      let %30:t2 = c7
+      let %31:t2 = BinaryBitSize(%1)
+      let %32:t3 = IntEq(%30, %31)
+      if %32
+        drop %1
+        let %33:t1 = ctor 10.3()
+        ret %33
+      else
+        jump j3()
+    else
+      jump j3()
+  let %34:t1 = ctor 10.4(%1)
+  drop %1
+  ret %34
 
 toplevel:
 fn main.__main__() -> :t4

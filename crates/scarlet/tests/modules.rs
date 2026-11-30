@@ -690,3 +690,102 @@ fn values_of_another_modules_types() {
     );
     run_project_outputs(&proj, "run", "main.sca", "39\n1\n");
 }
+
+/// A module's code is a part of no other module's but by way of the standard library: a
+/// call of another module stays a call, whatever it is of. So does a call of a lambda that
+/// the other made. What a module calls of its own, and of the standard library, it has.
+#[test]
+fn code_of_one_module_is_in_no_other() {
+    let proj = Project::new("units");
+    proj.write(
+        "other.sca",
+        "import scarlet/option\n\
+         pub const step = 3\n\
+         pub fn small(n Int) Int { n + step }\n\
+         pub fn once(n Int) Int { own(n) + own(n + 1) }\n\
+         fn own(n Int) Int { option::unwrap(Some(n * 2), 1) }\n\
+         pub fn apply(f fn(Int) Int, n Int) Int { f(n) }\n\
+         pub fn adder(k Int) fn(Int) Int { fn(n) n + k }\n",
+    );
+    proj.write(
+        "main.sca",
+        "import scarlet/result\n\
+         import ./other\n\
+         fn mine(n Int) Int { n * 5 }\n\
+         pub fn main() {\n\
+         \tprintln(other::small(1) + other::small(2))\n\
+         \tprintln(other::once(1))\n\
+         \tprintln(other::apply(fn(n) n + mine(n), 4))\n\
+         \tprintln(other::adder(1)(6))\n\
+         \tprintln(result::unwrap(Ok(mine(7)), 0))\n\
+         }\n",
+    );
+    run_project_outputs(&proj, "run", "main.sca", "9\n6\n24\n7\n35\n");
+    let listed = |named: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_scarlet"))
+            .arg("dis")
+            .arg(proj.dir.join("main.sca"))
+            .args(["--fn", named])
+            .output()
+            .expect("spawn scarlet");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).expect("UTF-8")
+    };
+    // The number and the text of each function, and what it says is in it.
+    let all = listed("");
+    let of = |module: &str, name: &str| {
+        let head = format!("{module}.{name}(");
+        let mut each = all.split("\n; fn#").skip(1);
+        let text = each.find(|f| {
+            let mut lines = f.lines().filter_map(|l| l.strip_prefix("fn "));
+            lines.next().is_some_and(|l| l.contains(&head))
+        });
+        let text = text.unwrap_or_else(|| panic!("no {module}.{name} in {all}"));
+        let number = text.lines().next().expect("its number").to_string();
+        let held = text.lines().find_map(|l| l.strip_prefix("; inlined: "));
+        (number, text, held.unwrap_or_default())
+    };
+    let (_, main, held) = of("main", "main");
+    for name in ["small", "once", "apply", "adder"] {
+        let (number, ..) = of("other", name);
+        assert!(
+            main.contains(&format!("call fn#{number}(")),
+            "{name}: {main}"
+        );
+    }
+    assert!(!held.contains("other."), "{held}");
+    assert!(held.contains("main.mine"), "{held}");
+    assert!(held.contains("scarlet/result.unwrap"), "{held}");
+    let (_, once, held) = of("other", "once");
+    assert!(held.contains("other.own") && held.contains("scarlet/option.unwrap"));
+    assert!(!once.contains("call"), "{once}");
+}
+
+/// A function that reads a module's constant gives the same where it is put in another that
+/// runs as the module is loaded, before the constants behind it are there and after.
+#[test]
+fn a_constant_is_read_when_it_was() {
+    let proj = Project::new("constants_in_order");
+    proj.write(
+        "values.sca",
+        "pub const first = 2\n\
+         pub const second = twice(3)\n\
+         pub const third = sum()\n\
+         fn read() Int { first }\n\
+         fn twice(n Int) Int { read() * n }\n\
+         fn both() Int { read() + second }\n\
+         fn sum() Int { both() + read() }\n\
+         pub fn all() Int { third * 100 + sum() }\n",
+    );
+    proj.write(
+        "main.sca",
+        "import ./values\n\
+         const here = values::all() + 1\n\
+         fn read() Int { here }\n\
+         pub fn main() {\n\
+         \tprintln(read() + read())\n\
+         \tprintln(values::all())\n\
+         }\n",
+    );
+    run_project_outputs(&proj, "run", "main.sca", "2022\n1010\n");
+}

@@ -7,8 +7,13 @@
 //! Each lowered function carries the pool its types index. An [`RTy`] means
 //! nothing without that pool.
 
+use std::collections::BTreeMap;
+
 use crate::TypeId;
 use crate::tivec::TableFull;
+
+/// How many parts of a type that differ [`ResolvedPool::instance`] looks at.
+const INSTANCE_PARTS: usize = 64;
 
 /// The primitive types an operator can be specialised to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +116,9 @@ impl RSlice {
 /// A fully resolved type node. It's `types::TypeNode` without the `Var` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResolvedNode {
-    /// A quantified variable, as an index into the enclosing scheme's list of
-    /// quantified variables. It's rigid, so nothing can solve it to a type, and
-    /// its representation isn't known at compile time.
+    /// A type variable that is left open, by a number that no other in the pool has. It's
+    /// rigid, so nothing can solve it to a type, and its representation isn't known at
+    /// compile time.
     Bound(u32),
     /// `Name(args...)`, identified by `id` alone: a user's `type Parsed` is
     /// not `scarlet/http/h1.Parsed`.
@@ -251,6 +256,98 @@ impl ResolvedPool {
         })
     }
 
+    /// The variable that `t` is, when it is one.
+    pub fn var(&self, t: RTy) -> Result<Option<u32>, ForeignRTy> {
+        Ok(match self.node(t)? {
+            ResolvedNode::Bound(v) => Some(v),
+            ResolvedNode::Con { .. } | ResolvedNode::Fun { .. } | ResolvedNode::Tuple { .. } => {
+                None
+            }
+        })
+    }
+
+    /// Whether everything that this pool says of a value of type `as_is` holds of one of
+    /// type `t`. It does when `as_is` is a variable, of which nothing is known. Otherwise
+    /// it is what the value is that counts, and not what it is made of.
+    pub fn stands_for(&self, t: RTy, as_is: RTy) -> Result<bool, ForeignRTy> {
+        if t == as_is {
+            return Ok(true);
+        }
+        Ok(match (self.node(t)?, self.node(as_is)?) {
+            (_, ResolvedNode::Bound(_)) | (ResolvedNode::Fun { .. }, ResolvedNode::Fun { .. }) => {
+                true
+            }
+            (ResolvedNode::Con { id: a, .. }, ResolvedNode::Con { id: b, .. }) => a == b,
+            (ResolvedNode::Tuple { elems: a }, ResolvedNode::Tuple { elems: b }) => a.len == b.len,
+            (
+                ResolvedNode::Bound(_)
+                | ResolvedNode::Con { .. }
+                | ResolvedNode::Fun { .. }
+                | ResolvedNode::Tuple { .. },
+                ResolvedNode::Con { .. } | ResolvedNode::Fun { .. } | ResolvedNode::Tuple { .. },
+            ) => false,
+        })
+    }
+
+    /// Find in `vars` what the variables in `general` are where it is `t`. A type that has
+    /// a great many parts is not looked through to the end. One that is not found there is
+    /// a type of which nothing is known.
+    pub fn instance(
+        &self,
+        general: RTy,
+        t: RTy,
+        vars: &mut BTreeMap<u32, RTy>,
+    ) -> Result<(), ForeignRTy> {
+        let mut work = vec![(general, t)];
+        let mut left = INSTANCE_PARTS;
+        while let Some((general, t)) = work.pop() {
+            if general == t {
+                continue;
+            }
+            let Some(less) = left.checked_sub(1) else {
+                break;
+            };
+            left = less;
+            let parts = match (self.node(general)?, self.node(t)?) {
+                (ResolvedNode::Bound(v), _) => {
+                    let found = vars.get(&v).copied();
+                    let better = match found {
+                        Some(found) => self.var(found)?.is_some(),
+                        None => true,
+                    };
+                    if better {
+                        vars.insert(v, t);
+                    }
+                    continue;
+                }
+                (
+                    ResolvedNode::Con { id: a, args: x, .. },
+                    ResolvedNode::Con { id: b, args: y, .. },
+                ) if a == b => (x, y),
+                (ResolvedNode::Tuple { elems: x }, ResolvedNode::Tuple { elems: y }) => (x, y),
+                (
+                    ResolvedNode::Fun { params: x, ret: a },
+                    ResolvedNode::Fun { params: y, ret: b },
+                ) => {
+                    work.push((a, b));
+                    (x, y)
+                }
+                (
+                    ResolvedNode::Con { .. }
+                    | ResolvedNode::Fun { .. }
+                    | ResolvedNode::Tuple { .. },
+                    ResolvedNode::Bound(_)
+                    | ResolvedNode::Con { .. }
+                    | ResolvedNode::Fun { .. }
+                    | ResolvedNode::Tuple { .. },
+                ) => continue,
+            };
+            let (x, y) = (self.children(general, parts.0)?, self.children(t, parts.1)?);
+            work.extend(x.iter().copied().zip(y.iter().copied()));
+        }
+        Ok(())
+    }
+
     /// [`PrimIds::prim_of`] against this pool's ids.
     fn as_prim(&self, id: TypeId) -> Option<Prim> {
         self.prims.prim_of(id)
@@ -276,7 +373,8 @@ impl ResolvedPool {
     }
 
     /// Whether a value of type `t` gets a `Drop` where it dies: one that can be a
-    /// cell does. An Int and a String are left to the frame that holds them.
+    /// cell does. An Int and a String are left to the frame that holds them, but for a
+    /// String that the simplifier says is to get one.
     pub fn gets_drop(&self, t: RTy) -> Result<bool, ForeignRTy> {
         Ok(self.repr(t)? == Repr::Counted && self.prim_of(t)?.is_none())
     }

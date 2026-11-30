@@ -8,6 +8,8 @@ use std::fmt::Write as _;
 
 use scarlet_vm::{Audit, OsHost};
 
+mod common;
+
 /// A source of numbers that look random.
 struct Dice(u64);
 
@@ -375,8 +377,15 @@ fn program(seed: u64) -> (String, String) {
     (src, out)
 }
 
-/// What `src` prints.
+/// What `src` prints, which is the same with no function in the place of a call of it.
 fn run(src: &str, audit: Audit) -> String {
+    let out = once(src, audit);
+    let apart = common::apart(src);
+    assert_eq!(once(&apart, audit), out, "{apart}");
+    out
+}
+
+fn once(src: &str, audit: Audit) -> String {
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{:?}\n{src}", result.diagnostics());
     let program = result.into_runnable().expect("a clean compile is runnable");

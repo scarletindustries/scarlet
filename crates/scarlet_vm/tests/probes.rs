@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use scarlet_vm::{Audit, OsHost};
 
+mod common;
+
 /// A source of numbers that look random.
 struct Dice(u64);
 
@@ -800,14 +802,23 @@ fn program(seed: u64) -> (String, String) {
     (src, out)
 }
 
+/// What `src` prints, which is the same with no function in the place of a call of it.
 fn run(src: &str, audit: Audit) -> String {
+    let out = once(src, audit);
+    let apart = common::apart(src);
+    assert_eq!(once(&apart, audit), out, "{apart}");
+    out
+}
+
+fn once(src: &str, audit: Audit) -> String {
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{:?}\n{src}", result.diagnostics());
     let program = result.into_runnable().expect("a clean compile is runnable");
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let ran = scarlet_vm::run(&program, &mut host, audit);
     assert_eq!(ran, Ok(()), "{src}");
-    String::from_utf8(std::mem::take(host.out())).expect("println writes UTF-8")
+    let out = std::mem::take(host.out());
+    String::from_utf8(out).expect("println writes UTF-8")
 }
 
 /// Whatever is read, cut, written and looked up, and whatever is done with what that

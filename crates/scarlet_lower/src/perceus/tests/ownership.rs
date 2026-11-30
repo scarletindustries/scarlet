@@ -1,8 +1,8 @@
 //! A checker of finished Core IR, for tests. It goes along every way through a
 //! function and checks four things. Every local is bound in one place and read
 //! only in its scope. Every jump names a join that is in scope, with as many
-//! arguments as it has parameters, of the same types. Every value that gets a drop
-//! is given up exactly once, and not read after. And a switch has each case once and
+//! arguments as it has parameters, each of a type that may be there. Every value that gets
+//! a drop is given up exactly once, and not read after. And a switch has each case once and
 //! leaves none out, a cell is taken apart only where the case it is in says which
 //! constructor it is, a probe has its operands and a place for what it finds, and what
 //! is joined into a string is a string or gets no drop.
@@ -30,13 +30,16 @@ pub(crate) enum Body {
 
 /// What a function may drop.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Drops {
-    /// Only what has to be given up.
-    Needed,
+pub(crate) enum Drops<'s> {
+    /// Only what has to be given up, with these strings among that.
+    Needed(&'s BTreeSet<LocalId>),
     /// Also a string, once, after its last read. The loader drops a piece of a string when
     /// it is in the next piece.
     Pieces,
 }
+
+/// What is given up in a function that nothing was put in.
+pub(crate) const NEEDED: Drops<'static> = Drops::Needed(&BTreeSet::new());
 
 /// How many fields each constructor of a type has, which is none when the type has
 /// no constructors.
@@ -48,7 +51,7 @@ pub(crate) fn check(
     fields: Fields<'_>,
     f: &CoreFn,
     body: Body,
-    drops: Drops,
+    drops: Drops<'_>,
 ) -> Result<(), String> {
     let mut walk = Walk {
         pool,
@@ -113,7 +116,7 @@ struct Walk<'p> {
     pool: &'p ResolvedPool,
     fields: Fields<'p>,
     body: Body,
-    drops: Drops,
+    drops: Drops<'p>,
     ret: RTy,
     types: BTreeMap<LocalId, RTy>,
     /// The joins in scope.
@@ -127,7 +130,9 @@ struct Walk<'p> {
 impl Walk<'_> {
     fn gets_drop(&self, l: LocalId) -> Result<bool, String> {
         let ty = self.types.get(&l).ok_or(format!("{l} is bound nowhere"))?;
-        self.pool.gets_drop(*ty).map_err(|e| e.to_string())
+        let drop = self.pool.gets_drop(*ty).map_err(|e| e.to_string())?;
+        let string = matches!(self.drops, Drops::Needed(all) if all.contains(&l));
+        Ok(drop || string)
     }
 
     fn bind(&mut self, b: &CoreBind, at: &mut State) -> Result<(), String> {
@@ -160,6 +165,12 @@ impl Walk<'_> {
         Ok(())
     }
 
+    /// Whether `l` may be where a value of type `ty` is.
+    fn stands_for(&self, l: LocalId, ty: RTy) -> Result<bool, String> {
+        let of = self.types.get(&l).ok_or(format!("{l} is bound nowhere"))?;
+        self.pool.stands_for(*of, ty).map_err(|e| e.to_string())
+    }
+
     fn is_string(&self, l: LocalId) -> Result<bool, String> {
         let ty = self.types.get(&l).ok_or(format!("{l} is bound nowhere"))?;
         let prim = self.pool.prim_of(*ty).map_err(|e| e.to_string())?;
@@ -179,7 +190,7 @@ impl Walk<'_> {
             }
         } else if *op == PrimOp::StringConcatMany {
             for l in args {
-                fits &= !self.gets_drop(*l)?;
+                fits &= self.is_string(*l)? || !self.gets_drop(*l)?;
             }
         } else {
             return Ok(());
@@ -338,7 +349,7 @@ impl Walk<'_> {
                 CoreExpr::NoArm => return Ok(()),
                 CoreExpr::Ret(value) => {
                     at.read(*value, self)?;
-                    if self.types.get(value) != Some(&self.ret) {
+                    if !self.stands_for(*value, self.ret)? {
                         return Err(format!("{value} is returned and is of another type"));
                     }
                     return self.nothing_but(&at, &Set::from([*value]), "a return");
@@ -353,8 +364,11 @@ impl Walk<'_> {
                     args.iter().try_for_each(|l| at.read(*l, self))?;
                     let join = self.joins.get(to).ok_or(format!("{to} is not in scope"))?;
                     self.reached.insert(*to);
-                    let types: Vec<RTy> = args.iter().map(|l| self.types[l]).collect();
-                    if types != join.params {
+                    let mut fit = args.len() == join.params.len();
+                    for (l, param) in args.iter().zip(&join.params) {
+                        fit &= self.stands_for(*l, *param)?;
+                    }
+                    if !fit {
                         return Err(format!("{to} is given other arguments than it takes"));
                     }
                     // An argument the continuation reads too is shared with it.

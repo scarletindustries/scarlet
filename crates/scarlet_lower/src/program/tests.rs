@@ -123,11 +123,54 @@ fn a_type_is_a_word_by_its_constructors() {
     ];
     for (types, repr) in [(&words[..], Repr::Word), (&counted[..], Repr::Counted)] {
         for t in types {
-            let rty = ids.rty(t).unwrap();
+            let rty = ids.rty(&ModuleKey::main(), t).unwrap();
             assert_eq!(ids.pool().repr(rty), Ok(repr), "{t}");
             // It is the same when it is asked for again.
-            assert_eq!(ids.rty(t), Ok(rty), "{t}");
+            assert_eq!(ids.rty(&ModuleKey::main(), t), Ok(rty), "{t}");
         }
+    }
+}
+
+/// A variable is one of the module it is in, whatever its id there. What holds none is
+/// the same type in every module.
+#[test]
+fn a_type_variable_is_its_module_s_own() {
+    let defs = Defs(vec![variants("One", &[0], true), external("Array")]);
+    let mut ids = Ids::new(&defs);
+    let var = |id| {
+        Type::Var(TypeVar {
+            id,
+            name: None,
+            constraint: None,
+        })
+    };
+    let one = named("One", &[]);
+    let holds = |of: &Type| {
+        [
+            of.clone(),
+            named("Array", std::slice::from_ref(of)),
+            Type::tuple(vec![one.clone(), of.clone()]),
+            Type::function(vec![of.clone()], one.clone()),
+            Type::function(vec![], of.clone()),
+        ]
+    };
+    let modules = [ModuleKey::main(), name("One").module().clone()];
+    let mut got = BTreeSet::new();
+    let mut vars = BTreeSet::new();
+    for m in &modules {
+        for id in [0, 7] {
+            for t in holds(&var(id)) {
+                let rty = ids.rty(m, &t).unwrap();
+                assert!(got.insert(rty), "{t} is another's too");
+                assert_eq!(ids.rty(m, &t), Ok(rty), "{t}");
+            }
+            let rty = ids.rty(m, &var(id)).unwrap();
+            assert!(vars.insert(ids.pool().var(rty).unwrap().unwrap()));
+        }
+    }
+    for t in holds(&one) {
+        let [a, b] = [0, 1].map(|m| ids.rty(&modules[m], &t).unwrap());
+        assert_eq!(a, b, "{t}");
     }
 }
 
@@ -149,7 +192,7 @@ fn a_type_that_nothing_says_anything_of_is_an_error() {
             Type::function(Vec::new(), t),
         ];
         for t in all {
-            assert_eq!(ids.rty(&t), why, "{t}");
+            assert_eq!(ids.rty(&ModuleKey::main(), &t), why, "{t}");
         }
         assert_eq!(ids.ctor_ref(&name(missing), 0).err(), why.err());
     }

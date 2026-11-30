@@ -1,28 +1,32 @@
 use super::tree::{Apart, Boxes};
 use super::*;
+use crate::perceus::perceus;
 use crate::testkit::{
     bind, bound, func, iff, join, jump, local, ownership, probe, ret, switch_on, tail_call, vref,
 };
 use crate::{
-    Atom, Callee, CaptureIdx, Cases, Const, ConstId, CoreFn, FuncIdx, GlobalSlot, Load, PrimOp,
-    ProbeOp, VariantRef,
+    Atom, Callee, CaptureIdx, Cases, Const, ConstId, CoreFn, FloatKey, FuncIdx, GlobalSlot, Load,
+    PrimOp, ProbeOp, VariantRef,
 };
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
 
+mod inlined;
 mod programs;
 mod random;
 
-/// Simplify `f`, and give `each` the function after each walk over it.
+/// Simplify `f` with what `host` gives, and give `each` the function after each walk over
+/// it, with the type of every local and the strings that get a drop.
 fn walks(
     around: Around<'_>,
     consts: &mut Consts,
     f: &mut Lowered,
     body: Body,
-    each: &mut impl FnMut(&CoreFn, &TiVec<LocalId, RTy>),
-) -> Simplified {
+    host: Option<Host<'_>>,
+    each: &mut impl FnMut(&CoreFn, &TiVec<LocalId, RTy>, &BTreeSet<LocalId>),
+) -> Done {
     let (params, ret_ty) = (f.core.params.clone(), f.core.ret_ty);
-    let mut simplifier = Simplifier::new(around, consts, f, body).expect("it is well made");
+    let mut simplifier = Simplifier::new(around, consts, f, body, host).expect("it is well made");
     for _ in 0..WALKS {
         let more = simplifier.walk().expect("it is well made");
         let body = simplifier.body.take().expr(&mut Boxes::default());
@@ -33,14 +37,15 @@ fn walks(
             body,
             ret_ty,
         };
-        each(&core, simplifier.cx.locals);
+        each(&core, simplifier.cx.locals, simplifier.cx.strings);
         if !more {
             break;
         }
     }
-    let done = simplifier.cx.done;
+    let Cx { done, host, .. } = simplifier.cx;
+    let has = host.map(Host::has).unwrap_or_default();
     f.core.body = simplifier.body.expr(&mut simplifier.boxes);
-    done
+    Done { rules: done, has }
 }
 
 const INT: RTy = RTy(0);
@@ -63,6 +68,12 @@ const S2: RTy = RTy(11);
 const MANY: RTy = RTy(12);
 /// One with a constructor of forty fields.
 const WIDE: RTy = RTy(13);
+/// A type variable.
+const VAR: RTy = RTy(14);
+/// A function of an Int.
+const FUN: RTy = RTy(15);
+/// Another type variable.
+const VAR2: RTy = RTy(16);
 
 const OF_V: TypeId = TypeId(20);
 const OF_S: TypeId = TypeId(21);
@@ -99,6 +110,9 @@ fn pool() -> ResolvedPool {
     assert_eq!(p.mk_con(OF_S2, Repr::Counted, &[]), Ok(S2));
     assert_eq!(p.mk_con(OF_MANY, Repr::Word, &[]), Ok(MANY));
     assert_eq!(p.mk_con(OF_WIDE, Repr::Counted, &[]), Ok(WIDE));
+    assert_eq!(p.mk_bound(0), Ok(VAR));
+    assert_eq!(p.mk_fun(&[INT], ANY), Ok(FUN));
+    assert_eq!(p.mk_bound(1), Ok(VAR2));
     p
 }
 
@@ -203,6 +217,7 @@ fn consts() -> Consts {
         Const::String("x".repeat(513)),
         Const::String("y".repeat(256)),
         Const::String("z".repeat(257)),
+        Const::Float(-0.0),
     ] {
         consts.add(c).expect("there is room");
     }
@@ -268,21 +283,29 @@ fn lowered(core: CoreFn) -> Lowered {
         core,
         locals: types.into_iter().collect(),
         joins,
+        strings: BTreeSet::new(),
+        walked_back: false,
     }
 }
 
 /// `core` with its drops, which has to pass the ownership checker.
-fn counted(pool: &ResolvedPool, locals: &TiVec<LocalId, RTy>, core: &CoreFn, body: Body) -> CoreFn {
+fn counted(
+    pool: &ResolvedPool,
+    locals: &TiVec<LocalId, RTy>,
+    strings: &BTreeSet<LocalId>,
+    core: &CoreFn,
+    body: Body,
+) -> CoreFn {
     let reached = core.body.always_reached();
     let core = core.clone();
-    let core = crate::perceus::perceus(pool, &shapes(), locals, &reached, core);
+    let core = perceus(pool, &shapes(), locals, &reached, strings, core);
     let core = core.expect("it has drops");
     let body = match body {
         Body::Function => ownership::Body::Function,
         Body::Toplevel => ownership::Body::Toplevel,
     };
-    let needed = ownership::Drops::Needed;
-    let checked = ownership::check(pool, &fields, &core, body, needed);
+    let drops = ownership::Drops::Needed(strings);
+    let checked = ownership::check(pool, &fields, &core, body, drops);
     assert_eq!(checked, Ok(()), "{core}");
     core
 }
@@ -300,10 +323,10 @@ fn simple_as(core: CoreFn, body: Body) -> Simple {
         shapes: &shapes,
     };
     let mut f = lowered(core);
-    let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
-        counted(&pool, locals, core, body);
+    let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, strings: &BTreeSet<LocalId>| {
+        counted(&pool, locals, strings, core, body);
     };
-    let done = walks(around, &mut consts, &mut f, body, &mut check);
+    let done = walks(around, &mut consts, &mut f, body, None, &mut check).rules;
     let core = f.core;
     Simple { core, consts, done }
 }
@@ -349,15 +372,29 @@ fn a_copy_is_the_local_it_is_of_when_their_types_are_the_same() {
     let got = simple(&[(0, ANY)], body, ANY);
     assert_eq!(lines(&got), ["let %3 = call fn#0(%0, %0)", "ret %3"]);
     assert_eq!(got.done.to_string(), "copy 2");
-    // A value of one type is another local than the same one of another.
-    let body = all(
-        vec![(1, V2, Atom::Local(local(0))), (2, V2, call(0, &[1]))],
-        ret(2),
-    );
-    let got = simple(&[(0, V)], body, V2);
-    let want = ["let %1 = %0", "let %2 = call fn#0(%1)", "ret %2"];
-    assert_eq!(lines(&got), want);
-    assert_eq!(got.done.to_string(), "nothing");
+    // A value of one type is another local than the same one of another, unless nothing
+    // is known of the other, or what is known of both is the same.
+    for (ty, as_is, same) in [
+        (V, S2, false),
+        (V, V2, true),
+        (V, VAR, true),
+        (VAR, V, false),
+    ] {
+        let body = all(
+            vec![(1, as_is, Atom::Local(local(0))), (2, ANY, call(0, &[1]))],
+            ret(2),
+        );
+        let got = simple(&[(0, ty)], body, ANY);
+        let (want, done) = match same {
+            true => (vec!["let %2 = call fn#0(%0)", "ret %2"], "copy 1"),
+            false => (
+                vec!["let %1 = %0", "let %2 = call fn#0(%1)", "ret %2"],
+                "nothing",
+            ),
+        };
+        assert_eq!(lines(&got), want);
+        assert_eq!(got.done.to_string(), done);
+    }
 }
 
 #[test]
@@ -379,7 +416,7 @@ fn a_part_is_what_its_value_was_made_of() {
     let body = all(
         vec![
             (1, S, made(s(), &[0, 0])),
-            (2, V2, part(1, 1)),
+            (2, S2, part(1, 1)),
             (3, ANY, call(0, &[2])),
         ],
         ret(3),
@@ -477,7 +514,7 @@ fn one_of_another_type_is_worked_out_again() {
     let body = all(
         vec![
             (10, V, part(0, 1)),
-            (11, V2, part(0, 1)),
+            (11, S2, part(0, 1)),
             (12, ANY, call(0, &[10, 11])),
         ],
         ret(12),
@@ -1036,14 +1073,71 @@ fn a_value_that_is_made_again_is_the_one_it_was() {
     let body = all(parts(0, 2, part), both);
     let got = lines(&simple(&[(0, S), (1, BOOL)], body, S));
     assert!(!made_again(&got), "{got:?}");
-    // With another type it is a copy.
+    // So it is where that type has other arguments.
     let retyped = switch(
         0,
         vec![(vec![2], with(parts(0, 2, part), V2, made(v(2), &[20, 21])))],
         Some(all(vec![(31, V2, made(v(1), &[]))], ret(31))),
     );
     let got = lines(&simple(&[(0, V)], retyped, V2));
-    assert_eq!(got[2..4], ["    let %30 = %0", "    ret %30"]);
+    assert_eq!(got[2], "    ret %0");
+    // So it is where the parts are known, when the other is made for something else too, or
+    // in the same branch. What is only there for its parts is not made for this.
+    let again = |of: u32| {
+        vec![
+            (20, INT, part(of, 0)),
+            (21, ANY, part(of, 1)),
+            (30, S, made(s(), &[20, 21])),
+        ]
+    };
+    let first = || vec![(10, S, made(s(), &[0, 1]))];
+    let here = all(first().into_iter().chain(again(10)).collect(), ret(30));
+    let params = [(0, INT), (1, ANY), (2, BOOL)];
+    let got = lines(&simple(&params, here, S));
+    assert_eq!(got, ["let %10 = ctor 21.0(%0, %1)", "ret %10"]);
+    let arm = all(again(10), ret(30));
+    let in_arm = |other| all(first(), iff(2, arm.clone(), other));
+    let ctors = |e| {
+        simple(&params, e, S)
+            .core
+            .body
+            .to_string()
+            .matches("ctor")
+            .count()
+    };
+    assert_eq!(ctors(in_arm(ret(10))), 1);
+    let only_parts = all(
+        vec![(40, INT, part(10, 0)), (41, S, call(0, &[40]))],
+        ret(41),
+    );
+    let got = lines(&simple(&params, in_arm(only_parts), S));
+    assert_eq!(got[0], "if %2", "{got:?}");
+    assert_eq!(got.iter().filter(|l| l.contains("ctor")).count(), 1);
+    // And where one part is read and the other is known of an update.
+    let updated = vec![(10, S, update(3, s(), &[(0, 0)]))];
+    let arm = all(again(10), ret(30));
+    let other = all(vec![(41, S, call(0, &[0]))], ret(41));
+    let body = all(updated, iff(2, arm, other));
+    let with_s: Vec<_> = params.into_iter().chain([(3, S)]).collect();
+    let got = lines(&simple(&with_s, body, S));
+    assert!(!got.iter().any(|l| l.contains("ctor")), "{got:?}");
+    // A value that a jump has passed in parts is not there.
+    let known = |id: u32| all(vec![(id, S, made(s(), &[0, 1]))], jump(0, &[id]));
+    let arms = vec![(vec![0], all(again(5), ret(30)))];
+    let on = switch_on(5, Cases::Variant { ty: OF_S, arms }, None);
+    let body = join(0, vec![bind(5, S)], iff(2, known(50), known(60)), on);
+    let got = lines(&simple(&params, body, S));
+    assert_eq!(
+        got.iter().filter(|l| l.contains("ctor")).count(),
+        1,
+        "{got:?}"
+    );
+    // A part that was read in front of the branch and is read again in it is read in it.
+    let read = vec![(40, INT, part(3, 0)), (42, ANY, call(1, &[40]))];
+    let arm = all(again(3), ret(30));
+    let other = all(vec![(41, S, call(0, &[0]))], ret(41));
+    let got = lines(&simple(&with_s, all(read, iff(2, arm, other)), S));
+    assert!(!got.iter().any(|l| l.contains("ctor")), "{got:?}");
     // A tuple of as many elements, and no more.
     let body = with(parts(0, 2, elem), PAIR, tuple(&[20, 21]));
     assert_eq!(lines(&simple(&[(0, TRIPLE)], body, PAIR)).len(), 4);
@@ -1189,7 +1283,7 @@ fn a_tuple_that_is_taken_apart_is_passed_in_parts() {
     let reads = vec![
         (7, INT, elem(5, 0)),
         (8, INT, elem(5, 0)),
-        (9, V2, elem(5, 1)),
+        (9, S2, elem(5, 1)),
         (20, ANY, call(0, &[7, 8, 9])),
     ];
     let body = join(
@@ -1460,10 +1554,10 @@ fn a_join_has_few_ways_past_it() {
     let params = vec![bind(1, ANY), bind(2, INT)];
     let mut f = lowered(func(params, body, ANY));
     let mut first = None;
-    let mut each = |core: &CoreFn, _: &TiVec<LocalId, RTy>| {
+    let mut each = |core: &CoreFn, _: &TiVec<LocalId, RTy>, _: &BTreeSet<LocalId>| {
         first.get_or_insert_with(|| core.body.to_string());
     };
-    walks(around, &mut consts, &mut f, Body::Function, &mut each);
+    walks(around, &mut consts, &mut f, Body::Function, None, &mut each);
     let text = first.expect("it is walked once");
     assert_eq!(text.matches("join").count(), 5, "{text}");
     assert_eq!(text.matches("switch %5").count(), 1, "{text}");
@@ -1471,6 +1565,136 @@ fn a_join_has_few_ways_past_it() {
         let call = format!("call fn#{}(", 100 + i);
         assert_eq!(text.matches(&call).count(), 1, "{text}");
     }
+}
+
+/// A switch on a constant goes on with what is done for it, and with the rest where it is
+/// none of the cases.
+#[test]
+fn a_switch_on_a_constant_is_taken_out() {
+    let arm = |id: u32| all(vec![(id, ANY, call(id, &[]))], ret(id));
+    let cases = |of: u32| -> [Cases; 3] {
+        // 0, 1 and 8 are constants 0 to 2, 0.0 is constant 3 and "ab" is constant 4.
+        let ints = vec![(vec![7, 1], arm(10)), (vec![8], arm(11))];
+        let other = f64::from(of) + 1.0;
+        let floats = vec![
+            (vec![FloatKey::new(other)], arm(10)),
+            (vec![FloatKey::new(0.0)], arm(11)),
+        ];
+        let texts = vec![(vec![ConstId(8)], arm(10)), (vec![ConstId(4)], arm(11))];
+        [Cases::Int(ints), Cases::Float(floats), Cases::Text(texts)]
+    };
+    let taken = |c: u32, ty: RTy, cases: Cases, default: Option<CoreExpr>| {
+        let body = all(vec![(1, ty, constant(c))], switch_on(1, cases, default));
+        let got = simple(&[], body, ANY);
+        let done = got.done.to_string();
+        (lines(&got)[0].clone(), done)
+    };
+    let [ints, floats, texts] = cases(0);
+    let one = "known variant 1, dead 1";
+    for (c, ty, of, want) in [
+        (1, INT, ints.clone(), 10),
+        (2, INT, ints.clone(), 11),
+        (0, INT, ints.clone(), 12),
+        (3, FLOAT, floats.clone(), 11),
+        // The two zeros are one key.
+        (12, FLOAT, floats.clone(), 11),
+        (4, STRING, texts.clone(), 11),
+        (8, STRING, texts.clone(), 10),
+        (9, STRING, texts.clone(), 12),
+    ] {
+        let (line, done) = taken(c, ty, of, Some(arm(12)));
+        assert_eq!(line, format!("let %{want} = call fn#{want}()"));
+        assert_eq!(done, one);
+    }
+    // One that is a constant of another kind says nothing.
+    let (line, done) = taken(3, INT, ints, Some(arm(12)));
+    assert_eq!((line.as_str(), done.as_str()), ("let %1 = c3", "nothing"));
+    let (line, done) = taken(1, FLOAT, floats, Some(arm(12)));
+    assert_eq!((line.as_str(), done.as_str()), ("let %1 = c1", "nothing"));
+    let (line, done) = taken(1, STRING, texts, Some(arm(12)));
+    assert_eq!((line.as_str(), done.as_str()), ("let %1 = c1", "nothing"));
+}
+
+/// Where only constants are between a join and the branch on what it gives, they go in
+/// front of it, and its jumps go past the branch. Anything else stays where it is.
+#[test]
+fn constants_are_in_front_of_a_join() {
+    let gives = |id: u32| {
+        let some = all(vec![(id, V, made(v(2), &[2, 1]))], jump(0, &[id]));
+        let none = all(vec![(id + 1, V, made(v(1), &[]))], jump(0, &[id + 1]));
+        iff(0, some, none)
+    };
+    let params = [(0, BOOL), (1, ANY), (2, INT)];
+    let between = [
+        (30, INT, constant(1)),
+        (31, BOOL, Atom::Bool(true)),
+        (32, ANY, Atom::Nil),
+    ];
+    let reads = |more: Vec<(u32, RTy, Atom)>, branch: CoreExpr| {
+        let lets = between.iter().cloned().chain(more).collect();
+        let body = join(0, vec![bind(5, V)], gives(10), all(lets, branch));
+        simple(&params, body, ANY)
+    };
+    let arm = |id: u32, of: &[u32]| all(vec![(id, ANY, call(id, of))], ret(id));
+    let branch = || {
+        let first = all(vec![(40, INT, part(5, 0))], arm(41, &[40, 30, 31]));
+        switch(5, vec![(vec![2], first)], Some(arm(42, &[30, 32])))
+    };
+    let got = reads(vec![], branch());
+    let text = got.core.body.to_string();
+    assert!(!text.contains("ctor"), "{text}");
+    assert!(got.done.to_string().contains("threaded 2"), "{text}");
+    // So is the branch in the body of the next join.
+    let inner = join(
+        1,
+        vec![bind(50, ANY)],
+        switch(
+            5,
+            vec![(
+                vec![2],
+                all(
+                    vec![(40, INT, part(5, 0)), (41, ANY, call(41, &[40, 30]))],
+                    jump(1, &[41]),
+                ),
+            )],
+            Some(all(vec![(42, ANY, call(42, &[31]))], jump(1, &[42]))),
+        ),
+        arm(43, &[50, 32]),
+    );
+    let got = reads(vec![], inner);
+    assert!(!got.core.body.to_string().contains("ctor"));
+    // What does anything, reads what the join gives, or is another's branch, stays.
+    for more in [
+        vec![(33, ANY, call(33, &[]))],
+        vec![(33, INT, prim(PrimOp::IntAdd, &[2, 2]))],
+    ] {
+        let got = reads(more, branch());
+        assert!(got.core.body.to_string().contains("ctor"));
+    }
+    let other = switch(
+        3,
+        vec![(vec![2], arm(44, &[5, 30]))],
+        Some(arm(45, &[5, 32])),
+    );
+    let lets = between.to_vec();
+    let body = join(0, vec![bind(5, V)], gives(10), all(lets, other));
+    let with_v: Vec<_> = params.into_iter().chain([(3, V)]).collect();
+    let got = simple(&with_v, body, ANY);
+    assert!(lines(&got)[0].starts_with("join j0"));
+    assert!(!got.done.to_string().contains("moved"));
+    // So does what is in front of a join that branches on something else.
+    let other = join(
+        1,
+        vec![bind(50, V)],
+        iff(
+            0,
+            jump(1, &[5]),
+            all(vec![(51, V, call(51, &[]))], jump(1, &[51])),
+        ),
+        arm(43, &[50, 30]),
+    );
+    let got = reads(vec![], other);
+    assert!(!got.done.to_string().contains("moved"));
 }
 
 /// There are no ways past a switch of many cases.
@@ -1518,8 +1742,8 @@ fn an_arm_is_looked_through_once() {
     };
     let params = vec![bind(1, ANY), bind(2, INT)];
     let mut f = lowered(func(params, join(0, vec![bind(5, V)], body, cont), ANY));
-    let outcome = simplify(around, &mut consts, &mut f, Body::Function);
-    let Ok(Outcome::Done(done)) = outcome else {
+    let outcome = simplify(around, &mut consts, &mut f, Body::Function, None);
+    let Ok(Outcome::Done(Done { rules: done, .. })) = outcome else {
         panic!("it is well made");
     };
     assert_eq!(done.to_string(), "nothing");
@@ -1841,7 +2065,7 @@ fn a_function_that_would_hold_too_much_is_full() {
             shapes: &shapes,
         };
         let mut f = lowered(of(n));
-        simplify(around, &mut consts, &mut f, Body::Function).expect("it is well made")
+        simplify(around, &mut consts, &mut f, Body::Function, None).expect("it is well made")
     };
     assert!(matches!(outcome(90), Outcome::Done(_)));
     assert!(matches!(outcome(110), Outcome::Full));
@@ -1879,8 +2103,8 @@ fn no_stack_is_used_for_a_functions_length() {
             shapes: &shapes,
         };
         let mut f = lowered(func(vec![bind(0, ANY)], rest, ANY));
-        let outcome = simplify(around, &mut consts, &mut f, Body::Function);
-        let Ok(Outcome::Done(done)) = outcome else {
+        let outcome = simplify(around, &mut consts, &mut f, Body::Function, None);
+        let Ok(Outcome::Done(Done { rules: done, .. })) = outcome else {
             panic!("it is well made");
         };
         let mut e = f.core.body;
@@ -1936,14 +2160,14 @@ fn a_function_that_is_not_well_made_is_refused() {
         body: Box::new(ret(1)),
     };
     let mut f = lowered(func(vec![bind(0, ANY), bind(1, ANY)], drop, ANY));
-    let got = simplify(around, &mut consts, &mut f, Body::Function);
+    let got = simplify(around, &mut consts, &mut f, Body::Function, None);
     let why = got.err().expect("it is refused");
     assert_eq!(why, InternalLinkError::DropsGiven(local(0)).into());
     // So is one with a jump that nothing takes, or that passes something else than what
     // is taken.
     let refused = |f: &mut Lowered| {
         let mut consts = super::tests::consts();
-        let got = simplify(around, &mut consts, f, Body::Function);
+        let got = simplify(around, &mut consts, f, Body::Function, None);
         got.err().expect("it is refused")
     };
     let body = join(0, vec![bind(1, ANY)], jump(0, &[0, 0]), ret(1));
@@ -1973,7 +2197,7 @@ fn a_function_that_is_not_well_made_is_refused() {
     // So is one with a local that has no type.
     let body = all(vec![(1, ANY, Atom::Local(local(77)))], ret(1));
     let mut f = lowered(func(vec![bind(0, ANY)], body, ANY));
-    let got = simplify(around, &mut consts, &mut f, Body::Function);
+    let got = simplify(around, &mut consts, &mut f, Body::Function, None);
     let why = got.err().expect("it is refused");
     assert_eq!(why, InternalLinkError::UntypedLocal(local(77)).into());
 }

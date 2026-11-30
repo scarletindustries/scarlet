@@ -58,6 +58,24 @@ impl Uses {
         self.all.gain(l, n);
     }
 
+    /// Note that one use of `l` is there no more.
+    pub(super) fn lose(&mut self, l: LocalId) {
+        if let Some(n) = self.all.slot(l) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
+    /// Note what `let bind = rhs` reads.
+    pub(super) fn reads(&mut self, bind: &CoreBind, rhs: &Atom) {
+        if let Atom::PrimOp { op, args } = rhs
+            && let (Some(at), [of]) = (At::of(*op), args.as_slice())
+        {
+            self.part(*of, at, bind.ty);
+        } else {
+            rhs.for_each_operand(|l| self.gain(l, 1));
+        }
+    }
+
     /// Whether parts of `l` are all that is read of it.
     pub(super) fn only_parts(&self, l: LocalId) -> bool {
         self.all.n(l) > 0 && self.all.n(l) == self.parts.n(l)
@@ -100,8 +118,18 @@ impl Uses {
 
 /// Walk over `body`, in which each join has so many `jumps` or fewer.
 pub(super) fn walk(cx: &mut Cx<'_>, body: Block, jumps: Each<u32>) -> (Block, Found) {
+    go(cx, body, jumps, true)
+}
+
+/// Find the same of `body`, and leave it as it is.
+pub(super) fn look(cx: &mut Cx<'_>, body: Block) -> (Block, Found) {
+    go(cx, body, Each::new(), false)
+}
+
+fn go(cx: &mut Cx<'_>, body: Block, jumps: Each<u32>, changes: bool) -> (Block, Found) {
     let mut walk = Back {
         cx,
+        changes,
         found: Found::default(),
         jumps,
         kept: Each::new(),
@@ -114,8 +142,10 @@ pub(super) fn walk(cx: &mut Cx<'_>, body: Block, jumps: Each<u32>) -> (Block, Fo
 
 struct Back<'b, 's> {
     cx: &'b mut Cx<'s>,
+    /// Whether it may leave anything out.
+    changes: bool,
     found: Found,
-    /// How many jumps each join had at most.
+    /// How many jumps each join had at most. One that is not known has none.
     jumps: Each<u32>,
     /// How many are in what is written.
     kept: Each<u32>,
@@ -167,11 +197,12 @@ impl Back<'_, '_> {
         for line in block.lines.into_iter().rev() {
             match line {
                 Line::Let { bind, rhs } => {
-                    if self.found.uses.all(bind.id) == 0 && has_no_effect(&rhs) {
+                    let read = self.found.uses.all(bind.id) > 0;
+                    if self.changes && !read && has_no_effect(&rhs) {
                         self.cx.count(Rule::Dead);
                         continue;
                     }
-                    self.reads(&bind, &rhs);
+                    self.found.uses.reads(&bind, &rhs);
                     out.lines.push(Line::Let { bind, rhs });
                 }
                 Line::SetGlobal { slot, value } => {
@@ -187,22 +218,11 @@ impl Back<'_, '_> {
         out
     }
 
-    fn reads(&mut self, bind: &CoreBind, rhs: &Atom) {
-        let uses = &mut self.found.uses;
-        if let Atom::PrimOp { op, args } = rhs
-            && let (Some(at), [of]) = (At::of(*op), args.as_slice())
-        {
-            uses.part(*of, at, bind.ty);
-        } else {
-            rhs.for_each_operand(|l| uses.gain(l, 1));
-        }
-    }
-
     /// A join whose body is `body` and what comes behind it, or what takes its place.
     fn join(&mut self, id: JoinId, of: Cont, body: Block, depth: u32) -> Walked {
         let Cont { mut params, walked } = of;
         let uses = &self.found.uses;
-        if params.iter().any(|p| uses.all(p.id) == 0) {
+        if self.changes && params.iter().any(|p| uses.all(p.id) == 0) {
             let read: Vec<bool> = params.iter().map(|p| uses.all(p.id) > 0).collect();
             params.retain(|p| uses.all(p.id) > 0);
             self.read.insert(id, read);
@@ -228,7 +248,7 @@ impl Back<'_, '_> {
         if self.found.branched_to.get(id) == Some(&true) {
             self.branches_to(&walked);
         }
-        if self.kept.n(id) == 0 {
+        if self.changes && self.kept.n(id) == 0 {
             self.cx.count(Rule::Dead);
             return body;
         }

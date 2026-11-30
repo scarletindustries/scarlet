@@ -1,5 +1,5 @@
 use super::*;
-use crate::testkit::ownership::{Body, Drops};
+use crate::testkit::ownership::{Body, Drops, NEEDED};
 use crate::testkit::{
     FIELDS, bind, bound, ctor, field, func, iff, join, jump, local, ownership, probe, ret, switch,
     switch_on, tail_call, variant,
@@ -75,7 +75,14 @@ fn run(
     locals: &TiVec<LocalId, RTy>,
     f: CoreFn,
 ) -> Result<CoreFn, InternalLinkError> {
-    super::perceus(pool, &shapes(), locals, &f.body.always_reached(), f)
+    super::perceus(
+        pool,
+        &shapes(),
+        locals,
+        &f.body.always_reached(),
+        &BTreeSet::new(),
+        f,
+    )
 }
 
 /// Type 0 is the one that the tests' constructors are of.
@@ -98,7 +105,7 @@ fn perceus(pool: &ResolvedPool, f: CoreFn) -> CoreFn {
 
 /// The checker finds nothing wrong with `f`.
 fn checked(pool: &ResolvedPool, f: &CoreFn, body: Body) {
-    let needed = Drops::Needed;
+    let needed = NEEDED;
     ownership::check(pool, &fields, f, body, needed).unwrap_or_else(|why| panic!("{why}\n{f}"));
 }
 
@@ -1423,7 +1430,7 @@ fn every_way_gives_up_each_value_once() {
     let mut seen = [0; 8];
     functions(|seed, p, f| {
         let got = perceus(p, f.clone());
-        let checked = ownership::check(p, &fields, &got, Body::Function, Drops::Needed);
+        let checked = ownership::check(p, &fields, &got, Body::Function, NEEDED);
         assert_eq!(checked, Ok(()), "{seed}:\n{got}");
         let plain = without_unread(f);
         let plain_got = perceus(p, plain.clone());
@@ -1484,6 +1491,7 @@ fn what_is_live_around_a_join_is_found_either_way() {
         let types = types_of(f);
         let shapes = shapes();
         let mut cx = Perceus {
+            strings: &BTreeSet::new(),
             pool: p,
             shapes: &shapes,
             locals: &types,
@@ -1633,7 +1641,7 @@ fn a_probe_that_is_wrong_is_found() {
     };
     let is_wrong = |body: CoreExpr| {
         let f = func(vec![bind(0, t), bind(1, int)], body, t);
-        ownership::check(&p, &fields, &f, Body::Function, Drops::Needed).is_err()
+        ownership::check(&p, &fields, &f, Body::Function, NEEDED).is_err()
     };
     let get = |args: &[u32], found: Option<CoreBind>, hit, miss| {
         probe(ProbeOp::ArrayGet, args, found, hit, miss)
@@ -1679,7 +1687,7 @@ fn a_join_that_is_wrong_is_found() {
         ownership::check(&p, &fields, &f, Body::Function, drops)
     };
     let is_right = |body: CoreExpr| {
-        let [a, b] = [Drops::Pieces, Drops::Needed].map(|drops| check(body.clone(), drops));
+        let [a, b] = [Drops::Pieces, NEEDED].map(|drops| check(body.clone(), drops));
         assert_eq!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
         a.is_ok()
     };
@@ -1708,7 +1716,7 @@ fn a_join_that_is_wrong_is_found() {
 
     // A string, dropped when nothing reads it, is right only where strings are cut up.
     let piece = |body| check(body, Drops::Pieces).is_ok();
-    let whole = |body| check(body, Drops::Needed).is_ok();
+    let whole = |body| check(body, NEEDED).is_ok();
     assert!(piece(drop(2, ret(1))) && !whole(drop(2, ret(1))));
     let last = || {
         bound(
@@ -1719,6 +1727,16 @@ fn a_join_that_is_wrong_is_found() {
     };
     assert!(!is_right(drop(2, last())));
     assert!(!is_right(drop(2, drop(2, ret(1)))));
+    // One that is to be given up like another value is, once, and others are not.
+    let strings = BTreeSet::from([LocalId(2)]);
+    let with = |body| check(body, Drops::Needed(&strings)).is_ok();
+    assert!(with(drop(2, ret(1))) && !with(ret(1)));
+    assert!(!with(drop(2, drop(2, ret(1)))) && !with(drop(2, drop(2, last()))));
+    let joined = |rest| {
+        let parts = [2, 1].map(LocalId).to_vec();
+        bound(bind(4, string), Atom::prim(many, parts), rest)
+    };
+    assert!(with(joined(drop(2, ret(1)))) && !with(joined(drop(2, drop(4, ret(1))))));
     // Nothing else that needs no drop is dropped, nor what is not there.
     assert!(!is_right(drop(1, ret(1))));
     assert!(!is_right(drop(3, ret(1))));

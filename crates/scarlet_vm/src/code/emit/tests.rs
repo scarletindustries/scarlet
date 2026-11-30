@@ -135,8 +135,10 @@ fn an_audited_load_checks_what_is_written() {
         fn flip(s Shade) Shade { if s == Dark { Light } else { Dark } }\n\
         fn go(n Int, s Shade, x Float, name String) Float {\n\
         \tif n == 0 { x } else { go(n - 1, s, x, name) }\n}\n\
+        fn make(k Int) Dot {\n\
+        \tif k == 0 { Dot(Light, 1.5, 3, None) } else { make(k - 1) }\n}\n\
         pub fn main() {\n\
-        \td = Dot(Light, 1.5, 3, None)\n\
+        \td = make(2)\n\
         \ts = same(shade(d))\n\
         \tkept = [s, s]\n\
         \tprintln(go(n(d), s, at(d), \"\"))\n\
@@ -208,7 +210,7 @@ fn an_audited_load_checks_what_is_written() {
 /// an instruction of each kind that holds one.
 #[test]
 fn a_call_holds_where_its_callee_starts() {
-    let src = "fn none() Int { 1 }\n\
+    let src = "fn none() Int { early(1) }\n\
         fn early(n Int) Int { if n == 0 { none() + 0 } else { late(n - 1, 2, 3) } }\n\
         fn late(a Int, b Int, c Int) Int { early(a) + late(b, c, b) + two(a, b) + two(a, a) }\n\
         fn two(a Int, b Int) Int { early(a) + three(b, 1, 2) + a }\n\

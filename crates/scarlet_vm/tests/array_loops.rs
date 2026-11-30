@@ -7,6 +7,8 @@ use scarlet_vm::{
     SocketAddr, TlsError,
 };
 
+mod common;
+
 /// A world whose listeners are numbers, that writes down what it is asked.
 #[derive(Default)]
 struct Book {
@@ -114,12 +116,16 @@ fn book(n: usize, with: &str) -> Vec<String> {
          \tss = open({n}, [])\n\
          \tprintln({with})\n}}\n"
     );
-    let result = scarlet_core::compile::compile_text(&src, None);
-    assert!(result.success(), "{src}\n{:?}", result.diagnostics());
-    let program = result.into_runnable().expect("a clean compile is runnable");
-    let mut host = Book::default();
-    assert_eq!(scarlet_vm::run(&program, &mut host, Audit::AtEnd), Ok(()));
-    host.lines
+    let [as_it_is, apart] = [src.clone(), common::apart(&src)].map(|src| {
+        let result = scarlet_core::compile::compile_text(&src, None);
+        assert!(result.success(), "{src}\n{:?}", result.diagnostics());
+        let program = result.into_runnable().expect("a clean compile is runnable");
+        let mut host = Book::default();
+        assert_eq!(scarlet_vm::run(&program, &mut host, Audit::AtEnd), Ok(()));
+        host.lines
+    });
+    assert_eq!(as_it_is, apart, "{src}");
+    as_it_is
 }
 
 const SIZES: [usize; 6] = [1, 3, 32, 33, 70, 1057];

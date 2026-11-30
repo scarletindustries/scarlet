@@ -665,7 +665,7 @@ impl<E> Cases<E> {
 
 impl Cases {
     /// The same cases, with `f` of each in place of what is done in it.
-    pub fn map(&self, mut f: impl FnMut(&CoreExpr) -> CoreExpr) -> Cases {
+    pub fn map<E>(&self, mut f: impl FnMut(&CoreExpr) -> E) -> Cases<E> {
         match self {
             Cases::Variant { ty, arms } => Cases::Variant {
                 ty: *ty,
@@ -681,7 +681,7 @@ impl Cases {
 /// What each case is for, and what is done in it.
 pub type Arms<K, E = CoreExpr> = Vec<(Vec<K>, E)>;
 
-fn map_arms<K: Clone>(arms: &Arms<K>, f: &mut impl FnMut(&CoreExpr) -> CoreExpr) -> Arms<K> {
+fn map_arms<K: Clone, E>(arms: &Arms<K>, f: &mut impl FnMut(&CoreExpr) -> E) -> Arms<K, E> {
     arms.iter().map(|(keys, e)| (keys.clone(), f(e))).collect()
 }
 
@@ -937,6 +937,9 @@ pub struct LoweredFn {
     pub core: CoreFn,
     /// What the simplifier did to it.
     pub simplified: Simplified,
+    /// The functions whose bodies it has in the places of calls of them. What runs in one
+    /// of these places runs in this function.
+    pub holds: BTreeSet<FuncIdx>,
 }
 
 /// A whole compiled program in core IR: what a backend runs.

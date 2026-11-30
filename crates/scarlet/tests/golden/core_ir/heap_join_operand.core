@@ -21,8 +21,8 @@ fn main.f(%0:t2) -> :t1
   tail call fn#0(%5)
 
 fn main.main() -> :t1
-  let %0:t2 = true
-  tail call fn#1(%0)
+  let %1:t1 = c1
+  ret %1
 
 toplevel:
 fn main.__main__() -> :t3

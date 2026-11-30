@@ -12,6 +12,8 @@
 //! 4. Each body is translated. A lambda or wrapper it makes is [`Minted`]
 //!    when it is finished, and takes the index that gives it.
 //! 5. The pool is frozen, and every body is lowered against it.
+//! 6. Each function is simplified, with the bodies of others in the places of calls
+//!    ([`inline`]), and given its counts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -20,9 +22,9 @@ use scarlet_check::CleanModule;
 use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Abi, AddressTypes, Const, ConstId, FuncIdx, GlobalSlot, HttpTypes, IoErrors, JoinId, JsonTypes,
-    LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program, Radix, Simplified, TlsTypes,
-    TypeNames, VariantNames, VariantRef,
+    Abi, AddressTypes, CaptureIdx, Const, ConstId, FuncIdx, GlobalSlot, HttpTypes, IoErrors,
+    JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program, Radix,
+    TlsTypes, TypeNames, VariantNames, VariantRef,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
@@ -33,11 +35,12 @@ use scarlet_types::name::{CtorName, ModuleKey, Name, TypeName, ValueName};
 use scarlet_types::ty::Type;
 
 use crate::immediates::Immediates;
+use crate::inline::{Host, Parts, Passes};
 use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
-use crate::simplify::{Body, Outcome};
+use crate::simplify::{Body, Done, Outcome};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, lower, perceus, simplify, tail_args};
+use crate::{immediates, inline, lower, perceus, simplify, tail_args};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -98,6 +101,8 @@ impl fmt::Display for Table {
 pub enum InternalLinkError {
     /// A body names a function that has no index.
     NoFunction(ValueName),
+    /// A function that the program does not have is to be simplified.
+    NoBody(FuncIdx),
     /// A body reads a const that has no slot.
     NoConst(ValueName),
     /// The program has no modules, so no entry.
@@ -156,6 +161,13 @@ pub enum InternalLinkError {
     NotAround(JoinId),
     /// Perceus was given a function that already has drops.
     DropsGiven(LocalId),
+    /// A body that is put in the place of a call reads this capture, which the closure that
+    /// is called does not hold.
+    NoCapture(CaptureIdx),
+    /// A body that calls itself was put in the place of a call.
+    SelfCopied,
+    /// A toplevel was put in the place of a call.
+    ToplevelCopied,
     /// A body reads a binding where no binding of it is in scope.
     UnboundBinding(BindingId),
     /// A body names a binding past the end of its function's binder table.
@@ -207,6 +219,7 @@ impl fmt::Display for InternalLinkError {
         use InternalLinkError as E;
         match self {
             E::NoFunction(v) => write!(f, "no function `{}::{}`", v.module, v.name),
+            E::NoBody(i) => write!(f, "{i}, which has no body"),
             E::NoConst(v) => write!(f, "no const `{}::{}`", v.module, v.name),
             E::NoEntryModule => write!(f, "a program with no entry module"),
             E::NotAFunction(t) => write!(f, "type :{} isn't a function's", t.0),
@@ -252,6 +265,9 @@ impl fmt::Display for InternalLinkError {
             E::NoMatchArm(i) => write!(f, "a match finds arm {i}, which it does not have"),
             E::NotAround(j) => write!(f, "the body of join {j} ended and never began"),
             E::DropsGiven(l) => write!(f, "a drop of local {l}, before any is worked out"),
+            E::NoCapture(i) => write!(f, "capture {} of a closure that has no such", i.0),
+            E::SelfCopied => write!(f, "a body that calls itself, in the place of a call"),
+            E::ToplevelCopied => write!(f, "a toplevel, in the place of a call"),
             E::UnboundBinding(b) => write!(f, "{b} is read where it isn't bound"),
             E::BindingOutOfRange(b) => {
                 write!(f, "{b} is past the end of its function's binder table")
@@ -272,8 +288,47 @@ pub(crate) struct Ids<'a> {
     type_ids: HashMap<TypeName, (TypeId, Repr)>,
     /// Each type's name, by `TypeId`, from 1.
     type_names: Vec<TypeName>,
-    rtys: HashMap<Type, RTy>,
+    rtys: Rtys,
     consts: Consts,
+}
+
+/// The types in the pool.
+#[derive(Default)]
+struct Rtys {
+    /// Those that hold no variable, which are the same in every module.
+    closed: HashMap<Type, RTy>,
+    /// Those that do. A variable's id is its own within a module and no further.
+    open: HashMap<ModuleKey, HashMap<Type, RTy>>,
+    /// How many variables there are.
+    vars: u32,
+}
+
+/// A type in the pool, and whether a variable is in it.
+#[derive(Clone, Copy)]
+struct Pooled {
+    rty: RTy,
+    open: bool,
+}
+
+impl Rtys {
+    fn get(&self, m: &ModuleKey, t: &Type) -> Option<Pooled> {
+        if let Some(&rty) = self.closed.get(t) {
+            return Some(Pooled { rty, open: false });
+        }
+        let rty = *self.open.get(m)?.get(t)?;
+        Some(Pooled { rty, open: true })
+    }
+
+    fn add(&mut self, m: &ModuleKey, t: &Type, of: Pooled) {
+        if !of.open {
+            self.closed.insert(t.clone(), of.rty);
+        } else if let Some(own) = self.open.get_mut(m) {
+            own.insert(t.clone(), of.rty);
+        } else {
+            let own = HashMap::from([(t.clone(), of.rty)]);
+            self.open.insert(m.clone(), own);
+        }
+    }
 }
 
 /// The constants handed out. Each is there once.
@@ -331,7 +386,7 @@ impl<'a> Ids<'a> {
             pool: ResolvedPool::new(prims),
             type_ids,
             type_names,
-            rtys: HashMap::new(),
+            rtys: Rtys::default(),
             consts: Consts::default(),
         }
     }
@@ -392,39 +447,60 @@ impl<'a> Ids<'a> {
         })
     }
 
-    /// A finished type in the program's pool. An open variable is a `Bound`:
-    /// a type nothing knows the representation of.
-    pub fn rty(&mut self, t: &Type) -> Result<RTy, LinkError> {
-        if let Some(&r) = self.rtys.get(t) {
-            return Ok(r);
+    /// A finished type of module `m` in the program's pool. A variable that is left open
+    /// is one of the program's own there, a type nothing knows the representation of.
+    pub fn rty(&mut self, m: &ModuleKey, t: &Type) -> Result<RTy, LinkError> {
+        Ok(self.pooled(m, t)?.rty)
+    }
+
+    fn pooled(&mut self, m: &ModuleKey, t: &Type) -> Result<Pooled, LinkError> {
+        if let Some(of) = self.rtys.get(m, t) {
+            return Ok(of);
         }
-        let r = match t {
-            Type::Var(v) => {
-                let idx = u32::try_from(v.id).map_err(|_| LinkError::TooMany(Table::Types))?;
-                self.pool.mk_bound(idx)
+        let mut open = false;
+        let rty = match t {
+            Type::Var(_) => {
+                open = true;
+                let own = self.rtys.vars;
+                let next = own.checked_add(1);
+                self.rtys.vars = next.ok_or(LinkError::TooMany(Table::Types))?;
+                self.pool.mk_bound(own)
             }
             Type::Named { name, args } => {
-                let args = self.rtys_of(args)?;
+                let args = self.all_pooled(m, args, &mut open)?;
                 let (id, repr) = self.named(name)?;
                 self.pool.mk_con(id, repr, &args)
             }
             Type::Fn { params, ret } => {
-                let params = self.rtys_of(params)?;
-                let ret = self.rty(ret)?;
-                self.pool.mk_fun(&params, ret)
+                let params = self.all_pooled(m, params, &mut open)?;
+                let ret = self.pooled(m, ret)?;
+                open |= ret.open;
+                self.pool.mk_fun(&params, ret.rty)
             }
             Type::Tuple(elems) => {
-                let elems = self.rtys_of(elems)?;
+                let elems = self.all_pooled(m, elems, &mut open)?;
                 self.pool.mk_tuple(&elems)
             }
-        }
-        .map_err(|_| LinkError::TooMany(Table::Types))?;
-        self.rtys.insert(t.clone(), r);
-        Ok(r)
+        };
+        let rty = rty.map_err(|_| LinkError::TooMany(Table::Types))?;
+        let of = Pooled { rty, open };
+        self.rtys.add(m, t, of);
+        Ok(of)
     }
 
-    fn rtys_of(&mut self, ts: &[Type]) -> Result<Vec<RTy>, LinkError> {
-        ts.iter().map(|t| self.rty(t)).collect()
+    /// All of `ts`, and note in `open` when there is a variable in one.
+    fn all_pooled(
+        &mut self,
+        m: &ModuleKey,
+        ts: &[Type],
+        open: &mut bool,
+    ) -> Result<Vec<RTy>, LinkError> {
+        let one = |t: &Type| {
+            let of = self.pooled(m, t)?;
+            *open |= of.open;
+            Ok(of.rty)
+        };
+        ts.iter().map(one).collect()
     }
 
     pub fn tuple(&mut self, elems: &[RTy]) -> Result<RTy, LinkError> {
@@ -542,7 +618,8 @@ pub(crate) struct Prelude {
 impl Prelude {
     fn resolve(ids: &mut Ids<'_>) -> Result<Self, LinkError> {
         let known = Known::new();
-        let named = |ids: &mut Ids<'_>, n: &TypeName| ids.rty(&Type::named(n.clone(), vec![]));
+        let named =
+            |ids: &mut Ids<'_>, n: &TypeName| ids.rty(n.module(), &Type::named(n.clone(), vec![]));
         let int = named(ids, &known.int)?;
         let temps = TempTys {
             int,
@@ -673,7 +750,7 @@ fn value_name(module: &ModuleKey, name: &scarlet_types::name::Name) -> ValueName
 
 /// A function body with the names a person reads it by.
 pub(crate) struct Named {
-    pub module: String,
+    pub module: ModuleKey,
     pub name: String,
     pub body: TypedFn,
 }
@@ -709,7 +786,7 @@ pub(crate) struct Typed<'a> {
     pub tops: Vec<TypedFn>,
     pub prelude: Prelude,
     abi: Abi,
-    main: Option<FuncIdx>,
+    pub main: Option<FuncIdx>,
     globals: u32,
     frozen: Frozen<'a>,
 }
@@ -735,39 +812,57 @@ impl Typed<'_> {
         self.frozen.shapes()
     }
 
-    /// Typed IR to the Core IR a backend runs: `lower`, then `immediates`, then
-    /// `simplify`, then `perceus`, then `tail_args`. This is the only place they
-    /// run, so they can't run out of order.
-    fn finish(
+    /// `lowered` from `f`, simplified, with what `host` gives in the places of calls. Where
+    /// that may hold too much it is with less, or without, or is left as it was lowered.
+    fn simple(
         &mut self,
         shapes: &Shapes,
         f: &TypedFn,
-        module: String,
-        name: String,
+        mut lowered: Lowered,
         body: Body,
-    ) -> Result<LoweredFn, LinkError> {
-        let mut lowered = self.lowered(shapes, f)?;
-        let around = simplify::Around {
-            pool: &self.frozen.pool,
-            shapes,
-        };
-        let consts = &mut self.frozen.consts;
-        let simplified = match simplify::simplify(around, consts, &mut lowered, body)? {
-            Outcome::Done(simplified) => simplified,
-            Outcome::Full => {
-                lowered = self.lowered(shapes, f)?;
-                Simplified::default()
+        host: Option<Host<'_>>,
+    ) -> Result<(Lowered, Done), LinkError> {
+        let sparing = host.clone().map(Host::sparing);
+        let hosts = [host, sparing].into_iter().flatten().map(Some);
+        for host in hosts.chain([None]) {
+            let around = simplify::Around {
+                pool: &self.frozen.pool,
+                shapes,
+            };
+            let consts = &mut self.frozen.consts;
+            match simplify::simplify(around, consts, &mut lowered, body, host)? {
+                Outcome::Done(done) => return Ok((lowered, done)),
+                Outcome::Full => lowered = self.lowered(shapes, f)?,
             }
-        };
-        let Lowered { core, locals, .. } = lowered;
+        }
+        Ok((lowered, Done::default()))
+    }
+
+    /// `perceus`, then `tail_args`, of what was simplified.
+    fn finish(
+        &self,
+        shapes: &Shapes,
+        name: &str,
+        module: &ModuleKey,
+        lowered: Lowered,
+        done: Done,
+    ) -> Result<LoweredFn, LinkError> {
+        let Lowered {
+            core,
+            locals,
+            strings,
+            ..
+        } = lowered;
+        let Done { rules, has } = done;
         let pool = self.pool();
         let reached = core.body.always_reached();
-        let core = perceus::perceus(pool, shapes, &locals, &reached, core)?;
+        let core = perceus::perceus(pool, shapes, &locals, &reached, &strings, core)?;
         Ok(LoweredFn {
-            module,
-            name,
+            module: module.as_str().to_string(),
+            name: name.to_string(),
             core: tail_args::schedule(pool, &reached, core)?,
-            simplified,
+            simplified: rules,
+            holds: has.holds,
         })
     }
 
@@ -775,6 +870,52 @@ impl Typed<'_> {
         let mut lowered = lower::lower_fn(self.around(shapes), f)?;
         immediates::rewrite(&mut lowered.core, &self.prelude.ctors.immediates());
         Ok(lowered)
+    }
+}
+
+/// The passes over a program's functions.
+struct Middle<'t, 'a> {
+    typed: &'t mut Typed<'a>,
+    shapes: &'t Shapes,
+    fns: &'t [Named],
+    finished: BTreeMap<FuncIdx, LoweredFn>,
+}
+
+impl<'t> Middle<'t, '_> {
+    fn named(&self, f: FuncIdx) -> Result<&'t Named, LinkError> {
+        let named = self.fns.get(f.index());
+        Ok(named.ok_or(InternalLinkError::NoBody(f))?)
+    }
+}
+
+impl Passes for Middle<'_, '_> {
+    type Error = LinkError;
+
+    fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, LinkError> {
+        let around = simplify::Around {
+            pool: &self.typed.frozen.pool,
+            shapes: self.shapes,
+        };
+        let consts = &mut self.typed.frozen.consts;
+        simplify::walked_back(around, consts, lowered, Body::Function)
+    }
+
+    fn simplify(
+        &mut self,
+        f: FuncIdx,
+        lowered: Lowered,
+        host: Option<Host<'_>>,
+    ) -> Result<(Lowered, Done), LinkError> {
+        let f = &self.named(f)?.body;
+        self.typed
+            .simple(self.shapes, f, lowered, Body::Function, host)
+    }
+
+    fn finish(&mut self, f: FuncIdx, simple: Lowered, done: Done) -> Result<(), LinkError> {
+        let Named { name, module, .. } = self.named(f)?;
+        let body = self.typed.finish(self.shapes, name, module, simple, done)?;
+        self.finished.insert(f, body);
+        Ok(())
     }
 }
 
@@ -843,21 +984,38 @@ pub fn build_program(
     let modules: Vec<&TypedModule> = modules.iter().map(|m| m.module()).collect();
     let mut typed = typed(&modules, defs, main)?;
     let shapes = typed.shapes();
-    let bodies = std::mem::take(&mut typed.fns);
-    let fns: TiVec<FuncIdx, LoweredFn> = bodies
-        .into_iter()
-        .map(|n| typed.finish(&shapes, &n.body, n.module, n.name, Body::Function))
+    let fns = std::mem::take(&mut typed.fns);
+    let tops = std::mem::take(&mut typed.tops);
+    let lowered = tops
+        .iter()
+        .map(|f| typed.lowered(&shapes, f))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bodies = fns
+        .iter()
+        .map(|f| Ok((f.module.clone(), typed.lowered(&shapes, &f.body)?)))
+        .collect::<Result<Vec<_>, LinkError>>()?;
+    let parts = Parts::new(bodies, lowered.iter(), typed.main);
+    let mut middle = Middle {
+        typed: &mut typed,
+        shapes: &shapes,
+        fns: &fns,
+        finished: BTreeMap::new(),
+    };
+    inline::each(parts, &mut middle)?;
+    let mut finished = middle.finished;
+    let fns: TiVec<FuncIdx, LoweredFn> = (0..)
+        .map(FuncIdx)
+        .take(fns.len())
+        .map(|f| Ok(finished.remove(&f).ok_or(InternalLinkError::NoBody(f))?))
         .collect::<Result<_, LinkError>>()?;
     // The entry's top level is named for what it is; each import's, for its
     // module.
-    let tops = std::mem::take(&mut typed.tops);
     let mut inits: Vec<LoweredFn> = modules
         .iter()
-        .zip(&tops)
-        .map(|(m, f)| {
-            let key = m.key.as_str();
-            let (module, name) = (key.to_string(), key.to_string());
-            typed.finish(&shapes, f, module, name, Body::Toplevel)
+        .zip(tops.iter().zip(lowered))
+        .map(|(m, (f, lowered))| {
+            let (core, done) = typed.simple(&shapes, f, lowered, Body::Toplevel, None)?;
+            typed.finish(&shapes, m.key.as_str(), &m.key, core, done)
         })
         .collect::<Result<_, LinkError>>()?;
     let mut toplevel = inits.pop().ok_or(InternalLinkError::NoEntryModule)?;

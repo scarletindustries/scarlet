@@ -66,7 +66,7 @@ pub(crate) fn function(cx: &mut Cx<'_, '_>, site: &Site<'_>) -> R<Named> {
         .collect::<R<_>>()?;
     let body = tx.expr(&mut fx, body)?;
     Ok(Named {
-        module: m.key.as_str().to_string(),
+        module: m.key.clone(),
         name: f.name.to_string(),
         body: TypedFn {
             params,
@@ -314,7 +314,7 @@ struct Tx<'t, 'x, 'd, 'm> {
 impl Tx<'_, '_, '_, '_> {
     fn ty(&mut self, t: scarlet_types::engine::Ty) -> R<RTy> {
         let ty = self.final_ty(t)?;
-        self.cx.ids.rty(&ty)
+        self.cx.ids.rty(&self.m.key, &ty)
     }
 
     fn final_ty(&self, t: scarlet_types::engine::Ty) -> R<Type> {
@@ -657,7 +657,7 @@ impl Tx<'_, '_, '_, '_> {
             binds: fx.next,
         };
         let func_idx = self.cx.minted.push(Named {
-            module: self.m.key.as_str().to_string(),
+            module: self.m.key.clone(),
             name: name.to_string(),
             body: f,
         })?;
@@ -688,7 +688,7 @@ impl Tx<'_, '_, '_, '_> {
             None => "fn".to_string(),
         };
         let func_idx = self.cx.minted.push(Named {
-            module: self.m.key.as_str().to_string(),
+            module: self.m.key.clone(),
             name,
             body: TypedFn {
                 params,
@@ -917,7 +917,9 @@ impl Tx<'_, '_, '_, '_> {
                 ty: name.clone(),
                 variant: v,
             })?;
-        tys.iter().map(|f| self.cx.ids.rty(f)).collect()
+        tys.iter()
+            .map(|f| self.cx.ids.rty(&self.m.key, f))
+            .collect()
     }
 
     /// A field read. Where every variant holds it in the same slot it is one

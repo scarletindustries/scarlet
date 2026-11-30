@@ -2862,3 +2862,79 @@ fn a_spread_pushes_what_is_beside_it() {
         "{both:?}"
     );
 }
+
+/// What the compiler is told of each built-in is what the loader does with a call of it:
+/// one that does not run makes its function a stop, and no other does.
+#[test]
+fn what_runs_is_what_the_compiler_is_told() {
+    fn keys(dir: &std::path::Path, out: &mut Vec<(String, usize)>) {
+        for entry in std::fs::read_dir(dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                keys(&path, out);
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a module");
+            for (_, rest) in text.split("@vm(").enumerate().skip(1) {
+                let (key, rest) = rest.split_once(')').expect("a key");
+                let (_, rest) = rest.split_once("fn ").expect("a function");
+                let rest = rest.split_once('(').expect("its parameters").1;
+                let (mut depth, mut params, mut named) = (0, 0, false);
+                for c in rest.chars() {
+                    match c {
+                        ')' if depth == 0 => break,
+                        ',' if depth == 0 => named = false,
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        c if c.is_whitespace() => {}
+                        _ if !named => {
+                            named = true;
+                            params += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push((key.to_string(), params));
+            }
+        }
+    }
+    let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scarlet_core/src/std");
+    let mut all = Vec::new();
+    keys(&std, &mut all);
+    let (mut runs, mut stops) = (0, 0);
+    for (key, n) in all {
+        let intrinsic = Intrinsic::from_key(&key).expect("a built-in");
+        // These are probes by the time there is Core IR.
+        let probes = [Intrinsic::MapGet, Intrinsic::ArraySet, Intrinsic::ArrayPut];
+        if probes.contains(&intrinsic) {
+            continue;
+        }
+        let ids = || (0..u32::try_from(n).expect("a few")).map(LocalId);
+        let params = ids().map(|id| CoreBind::new(id, RTy(0))).collect();
+        let bind = CoreBind::new(LocalId(u32::try_from(n).expect("a few")), RTy(0));
+        let call = CoreExpr::Let {
+            bind,
+            rhs: Atom::Intrinsic {
+                intrinsic,
+                args: ids().collect(),
+            },
+            body: Box::new(CoreExpr::Ret(bind.id)),
+        };
+        let core = CoreFn {
+            params,
+            body: call,
+            ret_ty: RTy(0),
+        };
+        let got = translated(&core);
+        assert_eq!(got.is_ok(), intrinsic.runs(), "{key}: {got:?}");
+        if !intrinsic.runs() {
+            assert_eq!(got, Err(Missing::Intrinsic(intrinsic).into()));
+        }
+        *if intrinsic.runs() {
+            &mut runs
+        } else {
+            &mut stops
+        } += 1;
+    }
+    assert!(runs > 100 && stops > 30, "{runs} {stops}");
+}

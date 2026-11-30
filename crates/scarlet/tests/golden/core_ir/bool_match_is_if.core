@@ -22,13 +22,7 @@ fn main.same(%0:t0) -> :t0
   ret %0
 
 fn main.main() -> :t1
-  let %0:t0 = true
-  let %1:t0 = call fn#0(%0)
-  let %2:t0 = call fn#1(%1)
-  let %3:t1 = call fn#2(%2)
-  let %4:t2 = nil
-  let %5:t1 = call fn#3(%4)
-  let %6:t1 = IntAdd(%3, %5)
+  let %6:t1 = c2
   ret %6
 
 toplevel:

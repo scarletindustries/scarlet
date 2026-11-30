@@ -463,13 +463,13 @@ fn a_literal_that_cannot_be_put_in_says_why() {
 /// is called, and the others load as they do.
 #[test]
 fn a_binary_with_too_few_bytes_is_one_functions_stop() {
-    let src = "fn empty() Binary { <<>> }\npub fn main() { println(empty()) }\n";
+    // It calls itself, so it is called and not put in the other.
+    let src = "fn empty(n Int) Binary { if n == 0 { <<>> } else { empty(n - 1) } }\n\
+               pub fn main() { println(empty(1)) }\n";
     let mut program = program(src);
     let code = load(&program, Audit::Never).expect("the program loads");
-    assert!(matches!(
-        body(&code, named(&code, ".empty")),
-        [Ins::Const { .. }, ..]
-    ));
+    let empty = body(&code, named(&code, ".empty"));
+    assert!(empty.iter().any(|i| matches!(i, Ins::Const { .. })));
     let mut short = 0;
     for c in program.consts.iter_mut() {
         if let Const::Binary { bit_len, .. } = c {
@@ -551,7 +551,7 @@ fn a_function_takes_at_most_250_parameters() {
     let params: Vec<String> = (0..250).map(param).collect();
     let args: Vec<String> = (0..250).map(|i| format!("{}", i % 7)).collect();
     let src = format!(
-        "fn many({}) Int {{ p0 + p249 }}\n\
+        "fn many({}) Int {{ if p0 == 9 {{ calls() }} else {{ p0 + p249 }} }}\n\
          fn calls() Int {{ many({}) }}\n\
          pub fn main() {{ println(calls()) }}\n",
         params.join(", "),

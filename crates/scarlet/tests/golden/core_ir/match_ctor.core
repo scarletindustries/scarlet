@@ -14,8 +14,8 @@ fn main.area(%0:t0) -> :t1
 fn main.main() -> :t1
   let %0:t1 = c1
   let %1:t1 = c2
-  let %2:t0 = ctor 10.1(%0, %1)
-  tail call fn#0(%2)
+  let %9:t1 = IntMul(%0, %1)
+  ret %9
 
 toplevel:
 fn main.__main__() -> :t2

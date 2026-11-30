@@ -1,9 +1,13 @@
 //! These tests run programs end to end. Each is compiled from Scarlet source
 //! and run by the VM, and the test checks exactly what it prints.
 
-use scarlet_core::core_ir::{Atom, CoreExpr};
+use scarlet_core::core_ir::{Atom, CoreExpr, FuncIdx};
 use scarlet_ir::rty::RTy;
 use scarlet_vm::{Audit, OsHost, Stop};
+
+mod common;
+
+use common::apart;
 
 fn compile(src: &str) -> scarlet_core::core_ir::Program {
     let result = scarlet_core::compile::compile_text(src, None);
@@ -17,17 +21,48 @@ fn run(src: &str) -> Result<String, Stop> {
     Ok(String::from_utf8(std::mem::take(host.out())).expect("println writes UTF-8"))
 }
 
+/// `src` prints `want`, as it is and with no function in the place of a call of it.
 fn prints(src: &str, want: &str) {
-    assert_eq!(run(src).as_deref(), Ok(want), "{src}");
+    prints_each(src, want, want);
 }
 
-/// Run `src` in a world with `argv` and `env`.
+/// The same, where what it prints says which of the two it is.
+fn prints_each(src: &str, want: &str, want_apart: &str) {
+    for (src, want) in [(src, want), (&apart(src), want_apart)] {
+        assert_eq!(run(src).as_deref(), Ok(want), "{src}");
+    }
+}
+
+/// `src` prints `want`, and runs each of `kinds` of instruction where no function is in the
+/// place of a call of it.
+fn prints_by(src: &str, want: &str, kinds: &[&str]) {
+    prints(src, want);
+    let (_, counts) = counted(&apart(src));
+    for kind in kinds {
+        assert!(ran(&counts, kind) > 0, "no {kind} in {src}");
+    }
+}
+
+/// The same as [`prints`], with the heap checked before every instruction.
+fn prints_audited(src: &str, want: &str) {
+    for src in [src, &apart(src)] {
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let ran = scarlet_vm::run(&compile(src), &mut host, Audit::EachInstruction);
+        assert_eq!(ran, Ok(()), "{src}");
+        let out = String::from_utf8(std::mem::take(host.out()));
+        assert_eq!(out.as_deref(), Ok(want), "{src}");
+    }
+}
+
+/// `src` prints `want` in a world with `argv` and `env`.
 fn prints_in(argv: Vec<String>, env: Vec<(String, String)>, src: &str, want: &str) {
-    let mut host = OsHost::new(argv, env, Vec::new());
-    let ran = scarlet_vm::run(&compile(src), &mut host, Audit::AtEnd);
-    assert_eq!(ran, Ok(()), "{src}");
-    let out = std::mem::take(host.out());
-    assert_eq!(String::from_utf8(out).expect("UTF-8"), want, "{src}");
+    for src in [src, &apart(src)] {
+        let mut host = OsHost::new(argv.clone(), env.clone(), Vec::new());
+        let ran = scarlet_vm::run(&compile(src), &mut host, Audit::AtEnd);
+        assert_eq!(ran, Ok(()), "{src}");
+        let out = std::mem::take(host.out());
+        assert_eq!(String::from_utf8(out).expect("UTF-8"), want, "{src}");
+    }
 }
 
 /// A fresh directory for one test's files.
@@ -79,7 +114,7 @@ fn sleep_waits() {
 
 #[test]
 fn a_call_passes_its_arguments_and_returns_its_result() {
-    prints(
+    prints_by(
         "fn add(a Int, b Int) Int { a + b }\n\
          fn twice(x Int) Int { add(x, x) }\n\
          pub fn main() {\n\
@@ -87,6 +122,7 @@ fn a_call_passes_its_arguments_and_returns_its_result() {
          \tprintln(add(1, add(2, 3)))\n\
          }\n",
         "42\n6\n",
+        &["Call1", "Call2", "Enter", "IntAdd"],
     );
 }
 
@@ -132,7 +168,7 @@ fn a_value_passed_on_is_still_there_for_what_reads_it_later() {
 /// push copied it.
 #[test]
 fn two_spellings_of_a_branch_make_the_same_number_of_cells() {
-    prints(
+    prints_by(
         "import scarlet/internal\n\
          fn fresh(n Int) Array(Int) { [n, n + 1, n + 2] }\n\
          fn named(c Bool, n Int) Array(Int) {\n\
@@ -166,6 +202,7 @@ fn two_spellings_of_a_branch_make_the_same_number_of_cells() {
          \tprintln(a)\n\
          }\n",
         "1\n1\n1\n1\nTrue\n[1, 2, 3, 9]\n",
+        &["Call1", "Call2", "JumpIfFalse", "Jump"],
     );
 }
 
@@ -207,9 +244,11 @@ fn a_value_taken_on_one_path_and_dropped_on_the_other_is_freed_once() {
         "import scarlet/internal\n\
          fn fresh(n Int) Array(Int) { [n, n + 1, n + 2] }\n\
          fn pick(c Bool, n Int) Array(Int) {\n\
-         \tt = fresh(n)\n\
-         \tys = if c { t } else { fresh(0) }\n\
-         \t[..ys, 9]\n\
+         \tif n < 0 { pick(c, 0) } else {\n\
+         \t\tt = fresh(n)\n\
+         \t\tys = if c { t } else { fresh(0) }\n\
+         \t\t[..ys, 9]\n\
+         \t}\n\
          }\n\
          pub fn main() {\n\
          \tstart = internal::cells_made()\n\
@@ -259,7 +298,7 @@ fn nil_prints_as_nil() {
 
 #[test]
 fn if_picks_a_branch_in_both_positions() {
-    prints(
+    prints_by(
         "fn max(a Int, b Int) Int {\n\
          \tif a > b { a } else { b }\n\
          }\n\
@@ -269,6 +308,7 @@ fn if_picks_a_branch_in_both_positions() {
          \tprintln(if max(1, 2) == 2 { 7 } else { 8 })\n\
          }\n",
         "14\n7\n",
+        &["JumpUnlessIntEqK", "JumpUnlessIntLt", "Jump"],
     );
 }
 
@@ -360,7 +400,7 @@ fn a_loop_has_the_space_of_the_cell_its_last_turn_made() {
     let src = "type Pair {\n\
          \tPair(a Int, b Int)\n\
          }\n\
-         fn pair(n Int) Pair { Pair(n, n + 1) }\n\
+         fn pair(n Int) Pair { if n < -9 { pair(0) } else { Pair(n, n + 1) } }\n\
          fn go(n Int, acc Int) Int {\n\
          \tp = pair(n)\n\
          \ts = match p {\n\
@@ -473,16 +513,17 @@ fn a_join_never_changes_a_string_that_something_else_holds() {
          \tm = internal::cells_made() - made\n\
          \tprintln(\"${what}: ${s} ${m} ${g}\")\n\
          }\n\
+         fn held(f fn() a, n Int) fn() a { if n < 0 { held(f, 0) } else { f } }\n\
          fn mk(n Int) String { \"ab${n}\" }\n\
          fn loud(r R, t String) (R, String) {\n\
-         \tmatch r {\n\
+         \tif t == \"\" { loud(r, \"again\") } else { match r {\n\
          \t\tR(name, _) -> (r, name + t)\n\
-         \t}\n\
+         \t} }\n\
          }\n\
-         fn taken(r R) String {\n\
-         \tmatch r {\n\
+         fn taken(r R, again Bool) String {\n\
+         \tif again { taken(r, False) } else { match r {\n\
          \t\tR(name, _) -> name + \"!\"\n\
-         \t}\n\
+         \t} }\n\
          }\n\
          fn turns(s String, n Int, old Array(String)) (String, Array(String)) {\n\
          \tif n == 0 { (s, old) } else { turns(s + \"x\", n - 1, [..old, s]) }\n\
@@ -510,10 +551,10 @@ fn a_join_never_changes_a_string_that_something_else_holds() {
          \t\tr = l.0\n\
          \t\t\"${r.name} ${l.1}\"\n\
          \t})\n\
-         \tcounted(\"taken apart\", fn() taken(R(mk(5), 1)))\n\
+         \tcounted(\"taken apart\", fn() taken(R(mk(5), 1), False))\n\
          \tcounted(\"closure\", fn() {\n\
          \t\ts = mk(6)\n\
-         \t\tf = fn() s\n\
+         \t\tf = held(fn() s, 0)\n\
          \t\tt = s + \"!\"\n\
          \t\tu = f()\n\
          \t\t\"${u} ${t}\"\n\
@@ -573,17 +614,20 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
          \tm = internal::cells_made() - made\n\
          \tprintln(\"${what}: ${s} ${m}\")\n\
          }\n\
-         fn mk(n Int) Binary { <<n:16>> }\n\
-         fn cut(b Binary, at Int, n Int) Binary { binary::slice_bits(b, at, n) or <<>> }\n\
-         fn loud(r R, t Binary) (R, Binary) {\n\
-         \tmatch r {\n\
-         \t\tR(body, _) -> (r, binary::append(body, t))\n\
-         \t}\n\
+         fn held(f fn() a, n Int) fn() a { if n < 0 { held(f, 0) } else { f } }\n\
+         fn mk(n Int) Binary { if n < 0 { mk(0) } else { <<n:16>> } }\n\
+         fn cut(b Binary, at Int, n Int) Binary {\n\
+         \tif n < 0 { cut(b, at, 0) } else { binary::slice_bits(b, at, n) or <<>> }\n\
          }\n\
-         fn taken(r R) Binary {\n\
-         \tmatch r {\n\
+         fn loud(r R, t Binary, again Bool) (R, Binary) {\n\
+         \tif again { loud(r, t, False) } else { match r {\n\
+         \t\tR(body, _) -> (r, binary::append(body, t))\n\
+         \t} }\n\
+         }\n\
+         fn taken(r R, again Bool) Binary {\n\
+         \tif again { taken(r, False) } else { match r {\n\
          \t\tR(body, _) -> binary::append(body, <<9>>)\n\
-         \t}\n\
+         \t} }\n\
          }\n\
          fn turns(b Binary, n Int, old Array(Binary)) (Binary, Array(Binary)) {\n\
          \tif n == 0 { (b, old) } else { turns(binary::append(b, <<n:8>>), n - 1, [..old, b]) }\n\
@@ -610,14 +654,14 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
          \t\t\"${t.1} ${t.0}\"\n\
          \t})\n\
          \tcounted(\"record\", fn() {\n\
-         \t\tl = loud(R(mk(4), 1), one)\n\
+         \t\tl = loud(R(mk(4), 1), one, False)\n\
          \t\tr = l.0\n\
          \t\t\"${r.body} ${l.1}\"\n\
          \t})\n\
-         \tcounted(\"taken apart\", fn() \"${taken(R(mk(5), 1))}\")\n\
+         \tcounted(\"taken apart\", fn() \"${taken(R(mk(5), 1), False)}\")\n\
          \tcounted(\"closure\", fn() {\n\
          \t\ts = mk(6)\n\
-         \t\tf = fn() s\n\
+         \t\tf = held(fn() s, 0)\n\
          \t\tt = binary::append(s, one)\n\
          \t\tu = f()\n\
          \t\t\"${u} ${t}\"\n\
@@ -790,15 +834,17 @@ fn a_small_int_holds_51_bits_and_the_next_one_is_a_cell() {
 /// into it the other way. Nothing at the top end leaves.
 #[test]
 fn divide_and_negate_are_right_at_both_ends_of_the_small_range() {
-    prints(
+    prints_by(
         "import scarlet/internal\n\
          fn div(a Int, b Int) Int { a / b }\n\
          fn rem(a Int, b Int) Int { a % b }\n\
          fn neg(a Int) Int { -a }\n\
          fn cells(f fn(Int, Int) Int, a Int, b Int) Int {\n\
-         \tmade = internal::cells_made()\n\
-         \t_ = f(a, b)\n\
-         \tinternal::cells_made() - made\n\
+         \tif b == 7 { cells(f, a, 8) } else {\n\
+         \t\tmade = internal::cells_made()\n\
+         \t\t_ = f(a, b)\n\
+         \t\tinternal::cells_made() - made\n\
+         \t}\n\
          }\n\
          pub fn main() {\n\
          \tmax = 1125899906842623\n\
@@ -830,6 +876,7 @@ fn divide_and_negate_are_right_at_both_ends_of_the_small_range() {
         "1125899906842624\n1125899906842624\nTrue\nTrue\n-1125899906842623\n-1125899906842623\n\
          True\nTrue\n0\nTrue\n0\nTrue\n-562949953421312\n562949953421311\n\
          1\n0\n0\n1\n0\n1\n1\n0\nTrue\n",
+        &["IntRem", "Drop", "Call1", "Call2"],
     );
 }
 
@@ -1217,7 +1264,7 @@ fn a_long_list_is_built_and_freed() {
 
 #[test]
 fn a_match_picks_the_arm_that_fits() {
-    prints(
+    prints_by(
         "type Shape {\n\
          \tCircle(radius Int)\n\
          \tRect(w Int, h Int)\n\
@@ -1236,6 +1283,7 @@ fn a_match_picks_the_arm_that_fits() {
          \tprintln(area(Dot))\n\
          }\n",
         "12\n12\n0\n",
+        &["Switch", "Ctor1", "Ctor2", "Open1", "Open2", "IntMul"],
     );
 }
 
@@ -1243,7 +1291,7 @@ fn a_match_picks_the_arm_that_fits() {
 /// part-way jumps on to the next one.
 #[test]
 fn a_nested_pattern_falls_through_to_the_next_case() {
-    prints(
+    prints_by(
         "fn describe(o Option(Option(Int))) String {\n\
          \tmatch o {\n\
          \t\tSome(Some(0)) -> \"zero\"\n\
@@ -1259,12 +1307,13 @@ fn a_nested_pattern_falls_through_to_the_next_case() {
          \tprintln(describe(None))\n\
          }\n",
         "zero\nsome 5\nsome none\nnone\n",
+        &["JumpUnlessInt", "JumpUnlessTag", "Ctor1", "Open1"],
     );
 }
 
 #[test]
 fn a_match_on_ints_and_strings() {
-    prints(
+    prints_by(
         "fn count(n Int) String {\n\
          \tmatch n {\n\
          \t\t0 -> \"none\"\n\
@@ -1289,6 +1338,7 @@ fn a_match_on_ints_and_strings() {
          \tprintln(greet(\"hiya\"))\n\
          }\n",
         "none\na few\nmany\nmany\nhello\nnothing\nwhat is hiya?\n",
+        &["SwitchInt", "JumpUnlessStr", "BigInt"],
     );
 }
 
@@ -1339,7 +1389,7 @@ fn a_list_is_walked() {
 
 #[test]
 fn a_closure_sees_what_it_captured() {
-    prints(
+    prints_by(
         "fn apply(f fn(Int) String, x Int) String { f(x) }\n\
          pub fn main() {\n\
          \tn = 5\n\
@@ -1347,13 +1397,21 @@ fn a_closure_sees_what_it_captured() {
          \tprintln(apply(fn(a) { \"${s}${a + n}\" }, 1))\n\
          }\n",
         "x6\n",
+        &[
+            "Call2",
+            "Closure",
+            "GetCapture",
+            "IntAdd",
+            "RetClosure",
+            "TailCallValue",
+        ],
     );
 }
 
 /// A closure made in one call and called after that call has returned.
 #[test]
 fn a_returned_closure_keeps_its_captures() {
-    prints(
+    prints_by(
         "fn adder(n Int) fn(Int) Int { fn(x) { x + n } }\n\
          fn twice(f fn(Int) Int, x Int) Int { f(f(x)) }\n\
          pub fn main() {\n\
@@ -1364,6 +1422,15 @@ fn a_returned_closure_keeps_its_captures() {
          \tprintln(twice(adder(10), 0))\n\
          }\n",
         "4\n7\n6\n20\n",
+        &[
+            "Call1",
+            "Call2",
+            "CallValue",
+            "Closure",
+            "GetCapture",
+            "RetClosure",
+            "TailCallValue",
+        ],
     );
 }
 
@@ -1389,17 +1456,19 @@ fn a_lambda_calling_itself_keeps_its_captures() {
 /// A named function works as a value as well as a lambda does.
 #[test]
 fn a_named_function_is_a_value() {
-    prints(
-        "fn double(x Int) Int { x * 2 }\n\
+    prints_by(
+        "fn held(v a) a { v }\n\
+         fn double(x Int) Int { x * 2 }\n\
          fn apply(f fn(Int) Int, x Int) Int { f(x) }\n\
          pub fn main() {\n\
          \tprintln(apply(double, 21))\n\
-         \tf = double\n\
+         \tf = held(double)\n\
          \tprintln(f(4))\n\
          \tprintln(double)\n\
          \tprintln(Some(double))\n\
          }\n",
         "42\n8\n<fn#double>\nSome(<fn#double>)\n",
+        &["Call2", "CallValue", "TailCallValue"],
     );
 }
 
@@ -1578,9 +1647,10 @@ fn a_slice_is_a_result() {
 /// says whether the index was there.
 #[test]
 fn a_write_at_an_index_gives_a_new_array_and_leaves_the_old_one() {
-    prints(
+    prints_by(
         "import scarlet/array\n\
          const kept = [\"a\", \"b\", \"c\"]\n\
+         fn held(v a) a { v }\n\
          pub fn main() {\n\
          \txs = [1, 2, 3]\n\
          \tprintln(array::put(xs, 1, 9))\n\
@@ -1597,8 +1667,8 @@ fn a_write_at_an_index_gives_a_new_array_and_leaves_the_old_one() {
          \tprintln(array::put(0..5, 2, 40))\n\
          \tprintln(array::put(0..5, 5, 40))\n\
          \tprintln(array::put([[1], [2]], 0, [3, 4]))\n\
-         \tput = array::put\n\
-         \tset = array::set\n\
+         \tput = held(array::put)\n\
+         \tset = held(array::set)\n\
          \tprintln(put(xs, 2, 0))\n\
          \tprintln(set(xs, 9, 0))\n\
          \tmatch array::set(xs, 1, 5) {\n\
@@ -1623,6 +1693,7 @@ fn a_write_at_an_index_gives_a_new_array_and_leaves_the_old_one() {
          [\n  [3, 4],\n  [2]\n]\n[1, 2, 0]\nErr(Nil)\n\
          wrote [1, 5, 3], kept [1, 2, 3]\nmissed, kept [1, 2, 3]\n\
          [0, 1, 100, 3, 4, 5]\n[0, 1, 2, 3, 4, 5]\n[0, 1, 100, 200, 4, 5]\nErr(Nil)\n6\n",
+        &["CallValue", "Drop"],
     );
 }
 
@@ -1723,7 +1794,9 @@ fn a_checked_write_is_in_place_when_its_err_arm_gives_the_array_back() {
          \t\t}\n\
          \t}\n\
          }\n\
-         fn one(xs Array(Int), i Int) Result(Array(Int), Nil) { array::set(xs, i, i * 3) }\n\
+         fn one(xs Array(Int), i Int) Result(Array(Int), Nil) {\n\
+         \tif i < 0 { one(xs, 0) } else { array::set(xs, i, i * 3) }\n\
+         }\n\
          fn kept(xs Array(Int), i Int, n Int) Array(Int) {\n\
          \tif i == n { xs } else { kept(one(xs, i) or [], i + 1, n) }\n\
          }\n\
@@ -1797,7 +1870,7 @@ fn a_swap_of_an_array_with_one_holder_changes_it_in_place() {
 /// rest. The audit at the end of the run finds every count right.
 #[test]
 fn a_write_keeps_every_element_counted() {
-    prints(
+    prints_by(
         "import scarlet/array\n\
          type Board {\n\
          \trows Array(String)\n\
@@ -1812,6 +1885,7 @@ fn a_write_keeps_every_element_counted() {
          fn play(b Board, i Int) Board {\n\
          \tif i >= 40 { b } else { play(mark(b, i), i + 3) }\n\
          }\n\
+         fn held(v a) a { v }\n\
          pub fn main() {\n\
          \tstart = Board(names(40, []), 0)\n\
          \tdone = play(start, 0)\n\
@@ -1826,7 +1900,7 @@ fn a_write_keeps_every_element_counted() {
          \tprintln(array::swap([\"a\", \"b\", \"c\"], 1, 1))\n\
          \tprintln(array::swap([\"a\", \"b\", \"c\"], 0, 3))\n\
          \tprintln(array::swap([\"a\", \"b\", \"c\"], -1, 0))\n\
-         \tkeep = fn(i) array::put(start.rows, i, \"kept\")\n\
+         \tkeep = held(fn(i) array::put(start.rows, i, \"kept\"))\n\
          \tprintln(keep(1)[0..3])\n\
          \tprintln(start.rows[0..3])\n\
          \tjoined = if done.turn > 3 { array::put(done.rows, 0, \"first\") } else { done.rows }\n\
@@ -1835,6 +1909,7 @@ fn a_write_keeps_every_element_counted() {
         "14\nOk(\n  [x0, n2, n3, x3, n5, n6, x6]\n)\nOk(\n  [n1, n2, n3, n4, n5, n6, n7]\n)\n\
          Some(x39)\nSome(x0)\nSome(x39)\n[c, b, a]\n[a, b, c]\n[a, b, c]\n[a, b, c]\n\
          Ok(\n  [n1, kept, n3]\n)\nOk(\n  [n1, n2, n3]\n)\nSome(first)\n",
+        &["Closure", "GetCapture", "RetClosure", "CallValue"],
     );
 }
 
@@ -2136,7 +2211,28 @@ fn a_record_update_sets_a_map_it_holds_in_place() {
 /// and is as it was. The stdlib's loops make the map, the pairs they go over and no more.
 #[test]
 fn a_map_that_nothing_else_holds_is_edited_in_place() {
-    prints(
+    // How many cells that takes depends on whether a closure holds the list.
+    let want = |twice: u32| {
+        format!(
+            "set 0 100 Some(7)\n\
+         generic 0 100 Some(0)\n\
+         branch 0 100 Some(7)\n\
+         drain 0 10 None\n\
+         drain all 1 0 None\n\
+         get and set 0 100 Some(8)\n\
+         record 101 100 Some(0)\n\
+         function value 0 100 Some(0)\n\
+         fold 2 101 Some(0)\n\
+         held 20 100 Some(1100)\n\
+         merge 106 100 Some(7)\n\
+         merge into empty 166 100 Some(7)\n\
+         filter 136 50 None\n\
+         from_list 66 100 Some(7)\n\
+         from_list twice {twice} 100 Some(7)\n\
+         "
+        )
+    };
+    prints_each(
         "import scarlet/array\n\
          import scarlet/internal\n\
          import scarlet/map\n\
@@ -2214,22 +2310,8 @@ fn a_map_that_nothing_else_holds_is_edited_in_place() {
          \tcells(\"from_list twice\", fn(_m) map::from_list([..ps, ..ps]))\n\
          }\n\
          ",
-        "set 0 100 Some(7)\n\
-         generic 0 100 Some(0)\n\
-         branch 0 100 Some(7)\n\
-         drain 0 10 None\n\
-         drain all 1 0 None\n\
-         get and set 0 100 Some(8)\n\
-         record 101 100 Some(0)\n\
-         function value 0 100 Some(0)\n\
-         fold 2 101 Some(0)\n\
-         held 20 100 Some(1100)\n\
-         merge 106 100 Some(7)\n\
-         merge into empty 166 100 Some(7)\n\
-         filter 136 50 None\n\
-         from_list 66 100 Some(7)\n\
-         from_list twice 71 100 Some(7)\n\
-         ",
+        &want(67),
+        &want(71),
     );
 }
 
@@ -2328,7 +2410,7 @@ fn a_record_that_nothing_else_holds_is_updated_where_it_is() {
              fn pick(i Int) Int {{\n\
              \tif i > 5 {{ 1 }} else {{ 2 }}\n\
              }}\n\
-             fn all(i Int) P {{ P(i, i, i) }}\n\
+             fn all(i Int) P {{ if i < 0 {{ all(0) }} else {{ P(i, i, i) }} }}\n\
              fn spin(i Int, acc Int) Int {{\n\
              \tif i == 0 {{\n\
              \t\tacc\n\
@@ -2397,7 +2479,7 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
     prints(
         "import scarlet/internal\n\
          type P {\n\ta Int\n\tb String\n\tc Array(Int)\n}\n\
-         fn of(p P) Int { p.a }\n\
+         fn of(p P) Int { if p.a < 0 { of(p) } else { p.a } }\n\
          fn go(n Int, p P, acc Int) Int {\n\
          \tif n == 0 {\n\t\tacc\n\t} else {\n\
          \t\tq = P(..p, a: n)\n\
@@ -2472,8 +2554,12 @@ fn a_record_of_any_width_is_updated() {
         let src = format!(
             "import scarlet/internal\n\
              type Wide {{\n{fields}}}\n\
-             fn wide(a Int, m Int, b Int) Wide {{ Wide({args}) }}\n\
-             fn ends(w Wide) Int {{ w.f0 * 1000 + w.f1 * 100 + w.f{last} }}\n\
+             fn wide(a Int, m Int, b Int) Wide {{\n\
+             \tif a < 0 {{ wide(0, m, b) }} else {{ Wide({args}) }}\n\
+             }}\n\
+             fn ends(w Wide) Int {{\n\
+             \tif w.f0 < 0 {{ ends(w) }} else {{ w.f0 * 1000 + w.f1 * 100 + w.f{last} }}\n\
+             }}\n\
              fn one(w Wide, x Int) Wide {{ Wide(..w, f0: x) }}\n\
              fn two(w Wide, x Int) Wide {{ Wide(..w, f{last}: x, f0: x + 1) }}\n\
              fn many(w Wide, x Int) Wide {{ Wide(..w{many}) }}\n\
@@ -2492,11 +2578,7 @@ fn a_record_of_any_width_is_updated() {
              \tprintln(internal::cells_made() - made)\n\
              }}\n"
         );
-        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-        let ran = scarlet_vm::run(&compile(&src), &mut host, Audit::EachInstruction);
-        assert_eq!(ran, Ok(()), "{n}");
-        let out = String::from_utf8(std::mem::take(host.out())).expect("UTF-8");
-        assert_eq!(out, "1\n1002\n6805\n7408\n2\n", "{n}");
+        prints_audited(&src, "1\n1002\n6805\n7408\n2\n");
     }
 }
 
@@ -2510,18 +2592,23 @@ fn first_connection_ends_before_the_new_field_runs(
     wait: std::time::Duration,
 ) -> bool {
     use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let peer = std::thread::spawn(move || {
-        let (mut first, _) = listener.accept().expect("accept");
-        let (mut second, _) = listener.accept().expect("accept");
-        first.set_read_timeout(Some(wait)).expect("timeout");
-        let ended = matches!(first.read(&mut [0u8; 1]), Ok(0));
-        second.write_all(b"x").expect("write");
-        ended
-    });
-    let src = format!(
-        "import scarlet/net\n\
+    // Says where it listens, and when it is asked whether the first connection had ended.
+    let peer = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let ended = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().expect("accept");
+            let (mut second, _) = listener.accept().expect("accept");
+            first.set_read_timeout(Some(wait)).expect("timeout");
+            let ended = matches!(first.read(&mut [0u8; 1]), Ok(0));
+            second.write_all(b"x").expect("write");
+            ended
+        });
+        (port, ended)
+    };
+    let src = |port: u16| {
+        format!(
+            "import scarlet/net\n\
          import scarlet/net/socket\n\
          type Held {{\n\
          \tconn Option(socket::Socket)\n\
@@ -2545,7 +2632,9 @@ fn first_connection_ends_before_the_new_field_runs(
          \t\tNone -> None\n\
          \t}}\n\
          }}\n\
-         fn start(port Int) Held {{ Held(dial(port), port) }}\n\
+         fn start(port Int) Held {{\n\
+         \tif port < 0 {{ start(0) }} else {{ Held(dial(port), port) }}\n\
+         }}\n\
          fn second(both Both(a, Int)) Held {{\n\
          \tmatch both {{\n\
          \t\tBoth(_, port) -> Held(redial(port), port)\n\
@@ -2587,19 +2676,29 @@ fn first_connection_ends_before_the_new_field_runs(
          \t\tif x == y {{ None }} else {{ new }}\n\
          \t}} else {{ trade(y, x, n - 1, port) }}\n\
          }}\n\
-         fn swap(h Held) Held {{\n\
+         fn swap(h Held, again Bool) Held {{\n\
+         \tif again {{ swap(h, False) }} else {{\n\
          \t{update}\n\
+         \t}}\n\
          }}\n\
          pub fn main() {{\n\
-         \theld = swap(start({port}))\n\
+         \theld = swap(start({port}), False)\n\
          \tmatch held.conn {{\n\
          \t\tSome(_) -> println(\"open\")\n\
          \t\tNone -> println(if held.port < 0 {{ \"open\" }} else {{ \"failed\" }})\n\
          \t}}\n\
          }}\n"
-    );
-    prints(&src, "open\n");
-    peer.join().expect("peer")
+        )
+    };
+    let [as_it_is, apart] = [false, true].map(|kept_apart| {
+        let (port, ended) = peer();
+        let src = src(port);
+        let src = if kept_apart { apart(&src) } else { src };
+        assert_eq!(run(&src).as_deref(), Ok("open\n"), "{src}");
+        ended.join().expect("peer")
+    });
+    assert_eq!(as_it_is, apart, "{update}");
+    apart
 }
 
 /// A record update gives the old record up at its last read, and a program
@@ -2828,12 +2927,284 @@ fn the_listing_shows_a_write_and_where_a_miss_goes() {
     // `array::swap` has two writes of its own, and comes first.
     let strike = (0..)
         .map_while(|i| listing.function(i))
-        .filter(|f| f.contains("ArraySet"))
+        .filter(|f| f.contains("ArraySet") && f.contains("parameters in r2 to r3"))
         .last()
         .expect("strike is listed");
     let write = "    2  r2 = ArraySet(move r2, r3, move r4) -> 4\n";
     let ends = "    3  Ret(move r2)\n    4  Ret(move r2)\n";
     assert!(strike.ends_with(&format!("{write}{ends}")), "{strike}");
+}
+
+/// A function that would hold more than there is room for with what it calls is as it would
+/// be without, so what ran before does, whichever of the two is the wide one. One that calls
+/// itself is no other.
+#[test]
+fn a_function_takes_no_more_than_there_is_room_for() {
+    let wide = |n: usize, of: &str| {
+        let lets: String = (0..n)
+            .map(|i| format!("\tw{i} = g({of} + {i})\n"))
+            .collect();
+        let sum: Vec<String> = (0..n).map(|i| format!("w{i} * w{}", n - 1 - i)).collect();
+        (lets, sum.join(" + "))
+    };
+    let frames = move |host_values: usize, callee: usize, deep: bool| {
+        let (lets, sum) = wide(host_values, "n");
+        let (inner, inner_sum) = wide(callee, "k");
+        let again = match deep {
+            true => "if n == 0 { 0 } else { f(n - 1) }",
+            false => "0",
+        };
+        let src = format!(
+            "fn g(n Int) Int {{ if n < 0 {{ g(0) }} else {{ n }} }}\n\
+             fn once(k Int) Int {{\n{inner}\t{inner_sum}\n}}\n\
+             fn f(n Int) Int {{\n{lets}\tx = once(n)\n\ty = {again}\n\t{sum} + x + y\n}}\n\
+             pub fn main() {{\n\tprintln(f(2))\n}}\n"
+        );
+        let program = compile(&src);
+        let mut all = (&program.fns).into_iter().zip((0..).map(FuncIdx));
+        let (_, once) = all.find(|(f, _)| f.name == "once").expect("it is there");
+        let held = (&program.fns).into_iter().any(|f| f.holds.contains(&once));
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(scarlet_vm::run(&program, &mut host, Audit::AtEnd), Ok(()));
+        let of = |n: usize, count: usize| -> usize {
+            (0..count).map(|i| (n + i) * (n + count - 1 - i)).sum()
+        };
+        let turn = |n: usize| of(n, host_values) + of(n, callee);
+        let sum: usize = if deep {
+            (0..=2).map(turn).sum()
+        } else {
+            turn(2)
+        };
+        let out = String::from_utf8(std::mem::take(host.out())).expect("UTF-8");
+        assert_eq!(out, format!("{sum}\n"));
+        held
+    };
+    // The compiler goes as deep as a sum is long.
+    let large = std::thread::Builder::new().stack_size(64 << 20);
+    let run = large.spawn(move || {
+        assert!(frames(100, 10, false));
+        assert!(!frames(100, 60, false));
+        assert!(!frames(170, 60, false));
+        assert!(!frames(60, 240, false));
+        assert!(frames(5, 6, true));
+        assert!(!frames(5, 60, true));
+    });
+    run.expect("a thread").join().expect("they are right");
+}
+
+/// A function that would hold too much with all that may be put in it has less put in it. The
+/// small functions still are, and the wide one that only it calls is not.
+#[test]
+fn a_function_that_would_hold_too_much_takes_the_small_ones() {
+    for (values, both) in [(10, true), (14, false), (30, false)] {
+        let lets: String = (0..values)
+            .map(|i| format!("\tw{i} = k * {} + {i}\n", i + 3))
+            .collect();
+        let sum: Vec<String> = (0..values)
+            .map(|i| format!("w{i} * w{}", values - 1 - i))
+            .collect();
+        let src = format!(
+            "fn wide(k Int) Int {{\n{lets}\t{}\n}}\n\
+         fn small(n Int) Int {{ n * 7 + 3 }}\n\
+         fn f(n Int, m Int) Int {{ {{ small(n) + small(m) }} % 1000 + wide(n) }}\n\
+         fn go(n Int, acc Int) Int {{\n\
+         \tif n == 0 {{ acc }} else {{ go(n - 1, acc + f(n, 1) - f(1, n)) }}\n\
+         }}\n\
+         pub fn main() {{\n\tprintln(go(3, 5))\n}}\n",
+            sum.join(" + ")
+        );
+        let program = compile(&src);
+        let all = || (&program.fns).into_iter().zip((0..).map(FuncIdx));
+        let named = |name: &str| all().find(|(f, _)| f.name == name).expect("it is there");
+        let (f, _) = named("f");
+        let mut holds = std::collections::BTreeSet::from([named("small").1]);
+        if both {
+            holds.insert(named("wide").1);
+        }
+        assert_eq!(f.holds, holds, "{values}");
+        prints(
+            &src,
+            &format!("{}\n", run(&apart(&src)).expect("it runs").trim()),
+        );
+    }
+}
+
+/// A frame is little larger for what is put in its function. Here a leaf, a function that
+/// calls itself and one that does through a closure in a constant each have a branch with
+/// the one call of a function that holds many values.
+#[test]
+fn a_frame_is_no_larger_for_a_call_that_few_come_to() {
+    for n in [3, 6, 12, 24, 60, 150] {
+        let wide = |name: &str| {
+            let lets: String = (0..n)
+                .map(|i| format!("\tw{i} = n * {} + m\n", i + 3))
+                .collect();
+            let sum: Vec<String> = (0..n).map(|i| format!("w{i} * w{}", n - 1 - i)).collect();
+            format!(
+                "fn {name}(n Int, m Int) Int {{\n{lets}\t{}\n}}\n",
+                sum.join(" + ")
+            )
+        };
+        let src = format!(
+            "{}{}{}\
+             fn leaf(n Int, m Int) Int {{\n\
+             \tif n % 1000003 == 1000002 {{ one(n, m) }} else {{\n\
+             \t\tx = n * 3 + m\n\
+             \t\ty = x % 7 + n * 5\n\
+             \t\tz = y * 2 + x * 3\n\
+             \t\tif z % 2 == 0 {{ z - x * 2 + y * 11 }} else {{ z + x * 5 - y * 3 }}\n\
+             \t}}\n\
+             }}\n\
+             fn fib(n Int) Int {{\n\
+             \tif n < 2 {{ n }} else {{\n\
+             \t\tif n > 1000 {{ two(n, 1) }} else {{ fib(n - 1) + fib(n - 2) }}\n\
+             \t}}\n\
+             }}\n\
+             const step = fn(n Int) {{ walk(n - 1) + 1 }}\n\
+             fn walk(n Int) Int {{\n\
+             \tif n == 0 {{ 0 }} else {{\n\
+             \t\tx = if n == 3 {{ three(n, 1) }} else {{ 1 }}\n\
+             \t\tstep(n) + x\n\
+             \t}}\n\
+             }}\n\
+             pub fn main() {{\n\
+             \tprintln(leaf(5, 1) + leaf(4, 2))\n\
+             \tprintln(fib(10) + fib(5))\n\
+             \tprintln(walk(2) + walk(1))\n\
+             }}\n",
+            wide("one"),
+            wide("two"),
+            wide("three"),
+        );
+        prints(&src, "641\n60\n6\n");
+        let frames = |src: &str| {
+            let program = compile(src);
+            let listing = scarlet_vm::listing(&program).expect("the program loads");
+            let frame = |name: &str| {
+                let all = (&program.fns).into_iter();
+                let at = all.take_while(|f| f.name != name).count();
+                let text = listing.function(at).expect("it is listed");
+                let (_, regs) = text.split_once("loaded: ").expect("it says so");
+                let (regs, _) = regs.split_once(" registers").expect("it has some");
+                regs.parse::<usize>().expect("a number")
+            };
+            ["leaf", "fib", "walk"].map(frame)
+        };
+        for (is, was) in frames(&src).into_iter().zip(frames(&apart(&src))) {
+            assert!(is <= was + 8, "{n}: {is} for {was}");
+        }
+    }
+}
+
+/// A type variable of one module is none of another's, whatever its number there. Each `c`
+/// has one of its own, that no value has the type of but a Float, and something of the
+/// standard library in it, which has many. With as many functions of one variable in front
+/// as is asked, one number or another of the two modules is the same.
+#[test]
+fn a_type_variable_of_one_module_is_none_of_another() {
+    for in_front in 0..5 {
+        let in_front: String = (0..in_front)
+            .map(|i| format!("fn p{i}(_x z) Int {{ {i} }}\n"))
+            .collect();
+        let each: String = (0..60)
+            .map(|i| {
+                format!(
+                    "fn c{i}(_n b, xs Array(Rec)) Int {{ h(array::concat(xs, xs)) }}\n\
+                     fn t{i}(xs Array(Rec)) Int {{ c{i}(1.5, xs) + c{i}(2.5, []) }}\n"
+                )
+            })
+            .collect();
+        let all: Vec<String> = (0..60).map(|i| format!("t{i}(xs)")).collect();
+        let src = format!(
+            "import scarlet/array\n\
+             type Rec {{\n\
+             \tRec(name String, xs Array(Int))\n\
+             }}\n\
+             {in_front}\
+             fn many(y a, n Int, acc Array(a)) Array(a) {{\n\
+             \tif n == 0 {{ acc }} else {{ many(y, n - 1, [..acc, y]) }}\n\
+             }}\n\
+             fn h(xs Array(a)) Int {{\n\
+             \tmatch xs {{\n\
+             \t\t[y, ..] -> array::length(many(y, 3, [])) + array::length(many(y, 2, []))\n\
+             \t\t[] -> 0\n\
+             \t}}\n\
+             }}\n\
+             {each}\
+             pub fn main() {{\n\
+             \txs = [Rec(\"a\", [1, 2])]\n\
+             \tprintln({})\n\
+             }}\n",
+            all.join(" + ")
+        );
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let ran = scarlet_vm::run(&compile(&src), &mut host, Audit::EachInstruction);
+        assert_eq!(ran, Ok(()), "{src}");
+        assert_eq!(std::mem::take(host.out()), b"300\n");
+    }
+}
+
+/// What a function holds is given up where its frame would have ended when it is put in
+/// the place of a call. `len` reads a string, and the join behind it, in a function that
+/// the string is passed to, is in place all the same. `ap` calls last what it is passed,
+/// so the closure is held by nothing when it calls something last itself, and the array
+/// that only the closure held is written in place.
+#[test]
+fn what_an_inlined_function_held_is_given_up() {
+    // A closure that calls another last is given up by then where both are put in, and
+    // else by the frame that calls it.
+    let want = |cells: u32| {
+        format!(
+            "0xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 35\n\
+             0 [0, 1, 2, 3, 4]\n\
+             {cells} [0, 1, 2, 3, 4]\n"
+        )
+    };
+    prints_each(
+        "import scarlet/array\n\
+         import scarlet/internal\n\
+         import scarlet/string\n\
+         type R {\n\
+         \tR(s String, n Int)\n\
+         }\n\
+         fn len(r R) Int { string::length(r.s) }\n\
+         fn grow(r R, again Bool) R {\n\
+         \tif again { grow(r, False) } else { match r {\n\
+         \t\tR(s, n) -> R(s + \"x\", n + 1)\n\
+         \t} }\n\
+         }\n\
+         fn go(n Int, r R) R {\n\
+         \tif n == 0 { r } else {\n\
+         \t\tk = len(r)\n\
+         \t\tif k < 0 { r } else { go(n - 1, grow(r, False)) }\n\
+         \t}\n\
+         }\n\
+         fn ap(f fn() Array(Int)) Array(Int) { f() }\n\
+         fn fill(xs Array(Int), i Int) Array(Int) {\n\
+         \tif i == 5 { xs } else { fill(array::put(xs, i, i), i + 1) }\n\
+         }\n\
+         fn maker(n Int) fn() Array(Int) {\n\
+         \tif n > 0 { maker(n - 1) } else {\n\
+         \t\txs = [n, 2, 3, 4, 5]\n\
+         \t\tfn() fill(xs, 0)\n\
+         \t}\n\
+         }\n\
+         pub fn main() {\n\
+         \tstart = internal::strings_appended_in_place()\n\
+         \tr = go(40, R(\"${start}\", 0))\n\
+         \tprintln(\"${r.s} ${internal::strings_appended_in_place() - start}\")\n\
+         \tf = maker(2)\n\
+         \tmade = internal::cells_made()\n\
+         \tys = ap(f)\n\
+         \tprintln(\"${internal::cells_made() - made} ${ys}\")\n\
+         \tg = maker(3)\n\
+         \tmade = internal::cells_made()\n\
+         \tzs = ap(fn() ap(g))\n\
+         \tprintln(\"${internal::cells_made() - made} ${zs}\")\n\
+         }\n",
+        &want(0),
+        &want(1),
+    );
 }
 
 /// A range may have more elements than a 64-bit number with a sign can count.
@@ -3702,13 +4073,14 @@ fn a_float_pattern_matches_as_equality_does() {
 /// binding is in an outer block of the same body or in an enclosing function.
 #[test]
 fn a_rebinding_init_reads_the_binding_it_shadows() {
-    prints(
-        "pub fn main() {\n\
+    prints_by(
+        "fn held(v a) a { v }\n\
+         pub fn main() {\n\
          \tx = 5\n\
-         \tg = fn() {\n\
+         \tg = held(fn() {\n\
          \t\tx = x + 1\n\
          \t\tx\n\
-         \t}\n\
+         \t})\n\
          \ty = if x > 1 {\n\
          \t\tx = x + 10\n\
          \t\tx\n\
@@ -3718,6 +4090,7 @@ fn a_rebinding_init_reads_the_binding_it_shadows() {
          \tprintln(x)\n\
          }\n",
         "6\n15\n5\n",
+        &["Closure", "GetCapture", "RetClosure", "CallValue"],
     );
 }
 
@@ -3763,7 +4136,7 @@ fn a_segment_size_naming_its_own_value_reads_the_outer_binding() {
 /// taken apart in place.
 #[test]
 fn a_backpass_binds_a_pattern() {
-    prints(
+    prints_by(
         "import scarlet/result\n\
          fn check(n Int) Result(Nil, String) {\n\
          \tif n > 0 { Ok(Nil) } else { Err(\"bad\") }\n\
@@ -3776,11 +4149,25 @@ fn a_backpass_binds_a_pattern() {
          \t(a, b) <- result::then(pair(n))\n\
          \tOk(a + b)\n\
          }\n\
+         fn then(r Result(a, e), f fn(a) Result(b, e)) Result(b, e) {\n\
+         \tmatch r {\n\
+         \t\tOk(v) -> f(v)\n\
+         \t\tErr(e) -> Err(e)\n\
+         \t}\n\
+         }\n\
+         fn run_by(n Int) Result(Int, String) {\n\
+         \tNil <- then(check(n))\n\
+         \t(a, b) <- then(pair(n))\n\
+         \tOk(a + b)\n\
+         }\n\
          pub fn main() {\n\
          \tprintln(run(3))\n\
          \tprintln(run(0))\n\
+         \tprintln(run_by(3))\n\
+         \tprintln(run_by(0))\n\
          }\n",
-        "Ok(7)\nErr(bad)\n",
+        "Ok(7)\nErr(bad)\nOk(7)\nErr(bad)\n",
+        &["Closure", "GetCapture", "TailCallValue", "Enter"],
     );
 }
 
@@ -3789,17 +4176,18 @@ fn a_backpass_binds_a_pattern() {
 #[test]
 fn a_dropped_connection_is_closed() {
     use std::io::Read;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let peer = std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept");
-        conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .expect("timeout");
-        let mut buf = [0u8; 8];
-        conn.read(&mut buf).expect("the stream ends, not times out")
-    });
-    let src = format!(
-        "import scarlet/net\n\
+    for kept_apart in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let peer = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .expect("timeout");
+            let mut buf = [0u8; 8];
+            conn.read(&mut buf).expect("the stream ends, not times out")
+        });
+        let src = format!(
+            "import scarlet/net\n\
          import scarlet/net/address\n\
          import scarlet/result\n\
          fn open() Nil {{\n\
@@ -3813,12 +4201,12 @@ fn a_dropped_connection_is_closed() {
          \tprintln(result::map(net::resolve(\"::1\"), address::ip_to_string))\n\
          \tprintln(address::parse(\"nope\"))\n\
          }}\n"
-    );
-    prints(
-        &src,
-        &format!("connected to 127.0.0.1:{port}\nOk(::1)\nErr(Nil)\n"),
-    );
-    assert_eq!(peer.join().expect("peer"), 0);
+        );
+        let src = if kept_apart { apart(&src) } else { src };
+        let want = format!("connected to 127.0.0.1:{port}\nOk(::1)\nErr(Nil)\n");
+        assert_eq!(run(&src), Ok(want), "{src}");
+        assert_eq!(peer.join().expect("peer"), 0);
+    }
 }
 
 const FIB: &str = "fn fib(n Int) Int {\n\
@@ -4092,11 +4480,6 @@ const EVERY_TYPE: &str = "import scarlet/array\n\
 /// value after the instruction that gave it.
 #[test]
 fn a_value_is_what_its_type_says_at_run_time() {
-    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-    let program = compile(EVERY_TYPE);
-    let ran = scarlet_vm::run(&program, &mut host, Audit::EachInstruction);
-    assert_eq!(ran, Ok(()));
-    let out = String::from_utf8(std::mem::take(host.out())).expect("UTF-8");
     let want = "(\n\
         \x20\x20Dark,\n\
         \x20\x20One,\n\
@@ -4132,7 +4515,7 @@ fn a_value_is_what_its_type_says_at_run_time() {
         4.0\n\
         True\n\
         [2, 2]\n";
-    assert_eq!(out, want);
+    prints_audited(EVERY_TYPE, want);
 }
 
 /// A type that says a value is no cell when it is one is found where the value
@@ -4140,9 +4523,9 @@ fn a_value_is_what_its_type_says_at_run_time() {
 #[test]
 fn a_type_that_says_what_is_not_so_is_found() {
     let src = "type Shade {\n\tDark\n\tLight\n}\n\
-        fn make(n Int) Option(Int) { Some(n) }\n\
+        fn make(n Int) Option(Int) { if n < 0 { make(0) } else { Some(n) } }\n\
         fn take(o Option(Int), s Shade, n Int) Int {\n\
-        \tmatch o {\n\t\tSome(m) -> if s == Dark { m } else { n }\n\t\tNone -> n\n\t}\n}\n\
+        \tif n < 0 { take(o, s, 0) } else { match o {\n\t\tSome(m) -> if s == Dark { m } else { n }\n\t\tNone -> n\n\t} }\n}\n\
         pub fn main() {\n\
         \tmade = make(1)\n\
         \tprintln(take(made, Light, 2))\n\
@@ -4350,10 +4733,7 @@ fn operators_at_the_edges_keep_every_count_right() {
     );
     let floats = every_operator("Float", &each(&["0.0"]), &each(&["-0.0", "7.5"]));
     for src in [ints, floats] {
-        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-        let ran = scarlet_vm::run(&compile(&src), &mut host, Audit::EachInstruction);
-        assert_eq!(ran, Ok(()));
-        assert_eq!(std::mem::take(host.out()), b"done\n");
+        prints_audited(&src, "done\n");
     }
 }
 
@@ -4667,7 +5047,7 @@ fn a_join_is_cut_no_finer_than_it_has_to_be() {
     for (body, cells) in cells {
         let src = format!(
             "import scarlet/internal\n\
-             fn g(s String) String {{ s }}\n\
+             fn g(s String) String {{ if s == \"again\" {{ g(\"\") }} else {{ s }} }}\n\
              fn h(s String) Int {{ if s == \"\" {{ 0 }} else {{ 1 }} }}\n\
              fn f(s String) String {{ {body} }}\n\
              pub fn main() {{\n\
@@ -4754,10 +5134,7 @@ fn a_literal_may_be_longer_than_a_frame() {
         ints(300),
         each_of(260, |i| format!("${{k + {i}}}")).join(" "),
     );
-    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-    let ran = scarlet_vm::run(&compile(&src), &mut host, Audit::EachInstruction);
-    assert_eq!(ran, Ok(()));
-    assert_eq!(std::mem::take(host.out()), b"Some(21)\nFalse\n");
+    prints_audited(&src, "Some(21)\nFalse\n");
 }
 
 /// So may one with a spread in it, at either end, in the middle, or in both
@@ -4819,10 +5196,7 @@ fn a_literal_with_a_spread_may_be_longer_than_a_frame() {
          \tprintln(front(xs, 1)[256])\n\
          }}\n"
     );
-    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-    let ran = scarlet_vm::run(&compile(&src), &mut host, Audit::EachInstruction);
-    assert_eq!(ran, Ok(()));
-    assert_eq!(std::mem::take(host.out()), b"Some(256)\nSome(1)\n");
+    prints_audited(&src, "Some(256)\nSome(1)\n");
 }
 
 /// A long literal is made in pieces of one leaf each, so it costs a cell for
@@ -4874,9 +5248,11 @@ fn a_wide_tuple_and_a_wide_push_hold_every_operand_in_order() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    for n in [8, 9, 10] {
+    for (n, kept_apart) in [(8, false), (9, false), (10, false), (9, true)] {
+        let src = program(n);
+        let src = if kept_apart { apart(&src) } else { src };
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-        let ran = scarlet_vm::run(&compile(&program(n)), &mut host, Audit::EachInstruction);
+        let ran = scarlet_vm::run(&compile(&src), &mut host, Audit::EachInstruction);
         assert_eq!(ran, Ok(()));
         let all = each_of(n, |i| (10 + i).to_string()).join(" ");
         let want = format!("{all} {all} 0 0 {all} {all} 0");
@@ -5019,13 +5395,14 @@ fn a_closure_called_in_tail_position_reads_its_captures() {
         let args = each_of(n, |i| format!("{}", i + 1)).join(", ");
         prints(
             &format!(
-                "fn through(f fn({ints}) String) String {{ f({args}) }}\n\
+                "fn held(v a) a {{ v }}\n\
+                 fn through(f fn({ints}) String) String {{ f({args}) }}\n\
                  pub fn main() {{\n\
                  \tkept = \"${{40 + 2}}\"\n\
-                 \tinner = fn({names}) \"${{kept}}:${{{sum}}}\"\n\
+                 \tinner = held(fn({names}) \"${{kept}}:${{{sum}}}\")\n\
                  \tprintln(through(inner))\n\
                  \tafter = \"${{kept}}!\"\n\
-                 \tfrom = fn(g) if kept == \"42\" {{ g({args}) }} else {{ after }}\n\
+                 \tfrom = held(fn(g) if kept == \"42\" {{ g({args}) }} else {{ after }})\n\
                  \tprintln(from(inner))\n\
                  \tprintln(\"${{inner({args})}} ${{after}}\")\n\
                  }}\n"
@@ -5050,7 +5427,9 @@ fn the_stack_depth_counts_frames_and_not_turns() {
          fn round(n Int) Int {\n\
          \tif n == 0 { internal::stack_depth() } else { round(n - 1) }\n\
          }\n\
-         fn through(f fn(Int) Int, n Int) Int { f(n) + 0 }\n\
+         fn through(f fn(Int) Int, n Int) Int {\n\
+         \tif n < 0 { through(f, 0) } else { f(n) + 0 }\n\
+         }\n\
          pub fn main() {\n\
          \tprintln(internal::stack_depth())\n\
          \tprintln(down(0))\n\
@@ -5117,7 +5496,7 @@ fn frames_of_every_register_call_each_other() {
 /// and one to a function of more finds the rest of them empty.
 #[test]
 fn a_tail_call_fits_the_frame_to_its_callee() {
-    prints(
+    prints_by(
         "import scarlet/string\n\
          fn narrow(k Int) Int { k }\n\
          fn wide(n Int) Int {\n\
@@ -5136,6 +5515,7 @@ fn a_tail_call_fits_the_frame_to_its_callee() {
          \tprintln(down(100, 0))\n\
          }\n",
         "8\n1168\n",
+        &["Enter", "Call1", "Call1Share"],
     );
 }
 

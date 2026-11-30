@@ -6,7 +6,7 @@ use scarlet_ir::core_ir::{CoreFn, FuncIdx, LoweredFn, Program};
 use super::super::translate::{Draft, translate};
 use super::super::{Cuts, Source, Tables, literals};
 use super::{SHAPES, program};
-use ownership::{Body, Drops};
+use ownership::{Body, Drops, NEEDED};
 
 /// The checker that `scarlet_lower`'s tests have.
 #[path = "../../../../scarlet_lower/src/perceus/tests/ownership.rs"]
@@ -103,7 +103,12 @@ fn every_program_gives_up_each_value_once() {
         let all = (&program.fns).into_iter().map(|f| (f, Body::Function));
         for (f, body) in all.chain(tops) {
             let what = format!("{what}: {}.{}", f.module, f.name);
-            check(&f.core, body, Drops::Needed, &what);
+            // Where something was put in it, it gives up some of its strings too.
+            let drops = match f.holds.is_empty() {
+                true => NEEDED,
+                false => Drops::Pieces,
+            };
+            check(&f.core, body, drops, &what);
             functions += 1;
             joins += f.core.to_string().matches("join j").count();
             for (cuts, times) in Cuts::ALL.into_iter().zip(&mut cut) {

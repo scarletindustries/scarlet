@@ -115,8 +115,46 @@ fn stats_say_how_often_each_rule_was_used() {
     };
     assert_eq!(of("back"), "; simplified: copy 1, dead 1, negated 1");
     assert_eq!(of("still"), "; simplified: nothing");
-    assert_eq!(of("main"), "; simplified: dead 1, negated 1");
+    let main = "; simplified: copy 3, dead 2, negated 2, inlined one call 2";
+    assert_eq!(of("main"), main);
     assert_eq!(of("__main__"), "; simplified: nothing");
     let last = text.lines().last().unwrap_or_default();
-    assert_eq!(last, "; simplified in all: copy 1, dead 2, negated 2");
+    let all = "; simplified in all: copy 4, dead 3, negated 3, inlined one call 2";
+    assert_eq!(last, all);
+}
+
+/// A function that others were put in the places of calls in says which, by their numbers
+/// and names, in every listing. Those are listed all the same.
+#[test]
+fn a_listing_says_what_was_inlined() {
+    let src = "import scarlet/result\n\
+               fn twice(n Int) Int { n * 2 }\n\
+               fn round(n Int) Int { if n == 0 { 0 } else { round(n - 1) } }\n\
+               pub fn main() {\n\
+               \tprintln(result::is_ok(Ok(twice(round(3)))))\n\
+               }\n";
+    let program = program(src);
+    let shows = |filter| Shows {
+        filter,
+        loaded: None,
+        stats: false,
+    };
+    let index = |name: &str| {
+        let at = (&program.fns).into_iter().position(|f| f.name == name);
+        at.expect("it is there")
+    };
+    let text = super::listing(&program, shows(Filter::Entry)).expect("main has functions");
+    let held = format!(
+        "; fn#{}\n; inlined: fn#{} scarlet/result.is_ok, fn#{} main.twice\nfn main.main(",
+        index("main"),
+        index("is_ok"),
+        index("twice"),
+    );
+    assert!(text.contains(&held), "{text}");
+    assert_eq!(text.matches("; inlined: ").count(), 1, "{text}");
+    for name in ["fn main.twice(", "fn main.round("] {
+        assert!(text.contains(name), "{text}");
+    }
+    let named = super::listing(&program, shows(Filter::Named("is_ok"))).expect("it is there");
+    assert!(named.contains("fn scarlet/result.is_ok("), "{named}");
 }

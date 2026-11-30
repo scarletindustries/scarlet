@@ -39,6 +39,18 @@ pub enum Rule {
     OneJump,
     /// A part of a binary that is the same each time was made a constant.
     Bits,
+    /// A call of a small function became what the function does.
+    Small,
+    /// So did the one call of a function.
+    OneCall,
+    /// So did a call that passes a lambda that is made here.
+    Handed,
+    /// So did a call of a lambda that is made here.
+    Lambda,
+    /// So did the one call of a lambda that is made in one place.
+    OnceLambda,
+    /// A call of a function that is made a value here became one by its name.
+    ByName,
 }
 
 impl Rule {
@@ -60,6 +72,12 @@ impl Rule {
             Rule::Merged => "merged",
             Rule::OneJump => "one jump",
             Rule::Bits => "bits",
+            Rule::Small => "inlined small",
+            Rule::OneCall => "inlined one call",
+            Rule::Handed => "inlined handed a lambda",
+            Rule::Lambda => "inlined lambda",
+            Rule::OnceLambda => "inlined lambda made once",
+            Rule::ByName => "called by name",
         }
     }
 }

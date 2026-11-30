@@ -125,3 +125,99 @@ fn con_args_and_fun_shape() {
     assert_eq!(p.fun_ret(f).unwrap(), Some(nil));
     assert_eq!(p.fun_ret(int).unwrap(), None);
 }
+
+/// Nothing is known of a variable's values, so anything stands for one. Otherwise what the
+/// value is has to be the same, and not what it is made of.
+#[test]
+fn what_stands_for_a_type_is_as_much_as_it_says() {
+    let mut p = ResolvedPool::new(PrimIds::default());
+    let a = p.mk_bound(0).unwrap();
+    let b = p.mk_bound(1).unwrap();
+    let int = p.mk_con(TypeId(1), Repr::Counted, &[]).unwrap();
+    let list = p.mk_con(TypeId(2), Repr::Counted, &[int]).unwrap();
+    let list_a = p.mk_con(TypeId(2), Repr::Counted, &[a]).unwrap();
+    let pair = p.mk_tuple(&[int, a]).unwrap();
+    let pair_b = p.mk_tuple(&[b, list]).unwrap();
+    let one = p.mk_tuple(&[int]).unwrap();
+    let f = p.mk_fun(&[int], a).unwrap();
+    let g = p.mk_fun(&[], int).unwrap();
+    for t in [a, b, int, list, pair, f] {
+        assert_eq!(p.stands_for(t, t), Ok(true));
+        assert_eq!(p.stands_for(t, a), Ok(true));
+        assert_eq!(p.stands_for(a, t), Ok([a, b].contains(&t)));
+    }
+    for (x, y, same) in [
+        (list, list_a, true),
+        (pair, pair_b, true),
+        (f, g, true),
+        (int, list, false),
+        (pair, one, false),
+        (pair, list, false),
+        (f, pair, false),
+        (f, int, false),
+    ] {
+        assert_eq!(p.stands_for(x, y), Ok(same));
+        assert_eq!(p.stands_for(y, x), Ok(same));
+    }
+    let other = RTy(99);
+    assert_eq!(p.stands_for(other, int), Err(ForeignRTy(other)));
+    assert_eq!(p.stands_for(int, other), Err(ForeignRTy(other)));
+}
+
+/// A type says what the variables of a more general one are, and a variable is no better
+/// than another.
+#[test]
+fn an_instance_says_what_the_variables_are() {
+    let mut p = ResolvedPool::new(PrimIds::default());
+    let vars = [0, 1, 2].map(|v| p.mk_bound(v).unwrap());
+    let [a, b, c] = vars;
+    let other = p.mk_bound(7).unwrap();
+    let int = p.mk_con(TypeId(1), Repr::Counted, &[]).unwrap();
+    let text = p.mk_con(TypeId(3), Repr::Counted, &[]).unwrap();
+    let list = |p: &mut ResolvedPool, of| p.mk_con(TypeId(2), Repr::Counted, &[of]).unwrap();
+    let list_a = list(&mut p, a);
+    let list_int = list(&mut p, int);
+    let pair = p.mk_tuple(&[list_a, b]).unwrap();
+    let pair_is = p.mk_tuple(&[list_int, text]).unwrap();
+    let f = p.mk_fun(&[b, c], list_a).unwrap();
+    let f_is = p.mk_fun(&[text, int], list_int).unwrap();
+    let found = |general, t| {
+        let mut vars = BTreeMap::new();
+        p.instance(general, t, &mut vars).unwrap();
+        vars.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(found(a, int), [(0, int)]);
+    assert_eq!(found(int, int), []);
+    assert_eq!(found(pair, pair_is), [(0, int), (1, text)]);
+    assert_eq!(found(f, f_is), [(0, int), (1, text), (2, int)]);
+    // What is not of the form says nothing, and neither does a variable where it is none.
+    assert_eq!(found(list_a, int), []);
+    assert_eq!(found(list_a, pair_is), []);
+    assert_eq!(found(list_a, f_is), []);
+    assert_eq!(found(list_int, a), []);
+    // The first that says something is kept.
+    let mut at = BTreeMap::new();
+    for t in [other, int, text, other] {
+        p.instance(a, t, &mut at).unwrap();
+    }
+    assert_eq!(at, [(0, int)].into());
+    // What is the same is no part that is looked at, however many of it there are.
+    let mut general = vec![a];
+    general.extend([int; 500]);
+    let mut is = vec![text];
+    is.extend([int; 500]);
+    let (general, is) = (p.mk_tuple(&general).unwrap(), p.mk_tuple(&is).unwrap());
+    let mut at = BTreeMap::new();
+    p.instance(general, is, &mut at).unwrap();
+    assert_eq!(at, [(0, text)].into());
+    // A type of a great many parts that differ is not gone through to its end.
+    let mut wide = (a, int);
+    for _ in 0..40 {
+        let general = p.mk_tuple(&[wide.0, wide.0]).unwrap();
+        wide = (general, p.mk_tuple(&[wide.1, wide.1]).unwrap());
+    }
+    let mut at = BTreeMap::new();
+    p.instance(wide.0, wide.1, &mut at).unwrap();
+    let foreign = RTy(9999);
+    assert_eq!(p.instance(foreign, int, &mut at), Err(ForeignRTy(foreign)));
+}
