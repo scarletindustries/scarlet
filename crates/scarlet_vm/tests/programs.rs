@@ -20,6 +20,14 @@ fn run(src: &str, what: &str) -> Option<(String, Counts)> {
 
 #[test]
 fn every_program_prints_the_same_with_its_functions_apart() {
+    // The front end goes as deep as a chain of backpasses, which is further in with each lambda
+    // of it in a branch.
+    let large = std::thread::Builder::new().stack_size(64 << 20);
+    let ran = large.spawn(each_prints_the_same).expect("a thread");
+    ran.join().expect("each prints the same");
+}
+
+fn each_prints_the_same() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../scarlet/tests/programs");
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .expect("the programs are there")

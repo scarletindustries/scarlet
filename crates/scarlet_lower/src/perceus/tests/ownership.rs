@@ -31,11 +31,13 @@ pub(crate) enum Body {
 /// What a function may drop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Drops<'s> {
-    /// Only what has to be given up, with these strings among that.
+    /// Only what has to be given up, with these strings and Ints among that.
     Needed(&'s BTreeSet<LocalId>),
     /// Also a string, once, after its last read. The loader drops a piece of a string when
     /// it is in the next piece.
     Pieces,
+    /// Also a string or an Int, once, after its last read, as a clone may.
+    Clone,
 }
 
 /// What is given up in a function that nothing was put in.
@@ -80,7 +82,7 @@ struct State {
     owned: Set,
     /// Those that were owned and turned out to be a constructor with no fields.
     plain: Set,
-    /// The strings that were dropped.
+    /// The strings and Ints that were dropped though they need not be.
     gone: Set,
     /// Those that are this constructor.
     known: BTreeMap<LocalId, VariantRef>,
@@ -97,7 +99,7 @@ impl State {
             return Err(format!("{l} is read after it was given up"));
         }
         if self.gone.contains(&l) {
-            return Err(format!("{l} is a string and is read after it was dropped"));
+            return Err(format!("{l} is read after it was dropped"));
         }
         Ok(())
     }
@@ -171,10 +173,24 @@ impl Walk<'_> {
         self.pool.stands_for(*of, ty).map_err(|e| e.to_string())
     }
 
+    /// Whether `l` may be dropped though it need not be.
+    fn may_drop(&self, l: LocalId) -> Result<bool, String> {
+        let prim = self.prim(l)?;
+        Ok(match self.drops {
+            Drops::Needed(_) => false,
+            Drops::Pieces => prim == Some(Prim::String),
+            Drops::Clone => prim == Some(Prim::String) || prim == Some(Prim::Int),
+        })
+    }
+
     fn is_string(&self, l: LocalId) -> Result<bool, String> {
+        Ok(self.prim(l)? == Some(Prim::String))
+    }
+
+    fn prim(&self, l: LocalId) -> Result<Option<Prim>, String> {
         let ty = self.types.get(&l).ok_or(format!("{l} is bound nowhere"))?;
         let prim = self.pool.prim_of(*ty).map_err(|e| e.to_string())?;
-        Ok(prim == Some(Prim::String))
+        Ok(prim)
     }
 
     /// Whether `rhs`, when it is a string that is joined, is joined of what it may be.
@@ -190,7 +206,7 @@ impl Walk<'_> {
             }
         } else if *op == PrimOp::StringConcatMany {
             for l in args {
-                fits &= self.is_string(*l)? || !self.gets_drop(*l)?;
+                fits &= self.prim(*l)?.is_some() || !self.gets_drop(*l)?;
             }
         } else {
             return Ok(());
@@ -221,8 +237,7 @@ impl Walk<'_> {
                     e = body;
                 }
                 CoreExpr::Drop { local, body } => {
-                    let piece = self.drops == Drops::Pieces && self.is_string(*local)?;
-                    let held = match piece {
+                    let held = match self.may_drop(*local)? {
                         true => at.scope.contains(local) && at.gone.insert(*local),
                         false => at.owned.remove(local),
                     };

@@ -35,7 +35,8 @@ struct Machine<'m> {
     /// How many frames there are, and the most there were.
     frames: usize,
     most: usize,
-    /// What the function that runs captured.
+    /// The function that runs, and what it captured.
+    this: u32,
     captured: Vec<Val>,
 }
 
@@ -49,7 +50,7 @@ enum Next {
 impl Machine<'_> {
     /// Call `f`, and give what it gives.
     fn call(&mut self, f: Val, args: Vec<Val>, ty: RTy) -> Val {
-        let outer = std::mem::take(&mut self.captured);
+        let outer = (self.this, std::mem::take(&mut self.captured));
         self.frames += 1;
         self.most = self.most.max(self.frames);
         let (mut f, mut args) = (f, args);
@@ -66,7 +67,7 @@ impl Machine<'_> {
                 break value(&mut Dice(seed), ty);
             };
             assert_eq!(body.params.len(), args.len());
-            self.captured = captures;
+            (self.this, self.captured) = (i, captures);
             let mut env = body.params.iter().map(|p| p.id).zip(args).collect();
             match self.expr(&body.body, &mut env) {
                 Next::Done => break self.run.gave.take().expect("it gave something"),
@@ -75,7 +76,7 @@ impl Machine<'_> {
             }
         };
         self.frames -= 1;
-        self.captured = outer;
+        (self.this, self.captured) = outer;
         gave
     }
 
@@ -128,7 +129,7 @@ impl Machine<'_> {
                 }
                 CoreExpr::TailCall { callee, args } => {
                     let args = args.iter().map(|l| env[l].clone()).collect();
-                    return Next::Call(called(*callee, env), args);
+                    return Next::Call(called(*callee, self.this, env), args);
                 }
                 CoreExpr::Jump { to, args } => {
                     return Next::Jump(*to, args.iter().map(|l| env[l].clone()).collect());
@@ -170,7 +171,7 @@ impl Machine<'_> {
             }
             Atom::Call { callee, args } => {
                 let args = all(args);
-                self.call(called(*callee, env), args, ty)
+                self.call(called(*callee, self.this, env), args, ty)
             }
             Atom::Closure { func_idx, captures } => {
                 self.cells += usize::from(!captures.is_empty());
@@ -190,12 +191,12 @@ impl Machine<'_> {
     }
 }
 
-/// What `callee` is.
-fn called(callee: Callee, env: &HashMap<LocalId, Val>) -> Val {
+/// What `callee` is in the function `this`.
+fn called(callee: Callee, this: u32, env: &HashMap<LocalId, Val>) -> Val {
     match callee {
         Callee::Known(f) => Val::Closure(f.0, Vec::new()),
         Callee::Local(l) => env[&l].clone(),
-        Callee::Self_ => panic!("a call to itself"),
+        Callee::Self_ => Val::Closure(this, Vec::new()),
     }
 }
 
@@ -253,8 +254,10 @@ pub(super) struct Maker {
     /// The functions of the program that it may call, and the lambdas that it may make.
     pub(super) calls: Vec<u32>,
     pub(super) lambdas: Vec<u32>,
-    /// Those that take a lambda, an Int and anything.
+    /// Those that take a lambda, an Int and anything, and those that take two lambdas and
+    /// call themselves.
     pub(super) takers: Vec<u32>,
+    pub(super) loops: Vec<u32>,
     /// What is known to be a constructor where it is.
     known: BTreeMap<u32, u16>,
     /// Which constructors a local can be where it is, when that is not all of them.
@@ -356,6 +359,11 @@ impl Maker {
             ANY if !self.takers.is_empty() && self.dice.one_in(3) => {
                 let f = *self.dice.pick(&self.takers.clone());
                 let args = TAKES.map(|ty| self.local(ty, out));
+                call(f, &args)
+            }
+            ANY if !self.loops.is_empty() && self.dice.one_in(2) => {
+                let f = *self.dice.pick(&self.loops.clone());
+                let args = LOOPS.map(|ty| self.local(ty, out));
                 call(f, &args)
             }
             ANY => match self.dice.below(6) {
@@ -625,12 +633,85 @@ pub(super) const LAMBDA_HOLDS: [RTy; 2] = [INT, ANY];
 /// What a function takes that takes a lambda.
 pub(super) const TAKES: [RTy; 3] = [FUN, INT, ANY];
 
+/// What a function takes that calls itself and lambdas.
+pub(super) const LOOPS: [RTy; 4] = [FUN, FUN, INT, ANY];
+
 /// The first function that the program does not have.
 const FOREIGN: u32 = 1000;
 
 pub(super) const PARAMS: [(u32, RTy); 5] = [(1, INT), (2, ANY), (3, V), (4, S), (5, TRIPLE)];
 
 impl Maker {
+    /// A function that takes what [`LOOPS`] are and calls itself as often as its Int says. Most
+    /// pass each lambda on in its place and do nothing else with it but call it.
+    pub(super) fn turning(&mut self) -> CoreExpr {
+        let (f, g, n, acc) = (1, 2, 3, 4);
+        self.scope = vec![(n, INT), (acc, ANY)];
+        self.next = 10;
+        let mut ids = 100..;
+        let mut id = || ids.next().expect("there is one");
+        let mut lets = Vec::new();
+        let (zero, stop) = (id(), id());
+        lets.push((zero, INT, constant(0)));
+        lets.push((stop, BOOL, prim(PrimOp::IntLt, &[n, zero])));
+        let called = |of: u32, with: u32| Atom::Call {
+            callee: Callee::Local(local(of)),
+            args: locals(&[with]),
+        };
+        // What ends it may call one, or call it last, or give it away.
+        let end = match self.dice.below(6) {
+            0 => tail_call(Callee::Local(local(f)), &[n]),
+            1 => {
+                let x = id();
+                self.scope.push((x, ANY));
+                let rest = self.branch(1);
+                self.scope.pop();
+                all(vec![(x, ANY, called(g, n))], rest)
+            }
+            2 if self.dice.one_in(3) => {
+                let x = id();
+                let given = call(FOREIGN + 12, &[f]);
+                all(vec![(x, ANY, given)], ret(x))
+            }
+            _ => self.branch(1),
+        };
+        let mut turn = Vec::new();
+        let (one, less, fewer, x) = (id(), id(), id(), id());
+        turn.push((one, INT, constant(1)));
+        turn.push((less, INT, prim(PrimOp::IntNeg, &[one])));
+        turn.push((fewer, INT, prim(PrimOp::IntAdd, &[n, less])));
+        turn.push((x, ANY, called(f, n)));
+        let y = match self.dice.one_in(2) {
+            true => {
+                let y = id();
+                turn.push((y, ANY, called(g, fewer)));
+                y
+            }
+            false => x,
+        };
+        let passed = match self.dice.below(8) {
+            0 => [g, f],
+            1 => [f, f],
+            _ => [f, g],
+        };
+        let with = [passed[0], passed[1], fewer, y];
+        let again = match self.dice.one_in(3) {
+            true => {
+                let z = id();
+                let again = Atom::Call {
+                    callee: Callee::Self_,
+                    args: locals(&with),
+                };
+                turn.push((z, ANY, again));
+                self.scope
+                    .extend([(x, ANY), (y, ANY), (z, ANY), (fewer, INT)]);
+                self.branch(1)
+            }
+            false => tail_call(Callee::Self_, &with),
+        };
+        all(lets, iff(stop, end, all(turn, again)))
+    }
+
     pub(super) fn new(dice: Dice, left: usize) -> Maker {
         Maker {
             dice,
@@ -641,6 +722,7 @@ impl Maker {
             calls: Vec::new(),
             lambdas: Vec::new(),
             takers: Vec::new(),
+            loops: Vec::new(),
             known: BTreeMap::new(),
             can_be: BTreeMap::new(),
             open: Vec::new(),
@@ -665,6 +747,7 @@ pub(super) fn run(fns: &[CoreFn], consts: &Consts, args: &[Val]) -> (Run, usize,
         cells: 0,
         frames: 0,
         most: 0,
+        this: 0,
         captured: Vec::new(),
     };
     let gave = machine.call(Val::Closure(0, Vec::new()), args.to_vec(), ANY);
@@ -706,8 +789,8 @@ fn a_function_does_the_same_after_each_walk() {
             shapes: &shapes,
         };
         let mut after = Vec::new();
-        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, strings: &BTreeSet<_>| {
-            counted(&pool, locals, strings, core, Body::Function);
+        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<_>| {
+            counted(&pool, locals, dropped, core, Body::Function);
             after.push(core.clone());
         };
         let walked_over = walks(

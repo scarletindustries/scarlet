@@ -24,3 +24,11 @@ fn a_module_and_the_standard_library_are_one_unit() {
         assert_eq!(same_unit(caller, callee), same, "{callee} in {caller}");
     }
 }
+
+/// Nothing is gone over more than seven times.
+#[test]
+fn what_is_gone_over_again_asks_for_less() {
+    let asks: Vec<Asks> = (1..=9).map(Asks::when).collect();
+    let (any, fit, none) = ([Asks::Any; 3], [Asks::Fit; 3], [Asks::None; 3]);
+    assert_eq!(asks, [any, fit, none].concat());
+}

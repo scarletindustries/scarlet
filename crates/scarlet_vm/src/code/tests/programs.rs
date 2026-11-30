@@ -1,7 +1,7 @@
 //! Every function of the programs in the repository, for the tests of the
 //! passes, and a test of the functions themselves.
 
-use scarlet_ir::core_ir::{CoreFn, FuncIdx, LoweredFn, Program};
+use scarlet_ir::core_ir::{Atom, CoreExpr, CoreFn, FuncIdx, LoweredFn, Program};
 
 use super::super::translate::{Draft, translate};
 use super::super::{Cuts, Source, Tables, literals};
@@ -81,6 +81,63 @@ pub(in super::super) fn every_draft(check: &mut impl FnMut(Draft, &str) -> bool)
     assert!(functions > 3000, "{functions} functions");
 }
 
+/// The functions that a closure is made of in `e`.
+fn made_of(e: &CoreExpr) -> Vec<FuncIdx> {
+    let mut made = Vec::new();
+    let mut work = vec![e];
+    while let Some(e) = work.pop() {
+        match e {
+            CoreExpr::Let { rhs, body, .. } => {
+                if let Atom::Closure { func_idx, .. } = rhs {
+                    made.push(*func_idx);
+                }
+                work.push(body);
+            }
+            CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::Drop { body, .. }
+            | CoreExpr::Open { body, .. } => work.push(body),
+            CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
+            CoreExpr::Switch { cases, default, .. } => {
+                work.extend(cases.arms());
+                work.extend(default.as_deref());
+            }
+            CoreExpr::If {
+                then: a, els: b, ..
+            }
+            | CoreExpr::Probe {
+                hit: a, miss: b, ..
+            } => work.extend([&**a, &**b]),
+            CoreExpr::NoArm
+            | CoreExpr::Ret(_)
+            | CoreExpr::TailCall { .. }
+            | CoreExpr::Jump { .. } => {}
+        }
+    }
+    made
+}
+
+/// Nothing makes a closure of a clone, and the clones are the last functions.
+#[test]
+fn no_closure_is_of_a_clone() {
+    let (mut clones, mut closures) = (0, 0);
+    every_program(&mut |program, what| {
+        let all: Vec<&LoweredFn> = (&program.fns).into_iter().collect();
+        let of_program = all.iter().filter(|f| f.clone_of.is_some()).count();
+        let (_, last) = all.split_at(all.len() - of_program);
+        assert!(last.iter().all(|f| f.clone_of.is_some()), "{what}");
+        clones += of_program;
+        let tops = program.inits.iter().chain([&program.toplevel]);
+        for f in all.iter().copied().chain(tops) {
+            for of in made_of(&f.core.body) {
+                let of = program.fns.get(of).expect("it is there");
+                assert_eq!(of.clone_of, None, "{what}: {}", f.name);
+                closures += 1;
+            }
+        }
+    });
+    assert!(clones > 100 && closures > 1000, "{clones} {closures}");
+}
+
 /// Every function that the compiler makes gives up each value it owns once, on
 /// every way through it, and every jump goes to a join around it with what that
 /// takes. The same of its literals in pieces.
@@ -103,18 +160,20 @@ fn every_program_gives_up_each_value_once() {
         let all = (&program.fns).into_iter().map(|f| (f, Body::Function));
         for (f, body) in all.chain(tops) {
             let what = format!("{what}: {}.{}", f.module, f.name);
-            // Where something was put in it, it gives up some of its strings too.
-            let drops = match f.holds.is_empty() {
-                true => NEEDED,
-                false => Drops::Pieces,
+            // Where something was put in it, it gives up some of its strings too, and a clone
+            // some of its Ints.
+            let (whole, pieces) = match (&f.clone_of, f.holds.is_empty()) {
+                (Some(_), _) => (Drops::Clone, Drops::Clone),
+                (None, false) => (Drops::Pieces, Drops::Pieces),
+                (None, true) => (NEEDED, Drops::Pieces),
             };
-            check(&f.core, body, drops, &what);
+            check(&f.core, body, whole, &what);
             functions += 1;
             joins += f.core.to_string().matches("join j").count();
             for (cuts, times) in Cuts::ALL.into_iter().zip(&mut cut) {
-                if let Some(pieces) = literals::in_pieces(&f.core, cuts) {
+                if let Some(cut_up) = literals::in_pieces(&f.core, cuts) {
                     let what = format!("{what} cut as {cuts:?}");
-                    check(&pieces, body, Drops::Pieces, &what);
+                    check(&cut_up, body, pieces, &what);
                     *times += 1;
                 }
             }

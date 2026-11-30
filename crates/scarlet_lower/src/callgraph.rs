@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use scarlet_ir::core_ir::{CaptureIdx, FuncIdx, Load, LocalId};
+use scarlet_ir::rty::RTy;
 use scarlet_ir::tivec::Idx;
 
 use crate::{Atom, Callee, CoreExpr, CoreFn};
@@ -19,6 +20,24 @@ pub(crate) struct Outline {
     pub last: Vec<Last>,
     /// Whether the VM does not run it yet, and stops when it is called.
     pub stops: bool,
+    /// Whether it calls one of its parameters.
+    pub calls_param: bool,
+    /// The type of each capture that it reads.
+    pub captures: Vec<(CaptureIdx, RTy)>,
+    /// What it hands to the functions that it calls.
+    pub hands: Vec<Hands>,
+}
+
+/// A function is handed a parameter of the function that calls it, or a closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hands {
+    pub to: FuncIdx,
+    /// Which of its parameters that is for.
+    pub at: usize,
+    /// The function of the closure, when that is what it is.
+    pub closure: Option<FuncIdx>,
+    /// The parameters that it is or holds.
+    pub params: Vec<usize>,
 }
 
 /// A value that a function calls last.
@@ -61,14 +80,37 @@ impl Outline {
     pub(crate) fn of(f: &CoreFn) -> Outline {
         let mut out = Outline::default();
         let mut called = Vec::new();
+        let param = |l: LocalId| f.params.iter().position(|p| p.id == l);
+        let is_param = |l: LocalId| param(l).is_some();
+        let mut closures = BTreeMap::new();
         let mut work = vec![(&f.body, 0u32, 0u32)];
         while let Some((e, depth, halves)) = work.pop() {
             out.size.height = out.size.height.max(depth);
             let inner = depth.saturating_add(1);
             let mut node = 1;
             match e {
-                CoreExpr::Let { rhs, body, .. } => {
+                CoreExpr::Let { bind, rhs, body } => {
                     node = u32::from(out.line(rhs, halves));
+                    match rhs {
+                        Atom::Load(Load::Capture(i)) => out.captures.push((*i, bind.ty)),
+                        Atom::Call { callee, args } => {
+                            out.calls_param |= callee.local().is_some_and(is_param);
+                            out.hand(*callee, args, &closures, param);
+                        }
+                        Atom::Closure { func_idx, captures } => {
+                            let params = captures.iter().filter_map(|l| param(*l)).collect();
+                            closures.insert(bind.id, (*func_idx, params));
+                        }
+                        Atom::Load(Load::Global(_) | Load::SelfClosure)
+                        | Atom::Local(_)
+                        | Atom::Const(_)
+                        | Atom::Nil
+                        | Atom::Bool(_)
+                        | Atom::Ctor { .. }
+                        | Atom::Update { .. }
+                        | Atom::PrimOp { .. }
+                        | Atom::Intrinsic { .. } => {}
+                    }
                     work.push((body, depth, halves));
                 }
                 CoreExpr::SetGlobal { body, .. }
@@ -94,8 +136,10 @@ impl Outline {
                     let halves = halves.saturating_add(1);
                     work.extend([(&**a, inner, halves), (&**b, inner, halves)]);
                 }
-                CoreExpr::TailCall { callee, .. } => {
+                CoreExpr::TailCall { callee, args } => {
+                    out.hand(*callee, args, &closures, param);
                     out.callee(*callee, halves);
+                    out.calls_param |= callee.local().is_some_and(is_param);
                     called.extend(callee.local());
                 }
                 CoreExpr::Ret(_) | CoreExpr::Jump { .. } => {}
@@ -142,6 +186,32 @@ impl Outline {
             | Atom::Ctor { .. }
             | Atom::Update { .. }
             | Atom::PrimOp { .. } => true,
+        }
+    }
+
+    /// Note which of `args` `callee` is handed. `param` says which parameter a local is.
+    fn hand(
+        &mut self,
+        callee: Callee,
+        args: &[LocalId],
+        closures: &BTreeMap<LocalId, (FuncIdx, Vec<usize>)>,
+        param: impl Fn(LocalId) -> Option<usize>,
+    ) {
+        let Callee::Known(to) = callee else {
+            return;
+        };
+        for (at, l) in args.iter().enumerate() {
+            let (closure, params) = match (closures.get(l), param(*l)) {
+                (Some((f, params)), _) => (Some(*f), params.clone()),
+                (None, Some(param)) => (None, vec![param]),
+                (None, None) => continue,
+            };
+            self.hands.push(Hands {
+                to,
+                at,
+                closure,
+                params,
+            });
         }
     }
 

@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use scarlet_vm::Listing;
 
-use crate::core_ir::{CoreExpr, LoweredFn, Program, Simplified};
+use crate::core_ir::{CloneOf, CoreExpr, FuncIdx, LoweredFn, Program, Simplified};
 use crate::module::ModuleKey;
 
 /// Which functions a listing shows.
@@ -45,7 +45,8 @@ pub struct Shows<'a> {
 /// the names of the constructors it shows, so `ctor 512.0(%1)` can be read.
 ///
 /// Where functions were put in the places of calls, a line says which, because what they do
-/// is in this one there and names none of them.
+/// is in this one there and names none of them. A line in front of a clone says what it is a
+/// clone of and which lambdas it has in it.
 ///
 /// With `loaded`, each function's Core IR is followed by the instructions the
 /// VM loaded it as. With `stats`, a line in front of each function says how often
@@ -65,6 +66,10 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
             let _ = writeln!(out, "; simplified: {}", f.simplified);
         }
     };
+    let name = |f: FuncIdx| {
+        let of = program.fns.get(f)?;
+        Some(format!("{f} {}.{}", of.module, of.name))
+    };
     let mut shown: Vec<&CoreExpr> = Vec::new();
     for (i, f) in (&program.fns).into_iter().enumerate() {
         let keep = match filter {
@@ -73,10 +78,12 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
         };
         if keep {
             let _ = writeln!(out, "\n; fn#{i}");
-            let held = f.holds.iter().filter_map(|of| {
-                let g = program.fns.get(*of)?;
-                Some(format!("{of} {}.{}", g.module, g.name))
-            });
+            if let Some(CloneOf { of, with }) = &f.clone_of {
+                let with: Vec<String> = with.iter().filter_map(|f| name(*f)).collect();
+                let of = name(*of).unwrap_or_default();
+                let _ = writeln!(out, "; a clone of {of} with {}", with.join(", "));
+            }
+            let held = f.holds.iter().filter_map(|of| name(*of));
             let held: Vec<String> = held.collect();
             if !held.is_empty() {
                 let _ = writeln!(out, "; inlined: {}", held.join(", "));

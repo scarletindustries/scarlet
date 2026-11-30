@@ -3207,6 +3207,236 @@ fn what_an_inlined_function_held_is_given_up() {
     );
 }
 
+/// Each function that `src` has a copy of for a lambda, and the copy's name.
+fn clones(src: &str) -> Vec<String> {
+    let program = compile(src);
+    let all = (&program.fns).into_iter();
+    let clones = all.filter(|f| f.clone_of.is_some());
+    clones.map(|f| f.name.clone()).collect()
+}
+
+/// A loop that is handed a lambda is a loop of its own, with the lambda in it, and makes no
+/// cell for it. One that does something else with it than to call it is handed the closure.
+#[test]
+fn a_loop_has_the_lambda_in_it_that_it_is_handed() {
+    let src = "import scarlet/array\n\
+         import scarlet/internal\n\
+         import scarlet/map\n\
+         fn sum(n Int, f fn(Int) Int) Int { if n == 0 { 0 } else { f(n) + sum(n - 1, f) } }\n\
+         fn last(n Int, f fn(Int) Int) Int { if n == 0 { f(n) } else { last(n - 1, f) } }\n\
+         fn keep(n Int, f fn(Int) Int, acc Array(fn(Int) Int)) Array(fn(Int) Int) {\n\
+         \tif n == 0 { acc } else { keep(n - 1, f, [..acc, f]) }\n\
+         }\n\
+         fn same(n Int, f fn(Int) Int, g fn(Int) Int) Bool {\n\
+         \tif n == 0 { f == g } else { same(n - 1, f, g) }\n\
+         }\n\
+         fn turn(n Int, f fn(Int) Int, g fn(Int) Int, acc Int) Int {\n\
+         \tif n == 0 { acc } else { turn(n - 1, g, f, f(acc)) }\n\
+         }\n\
+         fn run(k Int, xs Array(Int), m map::Map(Int, Int)) (Int, Int, Int, Int, Int) {\n\
+         \ta = array::fold(xs, 0, fn(acc, x) acc + x * k)\n\
+         \tb = sum(4, fn(x) x * k)\n\
+         \tc = last(4, fn(x) x + k)\n\
+         \td = map::fold(m, 0, fn(acc, key, v) acc + key * v * k)\n\
+         \te = array::fold(xs, 1, fn(acc, x) acc + sum(x, fn(y) y * acc + k))\n\
+         \t(a, b, c, d, e)\n\
+         }\n\
+         pub fn main() {\n\
+         \txs = [1, 2, 3]\n\
+         \tm = map::from_list([(1, 2), (3, 4)])\n\
+         \tstart = internal::cells_made()\n\
+         \tall = run(10, xs, m)\n\
+         \tmade = internal::cells_made() - start\n\
+         \tprintln(all)\n\
+         \tprintln(made)\n\
+         \tk = 5\n\
+         \tf = fn(x) x + k\n\
+         \tprintln(array::map(keep(2, f, []), fn(g) g(1)))\n\
+         \tprintln(\"${f} ${same(3, f, f)} ${same(3, f, fn(x) x + k)}\")\n\
+         \tprintln(turn(3, f, fn(x) x * 10, 1))\n\
+         \tprintln(sum(3, f) + f(1))\n\
+         }\n";
+    let want =
+        |made: u32| format!("(60, 100, 10, 140, 506)\n{made}\n[6, 6]\n<fn#f> True False\n65\n27\n");
+    // A tuple, and what it was listed from in the map.
+    prints_each(src, &want(5), &want(14));
+    let names = clones(src);
+    for name in ["fold[fn]", "sum[fn]", "last[fn]", "fold[fn[fn]]", "sum[f]"] {
+        assert!(names.iter().any(|of| of == name), "{name}: {names:?}");
+    }
+    let of = |what: &str| names.iter().filter(|name| name.starts_with(what)).count();
+    assert_eq!((of("keep"), of("same"), of("turn")), (0, 0, 0), "{names:?}");
+}
+
+/// What a lambda captured is given up in the loop that has the lambda in it, where the loop
+/// gave up the lambda, and it is held no longer by what called the loop.
+#[test]
+fn what_a_lambda_captured_dies_as_early_in_a_copy() {
+    // The listener is closed when the loop is left, so its port is free behind it.
+    let src = |call: &str| {
+        format!(
+            "import scarlet/array\n\
+             import scarlet/net\n\
+             fn port(s net::Server) Int {{\n\
+             \tmatch net::local_addr(s) {{\n\
+             \t\tOk(a) -> a.port\n\
+             \t\tErr(_) -> 0\n\
+             \t}}\n\
+             }}\n\
+             fn open(p Int) Option(net::Server) {{\n\
+             \tmatch net::listen(\"127.0.0.1\", p) {{\n\
+             \t\tOk(s) -> Some(s)\n\
+             \t\tErr(_) -> None\n\
+             \t}}\n\
+             }}\n\
+             fn left(n Int, p Int, f fn(Int) Bool) Bool {{\n\
+             \tif n == 0 {{ False }} else {{\n\
+             \t\tif f(n) {{ after(p) }} else {{ left(n - 1, p, f) }}\n\
+             \t}}\n\
+             }}\n\
+             fn after(p Int) Bool {{\n\
+             \tmatch open(p) {{\n\
+             \t\tSome(_) -> True\n\
+             \t\tNone -> False\n\
+             \t}}\n\
+             }}\n\
+             fn run(s net::Server, p Int) Bool {{\n\
+             \t{call}\n\
+             }}\n\
+             pub fn main() {{\n\
+             \tmatch open(0) {{\n\
+             \t\tSome(s) -> {{\n\
+             \t\t\tp = port(s)\n\
+             \t\t\tprintln(run(s, p))\n\
+             \t\t}}\n\
+             \t\tNone -> println(\"no port\")\n\
+             \t}}\n\
+             }}\n"
+        )
+    };
+    for call in [
+        "_ = array::fold([1, 2], 0, fn(acc, x) acc + x + port(s))\n\tafter(p)",
+        "_ = array::any([1, 2], fn(x) x == 2 && port(s) > 0)\n\tafter(p)",
+        "_ = array::find([1, 2], fn(x) x == 1 && port(s) > 0)\n\tafter(p)",
+        "_ = array::map([1, 2], fn(x) x + port(s))\n\tafter(p)",
+        "left(3, p, fn(n) n == 2 && port(s) > 0)",
+        "_ = array::fold([1, 2], 0, fn(acc, x) array::fold([x], acc, fn(a, y) a + y + port(s)))\n\tafter(p)",
+    ] {
+        let src = src(call);
+        prints(&src, "True\n");
+        assert!(!clones(&src).is_empty(), "{call}");
+    }
+    // Where the caller reads it behind the loop, it is open in it.
+    let held = src("left(3, p, fn(n) n == 2 && port(s) > 0) || port(s) == 0");
+    prints(&held, "False\n");
+    // An array that only the lambda held is written in place behind the loop, and one that
+    // the loop's caller still has is not.
+    let src = "import scarlet/array\n\
+         import scarlet/internal\n\
+         fn once(xs Array(Int), ys Array(Int)) (Int, Array(Int)) {\n\
+         \tn = array::fold(xs, 0, fn(acc, x) acc + x * array::length(ys))\n\
+         \tstart = internal::cells_made()\n\
+         \tzs = array::put(ys, 0, n)\n\
+         \t(internal::cells_made() - start, zs)\n\
+         }\n\
+         fn both(xs Array(Int), ys Array(Int)) (Array(Int), Array(Int)) {\n\
+         \t(array::map(xs, fn(x) array::length(array::put(ys, 0, x))), ys)\n\
+         }\n\
+         fn ones(n Int) Array(Int) { array::repeat(1, n) }\n\
+         pub fn main() {\n\
+         \t(made, zs) = once([1, 2], ones(3))\n\
+         \tprintln(\"${made} ${zs}\")\n\
+         \t(zs, ys) = both([7, 8], ones(2))\n\
+         \tprintln(\"${zs} ${ys}\")\n\
+         }\n";
+    prints(src, "0 [9, 1, 1]\n[2, 2] [1, 1]\n");
+    assert_eq!(clones(src).len(), 2);
+}
+
+/// A loop in constant stack is one with the lambda in it, and a deep recursion goes as deep.
+#[test]
+fn a_copy_is_as_deep_as_what_it_copies() {
+    let src = "import scarlet/array\n\
+         import scarlet/internal\n\
+         fn down(n Int, f fn(Int) Int) Int { if n == 0 { 0 } else { f(n) + down(n - 1, f) } }\n\
+         fn round(n Int, acc Int, f fn(Int) Int) Int {\n\
+         \tif n == 0 { acc } else { round(n - 1, f(acc), f) }\n\
+         }\n\
+         pub fn main() {\n\
+         \tk = 3\n\
+         \tdepth = array::fold(0..5000, 0, fn(acc, x) {\n\
+         \t\tif x == 4999 { internal::stack_depth() - k } else { acc }\n\
+         \t})\n\
+         \tprintln(depth <= 1)\n\
+         \tprintln(round(300000, 0, fn(x) x + k))\n\
+         \tprintln(down(300000, fn(x) x % k))\n\
+         }\n";
+    prints(src, "True\n900000\n300000\n");
+    assert_eq!(clones(src).len(), 3);
+}
+
+/// The big Ints that a lambda works out on the way are given up before a copy goes deeper, as
+/// they were when the lambda returned. A copy that is a loop writes over them.
+#[test]
+fn a_frame_of_a_copy_does_not_hold_the_ints_of_its_lambda() {
+    let src = |sum: &str| {
+        format!(
+            "fn sum(n Int, acc Int, f fn(Int) Int) Int {{\n\
+             \tif n == 0 {{ acc }} else {{ {sum} }}\n\
+             }}\n\
+             pub fn main() {{\n\
+             \tbig = 9223372036854775807 * 9223372036854775807\n\
+             \tprintln(sum(50, 0, fn(x) {{\n\
+             \t\ta = big + x\n\
+             \t\tb = big - x\n\
+             \t\t{{ a * b + a }} % 1000\n\
+             \t}}))\n\
+             }}\n"
+        )
+    };
+    for (sum, drops, want) in [
+        ("f(n) + sum(n - 1, acc, f)", 4, "22850\n"),
+        ("sum(n - 1, acc + f(n), f)", 0, "22850\n"),
+        // What is passed on is the next frame's.
+        ("n + sum(n - 1, f(acc), f)", 4, "1275\n"),
+        // One frame at a time works these out, and goes no deeper.
+        ("f(sum(n - 1, acc, f)) + n", 0, "878\n"),
+    ] {
+        let src = src(sum);
+        let program = compile(&src);
+        let mut all = (&program.fns).into_iter();
+        let clone = all.find(|f| f.clone_of.is_some()).expect("there is one");
+        let text = clone.core.to_string();
+        assert_eq!(text.matches("drop ").count(), drops, "{text}");
+        prints(&src, want);
+    }
+}
+
+/// What stops in a lambda stops the loop that has it in it, at the same turn.
+#[test]
+fn a_lambda_in_a_copy_stops_when_it_did() {
+    let src = "import scarlet/array\n\
+         import scarlet/process\n\
+         fn stops(n Int) Int {\n\
+         \t_ = process::self()\n\
+         \tn\n\
+         }\n\
+         pub fn main() {\n\
+         \tk = 2\n\
+         \tprintln(array::fold([1, 2, 3, 4], 0, fn(acc, x) {\n\
+         \t\tprintln(\"${x}\")\n\
+         \t\tif x == 3 { stops(x) } else { acc + x * k }\n\
+         \t}))\n\
+         }\n";
+    assert_eq!(clones(src), ["fold[fn]"]);
+    for src in [src, &apart(src)] {
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let ran = scarlet_vm::run(&compile(src), &mut host, Audit::AtEnd);
+        assert!(matches!(ran, Err(Stop::NotBuiltYet(_))), "{ran:?}");
+        assert_eq!(std::mem::take(host.out()), b"1\n2\n3\n");
+    }
+}
+
 /// A range may have more elements than a 64-bit number with a sign can count.
 #[test]
 fn the_longest_range_has_its_length() {
@@ -5419,7 +5649,7 @@ fn a_closure_called_in_tail_position_reads_its_captures() {
 /// each came by. A tail call takes over its caller's frame, so a loop adds none.
 #[test]
 fn the_stack_depth_counts_frames_and_not_turns() {
-    prints(
+    prints_each(
         "import scarlet/internal\n\
          fn down(n Int) Int {\n\
          \tif n == 0 { internal::stack_depth() } else { down(n - 1) + 0 }\n\
@@ -5443,6 +5673,8 @@ fn the_stack_depth_counts_frames_and_not_turns() {
          \tprintln(through(round, 7))\n\
          \tprintln(through(fn(n) { internal::stack_depth() + n }, 0))\n\
          }\n",
+        // The last is one frame fewer where the lambda is in a copy of `through`.
+        "1\n2\n11\n5002\n2\n9\n10\n3\n2\n",
         "1\n2\n11\n5002\n2\n9\n10\n3\n3\n",
     );
 }

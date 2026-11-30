@@ -264,3 +264,43 @@ fn a_function_that_is_not_there_is_no_place() {
     assert_eq!(order(&g), [0]);
     assert_eq!(g.place(FuncIdx(9)), Place::default());
 }
+
+/// What a function hands to another is one of its parameters, or a closure and what of the
+/// parameters that holds. What it reads of its captures has a type.
+#[test]
+fn what_a_function_hands_on_is_found() {
+    let holds = |f: u32, captures: &[u32]| Atom::Closure {
+        func_idx: FuncIdx(f),
+        captures: captures.iter().map(|l| local(*l)).collect(),
+    };
+    let lines = vec![
+        holds(7, &[0]),
+        holds(8, &[]),
+        call(known(3), &[1, 4, 0]),
+        call(known(4), &[2]),
+        call(Callee::Self_, &[1]),
+        call(Callee::Local(local(1)), &[0]),
+        Atom::Load(Load::Capture(CaptureIdx(2))),
+    ];
+    let got = body(lines, tail_call(known(5), &[2, 1]));
+    let hands = |to: u32, at: usize, closure: Option<u32>, params: &[usize]| Hands {
+        to: FuncIdx(to),
+        at,
+        closure: closure.map(FuncIdx),
+        params: params.to_vec(),
+    };
+    let want = [
+        hands(3, 0, Some(7), &[0]),
+        hands(3, 2, None, &[0]),
+        hands(4, 0, Some(8), &[]),
+        hands(5, 0, Some(8), &[]),
+        hands(5, 1, Some(7), &[0]),
+    ];
+    assert_eq!(got.hands, want);
+    assert_eq!(got.captures, [(CaptureIdx(2), T)]);
+    assert!(!got.calls_param);
+    let calls = body(vec![call(Callee::Local(local(0)), &[])], ret(1));
+    assert!(calls.calls_param);
+    let last = body(vec![], tail_call(Callee::Local(local(0)), &[]));
+    assert!(last.calls_param);
+}

@@ -22,9 +22,9 @@ use scarlet_check::CleanModule;
 use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Abi, AddressTypes, CaptureIdx, Const, ConstId, FuncIdx, GlobalSlot, HttpTypes, IoErrors,
-    JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program, Radix,
-    TlsTypes, TypeNames, VariantNames, VariantRef,
+    Abi, AddressTypes, CaptureIdx, CloneOf, Const, ConstId, FuncIdx, GlobalSlot, HttpTypes,
+    IoErrors, JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program,
+    Radix, TlsTypes, TypeNames, VariantNames, VariantRef,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
@@ -35,10 +35,11 @@ use scarlet_types::name::{CtorName, ModuleKey, Name, TypeName, ValueName};
 use scarlet_types::ty::Type;
 
 use crate::immediates::Immediates;
-use crate::inline::{Host, Parts, Passes};
+use crate::inline::{Code, Host, Parts, Passes};
 use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
 use crate::simplify::{Body, Done, Outcome};
+use crate::specialise::{Key, Shape};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
 use crate::{immediates, inline, lower, perceus, simplify, tail_args};
 
@@ -103,6 +104,8 @@ pub enum InternalLinkError {
     NoFunction(ValueName),
     /// A function that the program does not have is to be simplified.
     NoBody(FuncIdx),
+    /// So is a toplevel.
+    NoToplevel(usize),
     /// A body reads a const that has no slot.
     NoConst(ValueName),
     /// The program has no modules, so no entry.
@@ -220,6 +223,7 @@ impl fmt::Display for InternalLinkError {
         match self {
             E::NoFunction(v) => write!(f, "no function `{}::{}`", v.module, v.name),
             E::NoBody(i) => write!(f, "{i}, which has no body"),
+            E::NoToplevel(i) => write!(f, "toplevel {i}, which no module has"),
             E::NoConst(v) => write!(f, "no const `{}::{}`", v.module, v.name),
             E::NoEntryModule => write!(f, "a program with no entry module"),
             E::NotAFunction(t) => write!(f, "type :{} isn't a function's", t.0),
@@ -842,7 +846,7 @@ impl Typed<'_> {
     fn finish(
         &self,
         shapes: &Shapes,
-        name: &str,
+        name: String,
         module: &ModuleKey,
         lowered: Lowered,
         done: Done,
@@ -850,19 +854,20 @@ impl Typed<'_> {
         let Lowered {
             core,
             locals,
-            strings,
+            dropped,
             ..
         } = lowered;
         let Done { rules, has } = done;
         let pool = self.pool();
         let reached = core.body.always_reached();
-        let core = perceus::perceus(pool, shapes, &locals, &reached, &strings, core)?;
+        let core = perceus::perceus(pool, shapes, &locals, &reached, &dropped, core)?;
         Ok(LoweredFn {
             module: module.as_str().to_string(),
-            name: name.to_string(),
+            name,
             core: tail_args::schedule(pool, &reached, core)?,
             simplified: rules,
             holds: has.holds,
+            clone_of: None,
         })
     }
 
@@ -878,7 +883,10 @@ struct Middle<'t, 'a> {
     typed: &'t mut Typed<'a>,
     shapes: &'t Shapes,
     fns: &'t [Named],
+    modules: &'t [&'t TypedModule],
+    tops: &'t [TypedFn],
     finished: BTreeMap<FuncIdx, LoweredFn>,
+    finished_tops: Vec<LoweredFn>,
 }
 
 impl<'t> Middle<'t, '_> {
@@ -886,10 +894,41 @@ impl<'t> Middle<'t, '_> {
         let named = self.fns.get(f.index());
         Ok(named.ok_or(InternalLinkError::NoBody(f))?)
     }
+
+    fn top(&self, i: usize) -> Result<(&'t ModuleKey, &'t TypedFn), LinkError> {
+        let top = self.modules.get(i).zip(self.tops.get(i));
+        let (module, top) = top.ok_or(InternalLinkError::NoToplevel(i))?;
+        Ok((&module.key, top))
+    }
+
+    fn body(&self, code: Code) -> Result<(&'t TypedFn, Body), LinkError> {
+        Ok(match code {
+            Code::Function(f) => (&self.named(f)?.body, Body::Function),
+            Code::Top(i) => (self.top(i)?.1, Body::Toplevel),
+        })
+    }
+
+    /// `fold[fn]`, and `fold[fn[double]]` where what the lambda captured is known too.
+    fn name_of(&self, of: FuncIdx, with: &[&Shape]) -> Result<String, LinkError> {
+        let name = self.named(of)?.name.clone();
+        let with = with.iter().map(|shape| {
+            let captured: Vec<&Shape> = shape.captures.iter().flatten().collect();
+            self.name_of(shape.func, &captured)
+        });
+        let with = with.collect::<Result<Vec<String>, _>>()?;
+        Ok(match with.is_empty() {
+            true => name,
+            false => format!("{name}[{}]", with.join(", ")),
+        })
+    }
 }
 
 impl Passes for Middle<'_, '_> {
     type Error = LinkError;
+
+    fn lower(&mut self, code: Code) -> Result<Lowered, LinkError> {
+        self.typed.lowered(self.shapes, self.body(code)?.0)
+    }
 
     fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, LinkError> {
         let around = simplify::Around {
@@ -902,19 +941,67 @@ impl Passes for Middle<'_, '_> {
 
     fn simplify(
         &mut self,
-        f: FuncIdx,
+        code: Code,
         lowered: Lowered,
         host: Option<Host<'_>>,
     ) -> Result<(Lowered, Done), LinkError> {
-        let f = &self.named(f)?.body;
-        self.typed
-            .simple(self.shapes, f, lowered, Body::Function, host)
+        let (f, body) = self.body(code)?;
+        self.typed.simple(self.shapes, f, lowered, body, host)
     }
 
-    fn finish(&mut self, f: FuncIdx, simple: Lowered, done: Done) -> Result<(), LinkError> {
-        let Named { name, module, .. } = self.named(f)?;
+    fn simplify_clone(
+        &mut self,
+        mut lowered: Lowered,
+        host: Host<'_>,
+    ) -> Result<Option<(Lowered, Done)>, LinkError> {
+        let around = simplify::Around {
+            pool: &self.typed.frozen.pool,
+            shapes: self.shapes,
+        };
+        let consts = &mut self.typed.frozen.consts;
+        let body = Body::Function;
+        Ok(
+            match simplify::simplify(around, consts, &mut lowered, body, Some(host))? {
+                Outcome::Done(done) => Some((lowered, done)),
+                Outcome::Full => None,
+            },
+        )
+    }
+
+    fn finish(&mut self, code: Code, simple: Lowered, done: Done) -> Result<(), LinkError> {
+        match code {
+            Code::Function(f) => {
+                let Named { name, module, .. } = self.named(f)?;
+                let name = name.clone();
+                let body = self.typed.finish(self.shapes, name, module, simple, done)?;
+                self.finished.insert(f, body);
+            }
+            Code::Top(i) => {
+                let (module, _) = self.top(i)?;
+                // An import's top level is named for its module.
+                let name = module.as_str().to_string();
+                let body = self.typed.finish(self.shapes, name, module, simple, done)?;
+                self.finished_tops.push(body);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_clone(
+        &mut self,
+        f: FuncIdx,
+        key: &Key,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<(), LinkError> {
+        let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
+        let name = self.name_of(key.of, &shapes)?;
+        let module = &key.module;
         let body = self.typed.finish(self.shapes, name, module, simple, done)?;
-        self.finished.insert(f, body);
+        let of = key.of;
+        let with = shapes.into_iter().flat_map(Shape::funcs).collect();
+        let clone_of = Some(CloneOf { of, with });
+        self.finished.insert(f, LoweredFn { clone_of, ..body });
         Ok(())
     }
 }
@@ -986,37 +1073,36 @@ pub fn build_program(
     let shapes = typed.shapes();
     let fns = std::mem::take(&mut typed.fns);
     let tops = std::mem::take(&mut typed.tops);
-    let lowered = tops
+    let lowered = modules
         .iter()
-        .map(|f| typed.lowered(&shapes, f))
-        .collect::<Result<Vec<_>, _>>()?;
+        .zip(&tops)
+        .map(|(m, f)| Ok((m.key.clone(), typed.lowered(&shapes, f)?)))
+        .collect::<Result<Vec<_>, LinkError>>()?;
     let bodies = fns
         .iter()
         .map(|f| Ok((f.module.clone(), typed.lowered(&shapes, &f.body)?)))
         .collect::<Result<Vec<_>, LinkError>>()?;
-    let parts = Parts::new(bodies, lowered.iter(), typed.main);
+    let parts = Parts::new(bodies, &lowered, typed.main);
     let mut middle = Middle {
         typed: &mut typed,
         shapes: &shapes,
         fns: &fns,
+        modules: &modules,
+        tops: &tops,
         finished: BTreeMap::new(),
+        finished_tops: Vec::new(),
     };
-    inline::each(parts, &mut middle)?;
-    let mut finished = middle.finished;
+    inline::each(parts, lowered, &mut middle)?;
+    let Middle {
+        mut finished,
+        finished_tops: mut inits,
+        ..
+    } = middle;
+    let all = fns.len().max(finished.len());
     let fns: TiVec<FuncIdx, LoweredFn> = (0..)
         .map(FuncIdx)
-        .take(fns.len())
+        .take(all)
         .map(|f| Ok(finished.remove(&f).ok_or(InternalLinkError::NoBody(f))?))
-        .collect::<Result<_, LinkError>>()?;
-    // The entry's top level is named for what it is; each import's, for its
-    // module.
-    let mut inits: Vec<LoweredFn> = modules
-        .iter()
-        .zip(tops.iter().zip(lowered))
-        .map(|(m, (f, lowered))| {
-            let (core, done) = typed.simple(&shapes, f, lowered, Body::Toplevel, None)?;
-            typed.finish(&shapes, m.key.as_str(), &m.key, core, done)
-        })
         .collect::<Result<_, LinkError>>()?;
     let mut toplevel = inits.pop().ok_or(InternalLinkError::NoEntryModule)?;
     toplevel.name = "__main__".to_string();

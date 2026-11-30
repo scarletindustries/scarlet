@@ -370,3 +370,26 @@ fn an_entry_in_single_quotes_is_refused() {
     assert!(err.contains("Unknown identifier 'f'"), "{err}");
     assert!(err.contains("Unknown identifier 'x'"), "{err}");
 }
+
+/// An entry hands a lambda to a loop, which is in a toplevel, as often as it is asked and
+/// behind a reset.
+#[test]
+fn an_entry_hands_a_lambda_to_a_loop() {
+    let out = repl(
+        "import scarlet/array\n\
+         k = 3\n\
+         array::fold([1, 2], 8000, fn(a, x) a + x * k)\n\
+         fn times(xs Array(Int), n Int) Array(Int) { array::map(xs, fn(x) x * n) }\n\
+         times([1, 2], 50)\n\
+         array::map([4, 5], fn(x) x * 1000 + k)\n\
+         f = fn(x) x + 7000\n\
+         array::map([1], f)\n\
+         f\n\
+         :reset\n\
+         import scarlet/array\n\
+         array::fold([1, 2], 600, fn(a, x) a + x)\n",
+    );
+    for want in ["8009", "[50, 100]", "[4003, 5003]", "[7001]", "<fn#", "603"] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}

@@ -761,6 +761,90 @@ fn code_of_one_module_is_in_no_other() {
     assert!(!once.contains("call"), "{once}");
 }
 
+/// A copy of a loop for a lambda is the module's own whose lambda it is, and has nothing of
+/// another module in it but of the standard library. Two modules share none, and another
+/// module's loop is called as it is.
+#[test]
+fn each_module_has_its_own_copies_of_a_loop() {
+    let proj = Project::new("clones");
+    proj.write(
+        "other.sca",
+        "import scarlet/array\n\
+         pub fn loop(n Int, acc Int, f fn(Int) Int) Int {\n\
+         \tif n == 0 { acc } else { loop(n - 1, f(acc), f) }\n\
+         }\n\
+         pub fn twice(x Int) Int { x * 2 }\n\
+         pub fn own(k Int) Int { loop(3, 1, fn(x) x + k) }\n\
+         pub fn summed(xs Array(Int)) Int { array::fold(xs, 0, plus) }\n\
+         pub fn plus(a Int, b Int) Int { a + b }\n\
+         pub fn doubled(xs Array(Int)) Array(Int) { array::map(xs, int_double) }\n\
+         fn int_double(x Int) Int { x + x }\n",
+    );
+    proj.write(
+        "main.sca",
+        "import scarlet/array\n\
+         import ./other\n\
+         fn mine(n Int, acc Int, f fn(Int) Int) Int {\n\
+         \tif n == 0 { acc } else { mine(n - 1, f(acc), f) }\n\
+         }\n\
+         pub fn main() {\n\
+         \tk = 4\n\
+         \tprintln(other::loop(2, 1, fn(x) x * k))\n\
+         \tprintln(mine(2, 1, other::twice))\n\
+         \tprintln(mine(2, 1, fn(x) x + k))\n\
+         \tprintln(other::own(5))\n\
+         \tprintln(other::summed([1, 2]))\n\
+         \tprintln(array::fold([3, 4], 0, other::plus))\n\
+         \tprintln(array::fold([5, 6], k, fn(a, b) a + b))\n\
+         \tprintln(other::doubled([1]))\n\
+         \tprintln(array::map([1], fn(x) x + k))\n\
+         }\n",
+    );
+    let want = "16\n4\n9\n16\n3\n7\n15\n[2]\n[5]\n";
+    run_project_outputs(&proj, "run", "main.sca", want);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_scarlet"))
+        .arg("dis")
+        .arg(proj.dir.join("main.sca"))
+        .args(["--fn", ""])
+        .output()
+        .expect("spawn scarlet");
+    assert!(out.status.success(), "{out:?}");
+    let all = String::from_utf8(out.stdout).expect("UTF-8");
+    let mut made = Vec::new();
+    for f in all.split("\n; fn#").skip(1) {
+        let Some(of) = f.lines().find_map(|l| l.strip_prefix("; a clone of ")) else {
+            continue;
+        };
+        let name = f.lines().find_map(|l| l.strip_prefix("fn "));
+        let name = name.and_then(|l| l.split('(').next()).expect("its name");
+        let name = name.rsplit('/').next().expect("its name");
+        made.push(name.to_string());
+        // All that is in it is its own or the standard library's.
+        let own = if name.starts_with("main.") {
+            "main."
+        } else {
+            "other."
+        };
+        let held = f.lines().find_map(|l| l.strip_prefix("; inlined: "));
+        let names = of.split(" with ").flat_map(|of| of.split(", "));
+        for part in names.chain(held.into_iter().flat_map(|held| held.split(", "))) {
+            let (_, of) = part.split_once(' ').expect("its number and name");
+            let mine = of.rsplit('/').next().is_some_and(|of| of.starts_with(own));
+            assert!(mine || of.starts_with("scarlet/"), "{name}: {part}");
+        }
+    }
+    made.sort();
+    let want = [
+        "main.fold[fn]",
+        "main.map_onto[fn]",
+        "main.mine[fn]",
+        "other.fold[plus]",
+        "other.loop[fn]",
+        "other.map_onto[int_double]",
+    ];
+    assert_eq!(made, want);
+}
+
 /// A function that reads a module's constant gives the same where it is put in another that
 /// runs as the module is loaded, before the constants behind it are there and after.
 #[test]

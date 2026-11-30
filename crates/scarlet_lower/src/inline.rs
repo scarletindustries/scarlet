@@ -15,17 +15,29 @@
 //! branch and the other is small, and would be too large for it to be copied.
 //!
 //! A toplevel runs once, so nothing is put in one.
+//!
+//! A function that calls itself is put nowhere. Where it is handed a lambda that is made in
+//! the caller, the caller may call a clone of it that has the lambda in it
+//! ([`crate::specialise`]), and a toplevel may too. The clones are functions of their own,
+//! behind all others. What a function asks for is made and simplified straight behind it.
+//! Where a clone would still make its lambda on every turn it is thrown away, with all that
+//! the function asked for, and the function is gone over again without it. Where a function
+//! goes on behind a call of itself, what a clone passes to itself has to be worth it
+//! ([`specialise::pays`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use scarlet_ir::core_ir::{FuncIdx, Rule};
+use scarlet_ir::core_ir::{CaptureIdx, FuncIdx, LocalId, Rule};
+use scarlet_ir::rty::{RTy, ResolvedPool};
 use scarlet_ir::tivec::Idx;
 use scarlet_types::name::ModuleKey;
 
-use crate::callgraph::{CallGraph, Last, Outline, Size};
+use crate::callgraph::{CallGraph, Last, Outline, Place, Size};
 use crate::lower::Lowered;
+use crate::program::LinkError;
 use crate::simplify::held::Held;
 use crate::simplify::{Done, FULL};
+use crate::specialise::{self, DEPTH, Key, Lambda, Origin, Shape, Turns};
 
 /// The most nodes of a function that is copied wherever it is called.
 const SMALL: u32 = 16;
@@ -50,6 +62,21 @@ const MORE: usize = 16;
 /// A function with what is put in it holds no more than twice what it held, or than this.
 const FEW: usize = 16;
 
+/// The most nodes that a clone for a lambda starts with, with the lambda in it.
+const CLONE: u32 = 300;
+
+/// All the clones of a program together start with no more nodes than the program has, or
+/// than this.
+const CLONES: u32 = 2000;
+
+/// How often a clone may be handed a lambda again.
+const GENERATIONS: u32 = 2;
+
+/// How often a function is simplified and may ask for any clones, where some of those are not
+/// as they should be. After that it may ask as often for the ones that were, which may not be
+/// without one that was not, and then for none.
+const TRIES: u32 = 3;
+
 /// Whether code of `callee` may be a part of code of `caller`. A module can then be
 /// replaced while a program runs without the modules that use it, unless it is one of the
 /// standard library's.
@@ -59,10 +86,69 @@ fn same_unit(caller: &ModuleKey, callee: &ModuleKey) -> bool {
 
 /// Every function of a program, as it may be put somewhere.
 pub(crate) struct Parts {
+    /// The program's functions, and behind those the clones.
     parts: Vec<Part>,
     graph: CallGraph,
+    clones: HashMap<Key, Made>,
+    /// How many nodes the clones started with, and how many they may.
+    cloned: u32,
+    may_clone: u32,
 }
 
+/// What came of a clone that was asked for.
+#[derive(Clone, Copy)]
+enum Made {
+    As(FuncIdx),
+    /// It was as it should be, and was thrown away with one that was not.
+    Fit,
+    /// It is not to be made.
+    Refused,
+}
+
+/// Which clones that there are not yet may be asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    Any,
+    /// Those that have been made before.
+    Fit,
+    None,
+}
+
+impl Asks {
+    /// When a function is simplified for the `tries`th time.
+    fn when(tries: u32) -> Asks {
+        match tries.saturating_sub(1).checked_div(TRIES) {
+            Some(0) => Asks::Any,
+            Some(1) => Asks::Fit,
+            Some(_) | None => Asks::None,
+        }
+    }
+}
+
+/// A clone for some lambdas.
+#[derive(Clone)]
+struct Cloned {
+    key: Key,
+    /// Where what it takes came from.
+    takes: Vec<Origin>,
+    /// The lambdas that it made where it started.
+    makes: Vec<LocalId>,
+    generation: u32,
+    /// The first local that it did not have when it was made, where it goes on behind a call
+    /// of itself.
+    deep: Option<LocalId>,
+}
+
+/// A function that calls itself, and lambdas that it is handed.
+#[derive(Clone)]
+struct Turning {
+    turns: Turns,
+    /// It as it is when it has been simplified, with what was put in it. There is none of a
+    /// clone: another clone is made of the function that it is one of.
+    body: Option<(Lowered, BTreeSet<FuncIdx>)>,
+}
+
+#[derive(Clone)]
 struct Part {
     module: ModuleKey,
     body: Stage,
@@ -81,6 +167,15 @@ struct Part {
     last: Vec<Last>,
     /// The functions that are only named in this one.
     only_here: Vec<FuncIdx>,
+    /// The type of each capture that it reads.
+    captures: Vec<(CaptureIdx, RTy)>,
+    /// Whether this function may call itself and a parameter.
+    may_turn: bool,
+    /// Whether it is a lambda that a function which may is handed, and that may be in a
+    /// clone of that.
+    handed: bool,
+    turning: Option<Turning>,
+    cloned: Option<Cloned>,
 }
 
 /// Where a function that only one other names is named in that.
@@ -92,6 +187,7 @@ struct At {
     halves: u32,
 }
 
+#[derive(Clone)]
 enum Stage {
     /// As it was lowered.
     Raw(Lowered),
@@ -103,14 +199,14 @@ enum Stage {
 
 impl Parts {
     /// `fns` are the program's functions as they were lowered, each with its module, and
-    /// `starts` the toplevels.
-    pub(crate) fn new<'l>(
+    /// `tops` the toplevels.
+    pub(crate) fn new(
         fns: Vec<(ModuleKey, Lowered)>,
-        starts: impl Iterator<Item = &'l Lowered>,
+        tops: &[(ModuleKey, Lowered)],
         main: Option<FuncIdx>,
     ) -> Parts {
         let outlines: Vec<Outline> = fns.iter().map(|(_, f)| Outline::of(&f.core)).collect();
-        let starts: Vec<Outline> = starts.map(|f| Outline::of(&f.core)).collect();
+        let starts: Vec<Outline> = tops.iter().map(|(_, f)| Outline::of(&f.core)).collect();
         let graph = CallGraph::new(&outlines, &starts, main);
         let held: Vec<Held> = fns.iter().map(|(_, f)| Held::of(&f.core)).collect();
         let at = |f: FuncIdx| {
@@ -125,18 +221,28 @@ impl Parts {
             .take(fns.len())
             .map(|f| at(f).unwrap_or_default())
             .collect();
+        let nodes = outlines.iter().map(|outline| outline.size.nodes);
+        let nodes = nodes.fold(0, u32::saturating_add);
+        let mut takes = BTreeSet::new();
+        for (this, ((_, f), outline)) in (0..).map(FuncIdx).zip(fns.iter().zip(&outlines)) {
+            if may_turn(this, outline)
+                && let Some(turns) = Turns::of(&f.core, this)
+            {
+                let params = turns.params.iter().enumerate();
+                let called = params.filter(|(_, calls)| calls.is_some());
+                takes.extend(called.map(|(i, _)| (this, i)));
+            }
+        }
+        let handed = handed(takes, &outlines, &graph);
         let all = fns.into_iter().zip(outlines).zip(held).zip(at);
-        let mut parts: Vec<Part> = all
-            .map(|((((module, f), outline), held), at)| Part {
-                module,
-                body: Stage::Raw(f),
-                size: outline.size,
-                most: held.most,
+        let mut parts: Vec<Part> = (0..)
+            .map(FuncIdx)
+            .zip(all)
+            .map(|(this, (((of, outline), held), at))| Part {
                 at,
-                itself: outline.itself,
-                stops: outline.stops,
-                last: outline.last,
-                only_here: Vec::new(),
+                may_turn: may_turn(this, &outline),
+                handed: handed.contains(&this),
+                ..Part::new(of.0, of.1, outline, held.most)
             })
             .collect();
         for f in &graph.order {
@@ -146,14 +252,37 @@ impl Parts {
                 part.only_here.push(*f);
             }
         }
-        Parts { parts, graph }
+        Parts {
+            parts,
+            graph,
+            clones: HashMap::new(),
+            cloned: 0,
+            may_clone: nodes.max(CLONES),
+        }
+    }
+
+    /// Where `f` is in the program. A clone calls itself.
+    fn place(&self, f: FuncIdx) -> Place {
+        let clone = self.get(f).is_some_and(|part| part.cloned.is_some());
+        match clone {
+            true => Place {
+                in_cycle: true,
+                only_in: None,
+            },
+            false => self.graph.place(f),
+        }
     }
 
     /// The functions that can run and are not only named in one other, each behind all
     /// that it names, but for those that are in a cycle with it.
     fn order(&self) -> Vec<FuncIdx> {
         let order = self.graph.order.iter().copied();
-        let first = |f: &FuncIdx| self.graph.place(*f).only_in.is_none();
+        // One that calls itself is in front of what hands it a lambda, and so is the lambda.
+        let turns = |f: &FuncIdx| {
+            let part = self.get(*f);
+            part.is_some_and(|part| part.may_turn || part.handed)
+        };
+        let first = |f: &FuncIdx| self.graph.place(*f).only_in.is_none() || turns(f);
         order.filter(first).collect()
     }
 
@@ -167,7 +296,11 @@ impl Parts {
         let part = self.parts.get_mut(f.index())?;
         match std::mem::replace(&mut part.body, Stage::Away) {
             Stage::Raw(body) => Some(body),
-            Stage::Simple(..) | Stage::Away => None,
+            // It has been gone over.
+            done @ (Stage::Simple(..) | Stage::Away) => {
+                part.body = done;
+                None
+            }
         }
     }
 
@@ -180,46 +313,140 @@ impl Parts {
 
     /// Note that `f` came to be `body`, in which `holds` have been put.
     fn done(&mut self, f: FuncIdx, body: &Lowered, holds: &BTreeSet<FuncIdx>) {
-        if self.graph.place(f).in_cycle {
-            return;
-        }
+        let in_cycle = self.place(f).in_cycle;
         let Some(part) = self.parts.get_mut(f.index()) else {
             return;
         };
-        let outline = Outline::of(&body.core);
-        (part.size, part.last) = (outline.size, outline.last);
-        if part.size.nodes <= LAMBDA && holds.len() <= HOLDS {
-            part.body = Stage::Simple(body.clone(), holds.clone());
+        if !in_cycle {
+            let outline = Outline::of(&body.core);
+            (part.size, part.last) = (outline.size, outline.last);
+            if part.size.nodes <= part.most_copied() && holds.len() <= HOLDS {
+                part.body = Stage::Simple(body.clone(), holds.clone());
+            }
+        } else if part.may_turn
+            && let Some(turns) = Turns::of(&body.core, f)
+        {
+            part.size = Outline::of(&body.core).size;
+            let own = || (body.clone(), holds.clone());
+            let body = part.cloned.is_none().then(own);
+            part.turning = Some(Turning { turns, body });
         }
+    }
+
+    /// Note the clones that have been asked for, each behind all functions that there are.
+    fn add(&mut self, asked: Vec<Asked>) {
+        for asked in asked {
+            self.clones.insert(asked.key, Made::As(asked.func));
+            self.cloned = self.cloned.saturating_add(asked.nodes);
+            self.parts.push(*asked.part);
+        }
+    }
+
+    /// Whether the clone `f`, which came to be `body`, has all its lambdas in it.
+    fn has_lambdas(&self, f: FuncIdx, body: &Lowered) -> bool {
+        let cloned = self.get(f).and_then(|part| part.cloned.as_ref());
+        cloned.is_some_and(|cloned| !specialise::binds(&body.core, &cloned.makes))
+    }
+
+    /// Throw away the clones from `first` on, and make those that are `refused` never again.
+    fn throw_away(&mut self, first: usize, refused: &[FuncIdx], cloned: u32) {
+        for f in refused {
+            if let Some(cloned) = self.get(*f).and_then(|part| part.cloned.as_ref()) {
+                let key = cloned.key.clone();
+                self.clones.insert(key, Made::Refused);
+            }
+        }
+        for made in self.clones.values_mut() {
+            if let Made::As(f) = made
+                && f.index() >= first
+            {
+                *made = Made::Fit;
+            }
+        }
+        self.parts.truncate(first);
+        self.cloned = cloned;
     }
 
     fn get(&self, f: FuncIdx) -> Option<&Part> {
         self.parts.get(f.index())
     }
+
+    /// 0 for a function of the program, and for a clone one more than that of the function that
+    /// it is called in the place of.
+    fn generation(&self, f: FuncIdx) -> u32 {
+        let cloned = self.get(f).and_then(|part| part.cloned.as_ref());
+        cloned.map_or(0, |cloned| cloned.generation)
+    }
+
+    /// What a clone has to know of `f`, when its body may be put somewhere.
+    fn lambda(&self, f: FuncIdx) -> Option<Lambda<'_>> {
+        let part = self.get(f)?;
+        let body = match &part.body {
+            Stage::Raw(body) | Stage::Simple(body, _) => body,
+            Stage::Away => return None,
+        };
+        let captures = &part.captures;
+        let core = &body.core;
+        Some(Lambda { core, captures })
+    }
+}
+
+/// Code of a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Code {
+    Function(FuncIdx),
+    /// The toplevel with this number.
+    Top(usize),
 }
 
 /// What is done with each function of a program.
 pub(crate) trait Passes {
     type Error;
 
+    /// `code` as it was lowered.
+    fn lower(&mut self, code: Code) -> Result<Lowered, Self::Error>;
+
     /// What is put in another as it was lowered, without what nothing reads in it.
     fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, Self::Error>;
 
-    /// Simplify `f`, which is as it was lowered, with what `host` gives put in it.
+    /// Simplify `code`, which is as it was lowered, with what `host` gives put in it.
     fn simplify(
         &mut self,
-        f: FuncIdx,
+        code: Code,
         lowered: Lowered,
         host: Option<Host<'_>>,
     ) -> Result<(Lowered, Done), Self::Error>;
 
+    /// Simplify a clone of a function, or say that it would hold too much.
+    fn simplify_clone(
+        &mut self,
+        lowered: Lowered,
+        host: Host<'_>,
+    ) -> Result<Option<(Lowered, Done)>, Self::Error>;
+
     /// Do the rest, of what came of it.
-    fn finish(&mut self, f: FuncIdx, simple: Lowered, done: Done) -> Result<(), Self::Error>;
+    fn finish(&mut self, code: Code, simple: Lowered, done: Done) -> Result<(), Self::Error>;
+
+    /// Do the rest of `f`, which is the clone that `key` says. What it is a clone of, and
+    /// the clones in front of it, are done.
+    fn finish_clone(
+        &mut self,
+        f: FuncIdx,
+        key: &Key,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<(), Self::Error>;
 }
 
-/// Go over every function of `parts`, each behind those that may be put in it.
-pub(crate) fn each<P: Passes>(mut parts: Parts, passes: &mut P) -> Result<(), P::Error> {
-    for i in 0..parts.parts.len() {
+/// Go over every function of `parts`, each behind those that may be put in it, and then over
+/// the toplevels.
+pub(crate) fn each<P: Passes>(
+    mut parts: Parts,
+    tops: Vec<(ModuleKey, Lowered)>,
+    passes: &mut P,
+) -> Result<(), P::Error> {
+    let fns = parts.parts.len();
+    for i in 0..fns {
         let Ok(f) = FuncIdx::from_usize(i) else {
             continue;
         };
@@ -236,12 +463,15 @@ pub(crate) fn each<P: Passes>(mut parts: Parts, passes: &mut P) -> Result<(), P:
             let Some(lowered) = parts.take(f) else {
                 continue;
             };
-            let host = Host::new(&parts, f);
-            let (simple, done) = passes.simplify(f, lowered, host)?;
+            let Settled {
+                simple,
+                done,
+                copied,
+            } = settle(&mut parts, passes, Settles::Function(f), lowered)?;
             parts.done(f, &simple, &done.has.holds);
             // A copy of a function that is as it was lowered calls what only that named, which
             // is gone over in front of that and so is taken by neither.
-            let copied = done.has.copied.iter().flat_map(|of| parts.only_in(*of));
+            let copied = copied.iter().flat_map(|of| parts.only_in(*of));
             let copied: Vec<FuncIdx> = copied.copied().collect();
             // What only it names, or what is in it now does, and it does not have is next.
             let mut only: Vec<FuncIdx> = parts.only_in(f).to_vec();
@@ -252,27 +482,129 @@ pub(crate) fn each<P: Passes>(mut parts: Parts, passes: &mut P) -> Result<(), P:
                 }
             }
             work.extend(copied);
-            passes.finish(f, simple, done)?;
+            passes.finish(Code::Function(f), simple, done)?;
         }
     }
     // What is left runs nowhere by itself, or is all in others now.
-    for i in 0..parts.parts.len() {
+    for i in 0..fns {
         let Ok(f) = FuncIdx::from_usize(i) else {
             continue;
         };
         if let Some(lowered) = parts.take(f) {
-            let (simple, done) = passes.simplify(f, lowered, None)?;
-            passes.finish(f, simple, done)?;
+            let code = Code::Function(f);
+            let (simple, done) = passes.simplify(code, lowered, None)?;
+            passes.finish(code, simple, done)?;
         }
     }
+    for (i, (module, lowered)) in tops.into_iter().enumerate() {
+        let code = Code::Top(i);
+        let settles = Settles::Top(i, &module);
+        let Settled { simple, done, .. } = settle(&mut parts, passes, settles, lowered)?;
+        passes.finish(code, simple, done)?;
+    }
     Ok(())
+}
+
+/// What came of a function.
+struct Settled {
+    simple: Lowered,
+    done: Done,
+    /// The functions of which it, or a clone that was made for it, has a copy as they were
+    /// lowered.
+    copied: BTreeSet<FuncIdx>,
+}
+
+/// What is to be simplified: a function, or a toplevel, which is of a module.
+#[derive(Clone, Copy)]
+enum Settles<'m> {
+    Function(FuncIdx),
+    Top(usize, &'m ModuleKey),
+}
+
+impl<'m> Settles<'m> {
+    fn code(self) -> Code {
+        match self {
+            Settles::Function(f) => Code::Function(f),
+            Settles::Top(i, _) => Code::Top(i),
+        }
+    }
+
+    fn host<'p>(self, parts: &'p Parts, asks: Asks) -> Option<Host<'p>>
+    where
+        'm: 'p,
+    {
+        match self {
+            Settles::Function(f) => Host::new(parts, f, asks),
+            Settles::Top(_, module) => Some(Host::top(parts, module, asks)),
+        }
+    }
+}
+
+/// Simplify what `settles` says, and the clones that it asks for.
+fn settle<P: Passes>(
+    parts: &mut Parts,
+    passes: &mut P,
+    settles: Settles<'_>,
+    lowered: Lowered,
+) -> Result<Settled, P::Error> {
+    let (first, cloned) = (parts.parts.len(), parts.cloned);
+    let code = settles.code();
+    let mut lowered = lowered;
+    let mut tries = 1;
+    loop {
+        let asks = Asks::when(tries);
+        let host = settles.host(parts, asks);
+        let (simple, mut done) = passes.simplify(code, lowered, host)?;
+        parts.add(std::mem::take(&mut done.has.asked));
+        let mut copied = std::mem::take(&mut done.has.copied);
+        let mut clones = Vec::new();
+        let mut refused = Vec::new();
+        // A clone may ask for more.
+        for i in first.. {
+            let (Ok(f), true) = (FuncIdx::from_usize(i), i < parts.parts.len()) else {
+                break;
+            };
+            let Some(lowered) = parts.take(f) else {
+                continue;
+            };
+            let Some(host) = Host::new(parts, f, asks) else {
+                refused.push(f);
+                continue;
+            };
+            match passes.simplify_clone(lowered, host)? {
+                Some((simple, mut done)) if parts.has_lambdas(f, &simple) => {
+                    parts.add(std::mem::take(&mut done.has.asked));
+                    parts.done(f, &simple, &done.has.holds);
+                    copied.append(&mut done.has.copied);
+                    clones.push((f, simple, done));
+                }
+                Some(_) | None => refused.push(f),
+            }
+        }
+        if refused.is_empty() {
+            for (f, simple, done) in clones {
+                if let Some(of) = parts.get(f).and_then(|part| part.cloned.as_ref()) {
+                    passes.finish_clone(f, &of.key, simple, done)?;
+                }
+            }
+            return Ok(Settled {
+                simple,
+                done,
+                copied,
+            });
+        }
+        parts.throw_away(first, &refused, cloned);
+        lowered = passes.lower(code)?;
+        tries = tries.saturating_add(1);
+    }
 }
 
 /// What is put in one function.
 #[derive(Clone)]
 pub(crate) struct Host<'p> {
     parts: &'p Parts,
-    of: FuncIdx,
+    /// The function that it is, when it is no toplevel.
+    of: Option<FuncIdx>,
     module: &'p ModuleKey,
     /// How many nodes it has, with those that were put in it.
     nodes: u32,
@@ -287,6 +619,30 @@ pub(crate) struct Host<'p> {
     holds: BTreeSet<FuncIdx>,
     /// Those of which a closure is made here and that are called by their names too.
     named: BTreeSet<FuncIdx>,
+    asks: Asks,
+    /// Whether it calls a clone.
+    clones: bool,
+    /// Those that it asked for, and where each is.
+    asked: Vec<Asked>,
+    places: HashMap<Key, FuncIdx>,
+}
+
+/// A clone that has been asked for.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    func: FuncIdx,
+    key: Key,
+    part: Box<Part>,
+    /// How many nodes it starts with.
+    nodes: u32,
+}
+
+/// A clone to call in the place of a function.
+pub(crate) struct ClonedCall {
+    pub func: FuncIdx,
+    /// What it is called with: an argument of the call, or a capture of the lambda that
+    /// this is, or of one of its captures.
+    pub takes: Vec<(usize, Vec<usize>)>,
 }
 
 /// What has been put in one function.
@@ -298,6 +654,10 @@ pub(crate) struct Has {
     pub copied: BTreeSet<FuncIdx>,
     /// All that are in it.
     pub holds: BTreeSet<FuncIdx>,
+    /// The clones that it asked for.
+    pub asked: Vec<Asked>,
+    /// Whether it calls a clone.
+    pub clones: bool,
 }
 
 /// A body to put in the place of a call.
@@ -312,19 +672,37 @@ pub(crate) struct Put<'p> {
 
 impl<'p> Host<'p> {
     /// For `of`, which has been taken out of `parts`.
-    fn new(parts: &'p Parts, of: FuncIdx) -> Option<Host<'p>> {
+    fn new(parts: &'p Parts, of: FuncIdx, asks: Asks) -> Option<Host<'p>> {
         let part = parts.get(of)?;
+        let held = part.cloned.as_ref().and_then(|cloned| {
+            let turning = parts.get(cloned.key.of)?.turning.as_ref()?;
+            Some(turning.body.as_ref()?.1.clone())
+        });
         Some(Host {
-            parts,
-            of,
-            module: &part.module,
+            of: Some(of),
             nodes: part.size.nodes,
+            holds: held.unwrap_or_default(),
+            ..Host::top(parts, &part.module, asks)
+        })
+    }
+
+    /// For a toplevel of `module`.
+    fn top(parts: &'p Parts, module: &'p ModuleKey, asks: Asks) -> Host<'p> {
+        Host {
+            parts,
+            of: None,
+            module,
+            nodes: 0,
             more: MORE,
             taken: BTreeMap::new(),
             copied: BTreeSet::new(),
             holds: BTreeSet::new(),
             named: BTreeSet::new(),
-        })
+            asks,
+            clones: false,
+            asked: Vec::new(),
+            places: HashMap::new(),
+        }
     }
 
     /// The same, where what has its one call here may make it hold no more.
@@ -334,8 +712,19 @@ impl<'p> Host<'p> {
 
     /// The most values that it may hold with what is put in it.
     pub(crate) fn most(&self) -> usize {
-        let before = self.parts.get(self.of).map_or(0, |part| part.most);
-        before.saturating_mul(2).clamp(FEW, FULL)
+        let Some(part) = self.of.and_then(|of| self.parts.get(of)) else {
+            return FULL;
+        };
+        // There may be a great many frames of a clone that goes on behind a call of itself.
+        let few = if self.deep().is_some() { 0 } else { FEW };
+        part.most.saturating_mul(2).clamp(few, FULL)
+    }
+
+    /// The first local that it did not have when it was made, where it is a clone that goes on
+    /// behind a call of itself.
+    pub(crate) fn deep(&self) -> Option<LocalId> {
+        let part = self.of.and_then(|of| self.parts.get(of))?;
+        part.cloned.as_ref()?.deep
     }
 
     /// What was put in it.
@@ -344,6 +733,8 @@ impl<'p> Host<'p> {
             taken: self.taken.into_keys().collect(),
             copied: self.copied,
             holds: self.holds,
+            clones: self.clones,
+            asked: self.asked,
         }
     }
 
@@ -351,7 +742,7 @@ impl<'p> Host<'p> {
     /// `room`. It is `handed` a lambda that is made here, or it is not.
     pub(crate) fn call(&self, f: FuncIdx, handed: bool, room: u32) -> Option<Put<'p>> {
         let part = self.fits(f, room, MOST)?;
-        if self.parts.graph.place(f).in_cycle {
+        if self.parts.place(f).in_cycle {
             return None;
         }
         let rule = match &part.body {
@@ -372,7 +763,8 @@ impl<'p> Host<'p> {
         if raw && once && !part.itself && self.only_here(f) && self.has_room(f, part) {
             return part.put(f, Rule::OnceLambda);
         }
-        let copied = !self.parts.graph.place(f).in_cycle && part.size.nodes <= LAMBDA;
+        let small = part.size.nodes <= part.most_copied();
+        let copied = !self.parts.place(f).in_cycle && small;
         copied.then(|| part.put(f, Rule::Lambda)).flatten()
     }
 
@@ -383,6 +775,182 @@ impl<'p> Host<'p> {
         let nodes = self.nodes.saturating_add(put.size.nodes);
         self.lambda(f, once, room)
             .is_some_and(|inner| nodes.saturating_add(inner.size.nodes) <= MOST)
+    }
+
+    /// How the function `f` uses the lambdas that it is handed, when there may be a clone of it
+    /// for them.
+    pub(crate) fn turns(&self, f: FuncIdx) -> Option<&'p Turns> {
+        let part = self.parts.get(f)?;
+        let turning = part.turning.as_ref()?;
+        let mine = same_unit(self.module, &part.module);
+        (mine && self.parts.generation(f) < GENERATIONS).then_some(&turning.turns)
+    }
+
+    /// Whether a clone may have the function `f` in it, which is the lambda that it is for.
+    pub(crate) fn in_clone(&self, f: FuncIdx) -> bool {
+        self.parts.lambda(f).is_some()
+            && self.parts.get(f).is_some_and(|part| {
+                let mine = same_unit(self.module, &part.module);
+                let small = part.size.nodes <= part.most_copied();
+                mine && small && !part.stops && !self.parts.place(f).in_cycle
+            })
+    }
+
+    /// The clone of `f` for what it is `handed`, which are the numbers of some parameters and
+    /// what each is.
+    pub(crate) fn clone_of(
+        &mut self,
+        pool: &ResolvedPool,
+        f: FuncIdx,
+        handed: &[(usize, Shape)],
+    ) -> Result<Option<ClonedCall>, LinkError> {
+        let Some(part) = self.parts.get(f) else {
+            return Ok(None);
+        };
+        let known = |handed: &[(usize, Shape)]| {
+            let Some(cloned) = &part.cloned else {
+                return (f, handed.to_vec());
+            };
+            let mut with = cloned.key.with.clone();
+            for (i, shape) in handed {
+                if let Some(origin) = cloned.takes.get(*i) {
+                    specialise::note(&mut with, origin, shape.clone());
+                }
+            }
+            (cloned.key.of, with)
+        };
+        let alone = handed.iter().map(|(i, shape)| (*i, shape.alone()));
+        let alone: Vec<(usize, Shape)> = alone.collect();
+        let ways = if handed == alone { 1 } else { 2 };
+        for handed in [handed, &alone].into_iter().take(ways) {
+            let (of, with) = known(handed);
+            let module = self.module.clone();
+            let key = Key { module, of, with };
+            if let Some(func) = self.made(pool, &key, self.parts.generation(f))? {
+                let takes = self.takes(func);
+                let from = part.cloned.as_ref().map(|cloned| cloned.takes.as_slice());
+                let takes = takes.iter().map(|origin| taken(from, origin));
+                let Some(takes) = takes.collect() else {
+                    return Ok(None);
+                };
+                // A lambda that is in a clone is in another function too.
+                let funcs = key.with.iter().flat_map(|(_, shape)| shape.funcs());
+                self.named.extend(funcs);
+                self.clones = true;
+                return Ok(Some(ClonedCall { func, takes }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The clone that `key` says, which is asked for when there is none. It is
+    /// asked for where a function of this `generation` is handed a lambda.
+    fn made(
+        &mut self,
+        pool: &ResolvedPool,
+        key: &Key,
+        generation: u32,
+    ) -> Result<Option<FuncIdx>, LinkError> {
+        match self.parts.clones.get(key) {
+            Some(Made::As(f)) => return Ok(Some(*f)),
+            Some(Made::Fit) if self.asks != Asks::None => {}
+            None if self.asks == Asks::Any => {}
+            Some(Made::Refused | Made::Fit) | None => return Ok(None),
+        }
+        if let Some(f) = self.places.get(key) {
+            return Ok(Some(*f));
+        }
+        let Some(func) = self.next() else {
+            return Ok(None);
+        };
+        let Some((of, nodes)) = self.allowed(key) else {
+            return Ok(None);
+        };
+        let lambda = |f| self.parts.lambda(f);
+        let (deep, most) = (of.turns.deep, Held::of(&of.body.core).most);
+        let Some(clone) = specialise::body(pool, of, key, &lambda)? else {
+            return Ok(None);
+        };
+        let Ok(next) = clone.body.locals.next_idx() else {
+            return Ok(None);
+        };
+        let outline = Outline::of(&clone.body.core);
+        let cloned = Cloned {
+            key: key.clone(),
+            takes: clone.takes,
+            makes: clone.makes,
+            generation: generation.saturating_add(1),
+            deep: deep.then_some(next),
+        };
+        let part = Part {
+            may_turn: true,
+            cloned: Some(cloned),
+            ..Part::new(self.module.clone(), clone.body, outline, most)
+        };
+        self.places.insert(key.clone(), func);
+        self.asked.push(Asked {
+            func,
+            key: key.clone(),
+            part: Box::new(part),
+            nodes,
+        });
+        Ok(Some(func))
+    }
+
+    /// Where the next clone is that is asked for.
+    fn next(&self) -> Option<FuncIdx> {
+        let i = self.parts.parts.len().checked_add(self.asked.len())?;
+        FuncIdx::from_usize(i).ok()
+    }
+
+    /// What the clone `f` takes.
+    fn takes(&self, f: FuncIdx) -> &[Origin] {
+        let asked = f.index().checked_sub(self.parts.parts.len());
+        let part = match asked {
+            Some(i) => self.asked.get(i).map(|asked| &*asked.part),
+            None => self.parts.get(f),
+        };
+        let cloned = part.and_then(|part| part.cloned.as_ref());
+        cloned.map_or(&[], |cloned| &cloned.takes)
+    }
+
+    /// The function that `key` is a clone of, and how many nodes the clone would start with,
+    /// when it may be made.
+    fn allowed(&self, key: &Key) -> Option<(specialise::Of<'p>, u32)> {
+        let part = self.parts.get(key.of)?;
+        let turning = part.turning.as_ref()?;
+        let (body, _) = turning.body.as_ref()?;
+        let of = specialise::Of {
+            body,
+            turns: &turning.turns,
+        };
+        if of.turns.deep && !specialise::pays(&of, key.of, &key.with) {
+            return None;
+        }
+        let mut nodes = part.size.nodes;
+        for (i, shape) in &key.with {
+            let calls = (*turning.turns.params.get(*i)?)?;
+            // Where it goes on behind the call, what the lambda calls last has to be known.
+            let last = &self.parts.get(shape.func)?.last;
+            let gives_up = |last: &Last| match last {
+                Last::Capture(i) => {
+                    let at = usize::try_from(i.0).ok();
+                    at.is_some_and(|at| matches!(shape.captures.get(at), Some(Some(_))))
+                }
+                Last::Param(..) | Last::Other => false,
+            };
+            if shape.depth() > DEPTH || calls.goes_on && !last.iter().all(gives_up) {
+                return None;
+            }
+            let funcs = shape.funcs().into_iter();
+            let own = funcs.filter_map(|f| Some(self.parts.get(f)?.size.nodes));
+            let own = own.fold(0, u32::saturating_add);
+            nodes = nodes.saturating_add(own.saturating_mul(calls.times));
+        }
+        let asked = self.asked.iter().map(|asked| asked.nodes);
+        let all = asked.fold(self.parts.cloned, u32::saturating_add);
+        let fits = nodes <= CLONE && all.saturating_add(nodes) <= self.parts.may_clone;
+        fits.then_some((of, nodes))
     }
 
     /// Note that `f`, of which a closure is made here, is called by its name.
@@ -410,6 +978,7 @@ impl<'p> Host<'p> {
     /// `f`, when with it there are no more than `most` nodes here, it nests no deeper than
     /// `room` and its code may be here.
     fn fits(&self, f: FuncIdx, room: u32, most: u32) -> Option<&'p Part> {
+        self.of?;
         let part = self.parts.get(f)?;
         let nodes = self.nodes.saturating_add(part.size.nodes);
         let fits = nodes <= most && part.size.height <= room && !part.stops;
@@ -426,13 +995,16 @@ impl<'p> Host<'p> {
     /// Whether `f`, which is only named here, may be put there for all that it holds and for
     /// its size.
     fn has_room(&self, f: FuncIdx, part: &Part) -> bool {
-        let (Some(at), Some(own)) = (self.at(f), self.parts.get(self.of)) else {
+        let Some((own_at, at)) = self.of.zip(self.at(f)) else {
             return false;
         };
-        let place = self.parts.graph.place(self.of);
+        let Some(own) = self.parts.get(own_at) else {
+            return false;
+        };
+        let place = self.parts.place(own_at);
         let copied = own.size.nodes <= SMALL && !place.in_cycle && place.only_in.is_none();
         let nodes = self.nodes.saturating_add(part.size.nodes);
-        if copied && at.halves > 0 && nodes > SMALL {
+        if copied && at.halves > 0 && nodes > SMALL || own.handed && nodes > CLONE {
             return false;
         }
         let more = self.more.checked_shr(at.halves).unwrap_or(0);
@@ -443,7 +1015,7 @@ impl<'p> Host<'p> {
     fn at(&self, f: FuncIdx) -> Option<At> {
         let by = self.parts.graph.place(f).only_in?;
         let of = self.parts.get(f)?.at;
-        if by == self.of {
+        if Some(by) == self.of {
             return Some(of);
         }
         let around = self.taken.get(&by)?;
@@ -454,7 +1026,76 @@ impl<'p> Host<'p> {
     }
 }
 
+/// Whether `this` may call itself and what it is handed.
+fn may_turn(this: FuncIdx, outline: &Outline) -> bool {
+    outline.itself && outline.calls_param && !outline.names.contains_key(&this)
+}
+
+/// The lambdas that are handed to a function that calls itself and them, or that hands them
+/// on to one. `takes` are the functions that call themselves and the parameters that each
+/// calls.
+fn handed(
+    mut takes: BTreeSet<(FuncIdx, usize)>,
+    outlines: &[Outline],
+    graph: &CallGraph,
+) -> BTreeSet<FuncIdx> {
+    for f in &graph.order {
+        for hands in outlines.get(f.index()).into_iter().flat_map(|of| &of.hands) {
+            if takes.contains(&(hands.to, hands.at)) {
+                takes.extend(hands.params.iter().map(|i| (*f, *i)));
+            }
+        }
+    }
+    let all = outlines.iter().flat_map(|outline| &outline.hands);
+    let to = all.filter(|hands| takes.contains(&(hands.to, hands.at)));
+    let mut handed: BTreeSet<FuncIdx> = to.filter_map(|hands| hands.closure).collect();
+    let small = |f: &FuncIdx| {
+        let outline = outlines.get(f.index());
+        outline.is_some_and(|of| of.size.nodes <= LAMBDA) && !graph.place(*f).in_cycle
+    };
+    handed.retain(small);
+    handed
+}
+
+/// Where what came from `origin` is in a call of a function, which takes what is `from`
+/// these, or its own parameters.
+fn taken(from: Option<&[Origin]>, origin: &Origin) -> Option<(usize, Vec<usize>)> {
+    let Some(from) = from else {
+        return Some((origin.param, origin.path.clone()));
+    };
+    let mut from = from.iter().enumerate();
+    from.find_map(|(i, of)| {
+        let rest = origin.path.strip_prefix(of.path.as_slice())?;
+        (of.param == origin.param).then(|| (i, rest.to_vec()))
+    })
+}
+
 impl Part {
+    /// The most nodes that it may have to be copied as a lambda. One that may be in a clone
+    /// had no more than others when it was lowered, and may have come to have more in it.
+    fn most_copied(&self) -> u32 {
+        if self.handed { CLONE } else { LAMBDA }
+    }
+
+    fn new(module: ModuleKey, body: Lowered, outline: Outline, most: usize) -> Part {
+        Part {
+            module,
+            body: Stage::Raw(body),
+            size: outline.size,
+            most,
+            at: At::default(),
+            itself: outline.itself,
+            stops: outline.stops,
+            last: outline.last,
+            only_here: Vec::new(),
+            captures: outline.captures,
+            may_turn: false,
+            handed: false,
+            turning: None,
+            cloned: None,
+        }
+    }
+
     fn put(&self, func: FuncIdx, rule: Rule) -> Option<Put<'_>> {
         let body = match &self.body {
             Stage::Raw(body) | Stage::Simple(body, _) => body,

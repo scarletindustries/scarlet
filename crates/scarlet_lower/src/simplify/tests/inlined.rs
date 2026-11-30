@@ -6,22 +6,25 @@ use std::convert::Infallible;
 use scarlet_types::name::ModuleKey;
 
 use super::*;
-use crate::inline::{Parts, Passes, each};
+use crate::inline::{Code, Parts, Passes, each};
+use crate::specialise::Key;
 use scarlet_ir::intrinsic::Intrinsic;
 
+mod clones;
 mod random;
 
 /// A program made by hand. Function 0 runs by itself.
 #[derive(Default)]
 struct Program {
     fns: Vec<(ModuleKey, CoreFn)>,
+    tops: Vec<(ModuleKey, CoreFn)>,
 }
 
 /// What became of one of its functions.
 struct Became {
     core: CoreFn,
     done: Done,
-    strings: BTreeSet<LocalId>,
+    dropped: BTreeSet<LocalId>,
     locals: TiVec<LocalId, RTy>,
 }
 
@@ -30,16 +33,80 @@ struct All {
     of: BTreeMap<FuncIdx, Became>,
     /// The order they were gone over in, and whether something could be put in each.
     order: Vec<(u32, bool)>,
+    /// Which copies there are, and how often one was made.
+    clones: BTreeMap<FuncIdx, Key>,
+    tried: usize,
+    /// What became of the toplevels.
+    tops: Vec<Became>,
 }
 
 struct Simplify<'p> {
+    program: &'p Program,
     pool: &'p ResolvedPool,
     consts: Consts,
     all: All,
 }
 
+impl Simplify<'_> {
+    fn new<'p>(program: &'p Program, pool: &'p ResolvedPool) -> Simplify<'p> {
+        Simplify {
+            program,
+            pool,
+            consts: consts(),
+            all: All {
+                of: BTreeMap::new(),
+                order: Vec::new(),
+                clones: BTreeMap::new(),
+                tried: 0,
+                tops: Vec::new(),
+            },
+        }
+    }
+
+    fn walks(
+        &mut self,
+        mut lowered: Lowered,
+        body: Body,
+        host: Option<Host<'_>>,
+    ) -> (Lowered, Done) {
+        let shapes = shapes();
+        let around = Around {
+            pool: self.pool,
+            shapes: &shapes,
+        };
+        let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<_>| {
+            counted(self.pool, locals, dropped, core, body);
+        };
+        let consts = &mut self.consts;
+        let done = walks(around, consts, &mut lowered, body, host, &mut check);
+        (lowered, done)
+    }
+}
+
+fn became(of: Lowered, done: Done) -> Became {
+    let Lowered {
+        core,
+        locals,
+        dropped,
+        ..
+    } = of;
+    Became {
+        core,
+        done,
+        dropped,
+        locals,
+    }
+}
+
 impl Passes for Simplify<'_> {
     type Error = Infallible;
+
+    fn lower(&mut self, code: Code) -> Result<Lowered, Infallible> {
+        Ok(match code {
+            Code::Function(f) => lowered(self.program.fns[f.index()].1.clone()),
+            Code::Top(i) => lowered(self.program.tops[i].1.clone()),
+        })
+    }
 
     fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, Infallible> {
         let shapes = shapes();
@@ -53,41 +120,53 @@ impl Passes for Simplify<'_> {
 
     fn simplify(
         &mut self,
-        f: FuncIdx,
-        mut lowered: Lowered,
+        code: Code,
+        lowered: Lowered,
         host: Option<Host<'_>>,
     ) -> Result<(Lowered, Done), Infallible> {
-        let shapes = shapes();
-        let around = Around {
-            pool: self.pool,
-            shapes: &shapes,
-        };
-        self.all.order.push((f.0, host.is_some()));
-        let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, strings: &BTreeSet<_>| {
-            counted(self.pool, locals, strings, core, Body::Function);
-        };
-        let consts = &mut self.consts;
-        let body = Body::Function;
-        let done = walks(around, consts, &mut lowered, body, host, &mut check);
-        Ok((lowered, done))
+        Ok(match code {
+            Code::Function(f) => {
+                self.all.order.push((f.0, host.is_some()));
+                self.walks(lowered, Body::Function, host)
+            }
+            Code::Top(_) => self.walks(lowered, Body::Toplevel, host),
+        })
     }
 
-    fn finish(&mut self, f: FuncIdx, simple: Lowered, done: Done) -> Result<(), Infallible> {
-        let Lowered {
-            core,
-            locals,
-            strings,
-            ..
-        } = simple;
-        let became = Became {
-            core,
-            done,
-            strings,
-            locals,
-        };
-        let before = self.all.of.insert(f, became);
-        assert!(before.is_none(), "{f} is gone over twice");
+    fn simplify_clone(
+        &mut self,
+        lowered: Lowered,
+        host: Host<'_>,
+    ) -> Result<Option<(Lowered, Done)>, Infallible> {
+        self.all.tried += 1;
+        let most = host.most();
+        let (lowered, done) = self.walks(lowered, Body::Function, Some(host));
+        let full = held::most(&lowered.core) > most;
+        Ok((!full).then_some((lowered, done)))
+    }
+
+    fn finish(&mut self, code: Code, simple: Lowered, done: Done) -> Result<(), Infallible> {
+        let became = became(simple, done);
+        match code {
+            Code::Function(f) => {
+                let before = self.all.of.insert(f, became);
+                assert!(before.is_none(), "{f} is gone over twice");
+            }
+            Code::Top(_) => self.all.tops.push(became),
+        }
         Ok(())
+    }
+
+    fn finish_clone(
+        &mut self,
+        f: FuncIdx,
+        key: &Key,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<(), Infallible> {
+        assert_eq!(f.index(), self.program.fns.len() + self.all.clones.len());
+        self.all.clones.insert(f, key.clone());
+        self.finish(Code::Function(f), simple, done)
     }
 }
 
@@ -106,25 +185,27 @@ impl Program {
         self
     }
 
-    fn parts(&self) -> Parts {
-        let fns = self.fns.iter();
-        let fns = fns.map(|(module, f)| (module.clone(), lowered(f.clone())));
-        Parts::new(fns.collect(), std::iter::empty(), Some(FuncIdx(0)))
+    /// A toplevel.
+    fn top(mut self, body: CoreExpr) -> Program {
+        self.tops.push((ModuleKey::main(), func(vec![], body, INT)));
+        self
+    }
+
+    fn parts(&self) -> (Parts, Vec<(ModuleKey, Lowered)>) {
+        let each = |(module, f): &(ModuleKey, CoreFn)| (module.clone(), lowered(f.clone()));
+        let tops: Vec<_> = self.tops.iter().map(each).collect();
+        let fns = self.fns.iter().map(each).collect();
+        (Parts::new(fns, &tops, Some(FuncIdx(0))), tops)
     }
 
     fn all(&self) -> All {
         let pool = pool();
-        let mut passes = Simplify {
-            pool: &pool,
-            consts: consts(),
-            all: All {
-                of: BTreeMap::new(),
-                order: Vec::new(),
-            },
-        };
-        let Ok(()) = each(self.parts(), &mut passes);
-        assert_eq!(passes.all.of.len(), self.fns.len());
-        passes.all
+        let mut passes = Simplify::new(self, &pool);
+        let (parts, tops) = self.parts();
+        let Ok(()) = each(parts, tops, &mut passes);
+        let all = passes.all;
+        assert_eq!(all.of.len(), self.fns.len() + all.clones.len());
+        all
     }
 
     /// What became of the function that runs by itself.
@@ -995,13 +1076,13 @@ fn a_string_is_given_up_where_its_frame_would_have_ended() {
         .with(&[(0, STRING)], length, INT)
         .first();
     let text = got.text();
-    let dropped: Vec<LocalId> = got.strings.iter().copied().collect();
+    let dropped: Vec<LocalId> = got.dropped.iter().copied().collect();
     assert_eq!(dropped.len(), 2, "{text}");
     assert_eq!(dropped[0], local(0));
     let inner = text.lines().find(|l| l.contains("call fn#9")).unwrap();
     assert!(inner.contains(&format!("let {}:", dropped[1])), "{text}");
     let pool = pool();
-    let core = counted(&pool, &got.locals, &got.strings, &got.core, Body::Function);
+    let core = counted(&pool, &got.locals, &got.dropped, &got.core, Body::Function);
     assert_eq!(core.body.to_string().matches("drop").count(), 2);
     // A name for one that is dropped is dropped, and so is one that takes the place of a
     // value that nothing is known of.
@@ -1014,12 +1095,12 @@ fn a_string_is_given_up_where_its_frame_would_have_ended() {
         .with(&[(0, ANY)], host.clone(), INT)
         .with(&[(0, VAR)], gives, STRING)
         .first();
-    assert_eq!(got.strings.len(), 1, "{}", got.text());
+    assert_eq!(got.dropped.len(), 1, "{}", got.text());
     let same = Program::default()
         .with(&[(0, STRING)], host, INT)
         .with(&[(0, VAR)], ret(0), VAR)
         .first();
-    assert_eq!(same.strings, [local(0)].into(), "{}", same.text());
+    assert_eq!(same.dropped, [local(0)].into(), "{}", same.text());
     // So is a string of the caller that one of the body is found to be, and what a way
     // past a branch takes in place of a string of the body.
     let reads = all(
@@ -1038,7 +1119,7 @@ fn a_string_is_given_up_where_its_frame_would_have_ended() {
         .with(&[], host, INT)
         .with(&[(0, PAIR)], reads, INT)
         .first();
-    assert!(got.strings.contains(&local(1)), "{}", got.text());
+    assert!(got.dropped.contains(&local(1)), "{}", got.text());
     let known = |id: u32, i: u16| {
         let fields: &[u32] = if i == 2 { &[3, 3] } else { &[] };
         all(
@@ -1070,7 +1151,7 @@ fn a_string_is_given_up_where_its_frame_would_have_ended() {
     for (ty, i) in (&got.locals).into_iter().zip((0..).map(LocalId)) {
         let there = text.contains(&format!("{i}:{STRING}"));
         assert!(
-            *ty != STRING || !there || got.strings.contains(&i),
+            *ty != STRING || !there || got.dropped.contains(&i),
             "{i} {text}"
         );
     }
@@ -1343,7 +1424,8 @@ fn a_function_that_would_hold_too_much_is_taken_back() {
             consts: consts(),
             full: None,
         };
-        let Ok(()) = each(program.parts(), &mut got);
+        let (parts, tops) = program.parts();
+        let Ok(()) = each(parts, tops, &mut got);
         got.full.expect("it was gone over")
     };
     // Up to 16, or up to twice what it held.
@@ -1369,13 +1451,29 @@ struct Took<'p> {
 impl Passes for Took<'_> {
     type Error = Infallible;
 
+    fn lower(&mut self, code: Code) -> Result<Lowered, Infallible> {
+        panic!("{code:?} is lowered again")
+    }
+
+    fn simplify_clone(
+        &mut self,
+        _: Lowered,
+        _: Host<'_>,
+    ) -> Result<Option<(Lowered, Done)>, Infallible> {
+        panic!("there are no copies")
+    }
+
+    fn finish_clone(&mut self, _: FuncIdx, _: &Key, _: Lowered, _: Done) -> Result<(), Infallible> {
+        panic!("there are no copies")
+    }
+
     fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, Infallible> {
         Ok(lowered)
     }
 
     fn simplify(
         &mut self,
-        f: FuncIdx,
+        code: Code,
         mut lowered: Lowered,
         host: Option<Host<'_>>,
     ) -> Result<(Lowered, Done), Infallible> {
@@ -1385,13 +1483,13 @@ impl Passes for Took<'_> {
             Outcome::Done(done) => Some(done),
             Outcome::Full => None,
         };
-        if f == FuncIdx(0) {
+        if code == Code::Function(FuncIdx(0)) {
             self.full = Some(done.is_none());
         }
         Ok((lowered, done.unwrap_or_default()))
     }
 
-    fn finish(&mut self, _: FuncIdx, _: Lowered, _: Done) -> Result<(), Infallible> {
+    fn finish(&mut self, _: Code, _: Lowered, _: Done) -> Result<(), Infallible> {
         Ok(())
     }
 }
@@ -1408,18 +1506,40 @@ fn a_body_that_is_not_well_made_is_refused() {
     impl Passes for Tried<'_> {
         type Error = Infallible;
 
+        fn lower(&mut self, code: Code) -> Result<Lowered, Infallible> {
+            panic!("{code:?} is lowered again")
+        }
+
+        fn simplify_clone(
+            &mut self,
+            _: Lowered,
+            _: Host<'_>,
+        ) -> Result<Option<(Lowered, Done)>, Infallible> {
+            panic!("there are no copies")
+        }
+
+        fn finish_clone(
+            &mut self,
+            _: FuncIdx,
+            _: &Key,
+            _: Lowered,
+            _: Done,
+        ) -> Result<(), Infallible> {
+            panic!("there are no copies")
+        }
+
         fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, Infallible> {
             Ok(lowered)
         }
 
         fn simplify(
             &mut self,
-            f: FuncIdx,
+            code: Code,
             mut lowered: Lowered,
             host: Option<Host<'_>>,
         ) -> Result<(Lowered, Done), Infallible> {
             let mut consts = consts();
-            if f == FuncIdx(0) {
+            if code == Code::Function(FuncIdx(0)) {
                 let body = Body::Function;
                 let got = simplify(self.0, &mut consts, &mut lowered, body, host);
                 self.1 = got.err();
@@ -1427,7 +1547,7 @@ fn a_body_that_is_not_well_made_is_refused() {
             Ok((lowered, Done::default()))
         }
 
-        fn finish(&mut self, _: FuncIdx, _: Lowered, _: Done) -> Result<(), Infallible> {
+        fn finish(&mut self, _: Code, _: Lowered, _: Done) -> Result<(), Infallible> {
             Ok(())
         }
     }
@@ -1443,7 +1563,8 @@ fn a_body_that_is_not_well_made_is_refused() {
             )
             .with(&[(0, ANY)], body, ANY);
         let mut tried = Tried(around, None);
-        let Ok(()) = each(program.parts(), &mut tried);
+        let (parts, tops) = program.parts();
+        let Ok(()) = each(parts, tops, &mut tried);
         tried.1
     };
     assert_eq!(why(ret(0)), None);

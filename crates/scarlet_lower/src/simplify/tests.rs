@@ -16,7 +16,7 @@ mod programs;
 mod random;
 
 /// Simplify `f` with what `host` gives, and give `each` the function after each walk over
-/// it, with the type of every local and the strings that get a drop.
+/// it, with the type of every local and what `Lowered::dropped` says.
 fn walks(
     around: Around<'_>,
     consts: &mut Consts,
@@ -37,14 +37,19 @@ fn walks(
             body,
             ret_ty,
         };
-        each(&core, simplifier.cx.locals, simplifier.cx.strings);
+        each(&core, simplifier.cx.locals, simplifier.cx.dropped);
         if !more {
             break;
         }
     }
     let Cx { done, host, .. } = simplifier.cx;
+    let deep = host.as_ref().and_then(Host::deep);
     let has = host.map(Host::has).unwrap_or_default();
     f.core.body = simplifier.body.expr(&mut simplifier.boxes);
+    if let Some(first) = deep {
+        give_up_ints(around.pool, f, first).expect("it is well made");
+        each(&f.core, &f.locals, &f.dropped);
+    }
     Done { rules: done, has }
 }
 
@@ -74,6 +79,13 @@ const VAR: RTy = RTy(14);
 const FUN: RTy = RTy(15);
 /// Another type variable.
 const VAR2: RTy = RTy(16);
+/// A function of a value of a type variable and an Int, that gives one of the first.
+const OF_VAR: RTy = RTy(17);
+/// One more type variable, and a function of one of them.
+const VAR3: RTy = RTy(18);
+const OF_VAR3: RTy = RTy(19);
+/// A function of an Int that gives a value of a type variable.
+const TO_VAR: RTy = RTy(20);
 
 const OF_V: TypeId = TypeId(20);
 const OF_S: TypeId = TypeId(21);
@@ -113,6 +125,10 @@ fn pool() -> ResolvedPool {
     assert_eq!(p.mk_bound(0), Ok(VAR));
     assert_eq!(p.mk_fun(&[INT], ANY), Ok(FUN));
     assert_eq!(p.mk_bound(1), Ok(VAR2));
+    assert_eq!(p.mk_fun(&[VAR, INT], VAR), Ok(OF_VAR));
+    assert_eq!(p.mk_bound(2), Ok(VAR3));
+    assert_eq!(p.mk_fun(&[VAR3, INT], VAR3), Ok(OF_VAR3));
+    assert_eq!(p.mk_fun(&[INT], VAR), Ok(TO_VAR));
     p
 }
 
@@ -283,7 +299,7 @@ fn lowered(core: CoreFn) -> Lowered {
         core,
         locals: types.into_iter().collect(),
         joins,
-        strings: BTreeSet::new(),
+        dropped: BTreeSet::new(),
         walked_back: false,
     }
 }
@@ -292,19 +308,19 @@ fn lowered(core: CoreFn) -> Lowered {
 fn counted(
     pool: &ResolvedPool,
     locals: &TiVec<LocalId, RTy>,
-    strings: &BTreeSet<LocalId>,
+    dropped: &BTreeSet<LocalId>,
     core: &CoreFn,
     body: Body,
 ) -> CoreFn {
     let reached = core.body.always_reached();
     let core = core.clone();
-    let core = perceus(pool, &shapes(), locals, &reached, strings, core);
+    let core = perceus(pool, &shapes(), locals, &reached, dropped, core);
     let core = core.expect("it has drops");
     let body = match body {
         Body::Function => ownership::Body::Function,
         Body::Toplevel => ownership::Body::Toplevel,
     };
-    let drops = ownership::Drops::Needed(strings);
+    let drops = ownership::Drops::Needed(dropped);
     let checked = ownership::check(pool, &fields, &core, body, drops);
     assert_eq!(checked, Ok(()), "{core}");
     core
@@ -323,8 +339,8 @@ fn simple_as(core: CoreFn, body: Body) -> Simple {
         shapes: &shapes,
     };
     let mut f = lowered(core);
-    let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, strings: &BTreeSet<LocalId>| {
-        counted(&pool, locals, strings, core, body);
+    let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<LocalId>| {
+        counted(&pool, locals, dropped, core, body);
     };
     let done = walks(around, &mut consts, &mut f, body, None, &mut check).rules;
     let core = f.core;

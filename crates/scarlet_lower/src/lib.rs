@@ -38,6 +38,7 @@ mod matching;
 pub(crate) mod perceus;
 pub mod program;
 mod simplify;
+mod specialise;
 mod spine;
 mod tail_args;
 mod translate;

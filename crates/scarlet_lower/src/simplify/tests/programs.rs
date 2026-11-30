@@ -8,8 +8,9 @@ use scarlet_core::compile::{Compiled, compile_text};
 use scarlet_types::name::{ModuleKey, ValueName};
 
 use super::*;
-use crate::inline::{Parts, Passes, each};
+use crate::inline::{Code, Parts, Passes, each};
 use crate::program::{Typed, typed};
+use crate::specialise::Key;
 use crate::testkit::programs::{Defs, files};
 use crate::typed_ir::TypedFn;
 
@@ -26,6 +27,7 @@ struct Checked<'t, 'a> {
     changed: &'t mut usize,
     put: &'t mut usize,
     done: &'t mut Simplified,
+    copies: &'t mut usize,
 }
 
 impl Checked<'_, '_> {
@@ -53,15 +55,15 @@ impl Checked<'_, '_> {
         let hosts = host.is_some();
         let mut made = cells(&lowered.core);
         let mut check =
-            |core: &CoreFn, locals: &TiVec<LocalId, RTy>, strings: &BTreeSet<LocalId>| {
+            |core: &CoreFn, locals: &TiVec<LocalId, RTy>, dropped: &BTreeSet<LocalId>| {
                 let (pool, reached) = (typed.pool(), core.body.always_reached());
-                let counted = perceus(pool, shapes, locals, &reached, strings, core.clone());
+                let counted = perceus(pool, shapes, locals, &reached, dropped, core.clone());
                 let counted = counted.unwrap_or_else(|why| panic!("{what}: {why}\n{core}"));
                 let body = match body {
                     Body::Function => ownership::Body::Function,
                     Body::Toplevel => ownership::Body::Toplevel,
                 };
-                let drops = ownership::Drops::Needed(strings);
+                let drops = ownership::Drops::Needed(dropped);
                 ownership::check(pool, &fields, &counted, body, drops)
                     .unwrap_or_else(|why| panic!("{what}: {why}\n{core}\n{counted}"));
                 let now = cells(core);
@@ -81,6 +83,14 @@ impl Checked<'_, '_> {
 impl Passes for Checked<'_, '_> {
     type Error = std::convert::Infallible;
 
+    fn lower(&mut self, code: Code) -> Result<Lowered, Self::Error> {
+        let f = match code {
+            Code::Function(f) => &self.typed.fns[f.index()].body,
+            Code::Top(i) => &self.typed.tops[i],
+        };
+        Ok(self.typed.lowered(self.shapes, f).expect("it is lowered"))
+    }
+
     fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, Self::Error> {
         let around = Around {
             pool: self.typed.pool(),
@@ -92,10 +102,13 @@ impl Passes for Checked<'_, '_> {
 
     fn simplify(
         &mut self,
-        f: FuncIdx,
+        code: Code,
         lowered: Lowered,
         host: Option<Host<'_>>,
     ) -> Result<(Lowered, Done), Self::Error> {
+        let Code::Function(f) = code else {
+            return Ok(self.check("toplevel", lowered, Body::Toplevel, host));
+        };
         let named = &self.typed.fns[f.index()];
         let what = format!("{}.{}", named.module, named.name);
         let first = named.module == ModuleKey::main()
@@ -107,7 +120,29 @@ impl Passes for Checked<'_, '_> {
         })
     }
 
-    fn finish(&mut self, _: FuncIdx, _: Lowered, _: Done) -> Result<(), Self::Error> {
+    fn simplify_clone(
+        &mut self,
+        lowered: Lowered,
+        host: Host<'_>,
+    ) -> Result<Option<(Lowered, Done)>, Self::Error> {
+        let most = host.most();
+        let (simple, done) = self.check("a copy", lowered, Body::Function, Some(host));
+        let full = held::most(&simple.core) > most;
+        Ok((!full).then_some((simple, done)))
+    }
+
+    fn finish(&mut self, _: Code, _: Lowered, _: Done) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn finish_clone(
+        &mut self,
+        _: FuncIdx,
+        _: &Key,
+        _: Lowered,
+        _: Done,
+    ) -> Result<(), Self::Error> {
+        *self.copies += 1;
         Ok(())
     }
 }
@@ -119,6 +154,7 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
     let mut seen = BTreeSet::new();
     let (mut functions, mut changed, mut put) = (0, 0, 0);
     let mut done = Simplified::default();
+    let mut copies = 0;
     for file in files() {
         let src = std::fs::read_to_string(&file).expect("a file");
         let Compiled::Runnable { analysis, .. } = compile_text(&src, None) else {
@@ -139,10 +175,11 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
             consts.add(c.clone()).expect("there is room");
         }
         let lowered = |f: &TypedFn| typed.lowered(&shapes, f).expect("it is lowered");
-        let tops: Vec<Lowered> = typed.tops.iter().map(lowered).collect();
+        let tops = clean.iter().zip(&typed.tops);
+        let tops: Vec<_> = tops.map(|(m, f)| (m.key.clone(), lowered(f))).collect();
         let bodies = typed.fns.iter();
         let bodies = bodies.map(|f| (f.module.clone(), lowered(&f.body)));
-        let parts = Parts::new(bodies.collect(), tops.iter(), typed.main);
+        let parts = Parts::new(bodies.collect(), &tops, typed.main);
         let mut checked = Checked {
             file: &file,
             typed: &typed,
@@ -153,14 +190,13 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
             changed: &mut changed,
             put: &mut put,
             done: &mut done,
+            copies: &mut copies,
         };
-        for top in tops {
-            checked.check("toplevel", top, Body::Toplevel, None);
-        }
-        let Ok(()) = each(parts, &mut checked);
+        let Ok(()) = each(parts, tops, &mut checked);
     }
-    let found = format!("{functions} {changed} {put}");
-    assert!(functions > 1000 && changed > 400 && put > 300, "{found}");
+    let found = format!("{functions} {changed} {put} {copies}");
+    let many = functions > 1000 && changed > 400 && put > 300 && copies > 50;
+    assert!(many, "{found}");
     let text = done.to_string();
     for rule in [
         "copy",
@@ -185,6 +221,7 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
         "inlined lambda",
         "inlined lambda made once",
         "called by name",
+        "called a clone",
     ] {
         let mut counts = text.split(", ").filter_map(|of| of.strip_prefix(rule));
         let used = counts.any(|n| n.trim().parse::<usize>().is_ok());

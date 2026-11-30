@@ -1491,7 +1491,7 @@ fn what_is_live_around_a_join_is_found_either_way() {
         let types = types_of(f);
         let shapes = shapes();
         let mut cx = Perceus {
-            strings: &BTreeSet::new(),
+            dropped: &BTreeSet::new(),
             pool: p,
             shapes: &shapes,
             locals: &types,
@@ -1727,6 +1727,14 @@ fn a_join_that_is_wrong_is_found() {
     };
     assert!(!is_right(drop(2, last())));
     assert!(!is_right(drop(2, drop(2, ret(1)))));
+    // So is an Int in a clone, once, and nothing else is.
+    let clone = |body| check(body, Drops::Clone).is_ok();
+    assert!(clone(drop(2, ret(1))) && clone(ret(1)));
+    let two_ints = |rest| bound(bind(4, int), Atom::Local(local(1)), rest);
+    assert!(clone(two_ints(drop(4, ret(1)))) && clone(two_ints(drop(1, ret(4)))));
+    assert!(!piece(two_ints(drop(4, ret(1)))));
+    assert!(!clone(two_ints(drop(4, drop(4, ret(1))))) && !clone(drop(1, ret(1))));
+    assert!(!clone(drop(3, ret(1))));
     // One that is to be given up like another value is, once, and others are not.
     let strings = BTreeSet::from([LocalId(2)]);
     let with = |body| check(body, Drops::Needed(&strings)).is_ok();

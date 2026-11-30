@@ -98,6 +98,66 @@ fn dis_stats_adds_what_the_simplifier_did() {
     assert_eq!(rest.join("\n").trim_end(), plain.stdout.trim_end());
 }
 
+/// A copy of a loop for a lambda is listed behind the others, under the name of the loop and
+/// the lambda, and what it is a copy of.
+#[test]
+fn dis_says_what_a_clone_is_of() {
+    let p = Project::new("dis_clones");
+    p.write(
+        "loops.sca",
+        "import scarlet/array\n\
+         fn double(x Int) Int { x * 2 }\n\
+         fn both(n Int, f fn(Int) Int, g fn(Int) Int) Int {\n\
+         \tif n == 0 { 0 } else { f(g(n)) + both(n - 1, f, g) }\n\
+         }\n\
+         fn run(xs Array(Int), k Int) Int {\n\
+         \tinner = fn(x) x * k\n\
+         \tarray::fold(xs, 0, fn(a, x) a + inner(x)) + both(k, double, inner)\n\
+         }\n\
+         pub fn main() {\n\tprintln(run([1, 2, 3], 2))\n}\n",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_scarlet"))
+        .arg("dis")
+        .arg("--stats")
+        .arg(p.dir.join("loops.sca"))
+        .output()
+        .expect("spawn scarlet");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let clones: Vec<&str> = stdout
+        .split("\n; fn#")
+        .filter(|f| f.contains("; a clone of "))
+        .collect();
+    let [fold, both] = clones.as_slice() else {
+        panic!("{stdout}")
+    };
+    for (clone, of, with, name) in [
+        (
+            fold,
+            "scarlet/array.fold",
+            ["main.fn", "main.inner"],
+            "main.fold[fn[inner]](",
+        ),
+        (
+            both,
+            "main.both",
+            ["main.double", "main.inner"],
+            "main.both[double, inner](",
+        ),
+    ] {
+        let line = clone.lines().nth(1).expect("it says what it is of");
+        let names: Vec<&str> = line.split(' ').filter(|word| word.contains('.')).collect();
+        assert_eq!(names, [of, &format!("{},", with[0]), with[1]], "{line}");
+        assert!(clone.contains(&format!("fn {name}")), "{clone}");
+        assert!(!clone.contains("closure"), "{clone}");
+    }
+    assert!(stdout.contains("called a clone 2"), "{stdout}");
+    let toplevel = stdout.find("; toplevel").expect("it is listed");
+    assert!(stdout.find("main.both[").is_some_and(|at| at < toplevel));
+    let run = run_al("run", &p.dir.join("loops.sca"));
+    assert_eq!(run.stdout, "24\n");
+}
+
 /// A chain of `+`, with the interpolations in it, is listed as one join of its parts, a
 /// number among them, and a sum in one is a sum.
 #[test]

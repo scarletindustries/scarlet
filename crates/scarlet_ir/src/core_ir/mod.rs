@@ -940,6 +940,16 @@ pub struct LoweredFn {
     /// The functions whose bodies it has in the places of calls of them. What runs in one
     /// of these places runs in this function.
     pub holds: BTreeSet<FuncIdx>,
+    /// What it is a copy of, when the compiler made it. Nothing makes a closure of it.
+    pub clone_of: Option<CloneOf>,
+}
+
+/// The function that one is a copy of, and the lambdas that the copy has in it in the place
+/// of some of its parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneOf {
+    pub of: FuncIdx,
+    pub with: Vec<FuncIdx>,
 }
 
 /// A whole compiled program in core IR: what a backend runs.
@@ -950,8 +960,8 @@ pub struct LoweredFn {
 /// which is what a `GlobalSlot` indexes.
 #[derive(Debug, Clone)]
 pub struct Program {
-    /// Every function, indexed by [`FuncIdx`]: declared ones, lambdas and the
-    /// eta wrappers elaboration minted.
+    /// Every function, indexed by [`FuncIdx`]: declared ones, lambdas, the
+    /// eta wrappers elaboration minted, and last the clones.
     pub fns: TiVec<FuncIdx, LoweredFn>,
     pub consts: Vec<Const>,
     /// Each imported module's top level. A module comes after everything it

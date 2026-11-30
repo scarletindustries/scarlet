@@ -74,12 +74,12 @@ pub(crate) struct Lowered {
     pub locals: TiVec<LocalId, RTy>,
     /// How many joins were made.
     pub joins: u32,
-    /// The locals that are strings and get a drop where they die. Others are left to the
+    /// The strings that get a drop where they die, and the Ints. Others are left to the
     /// frame, which gives up what it holds when it ends. Where a function is put in the
     /// place of a call its frame would have ended there. A string that it held to its end
     /// may be one that is added to behind the call, which is done in place when nothing
-    /// else holds it.
-    pub strings: BTreeSet<LocalId>,
+    /// else holds it. An Int is here where a great many frames may hold one each.
+    pub dropped: BTreeSet<LocalId>,
     /// Whether the simplifier has walked back over it.
     pub walked_back: bool,
 }
@@ -122,7 +122,7 @@ pub(crate) fn lower_fn(around: Around<'_>, f: &TypedFn) -> R<Lowered> {
         },
         locals: lo.tys,
         joins: lo.joins,
-        strings: BTreeSet::new(),
+        dropped: BTreeSet::new(),
         walked_back: false,
     })
 }

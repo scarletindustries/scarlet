@@ -19,8 +19,9 @@ use super::known::{At, Key, Kind, Known, Made, Said};
 use super::tree::{Block, End, Line};
 use super::{Body, Cx, DEEP, Each, R};
 use crate::callgraph::Last;
-use crate::inline::Put;
+use crate::inline::{Host, Put};
 use crate::program::InternalLinkError;
+use crate::specialise::{DEPTH, Shape};
 use crate::typed_ir::RTy;
 use crate::{
     Atom, Callee, Cases, Const, ConstId, CoreBind, FloatKey, JoinId, Load, LocalId, PrimOp,
@@ -325,10 +326,11 @@ impl<'s> Forward<'_, 's> {
             | Atom::Bool(_)
             | Atom::Intrinsic { .. }
             | Atom::Closure { .. }) => rhs,
-            Atom::Call { callee, args } => Atom::Call {
-                callee: self.by_name(callee),
-                args,
-            },
+            Atom::Call { callee, args } => {
+                let callee = self.by_name(callee);
+                let (callee, args) = self.of_clone(callee, args)?;
+                Atom::Call { callee, args }
+            }
         };
         if let Atom::Local(of) = rhs {
             if self.cx.stands_for(of, bind.ty)? {
@@ -527,6 +529,54 @@ impl<'s> Forward<'_, 's> {
         self.cx.count(Rule::ByName);
         self.uses.lose(l);
         Callee::Known(f)
+    }
+
+    /// A call of `callee` with `args`, or one of a clone of it that has the lambdas in it that
+    /// are in `args` and are made here.
+    fn of_clone(&mut self, callee: Callee, args: Vec<LocalId>) -> R<(Callee, Vec<LocalId>)> {
+        let (Callee::Known(f), Some(host)) = (callee, &self.cx.host) else {
+            return Ok((callee, args));
+        };
+        let Some(turns) = host.turns(f) else {
+            return Ok((callee, args));
+        };
+        let params = args.iter().enumerate().zip(&turns.params);
+        let called = params.filter(|(_, calls)| calls.is_some());
+        let handed = called.filter_map(|((i, l), _)| Some((i, self.shape(host, *l, DEPTH)?)));
+        let handed: Vec<(usize, Shape)> = handed.collect();
+        let pool = self.cx.around.pool;
+        let Some(host) = self.cx.host.as_mut().filter(|_| !handed.is_empty()) else {
+            return Ok((callee, args));
+        };
+        let Some(clone) = host.clone_of(pool, f, &handed)? else {
+            return Ok((callee, args));
+        };
+        let held = |l: LocalId, i: &usize| self.known.closure(l)?.1.get(*i).copied();
+        let takes = clone.takes.iter().map(|(i, path)| {
+            let mut path = path.iter();
+            path.try_fold(*args.get(*i)?, held)
+        });
+        let Some(takes) = takes.collect::<Option<Vec<LocalId>>>() else {
+            return Ok((callee, args));
+        };
+        args.iter().for_each(|l| self.uses.lose(*l));
+        takes.iter().for_each(|l| self.uses.gain(*l, 1));
+        self.cx.count(Rule::Clone);
+        Ok((Callee::Known(clone.func), takes))
+    }
+
+    /// What is known of `l`, when it is a lambda that a clone may have in it.
+    fn shape(&self, host: &Host<'_>, l: LocalId, depth: usize) -> Option<Shape> {
+        let depth = depth.checked_sub(1)?;
+        let (func, captures) = self.known.closure(l)?;
+        if !host.in_clone(func) {
+            return None;
+        }
+        let captures = captures.iter().map(|l| self.shape(host, *l, depth));
+        Some(Shape {
+            func,
+            captures: captures.collect(),
+        })
     }
 
     /// `op` of `args`, or what it is known to be.
@@ -1293,6 +1343,7 @@ impl<'s> Forward<'_, 's> {
                     return Ok(Next::Walk(block));
                 }
                 let callee = self.by_name(callee);
+                let (callee, args) = self.of_clone(callee, args)?;
                 End::TailCall { callee, args }
             }
             End::Jump { to, mut args } => {

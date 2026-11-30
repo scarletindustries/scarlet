@@ -51,6 +51,9 @@ pub enum Rule {
     OnceLambda,
     /// A call of a function that is made a value here became one by its name.
     ByName,
+    /// A call that passes a lambda that is made here became one of a copy of the function,
+    /// which has the lambda in it.
+    Clone,
 }
 
 impl Rule {
@@ -78,6 +81,7 @@ impl Rule {
             Rule::Lambda => "inlined lambda",
             Rule::OnceLambda => "inlined lambda made once",
             Rule::ByName => "called by name",
+            Rule::Clone => "called a clone",
         }
     }
 }
