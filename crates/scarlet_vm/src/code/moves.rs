@@ -19,12 +19,18 @@
 //! brings to the start beside the parameters is only big Ints, and a walk of its
 //! own finds those ([`left_by_turns`]). Where there may be a great many frames it
 //! brings none that would be held under a call ([`under_calls`]). The walk also finds
-//! the `Drop`s of registers that can hold no cell, which are left out.
+//! the `Drop`s of registers that can hold no cell, which are left out, and says of each
+//! instruction which registers it gives up of those that hold something that has ended: the
+//! ones it writes over, and the ones it leaves behind when it ends the frame.
 
 use std::collections::BTreeMap;
 
-use super::alloc::{Assigned, RegSet, param, room};
-use super::ins::{Arg, Callee, Dead, DeadList, Dst, Ins, Label, Lists, Makes, Role, Taken, VReg};
+use super::alloc::{Assigned, param, room};
+use super::ins::{
+    Arg, Callee, Dead, DeadList, Dst, Gone, Ins, Label, Lists, Makes, RetGives, Role, TailGives,
+    Taken, VReg,
+};
+use super::regset::RegSet;
 use super::translate::{Ints, Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit, WhyId, add};
 use crate::frame::{CLOSURE, FIRST, WINDOW};
@@ -41,6 +47,10 @@ pub(super) struct Body {
     /// [`Draft::kinds`](super::translate::Draft::kinds).
     pub(super) kinds: Vec<Option<Makes>>,
     pub(super) params: Vec<VReg>,
+    /// [`Draft::words`](super::translate::Draft::words).
+    pub(super) words: Vec<(Label, VReg)>,
+    /// The registers that a tail call to itself may leave a big Int in that has ended.
+    pub(super) left: RegSet,
     /// How many registers its frame has.
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
@@ -70,6 +80,8 @@ impl Fitted {
             regs: Vec::new(),
             kinds: Vec::new(),
             params: Vec::new(),
+            words: Vec::new(),
+            left: RegSet::default(),
             own: room(params.saturating_add(usize::from(FIRST.0))),
             closure: ReadsClosure::Nothing,
         };
@@ -89,8 +101,10 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
         Ints::Stay => RegSet::default(),
         Ints::Drop => under_calls(&f),
     };
+    let left = left_by_turns(&f, &under)?;
     let mut at = Walk::new(&f)?;
-    at.held.ints.add_all(&left_by_turns(&f, &under)?);
+    at.held.ints.add_all(&left);
+    at.held.late.add_all(&left);
     let mut out = Out {
         ins: Vec::with_capacity(f.steps.len()),
         lists: f.lists,
@@ -99,6 +113,7 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
         given_up: BTreeMap::new(),
         from: [None; WINDOW],
         reads: [0; WINDOW],
+        dead: RegSet::default(),
     };
     let mut labels = vec![0; f.labels.len()];
     let mut start = None;
@@ -110,8 +125,17 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
         }
         let (to, args) = match step {
             Step::Ins(Ins::Drop { reg }) if at.empty(reg.0, &out.regs) => continue,
-            Step::Ins(ins) => {
-                at.pass(&ins, &out.lists, &out.regs, &f.kinds)?;
+            Step::Ins(mut ins) => {
+                if ins.gives_up_all() {
+                    let gone = at.left_behind(&ins, &out.lists, &out.regs);
+                    out.give_up_at_end(&mut ins, gone, f.closure)?;
+                }
+                // What is held on a way that stops the run has no end there.
+                at.doomed = f.doomed.get(i) == Some(&true);
+                let over = at.pass(&ins, &out.lists, &out.regs, &f.kinds, &f.late)?;
+                if let Some(over) = over {
+                    ins.say_over(&mut out.lists, &mut |v| over.contains(&v));
+                }
                 out.ins.push(ins);
                 continue;
             }
@@ -119,12 +143,16 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
         };
         let mut gone = at.held.cells;
         let mut ints = at.held.ints;
+        let mut dead = ints;
+        dead.add_all(&gone);
         match to {
             TailTo::Own => ints.keep(&under),
             TailTo::Func(_) => {}
         }
         gone.add_all(&ints);
-        out.pass(gone, &args)?;
+        gone.keep(&at.held.late);
+        dead.keep(&at.held.late);
+        out.pass(gone, dead, &args)?;
         match to {
             TailTo::Own => {
                 let to = match start {
@@ -141,7 +169,7 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
                 out.ins.push(Ins::Enter { to });
             }
         }
-        at.held = Held::default();
+        at.leave();
     }
     Ok(Body {
         ins: out.ins,
@@ -150,35 +178,25 @@ pub(super) fn expand(f: Assigned) -> Result<Body, Unfit> {
         regs: out.regs,
         kinds: f.kinds,
         params: f.params,
+        words: f.words,
+        left,
         own: f.own,
         closure: f.closure,
     })
 }
 
-/// The registers that a turn of a loop may leave a big Int in, when the loop can
-/// end in a tail call to another function.
+/// The registers that a turn of a loop may leave a big Int in.
 ///
-/// A big Int that a turn worked out and does not pass stays in its register
-/// until the register is next written or the frame ends, which is an instruction
-/// fewer for each number a turn works out and drops. But a frame that another
-/// function takes over gives up no more than that function's registers, so every
-/// way out to one gives up what any turn left. Those in `given_up` each turn gives up.
+/// A big Int that a turn worked out and does not pass, and that no instruction has a bit for,
+/// stays in its register until the register is next written or the frame ends, which is an
+/// instruction fewer for each. Those in `given_up` each turn gives up.
 fn left_by_turns(f: &Assigned, given_up: &RegSet) -> Result<RegSet, Unfit> {
-    let (mut turns, mut leaves) = (false, false);
-    for step in &f.steps {
-        match step {
-            Step::TailCall {
-                to: TailTo::Own, ..
-            } => turns = true,
-            Step::TailCall {
-                to: TailTo::Func(_),
-                ..
-            } => leaves = true,
-            Step::Ins(_) => {}
-        }
-    }
+    let turns = f.steps.iter().any(|step| match step {
+        Step::TailCall { to, .. } => *to == TailTo::Own,
+        Step::Ins(_) => false,
+    });
     let mut left = RegSet::default();
-    if !turns || !leaves {
+    if !turns {
         return Ok(left);
     }
     // What an earlier turn left is among what those turns left, so one walk
@@ -187,10 +205,13 @@ fn left_by_turns(f: &Assigned, given_up: &RegSet) -> Result<RegSet, Unfit> {
     for (i, step) in f.steps.iter().enumerate() {
         at.arrive(i);
         match step {
-            Step::Ins(ins) => at.pass(ins, &f.lists, &f.regs, &f.kinds)?,
+            Step::Ins(ins) => {
+                at.pass(ins, &f.lists, &f.regs, &f.kinds, &f.late)?;
+            }
             Step::TailCall { to, args } => {
                 if *to == TailTo::Own {
                     let mut ints = at.held.ints;
+                    ints.keep(&at.held.late);
                     ints.remove_all(given_up);
                     for (i, v) in args.iter().enumerate() {
                         let src = f.regs.get(v.0 as usize).copied().flatten();
@@ -200,7 +221,7 @@ fn left_by_turns(f: &Assigned, given_up: &RegSet) -> Result<RegSet, Unfit> {
                     }
                     left.add_all(&ints);
                 }
-                at.held = Held::default();
+                at.leave();
             }
         }
     }
@@ -235,13 +256,12 @@ fn under_calls(f: &Assigned) -> RegSet {
         {
             under.add_all(&as_they_were);
         }
-        step.operands(&f.lists, &mut |v, role| match role {
-            Role::Write | Role::WriteOnHit => {
-                if let Some(r) = reg(v) {
-                    as_they_were.remove(r);
-                }
+        step.operands(&f.lists, &mut |v, role| {
+            if role.writes()
+                && let Some(r) = reg(v)
+            {
+                as_they_were.remove(r);
             }
-            Role::Look | Role::Share | Role::Pass { .. } | Role::Take | Role::Drop => {}
         });
         if !step.falls_through() {
             as_they_were = RegSet::default();
@@ -265,6 +285,9 @@ struct Held {
     cells: RegSet,
     /// Those that may hold a big Int and no other cell.
     ints: RegSet,
+    /// Those of both with a value that ends where no instruction gives it up
+    /// ([`Assigned::late`]).
+    late: RegSet,
 }
 
 impl Held {
@@ -279,6 +302,7 @@ impl Held {
     fn set(&mut self, r: Reg, makes: Makes) {
         self.cells.remove(r);
         self.ints.remove(r);
+        self.late.remove(r);
         match makes {
             Makes::NoCell => {}
             Makes::Int => self.ints.add(r),
@@ -286,23 +310,35 @@ impl Held {
         }
     }
 
+    /// Note that `r` holds `v`, when that is one of those in `late`.
+    fn ends_late(&mut self, r: Reg, v: VReg, late: &[bool]) {
+        if late.get(v.0 as usize) == Some(&true) {
+            self.late.add(r);
+        }
+    }
+
     /// What may be in them at a place reached with `self` and with `other`.
     fn or(&mut self, other: &Held) {
         self.cells.add_all(&other.cells);
         self.ints.add_all(&other.ints);
+        self.late.add_all(&other.late);
     }
 }
 
 /// The walk over a function, at the step it has reached.
 struct Walk {
     held: Held,
-    /// What the jumps so far bring to each label.
-    brought: Vec<Held>,
+    /// Whether anything comes here.
+    reached: bool,
+    /// What the jumps so far bring to each label that they go to.
+    brought: Vec<Option<Held>>,
     /// Every label with the step it stands at, the first last.
     labels: Vec<(usize, Label)>,
     /// The register that can hold no cell where each label stands, because only a
     /// switch jumps there, for what has no fields.
     words: Vec<Option<Reg>>,
+    /// [`Assigned::doomed`] of the step.
+    doomed: bool,
 }
 
 impl Walk {
@@ -311,6 +347,7 @@ impl Walk {
         for (i, v) in f.params.iter().enumerate() {
             if let Some(r) = param(i) {
                 held.set(r, kind(&f.kinds, *v)?);
+                held.ends_late(r, *v, &f.late);
             }
         }
         let mut words = vec![None; f.labels.len()];
@@ -323,7 +360,9 @@ impl Walk {
         Ok(Walk {
             held,
             words,
-            brought: vec![Held::default(); f.labels.len()],
+            doomed: false,
+            reached: true,
+            brought: vec![None; f.labels.len()],
             labels: labels_by_place(&f.labels),
         })
     }
@@ -332,16 +371,23 @@ impl Walk {
     fn arrive(&mut self, i: usize) -> Vec<Label> {
         let mut here = Vec::new();
         while let Some((_, label)) = self.labels.pop_if(|(at, _)| *at <= i) {
-            if let Some(brought) = self.brought.get_mut(label.0 as usize) {
+            if let Some(Some(brought)) = self.brought.get_mut(label.0 as usize) {
                 // Only of those who jump to this label, and not of others who come here.
                 if let Some(Some(r)) = self.words.get(label.0 as usize) {
                     brought.set(*r, Makes::NoCell);
                 }
                 self.held.or(brought);
+                self.reached = true;
             }
             here.push(label);
         }
         here
+    }
+
+    /// Nothing comes on from here.
+    fn leave(&mut self) {
+        self.held = Held::default();
+        self.reached = false;
     }
 
     /// Whether no cell can be in the register of `v`.
@@ -350,24 +396,55 @@ impl Walk {
         reg.is_some_and(|r| self.held.makes(r) == Makes::NoCell)
     }
 
-    /// Go on past `ins`.
+    /// The registers with something that has ended where `ins` ends the frame.
+    fn left_behind(&self, ins: &Ins<VReg>, lists: &Lists<VReg>, regs: &[Option<Reg>]) -> RegSet {
+        let mut gone = self.held.cells;
+        gone.add_all(&self.held.ints);
+        gone.keep(&self.held.late);
+        ins.operands(lists, &mut |v, role| {
+            if role.empties()
+                && let Some(r) = regs.get(v.0 as usize).copied().flatten()
+            {
+                gone.remove(r);
+            }
+        });
+        gone
+    }
+
+    /// Go on past `ins`. Gives the values it writes over something that has ended, when there
+    /// are any or it says so of one.
     fn pass(
         &mut self,
         ins: &Ins<VReg>,
         lists: &Lists<VReg>,
         regs: &[Option<Reg>],
         kinds: &[Option<Makes>],
-    ) -> Result<(), Unfit> {
+        late: &[bool],
+    ) -> Result<Option<Vec<VReg>>, Unfit> {
         let reg = |v: VReg| regs.get(v.0 as usize).copied().flatten();
-        // A jump takes nothing and writes nothing.
+        // What nothing comes to is followed by what comes by other ways.
+        if !self.reached {
+            return Ok(None);
+        }
+        // A jump takes nothing and writes nothing, but an Int may end there.
+        let mut jumped = self.held;
+        ins.operands(lists, &mut |v, role| match role {
+            Role::End(on) if on.jumping() => {
+                if let Some(r) = reg(v) {
+                    jumped.set(r, Makes::NoCell);
+                }
+            }
+            Role::End(_) | Role::Look | Role::Share | Role::Pass { .. } => {}
+            Role::Take | Role::Drop | Role::Write { .. } | Role::WriteOnHit { .. } => {}
+        });
         ins.targets(lists, &mut |Label(l)| {
             if let Some(brought) = self.brought.get_mut(l as usize) {
-                brought.or(&self.held);
+                brought.get_or_insert_default().or(&jumped);
             }
         });
         if !ins.falls_through() {
-            self.held = Held::default();
-            return Ok(());
+            self.leave();
+            return Ok(None);
         }
         // Going on from here, the value is the constructor the test is for.
         if let Ins::JumpUnlessTag { src, tag, .. } = ins
@@ -381,28 +458,36 @@ impl Walk {
             ins => ins.makes(),
         };
         // It writes after it has taken, so a register may be among both.
-        ins.operands(lists, &mut |v, role| match role {
-            Role::Take | Role::Pass { moved: true } | Role::Drop => {
-                if let Some(r) = reg(v) {
-                    self.held.set(r, Makes::NoCell);
-                }
+        ins.operands(lists, &mut |v, role| {
+            if role.empties()
+                && let Some(r) = reg(v)
+            {
+                self.held.set(r, Makes::NoCell);
             }
-            Role::Look
-            | Role::Share
-            | Role::Pass { moved: false }
-            | Role::Write
-            | Role::WriteOnHit => {}
         });
+        let (mut over, mut said) = (Vec::new(), false);
         let mut typed = Ok(());
-        ins.operands(lists, &mut |v, role| match role {
-            Role::Write | Role::WriteOnHit => match (reg(v), kind(kinds, v)) {
-                (Some(r), Ok(kind)) => self.held.set(r, makes.min(kind)),
+        ins.operands(lists, &mut |v, role| {
+            let says = match role {
+                Role::Write { over } | Role::WriteOnHit { over } => over,
+                Role::Look | Role::End(_) | Role::Share => return,
+                Role::Pass { .. } | Role::Take | Role::Drop => return,
+            };
+            said |= says;
+            match (reg(v), kind(kinds, v)) {
+                (Some(r), Ok(kind)) => {
+                    let ends = says || self.doomed || self.held.late.has(r);
+                    if ends && self.held.makes(r) != Makes::NoCell {
+                        over.push(v);
+                    }
+                    self.held.set(r, makes.min(kind));
+                    self.held.ends_late(r, v, late);
+                }
                 (None, Ok(_)) => {}
                 (_, Err(why)) => typed = Err(why),
-            },
-            Role::Look | Role::Share | Role::Pass { .. } | Role::Take | Role::Drop => {}
+            }
         });
-        typed
+        typed.map(|()| (said || !over.is_empty()).then_some(over))
     }
 }
 
@@ -429,12 +514,15 @@ struct Out {
     from: [Option<Reg>; WINDOW],
     /// How many of those get each register.
     reads: [u16; WINDOW],
+    /// The registers still to be written that hold something that has ended.
+    dead: RegSet,
 }
 
 impl Out {
     /// Put `args` in the callee's parameters, and give up every register in
-    /// `gone` that is neither passed nor written.
-    fn pass(&mut self, mut gone: RegSet, args: &[VReg]) -> Result<(), Unfit> {
+    /// `gone` that is neither passed nor written. Those in `dead` are the ones with something
+    /// that has ended, which is given up when it is written over.
+    fn pass(&mut self, mut gone: RegSet, mut dead: RegSet, args: &[VReg]) -> Result<(), Unfit> {
         let mut stays = RegSet::default();
         for (i, v) in args.iter().enumerate() {
             let src = self.regs.get(v.0 as usize).copied().flatten();
@@ -443,6 +531,7 @@ impl Out {
             };
             gone.remove(dst);
             gone.remove(src);
+            dead.remove(src);
             if dst == src {
                 stays.add(dst);
             } else {
@@ -452,6 +541,7 @@ impl Out {
             }
         }
         let dsts = || (0..args.len()).filter_map(param);
+        self.dead = dead;
         self.give_up_all(gone)?;
         // Written now are the registers nothing still reads, and then each that
         // was read only for them.
@@ -474,7 +564,7 @@ impl Out {
             } else {
                 self.take(&takes)?;
                 takes.clear();
-                let (dst, src) = (Dst(self.name(dst)?), Arg::shared(self.name(src)?));
+                let (dst, src) = (self.dst(dst)?, Arg::shared(self.name(src)?));
                 self.ins.push(Ins::Move { dst, src });
             }
             if last && slot(&mut self.from, src)?.is_some() {
@@ -517,15 +607,15 @@ impl Out {
         for few in moves.chunks(3) {
             let moves = match *few {
                 [(a, x)] => Ins::Move {
-                    dst: Dst(self.name(a)?),
+                    dst: self.dst(a)?,
                     src: Arg::moved(self.name(x)?),
                 },
                 [(a, x), (b, y)] => Ins::Move2 {
-                    dsts: [Dst(self.name(a)?), Dst(self.name(b)?)],
+                    dsts: [self.dst(a)?, self.dst(b)?],
                     srcs: [Taken(self.name(x)?), Taken(self.name(y)?)],
                 },
                 [(a, x), (b, y), (c, z)] => Ins::Move3 {
-                    dsts: [Dst(self.name(a)?), Dst(self.name(b)?), Dst(self.name(c)?)],
+                    dsts: [self.dst(a)?, self.dst(b)?, self.dst(c)?],
                     srcs: [
                         Taken(self.name(x)?),
                         Taken(self.name(y)?),
@@ -567,6 +657,34 @@ impl Out {
     fn give_up(&mut self, r: Reg) -> Result<(), Unfit> {
         let reg = Dead(self.name(r)?);
         self.ins.push(Ins::Drop { reg });
+        Ok(())
+    }
+
+    /// `r`, for a move to write.
+    fn dst(&mut self, r: Reg) -> Result<Dst<VReg>, Unfit> {
+        let over = self.dead.has(r);
+        let reg = self.name(r)?;
+        Ok(Dst { reg, over })
+    }
+
+    /// Have `ins`, which ends the frame, give up the registers in `gone`, and the closure that
+    /// the frame runs as when it keeps it.
+    fn give_up_at_end(
+        &mut self,
+        ins: &mut Ins<VReg>,
+        mut gone: RegSet,
+        closure: ReadsClosure,
+    ) -> Result<(), Unfit> {
+        if let Ins::Ret { gone: of, .. } | Ins::RetClosure { gone: of, .. } = ins {
+            *of = RetGives(Gone::of(&mut gone));
+            return self.give_up_all(gone);
+        }
+        if let Ins::TailCallValue { gone: of, .. } | Ins::TailCallValueWide { gone: of, .. } = ins {
+            if closure.keeps() {
+                gone.add(CLOSURE);
+            }
+            *of = TailGives(gone);
+        }
         Ok(())
     }
 

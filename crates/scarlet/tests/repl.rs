@@ -393,3 +393,19 @@ fn an_entry_hands_a_lambda_to_a_loop() {
         assert!(out.contains(want), "{want}: {out}");
     }
 }
+
+/// An entry that stops says which functions it was in. The entry itself is none.
+#[test]
+fn an_entry_that_stops_says_where() {
+    let (out, err) = session(
+        "import scarlet/int\n\
+         fn never(f b) a { never(f) }\n\
+         fn shifts(n Int) Int { if n == 0 { never(shifts) } else { int::bitwise_shift_left(1, n) } }\n\
+         shifts(int::max_value)\n\
+         int::bitwise_shift_left(1, int::max_value)\n\
+         1 + 1\n",
+    );
+    let full = "the program ran out of heap\n";
+    assert_eq!(err, format!("{full}  in main.shifts\n{full}"));
+    assert!(out.contains('2'), "{out}");
+}

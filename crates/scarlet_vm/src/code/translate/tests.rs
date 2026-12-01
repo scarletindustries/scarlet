@@ -9,7 +9,7 @@ use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{CoreBind, Program, TypeNames, VariantNames, VariantRef};
 use scarlet_ir::rty::RTy;
 
-fn code(src: &str) -> Code {
+fn code(src: &str) -> super::super::Checked {
     load(&program(src), Audit::Never).expect("the program loads")
 }
 
@@ -760,8 +760,13 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
         panic!("{ins:?}");
     };
     assert_eq!(
-        dsts.map(|d| d.dst()),
-        [Some(Dst(VReg(1))), None, None, Some(Dst(VReg(4)))]
+        dsts.each().map(|d| d.dst().copied()),
+        [
+            Some(Dst::fresh(VReg(1))),
+            None,
+            None,
+            Some(Dst::fresh(VReg(4)))
+        ]
     );
     assert_eq!(
         (src, source.ctors.name(ctor)),
@@ -907,9 +912,8 @@ fn a_branch_on_a_comparison_is_one_jump() {
     );
 }
 
-/// So is one on Ints that end there and are given up, which is done behind it. A clone that goes
-/// on behind a call of itself gives up its Ints in front of that. The way that takes another turn
-/// leaves them to be written over, and so does any other clone.
+/// So is one on Ints that end there, which gives them up itself, on the ways where they end. So
+/// not even a clone that goes on behind a call of itself has a drop of one.
 #[test]
 fn a_branch_on_what_ends_is_one_jump() {
     let ops = loaded(
@@ -928,11 +932,11 @@ fn a_branch_on_what_ends_is_one_jump() {
     );
     assert!(!ops["fold[fn]"].contains(&Op::Drop), "{ops:?}");
     let clone = &ops["walk[fn]"];
-    let at = clone.iter().position(|op| *op == Op::JumpUnlessIntLt);
-    let behind = at.map(|at| &clone[at + 1..]).unwrap_or_default();
-    assert!(!clone.contains(&Op::IntLt), "{clone:?}");
-    let drops = |ops: &[Op]| ops.iter().filter(|op| **op == Op::Drop).count();
-    assert_eq!((drops(behind), drops(clone)), (2, 2), "{clone:?}");
+    assert!(clone.contains(&Op::JumpUnlessIntLt), "{clone:?}");
+    assert!(
+        !clone.contains(&Op::IntLt) && !clone.contains(&Op::Drop),
+        "{clone:?}"
+    );
 }
 
 /// A comparison that is an instruction of its own gives up what it compared straight behind
@@ -1120,7 +1124,8 @@ fn translator<'c>(
         kinds: Vec::new(),
         closes_nothing: Vec::new(),
         ints: Ints::Stay,
-        compared: Vec::new(),
+        late: Vec::new(),
+        came_by: None,
         steps: Vec::new(),
         lists: Lists::default(),
         labels: Vec::new(),
@@ -1145,8 +1150,8 @@ fn a_comparison_something_jumps_past_is_kept() {
     let mut tables = Tables::default();
     let mut t = translator(&source, &mut tables, HashMap::from([(LocalId(2), 1)]));
     let compare = |t: &mut Translator<'_, '_>| {
-        let (a, b) = (src(copied(0)), src(copied(1)));
-        t.push(int_compare(Compare::LT, Dst(VReg(2)), a, b));
+        let (a, b) = (int(copied(0)), int(copied(1)));
+        t.push(int_compare(Compare::LT, Dst::fresh(VReg(2)), a, b));
     };
     let to = t.label().expect("a label");
     compare(&mut t);
@@ -1162,7 +1167,7 @@ fn a_comparison_something_jumps_past_is_kept() {
     // those are left as they were.
     let constant = |t: &mut Translator<'_, '_>, n: u32| {
         t.push(Ins::Const {
-            dst: Dst(VReg(n)),
+            dst: Dst::fresh(VReg(n)),
             value: Value::NIL,
         });
     };
@@ -1755,26 +1760,26 @@ fn a_switch_names_each_value_once() {
 fn shown(ins: &Ins<VReg>, lists: &Lists<VReg>) -> String {
     let wide = match ins {
         Ins::OpenWide { dsts, .. } => dsts.dsts(lists).to_vec(),
-        Ins::Open1 { dsts, .. } => dsts.to_vec(),
-        Ins::Open2 { dsts, .. } => dsts.to_vec(),
-        Ins::Open3 { dsts, .. } => dsts.to_vec(),
-        Ins::Open4 { dsts, .. } => dsts.to_vec(),
-        Ins::Open5 { dsts, .. } => dsts.to_vec(),
-        Ins::Open6 { dsts, .. } => dsts.to_vec(),
-        Ins::Open7 { dsts, .. } => dsts.to_vec(),
-        Ins::Open8 { dsts, .. } => dsts.to_vec(),
+        Ins::Open1 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open2 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open3 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open4 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open5 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open6 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open7 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open8 { dsts, .. } => dsts.each().to_vec(),
         _ => Vec::new(),
     };
     let reg = |v: VReg| v.0.to_string();
     let mut dsts: Vec<String> = wide
         .iter()
-        .map(|dst| dst.dst().map_or("_".to_string(), |dst| reg(dst.0)))
+        .map(|dst| dst.dst().map_or("_".to_string(), |dst| reg(dst.reg)))
         .collect();
     let mut reads = Vec::new();
     ins.operands(lists, &mut |v, role| match role {
-        Role::Write | Role::WriteOnHit if wide.is_empty() => dsts.push(reg(v)),
-        Role::Write | Role::WriteOnHit => {}
-        Role::Look | Role::Share | Role::Pass { .. } | Role::Take | Role::Drop => {
+        Role::Write { .. } | Role::WriteOnHit { .. } if wide.is_empty() => dsts.push(reg(v)),
+        Role::Write { .. } | Role::WriteOnHit { .. } => {}
+        Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take | Role::Drop => {
             reads.push(reg(v));
         }
     });
@@ -1899,7 +1904,7 @@ fn operands_that_do_not_fit_are_in_a_list() {
         assert_eq!(first.op(), want);
         let mut named = Vec::new();
         first.operands(&draft.lists, &mut |v, role| {
-            if role != Role::Write {
+            if !role.writes() {
                 named.push(v);
             }
         });
@@ -1994,10 +1999,9 @@ fn a_built_in_with_the_wrong_arguments_is_missing() {
     assert_eq!(call(subjects, 0), missing(subjects));
 }
 
-/// A function that reads its captures, or itself, keeps the closure it runs as:
-/// it gives the closure up when it returns, and passes it on when it calls
-/// itself. Any other is called by name from itself too, and has none to give
-/// up.
+/// A function that reads its captures keeps the closure it runs as: it gives the closure up when
+/// it returns, and passes it on when it calls itself. Any other is called by name from itself too,
+/// and has none to give up. One that reads itself and no capture is its own function.
 #[test]
 fn a_function_keeps_the_closure_it_reads() {
     let code = code(
@@ -2015,10 +2019,9 @@ fn a_function_keeps_the_closure_it_reads() {
     for e in entries(&code) {
         let ops: Vec<Op> = body(&code, e).iter().map(Ins::op).collect();
         let has = |of: &[Op]| ops.iter().any(|op| of.contains(op));
-        let reads = match (has(&[Op::GetCapture]), has(&[Op::GetSelf])) {
-            (true, _) => ReadsClosure::Captures,
-            (false, true) => ReadsClosure::Itself,
-            (false, false) => ReadsClosure::Nothing,
+        let reads = match has(&[Op::GetCapture, Op::GetSelf]) {
+            true => ReadsClosure::Captures,
+            false => ReadsClosure::Nothing,
         };
         assert_eq!(e.closure, reads, "{}", e.name);
         let keeps = reads != ReadsClosure::Nothing;
@@ -2032,7 +2035,7 @@ fn a_function_keeps_the_closure_it_reads() {
     seen.sort_unstable();
     let by_name = (false, false, true);
     let as_itself = (true, true, false);
-    assert_eq!(seen, [by_name, by_name, as_itself, as_itself]);
+    assert_eq!(seen, [by_name, by_name, by_name, as_itself]);
 }
 
 /// A call by name of up to three arguments has an instruction of its own, and
@@ -2294,7 +2297,7 @@ fn a_base_that_is_set_in_itself_is_not_taken() {
         returning(Atom::Update {
             base: copied(0),
             variant: with_fields(3),
-            sets: vec![(0, copied(0)), (2, copied(0))],
+            sets: vec![(0, copied(0)), (2, Use::give(LocalId(0)))],
         }),
     );
     core.ret_ty = RTy(0);
@@ -2474,8 +2477,7 @@ const PROBES: [(ProbeOp, usize); 4] = [
 ];
 
 /// A probe is one instruction, with what a hit goes on with behind it and then what a
-/// miss jumps to. One whose value nothing reads writes none, and a write that nothing
-/// reads only asks whether there is the index.
+/// miss jumps to. One whose value nothing reads writes none.
 #[test]
 fn a_probe_is_one_instruction() {
     let made = |op, args: &[u32], found: Option<u32>| -> Vec<String> {
@@ -2509,7 +2511,6 @@ fn a_probe_is_one_instruction() {
         (ProbeOp::ArrayGet, &[2, 2], Some(9), "9 ArrayGet 2 2"),
         (ProbeOp::ArrayGet, &[0, 1], None, "ArrayGet 0 1"),
         (ProbeOp::ArraySlice, &[0, 1, 2], None, "ArraySlice 0 1 2"),
-        (ProbeOp::ArraySet, &[0, 1, 2], None, "ArrayGet 0 1"),
         (ProbeOp::MapGet, &[0, 1], None, "MapGet 0 1"),
     ] {
         assert_eq!(made(op, args, found), ends(want));
@@ -2517,7 +2518,8 @@ fn a_probe_is_one_instruction() {
 }
 
 /// A probe with other than its operands, or with other than a place for the one value it
-/// finds, does not load, and says what it was.
+/// finds, does not load, and says what it was. Nor does a write that nothing reads, which the
+/// compiler makes no more than a test of the index.
 #[test]
 fn a_probe_of_other_things_does_not_load() {
     let program = program_with_fields();
@@ -2531,7 +2533,8 @@ fn a_probe_of_other_things_does_not_load() {
                     let body = probe(op, &all, &found, gives(0), gives(1));
                     let core = function(5, body);
                     let got = translate(&source, &core, None, &mut Tables::default());
-                    let right = args == want && binds == 1;
+                    let unread = op == ProbeOp::ArraySet && !read;
+                    let right = args == want && binds == 1 && !unread;
                     let why = Broken::Probe { op, args, binds };
                     assert_eq!(got.is_ok(), right, "{op:?} {args} {binds}");
                     if let Err(got) = got {
@@ -2613,13 +2616,13 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
     assert_eq!(
         text(strike),
         [
-            "JumpUnlessIntLe(r3, r5) -> 6",
-            "r6 = IntSubK(r3, 1)",
+            "JumpUnlessIntLe(end r3 if not, end r5 if not) -> 6",
+            "over r6 = IntSubK(r3, 1)",
             "r7 = Const(false)",
             "r2 = ArraySet(move r2, r6, move r7) -> 4",
-            "r3 = IntAdd(r3, r4)",
+            "r3 = IntAdd(end r3, r4)",
             "Jump -> 0",
-            "Ret(move r2)",
+            "Ret(move r2, drop r4, drop r6)",
         ]
     );
     // The same, when the miss has something to do. That is out of the loop.
@@ -2630,13 +2633,13 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
     assert_eq!(
         text(&checked),
         [
-            "JumpUnlessIntLe(r3, r5) -> 6",
-            "r6 = IntSubK(r3, 1)",
+            "JumpUnlessIntLe(end r3 if not, end r5 if not) -> 6",
+            "over r6 = IntSubK(r3, 1)",
             "r7 = Const(false)",
             "r2 = ArraySet(move r2, r6, move r7) -> 7",
-            "r3 = IntAdd(r3, r4)",
+            "r3 = IntAdd(end r3, r4)",
             "Jump -> 0",
-            "Ret(move r2)",
+            "Ret(move r2, drop r4, drop r6)",
             "Drop(r2)",
             "r2 = Const(true)",
             "r2 = Array(move r2)",
@@ -2666,7 +2669,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
                 \t[..ys, i]\n\
                 }\n";
     let read = text(read);
-    assert_eq!(read[0], "r2 = ArrayGet(r2, r3) -> 3", "{read:?}");
+    assert_eq!(read[0], "over r2 = ArrayGet(r2, r3) -> 3", "{read:?}");
     assert_eq!(
         read.iter().filter(|l| l.starts_with("Drop")).count(),
         1,
@@ -2679,7 +2682,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
                   \t\tNone -> 0\n\
                   \t}\n\
                   }\n";
-    assert_eq!(text(looked)[0], "r2 = MapGet(r2, r3) -> 3");
+    assert_eq!(text(looked)[0], "over r2 = MapGet(r2, r3) -> 3");
     // A hit that reads the array again keeps it, and a miss that does takes nothing.
     let both = "fn f(xs Array(Int), i Int) Array(Int) {\n\
                 \tmatch xs[i] {\n\
@@ -2687,7 +2690,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
                 \t\tNone -> [..xs, 0]\n\
                 \t}\n\
                 }\n";
-    assert_eq!(text(both)[0], "r3 = ArrayGet(r2, r3) -> 3");
+    assert_eq!(text(both)[0], "over r3 = ArrayGet(r2, r3) -> 3");
     let kept = "fn f(xs Array(Int), i Int) Array(Int) {\n\
                 \tys = array::put(xs, i, 1)\n\
                 \t[..ys, ..xs]\n\
@@ -2889,9 +2892,9 @@ fn a_walk_takes_its_array_apart_in_one_instruction() {
         walk("[h, ..t]", "acc + h"),
         [
             "r4, r2 = ArrayUncons(move r2) -> 3",
-            "r3 = IntAdd(r3, r4)",
+            "r3 = IntAdd(end r3, end r4)",
             "Jump -> 0",
-            "Ret(move r3)",
+            "Ret(move r3, drop r2)",
         ]
     );
     // A head that nothing reads goes nowhere.
@@ -2928,10 +2931,10 @@ fn a_guard_looks_at_the_head_and_the_tail_is_taken_behind_it() {
         f,
         [
             "r4, _ = ArraySplit(r2, 1..) -> 4",
-            "JumpUnlessIntLt(r3, r4) -> 4",
+            "JumpUnlessIntLt(end r3, end r4) -> 4",
             "_, r2 = ArrayUncons(move r2) -> 5",
             "Ret(move r2)",
-            "Ret(move r2)",
+            "Ret(move r2, drop r3)",
             "Bad(NoArm)",
         ],
         "{f:#?}"

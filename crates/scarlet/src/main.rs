@@ -436,7 +436,7 @@ fn main() -> process::ExitCode {
             };
             let loaded = args.instrs.then(|| match scarlet_vm::listing(&program) {
                 Ok(loaded) => loaded,
-                Err(stop) => die(scarlet::stop::message(&stop).unwrap_or_default()),
+                Err(stop) => die(scarlet::stop::message(&stop.into()).unwrap_or_default()),
             });
             let shows = dis::Shows {
                 filter,

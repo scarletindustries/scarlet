@@ -53,7 +53,7 @@ REFERENCE = "luajit-interp"
 LESS_STARTUP = ("seconds", "instructions", "cycles")
 # The VM's counts that are plain numbers. `ops` is a count per kind beside them.
 # A binary from before one of them does not give it.
-COUNTERS = ("instructions", "cells_made", "cells_live", "heap_words")
+COUNTERS = ("instructions", "cells_made", "cells_live", "cells_caught", "heap_words")
 
 
 class Runtime:

@@ -24,13 +24,25 @@ use crate::host::{
 type Expr = CoreExpr<Counted>;
 
 /// A host that can do everything, or nothing.
-struct Fake<'f> {
+pub(super) struct Fake<'f> {
     fails: &'f Switch<bool>,
     /// Set by what a probe's miss prints.
     missed: &'f Switch<bool>,
     handles: u64,
     argv: Vec<String>,
     env: Vec<(String, String)>,
+}
+
+impl<'f> Fake<'f> {
+    pub(super) fn new(fails: &'f Switch<bool>, missed: &'f Switch<bool>) -> Fake<'f> {
+        Fake {
+            fails,
+            missed,
+            handles: 0,
+            argv: vec!["a".to_string()],
+            env: vec![("k".to_string(), "v".to_string())],
+        }
+    }
 }
 
 impl Fake<'_> {
@@ -820,7 +832,8 @@ fn cases() -> Vec<Case> {
             for bits in 0..1usize << n {
                 // Every place, none, and the first left out.
                 let mut binds = vec![vec![true; places]];
-                if places > 0 {
+                // The compiler makes a write that nothing reads a test of the index.
+                if places > 0 && !matches!(op, Op::Probe(ProbeOp::ArraySet, _)) {
                     binds.push(vec![false; places]);
                     binds.push((0..places).map(|i| i > 0).collect());
                 }
@@ -914,7 +927,7 @@ fn every_operation_does_to_its_operands_what_the_table_says() {
 
 /// The instruction takes an operand that is given to a place that keeps it. Any other that is
 /// given has a drop behind the instruction, or is in the register of what it makes.
-fn takes_what_it_keeps(code: &Code, case: &Case, at: FuncIdx) {
+fn takes_what_it_keeps(code: &Checked, case: &Case, at: FuncIdx) {
     // A probe that nothing is wanted of only looks whether it hits.
     if matches!(case.op, Op::Probe(..)) && !case.binds.contains(&true) {
         return;
@@ -941,7 +954,7 @@ fn takes_what_it_keeps(code: &Code, case: &Case, at: FuncIdx) {
         let reg = Reg(FIRST.0 + u8::try_from(k).expect("a few"));
         let is = |want: &str| roles.iter().any(|(r, role)| *r == reg && role == want);
         let taken = is("Take") || is("Pass { moved: true }");
-        let (dropped, over) = (dropped.contains(&reg), is("Write"));
+        let (dropped, over) = (dropped.contains(&reg), is("Write { over: true }"));
         let keeps = case.op.takes(k, n) == Takes::Keeps;
         let given = case.given[k] && (keeps || !matches!(case.op, Op::Probe(..)));
         let what = format!("{:?} {:?} {:?} {k}", all[first], case.op, case.given);
@@ -952,7 +965,7 @@ fn takes_what_it_keeps(code: &Code, case: &Case, at: FuncIdx) {
 
 /// Run every case, and give the operands that a result was seen to hold.
 fn run_each(
-    code: &Code,
+    code: &Checked,
     cases: &[Case],
     makers: &BTreeMap<&str, FuncIdx>,
     first: FuncIdx,
@@ -961,22 +974,16 @@ fn run_each(
     for (case, i) in cases.iter().zip(0u32..) {
         for fails in [false, true] {
             let (switch, missed) = (Switch::new(false), Switch::new(false));
-            let mut host = Fake {
-                fails: &switch,
-                missed: &missed,
-                handles: 0,
-                argv: vec!["a".to_string()],
-                env: vec![("k".to_string(), "v".to_string())],
-            };
+            let mut host = Fake::new(&switch, &missed);
             let what = format!(
                 "{:?}{:?} {:?} {:?}",
                 case.op, case.operands, case.given, case.binds
             );
-            let mut m = Machine::new(code, &mut host);
+            let mut m = Machine::new(code, &mut host).checking();
             let mut values = Vec::new();
             for name in &case.operands {
                 let make = code.funcs.get(makers[name]).expect("a function");
-                let v = m.call(make, &[Value::int(7).expect("small")]);
+                let v = m.calls(make, &[Value::int(7).expect("small")]);
                 values.push(v.unwrap_or_else(|why| panic!("{name}: {why:?}")));
             }
             let alone: Vec<Option<Cell>> = values
@@ -987,12 +994,13 @@ fn run_each(
             let func = code.funcs.get(FuncIdx(first.0 + i)).expect("a function");
             let mut args = values.clone();
             args.push(Value::bool(true));
-            let got = m.call(func, &args);
+            let got = m.calls(func, &args);
             assert!(
                 matches!(&got, Err(stop) if *stop == Stop::broken(Broken::NoArm)),
                 "{what}: {got:?}"
             );
             check(&m.stack, &m.rest, Value::NIL).unwrap_or_else(|why| panic!("{what}: {why:?}"));
+            assert_eq!(m.rest.heap.caught(), 0, "{what}");
             let missed = missed.get();
             if matches!(case.op, Op::Probe(..)) {
                 ways.insert((case.op.name(), missed));

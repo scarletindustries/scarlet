@@ -90,8 +90,8 @@ fn int_in(digits: &str, big: bool, more: usize) -> bool {
     let mut room = false;
     on_a_machine(|m| {
         let src = "pub fn main() {\n\tprintln(Ok(Err(1)))\n}\n";
-        static CODE: std::sync::OnceLock<&'static Code> = std::sync::OnceLock::new();
-        m.rest.code = CODE.get_or_init(|| loaded(src, Audit::Never));
+        static CODE: std::sync::OnceLock<&'static Checked> = std::sync::OnceLock::new();
+        m.rest.runs(CODE.get_or_init(|| loaded(src, Audit::Never)));
         let abi = m.rest.code.abi;
         m.rest.heap = Heap::new(m.rest.code.ctors.clone(), Frozen::default());
         m.rest.globals = Vec::new();

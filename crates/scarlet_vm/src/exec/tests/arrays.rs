@@ -155,7 +155,7 @@ fn cases() -> Vec<Case> {
 /// [`FROM`], and each register that may be written holds a cell of its own.
 fn set_up(
     m: &mut Machine<'_, '_>,
-    code: &'static Code,
+    code: &'static Checked,
     case: Case,
 ) -> (Vec<Value>, Vec<Result<Value, i64>>) {
     m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
@@ -231,7 +231,7 @@ fn an_array_is_taken_apart_into_its_first_element_and_the_others() {
                 }
                 let code = asks(Ins::ArrayUncons {
                     head: MaybeHit::new(head),
-                    tail: Hit(tail),
+                    tail: Hit::fresh(tail),
                     src: Arg {
                         reg: FROM,
                         moved: case.moved,
@@ -315,10 +315,9 @@ fn split_of(asked: Asked, src: Arg<Reg>, first: Option<Reg>) -> (Ins<Reg>, Lists
         .map(MaybeHit::new)
         .collect();
     let tail = MaybeHit::new(asked.tail.then_some(TAIL));
-    if let (Some(near), Some(elements)) = (Near::new(split), Hits::new(&hits)) {
+    if let (Some(near), Some(to)) = (Near::new(split), Hits::new(&hits, tail)) {
         let ins = Ins::ArraySplit {
-            elements,
-            tail,
+            to,
             src,
             split: near,
             miss: miss(),
@@ -349,7 +348,7 @@ fn extend_of(src: Arg<Reg>, items: &[Reg], end: End) -> (Ins<Reg>, Lists<Reg>) {
 
 pub(super) fn extend_taking(src: Arg<Reg>, items: &[Arg<Reg>], end: End) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayExtend {
-        dst: Dst(TAIL),
+        dst: Dst::fresh(TAIL),
         src,
         items: crate::code::ArgList(0),
         end,
@@ -364,7 +363,7 @@ pub(super) fn extend_taking(src: Arg<Reg>, items: &[Arg<Reg>], end: End) -> (Ins
 /// A literal of more elements than one cell has.
 fn literal_of(items: &[Arg<Reg>]) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayWide {
-        dst: Dst(TAIL),
+        dst: Dst::fresh(TAIL),
         elements: crate::code::ArgList(0),
     };
     let lists = Lists {
@@ -376,7 +375,7 @@ fn literal_of(items: &[Arg<Reg>]) -> (Ins<Reg>, Lists<Reg>) {
 
 pub(super) fn push_of(src: Arg<Reg>, item: Arg<Reg>, end: End) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayPush {
-        dst: Dst(TAIL),
+        dst: Dst::fresh(TAIL),
         src,
         item,
         end,
@@ -387,7 +386,7 @@ pub(super) fn push_of(src: Arg<Reg>, item: Arg<Reg>, end: End) -> (Ins<Reg>, Lis
 fn uncons_of(head: Option<Reg>, src: Arg<Reg>) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayUncons {
         head: MaybeHit::new(head),
-        tail: Hit(TAIL),
+        tail: Hit::fresh(TAIL),
         src,
         miss: miss(),
     };
@@ -395,7 +394,7 @@ fn uncons_of(head: Option<Reg>, src: Arg<Reg>) -> (Ins<Reg>, Lists<Reg>) {
 }
 
 /// A function that does `ins` and then stops, as [`asks`].
-pub(super) fn asks_with(ins: Ins<Reg>, lists: Lists<Reg>) -> &'static Code {
+pub(super) fn asks_with(ins: Ins<Reg>, lists: Lists<Reg>) -> &'static Checked {
     let body = vec![ins, Ins::Bad { why: WhyId(0) }, Ins::Bad { why: WhyId(9) }];
     function_of(ReadsClosure::Nothing, 0, 60, body, lists, ctors().0)
 }
@@ -568,7 +567,7 @@ fn what_is_no_array_is_not_taken_apart() {
     let others = [
         Ins::ArrayUncons {
             head: MaybeHit::new(Some(TO[0])),
-            tail: Hit(TAIL),
+            tail: Hit::fresh(TAIL),
             src,
             miss: miss(),
         },
@@ -578,11 +577,11 @@ fn what_is_no_array_is_not_taken_apart() {
             to: miss(),
         },
         Ins::ArrayLen {
-            dst: Dst(TO[0]),
+            dst: Dst::fresh(TO[0]),
             src: Src(FROM),
         },
         Ins::ArrayPush {
-            dst: Dst(TO[0]),
+            dst: Dst::fresh(TO[0]),
             src,
             item: Arg::moved(AWAY),
             end: End::Back,
@@ -675,7 +674,7 @@ fn an_item_is_pushed_at_either_end() {
                     reg: FROM,
                     moved: case.moved,
                 };
-                let dst = Dst(dst);
+                let dst = Dst::fresh(dst);
                 let ins = match many {
                     false => Ins::ArrayPush {
                         dst,
@@ -723,7 +722,7 @@ fn an_item_is_pushed_at_either_end() {
                         End::Front => items.splice(0..0, new),
                         End::Back => items.splice(kept.len().., new),
                     };
-                    let mut written = vec![dst.0];
+                    let mut written = vec![dst.reg];
                     if item_moved {
                         written.push(WITH);
                         assert_eq!(in_register(m, WITH).bits(), Value::NIL.bits(), "{what}");
@@ -733,7 +732,7 @@ fn an_item_is_pushed_at_either_end() {
                         assert_eq!(in_register(m, AWAY).bits(), Value::NIL.bits(), "{what}");
                     }
                     checked(m, &before, case, &written, &kept, &what);
-                    let pushed = in_register(m, dst.0);
+                    let pushed = in_register(m, dst.reg);
                     is_array(m, pushed, &items, &what);
                     all_given_up(m, &what);
                 });
@@ -760,7 +759,7 @@ fn arrays_are_joined_in_their_order() {
             }
             for (i, dst) in (0..12).zip([TAIL, FROM, WITH].into_iter().cycle()) {
                 let held = [i & 1 == 1, i & 2 == 2];
-                let dst = Dst(dst);
+                let dst = Dst::fresh(dst);
                 let join = Ins::ArrayJoin {
                     dst,
                     a: Taken(FROM),
@@ -784,7 +783,7 @@ fn arrays_are_joined_in_their_order() {
                     counted(m, &what);
                     let made = m.rest.heap.made() - made;
                     let items = [a_items.clone(), b_items.clone()].concat();
-                    let joined = in_register(m, dst.0);
+                    let joined = in_register(m, dst.reg);
                     is_array(m, joined, &items, &what);
                     let short = |of: Of| matches!(of, Of::Both(1..=32));
                     let s = m.rest.seq(joined).expect("an array");
@@ -810,7 +809,7 @@ fn arrays_are_joined_in_their_order() {
                     }
                     for reg in [FROM, WITH] {
                         let left = in_register(m, reg);
-                        assert!(reg == dst.0 || left.as_cell().is_none(), "{what}");
+                        assert!(reg == dst.reg || left.as_cell().is_none(), "{what}");
                     }
                     counted(m, &what);
                     all_given_up(m, &what);
@@ -823,7 +822,7 @@ fn arrays_are_joined_in_their_order() {
     for of in ARRAYS {
         for held in [false, true] {
             let code = asks(Ins::ArrayJoin {
-                dst: Dst(TAIL),
+                dst: Dst::fresh(TAIL),
                 a: Taken(FROM),
                 b: Taken(WITH),
             });
@@ -852,7 +851,7 @@ fn arrays_are_joined_in_their_order() {
 fn an_array_may_be_pushed_onto_itself() {
     for moved in [false, true] {
         let code = asks(Ins::ArrayPush {
-            dst: Dst(TAIL),
+            dst: Dst::fresh(TAIL),
             src: Arg::shared(FROM),
             item: Arg { reg: FROM, moved },
             end: End::Front,
@@ -1027,7 +1026,7 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
                     moved: item_moved,
                 };
                 let set = Ins::ArraySet {
-                    dst: Hit(TAIL),
+                    dst: Hit::fresh(TAIL),
                     src,
                     index: Src(AT),
                     value: item,
@@ -1079,7 +1078,7 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
                     let joins = [(FROM, SHORT), (SHORT, FROM), (FROM, SAME)];
                     for (a, b) in joins.into_iter().filter(|_| moved) {
                         let join = Ins::ArrayJoin {
-                            dst: Dst(TAIL),
+                            dst: Dst::fresh(TAIL),
                             a: Taken(a),
                             b: Taken(b),
                         };
@@ -1233,7 +1232,7 @@ fn the_length_of_the_longest_range_is_a_big_int() {
         (i64::MAX, i64::MIN, BigInt::from(0)),
     ] {
         let code = asks(Ins::ArrayLen {
-            dst: Dst(TAIL),
+            dst: Dst::fresh(TAIL),
             src: Src(FROM),
         });
         on_a_machine(|m| {
@@ -1331,7 +1330,7 @@ fn the_empty_array_is_grown_and_joined() {
         }
     }
     let join = Ins::ArrayJoin {
-        dst: Dst(TAIL),
+        dst: Dst::fresh(TAIL),
         a: Taken(FROM),
         b: Taken(WITH),
     };
@@ -1372,7 +1371,7 @@ fn the_empty_array_is_grown_and_joined() {
 fn an_array_of_no_elements_is_no_cell() {
     let elements = crate::code::ArgList(1);
     let wide = Ins::ArrayWide {
-        dst: Dst(r(0)),
+        dst: Dst::fresh(r(0)),
         elements,
     };
     for ins in [array_of(0, &[]), wide] {

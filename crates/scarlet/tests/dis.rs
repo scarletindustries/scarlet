@@ -71,7 +71,10 @@ fn dis_instrs_adds_the_loaded_instructions() {
         square.contains("; loaded: 3 registers, parameter in r2\n"),
         "{square}"
     );
-    assert!(square.contains("    0  r2 = IntMul(r2, r2)\n"), "{square}");
+    assert!(
+        square.contains("    0  r2 = IntMul(r2, end r2)\n"),
+        "{square}"
+    );
     assert!(square.contains("    1  Ret(move r2)\n"), "{square}");
     let (_, toplevel) = stdout.split_once("\n; toplevel\n").expect("a toplevel");
     assert!(toplevel.contains("; loaded: "), "{toplevel}");

@@ -11,7 +11,7 @@ const WITH: Reg = Reg(FIRST.0 + 3);
 const AWAY: Reg = Reg(FIRST.0 + 4);
 
 /// A function that does `ins` and then stops, where it says whether that jumped.
-pub(super) fn asks(ins: Ins<Reg>) -> &'static Code {
+pub(super) fn asks(ins: Ins<Reg>) -> &'static Checked {
     let hit = Ins::Bad { why: WhyId(0) };
     let miss = Ins::Bad { why: WhyId(9) };
     function_that(ReadsClosure::Nothing, 0, 20, vec![ins, hit, miss])
@@ -431,7 +431,7 @@ fn a_write_of(
     }
     let with = if itself { FROM } else { WITH };
     let code = asks(Ins::ArraySet {
-        dst: Hit(dst),
+        dst: Hit::fresh(dst),
         src: Arg {
             reg: FROM,
             moved: src,
@@ -575,7 +575,7 @@ fn a_probe_of_the_wrong_kind_stops() {
                 miss: miss(),
             },
             Ins::ArraySet {
-                dst: Hit(AWAY),
+                dst: Hit::fresh(AWAY),
                 src: Arg {
                     reg: FROM,
                     moved: dst,
@@ -741,7 +741,7 @@ fn an_index_below_0_is_in_no_array_however_long() {
                         miss,
                     },
                     Ins::ArraySet {
-                        dst: Hit(AWAY),
+                        dst: Hit::fresh(AWAY),
                         src,
                         index,
                         value,

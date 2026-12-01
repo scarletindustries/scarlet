@@ -8,6 +8,7 @@ use scarlet_ir::core_ir::{
 };
 use scarlet_ir::intrinsic::Intrinsic;
 
+use crate::code::Unchecked;
 use crate::frame::MAX_VALUES;
 use crate::heap::{AuditFailure, AuditFault, DeadCell, Fault};
 use crate::value::View;
@@ -58,12 +59,30 @@ impl Stop {
 }
 
 impl From<DeadCell> for Stop {
+    fn from(dead: DeadCell) -> Stop {
+        BadProgram::from(dead).into()
+    }
+}
+
+impl From<BadProgram> for Stop {
+    fn from(bad: BadProgram) -> Stop {
+        Stop::BadProgram(bad)
+    }
+}
+
+impl From<Broken> for BadProgram {
+    fn from(why: Broken) -> BadProgram {
+        BadProgram(why)
+    }
+}
+
+impl From<DeadCell> for BadProgram {
     // No correct program takes this path. Saying so keeps the optimizer
     // from weighing each check for it as a likely way out of the loop.
     #[cold]
     #[inline(never)]
-    fn from(_: DeadCell) -> Stop {
-        Stop::broken(Broken::DeadCell)
+    fn from(_: DeadCell) -> BadProgram {
+        BadProgram(Broken::DeadCell)
     }
 }
 
@@ -122,7 +141,6 @@ pub(crate) enum Missing {
     Join(View),
     Branch(View),
     BigRangeEnd,
-    IntOperation(View),
     Printing,
 }
 
@@ -276,11 +294,14 @@ pub(crate) enum Broken {
     NotAFunction(View),
     /// A count that the compiler states is wrong.
     Unverified(Box<OwnershipError>),
+    /// An instruction that the loader made is wrong.
+    Unchecked(Box<Unchecked>),
     CallArity {
         func: String,
         got: usize,
         want: usize,
     },
+    IntOperation(View),
     FloatOperation(View),
     /// A constructor's cell that is none of the program's constructors.
     CtorCell,
@@ -306,6 +327,69 @@ pub(crate) enum Broken {
     CellsLeft {
         cells: usize,
     },
+    /// Such a run found a cell in a register that the loader says holds no reference.
+    HeldApart(View),
+    /// Such a run came to an instruction, by its number in the program, that the loader says
+    /// nothing of.
+    NoMap {
+        at: usize,
+    },
+    /// Such a run had given up this many references to a cell where no instruction says that
+    /// one ends.
+    Caught {
+        cells: usize,
+    },
+}
+
+/// A run that stopped, with the functions it was in.
+#[derive(Debug, PartialEq)]
+pub struct Stopped {
+    pub stop: Stop,
+    pub trace: Trace,
+}
+
+impl From<Stop> for Stopped {
+    fn from(stop: Stop) -> Stopped {
+        let trace = Trace::default();
+        Stopped { stop, trace }
+    }
+}
+
+impl From<DeadCell> for Stopped {
+    fn from(dead: DeadCell) -> Stopped {
+        Stop::from(dead).into()
+    }
+}
+
+impl From<Stopped> for Stop {
+    fn from(stopped: Stopped) -> Stop {
+        stopped.stop
+    }
+}
+
+/// The functions that a run was in, the one that was running first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trace {
+    pub(crate) names: Vec<String>,
+    /// How many more there are. A recursion that fills the stack is in a great many.
+    pub(crate) more: usize,
+}
+
+impl Trace {
+    /// How many it says the names of.
+    pub(crate) const SHOWN: usize = 20;
+}
+
+impl fmt::Display for Trace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for name in &self.names {
+            write!(f, "\n  in {name}")?;
+        }
+        match self.more {
+            0 => Ok(()),
+            more => write!(f, "\n  and {more} more"),
+        }
+    }
 }
 
 impl fmt::Display for NotBuilt {
@@ -320,7 +404,6 @@ impl fmt::Display for NotBuilt {
             Missing::Join(v) => write!(f, "joining {v:?}"),
             Missing::Branch(v) => write!(f, "a branch on {v:?}"),
             Missing::BigRangeEnd => f.write_str("a range with an end past 64 bits"),
-            Missing::IntOperation(v) => write!(f, "an Int operation on {v:?}"),
             Missing::Printing => f.write_str("printing this value"),
         }
     }
@@ -446,9 +529,11 @@ impl fmt::Display for BadProgram {
             Broken::Position(v) => write!(f, "an array position that is {v:?}, not an Int"),
             Broken::NotAFunction(v) => write!(f, "a call to {v:?}, which is not a function"),
             Broken::Unverified(why) => write!(f, "{why}"),
+            Broken::Unchecked(why) => write!(f, "{why}"),
             Broken::CallArity { func, got, want } => {
                 write!(f, "{func} called with {got} arguments, not {want}")
             }
+            Broken::IntOperation(v) => write!(f, "an Int operation on {v:?}"),
             Broken::FloatOperation(v) => write!(f, "a Float operation on {v:?}"),
             Broken::CtorCell => f.write_str("a constructor cell of no constructor"),
             Broken::ClosureCell => f.write_str("a closure cell with no function"),
@@ -466,6 +551,17 @@ impl fmt::Display for BadProgram {
             Broken::CellsLeft { cells } => write!(
                 f,
                 "{cells} cells were still held after the run gave up everything it had"
+            ),
+            Broken::NoMap { at } => {
+                write!(
+                    f,
+                    "instruction {at}, of which it is not known what is held there"
+                )
+            }
+            Broken::HeldApart(v) => write!(f, "{v:?} in a register that should hold no reference"),
+            Broken::Caught { cells } => write!(
+                f,
+                "{cells} references were given up where no instruction says that they end"
             ),
         }
     }

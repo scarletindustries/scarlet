@@ -23,6 +23,10 @@ pub struct Counts {
     /// Cells not yet freed when the program ended, big Int constants' among
     /// them.
     pub cells_live: usize,
+    /// References to a cell that the interpreter found where no instruction said that one ends:
+    /// in a register that was written over, or in a frame that was left. A loaded program is
+    /// checked to have none.
+    pub cells_caught: usize,
     /// Words the heap's arena grew to, which is the most it ever had in use at
     /// once and what was free between. The words of cells too long for the arena
     /// are not among them.

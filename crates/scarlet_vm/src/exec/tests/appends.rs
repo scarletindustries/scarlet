@@ -6,7 +6,7 @@ use super::*;
 fn taking(dst: u8, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Concat {
-        dst: Dst(r(dst)),
+        dst: Dst::fresh(r(dst)),
         parts: Joins::taking(&regs).expect("a few"),
     }
 }
@@ -15,7 +15,7 @@ fn taking(dst: u8, regs: &[u8]) -> Ins<Reg> {
 fn looking(dst: u8, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Concat {
-        dst: Dst(r(dst)),
+        dst: Dst::fresh(r(dst)),
         parts: Joins::looking(&regs).expect("a few"),
     }
 }
@@ -257,7 +257,7 @@ fn a_long_append_is_in_place_while_there_is_room() {
             let code = function(2, 5, body);
             let mut m = Machine::new(code, &mut host);
             let args = [len, part].map(|n| m.rest.heap.string(&text(n)).expect("room"));
-            let got = m.call(&code.toplevels[0], &args.map(Value::cell));
+            let got = m.calls(&code.toplevels[0], &args.map(Value::cell));
             let (made, grown) = if fits { (2, 1) } else { (3, 0) };
             ends_as(&mut m, got, &want, made, grown);
         }

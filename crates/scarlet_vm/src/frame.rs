@@ -12,15 +12,22 @@
 //! | 1        | the closure it runs as, when it reads that or its captures  |
 //! | 2 and up | its parameters in order, then everything else               |
 //!
-//! Each register holds one reference to its value. A frame that ends gives up
-//! what its registers hold and leaves no cell behind, so the registers above
-//! the running frame's never hold one, and neither does register 1 of a frame
-//! that keeps no closure.
+//! Each register that holds a value holds one reference to it, until the instruction that takes
+//! the reference, gives it up, or says that it ends where the register is written over or the
+//! frame is left. Every instruction's fields say which of these it does, and the loader checks
+//! that they balance before a program runs (`code::verify`). A frame that ends leaves no cell
+//! behind, so the registers above the running frame's never hold one, and neither does register
+//! 1 of a frame that keeps no closure.
+//!
+//! What is written over, and what a frame leaves, is looked at for a cell all the same, and one
+//! that is found is given up. A run that is counted or audited looks at what the instruction says
+//! of it too, and counts those of which nothing is said ([`Heap::end`]). Whether it does is in the
+//! [`Window`]'s type, so an ordinary run's loop has none of it.
 
-use crate::code::{Arg, Dead, Dst, Hit, Last, Reg, Room, Src, Taken};
-use crate::heap::{DeadCell, Heap};
+use crate::code::{Arg, Dead, Dst, Gone, Hit, IntSrc, Last, Reg, ResultReg, Room, Src, Taken};
+use crate::heap::{Cell, DeadCell, Heap};
 use crate::value::Value;
-use crate::word::{low_byte, low_u16, low_u32};
+use crate::word::{low_u16, low_u32};
 
 /// How many registers an instruction can name.
 pub(crate) const WINDOW: usize = 256;
@@ -56,9 +63,9 @@ impl Link {
     /// has `own` registers. The loader gives every instruction a number of 32
     /// bits (`code::emit`), so the three have a part of the word each.
     #[inline(always)]
-    pub(crate) fn new(pc: usize, own: Room, dst: Dst<Reg>) -> Link {
+    pub(crate) fn new(pc: usize, own: Room, dst: ResultReg) -> Link {
         let below = u64::from(own.0) << Link::BELOW;
-        let dst = u64::from(dst.0.0) << Link::DST;
+        let dst = u64::from(dst.bits()) << Link::DST;
         Link(pc as u64 | below | dst)
     }
 
@@ -78,20 +85,45 @@ impl Link {
     /// The caller's register for the result.
     #[inline(always)]
     pub(crate) fn dst(self) -> Dst<Reg> {
-        Dst(Reg(low_byte(self.0 >> Link::DST)))
+        ResultReg::from_bits(low_u16(self.0 >> Link::DST)).dst()
     }
 }
 
 /// The registers of the running frame, and those after them up to as many as
-/// an instruction can name.
-pub(crate) struct Window<'s>(&'s mut [Value; WINDOW]);
+/// an instruction can name. `CHECKS` is whether what is given up without a `Drop` is held to
+/// what the instruction says.
+pub(crate) struct Window<'s, const CHECKS: bool>(&'s mut [Value; WINDOW]);
 
 /// The window at `base`, when the stack reaches that far.
 #[inline(always)]
-pub(crate) fn window(stack: &mut [Value], base: u32) -> Option<Window<'_>> {
+pub(crate) fn window<const CHECKS: bool>(
+    stack: &mut [Value],
+    base: u32,
+) -> Option<Window<'_, CHECKS>> {
     let start = base as usize;
     let end = start.wrapping_add(WINDOW);
     stack.get_mut(start..end)?.first_chunk_mut().map(Window)
+}
+
+/// A frame that is paused at a call.
+pub(crate) struct Caller {
+    /// The call.
+    pub(crate) pc: usize,
+    pub(crate) base: u32,
+    /// How many registers it has.
+    pub(crate) own: Room,
+}
+
+/// The frame that called the one at `base`. It is `None` for the frame that nothing called, and
+/// where the link leads to no frame.
+pub(crate) fn caller(stack: &[Value], base: u32) -> Option<Caller> {
+    let link = Link(stack.get(base as usize)?.bits());
+    let base = base.checked_sub(link.below()).filter(|b| *b < base)?;
+    Some(Caller {
+        pc: link.pc().checked_sub(1)?,
+        base,
+        own: Room(low_u16(link.0 >> Link::BELOW)),
+    })
 }
 
 /// How many frames there are, the one at `base` the last. It is `None` when a
@@ -129,15 +161,15 @@ impl Given {
 
     /// Whether it is in the register `r`.
     #[inline(always)]
-    pub(crate) fn is_in(&self, r: Dst<Reg>) -> bool {
-        self.from == r.0
+    pub(crate) fn is_in(&self, r: &Dst<Reg>) -> bool {
+        self.from == r.reg
     }
 }
 
-impl Window<'_> {
+impl<const CHECKS: bool> Window<'_, CHECKS> {
     /// The same window, for something to use and give back.
     #[inline(always)]
-    pub(crate) fn lend(&mut self) -> Window<'_> {
+    pub(crate) fn lend(&mut self) -> Window<'_, CHECKS> {
         Window(self.0)
     }
 
@@ -152,6 +184,11 @@ impl Window<'_> {
     #[inline(always)]
     pub(crate) fn look(&self, r: Src<Reg>) -> Value {
         self.get(r.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn look_int(&self, r: &IntSrc<Reg>) -> Value {
+        self.get(r.reg)
     }
 
     /// The value in `r`, moved out. The register is emptied and gives up
@@ -215,7 +252,7 @@ impl Window<'_> {
     pub(crate) fn put_given(
         &mut self,
         heap: &mut Heap,
-        r: Dst<Reg>,
+        r: &Dst<Reg>,
         given: Given,
     ) -> Result<(), DeadCell> {
         self.empty(given.from);
@@ -227,13 +264,13 @@ impl Window<'_> {
     pub(crate) fn put_for(
         &mut self,
         heap: &mut Heap,
-        r: Dst<Reg>,
+        r: &Dst<Reg>,
         given: Given,
         v: Value,
     ) -> Result<(), DeadCell> {
         // It is nearly always the same register.
         if given.is_in(r) {
-            self.swap(r, v);
+            self.swap(r.reg, v);
             return Ok(());
         }
         self.empty(given.from);
@@ -247,22 +284,52 @@ impl Window<'_> {
         give_up(heap, given.v)
     }
 
-    /// Put `v` in `r`, whose old value is released. `v`'s reference passes to
-    /// the register.
+    // An instruction's fields are read where they are used, and whether it writes over
+    // something is read only where a cell is found.
+
+    /// Put `v` in `r`, which gives up what it held. `v`'s reference passes to the register.
     #[inline(always)]
-    pub(crate) fn put(&mut self, heap: &mut Heap, r: Dst<Reg>, v: Value) -> Result<(), DeadCell> {
-        self.set(heap, r.0, v)
+    pub(crate) fn put(&mut self, heap: &mut Heap, r: &Dst<Reg>, v: Value) -> Result<(), DeadCell> {
+        let old = self.swap(r.reg, v);
+        self.left_over(heap, || r.over, old)
     }
 
     /// [`Self::put`], for an instruction that did not jump.
     #[inline(always)]
-    pub(crate) fn hit(&mut self, heap: &mut Heap, r: Hit<Reg>, v: Value) -> Result<(), DeadCell> {
-        self.set(heap, r.0, v)
+    pub(crate) fn hit(&mut self, heap: &mut Heap, r: &Hit<Reg>, v: Value) -> Result<(), DeadCell> {
+        let old = self.swap(r.reg, v);
+        self.left_over(heap, || r.over, old)
+    }
+
+    /// Give up `old`, which was in a register when something was written there.
+    #[inline(always)]
+    fn left_over(
+        &self,
+        heap: &mut Heap,
+        over: impl Fn() -> bool,
+        old: Value,
+    ) -> Result<(), DeadCell> {
+        match old.as_cell() {
+            Some(cell) if CHECKS => heap.end(cell, over()),
+            Some(cell) => heap.release(cell),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::left_over`] of a cell, out of line, for where there is seldom one. Whether it is a
+    /// freed one.
+    #[inline(always)]
+    pub(crate) fn ends_dead(&self, heap: &mut Heap, old: Cell, over: impl Fn() -> bool) -> bool {
+        let ended = match CHECKS {
+            true => heap.end(old, over()),
+            false => heap.release_apart(old),
+        };
+        ended.is_err()
     }
 
     #[inline(always)]
     pub(crate) fn drop(&mut self, heap: &mut Heap, r: Dead<Reg>) -> Result<(), DeadCell> {
-        self.set(heap, r.0, Value::NIL)
+        give_up(heap, self.empty(r.0))
     }
 
     /// Give up what each of `regs` holds, in order.
@@ -270,7 +337,7 @@ impl Window<'_> {
     pub(crate) fn drop_each(&mut self, heap: &mut Heap, regs: &[Reg]) -> Result<(), DeadCell> {
         for r in regs {
             if let Some(slot) = self.0.get_mut(usize::from(r.0)) {
-                empty(heap, slot)?;
+                empty::<CHECKS>(heap, slot, || true)?;
             }
         }
         Ok(())
@@ -286,16 +353,14 @@ impl Window<'_> {
 
     #[inline(always)]
     pub(crate) fn set(&mut self, heap: &mut Heap, r: Reg, v: Value) -> Result<(), DeadCell> {
-        match self.0.get_mut(usize::from(r.0)) {
-            Some(slot) => give_up(heap, std::mem::replace(slot, v)),
-            None => Ok(()),
-        }
+        let old = self.swap(r, v);
+        self.left_over(heap, || false, old)
     }
 
     /// Put `v` in `r`, and give what was there.
     #[inline(always)]
-    pub(crate) fn swap(&mut self, r: Dst<Reg>, v: Value) -> Value {
-        match self.0.get_mut(usize::from(r.0.0)) {
+    pub(crate) fn swap(&mut self, r: Reg, v: Value) -> Value {
+        match self.0.get_mut(usize::from(r.0)) {
             Some(slot) => std::mem::replace(slot, v),
             None => v,
         }
@@ -358,14 +423,19 @@ impl Window<'_> {
         }
     }
 
-    /// Give up what the registers from the first parameter to `last` hold, from
-    /// the top down.
+    /// Give up what the registers in `gone` hold, and what is found besides in those from the
+    /// first parameter to `last`, from the top down.
     #[inline(always)]
-    pub(crate) fn leave(&mut self, heap: &mut Heap, last: Last) -> Result<(), DeadCell> {
+    pub(crate) fn leave(
+        &mut self,
+        heap: &mut Heap,
+        gone: &Gone,
+        last: Last,
+    ) -> Result<(), DeadCell> {
         let Last(Reg(mut r)) = last;
         loop {
             if let Some(slot) = self.0.get_mut(usize::from(r)) {
-                empty(heap, slot)?;
+                empty::<CHECKS>(heap, slot, || gone.has(Reg(r)))?;
             }
             if r <= FIRST.0 {
                 return Ok(());
@@ -374,29 +444,52 @@ impl Window<'_> {
         }
     }
 
-    /// Give up what the frame of `own` registers holds, from the top down, and
-    /// leave `values` in its parameters. The closure stays.
+    /// Give up what the registers that `gone` says hold, and what is found besides in a frame of
+    /// `own`, from the top down, and leave `values` in its parameters. The closure stays.
     #[inline(always)]
     pub(crate) fn rewrite(
         &mut self,
         heap: &mut Heap,
         own: Room,
+        gone: &impl Fn(Reg) -> bool,
         values: &[Value],
     ) -> Result<(), DeadCell> {
         let from = usize::from(FIRST.0);
         let params = from.wrapping_add(values.len());
         if let Some(above) = self.0.get_mut(params..own.len()) {
-            for slot in above.iter_mut().rev() {
-                empty(heap, slot)?;
+            for (i, slot) in above.iter_mut().enumerate().rev() {
+                empty::<CHECKS>(heap, slot, || is_gone(gone, params.wrapping_add(i)))?;
             }
         }
         if let Some(params) = self.0.get_mut(from..params) {
-            for (slot, v) in params.iter_mut().zip(values).rev() {
-                give_up(heap, std::mem::replace(slot, *v))?;
+            for (i, (slot, v)) in params.iter_mut().zip(values).enumerate().rev() {
+                let old = std::mem::replace(slot, *v);
+                if let Some(cell) = old.as_cell() {
+                    match CHECKS {
+                        true => heap.end(cell, is_gone(gone, from.wrapping_add(i)))?,
+                        false => heap.release(cell)?,
+                    }
+                }
             }
         }
         Ok(())
     }
+
+    /// Run the frame on as `closure`. It gives up the closure it ran as, when `gone` says so.
+    #[inline(always)]
+    pub(crate) fn run_on_as(
+        &mut self,
+        heap: &mut Heap,
+        gone: &impl Fn(Reg) -> bool,
+        closure: Value,
+    ) -> Result<(), DeadCell> {
+        let old = self.swap(CLOSURE, closure);
+        self.left_over(heap, || gone(CLOSURE), old)
+    }
+}
+
+fn is_gone(gone: &impl Fn(Reg) -> bool, r: usize) -> bool {
+    u8::try_from(r).is_ok_and(|r| gone(Reg(r)))
 }
 
 /// Give up the reference `v` is.
@@ -408,14 +501,21 @@ fn give_up(heap: &mut Heap, v: Value) -> Result<(), DeadCell> {
     }
 }
 
-/// Give up what `slot` holds. Only a cell is taken out of it: what else a
-/// register held may stay there once its frame has ended.
+/// Give up what `slot` holds, which ends here when `ends` says so. Only a cell is taken out of it:
+/// what else a register held may stay there once its frame has ended.
 #[inline(always)]
-fn empty(heap: &mut Heap, slot: &mut Value) -> Result<(), DeadCell> {
+fn empty<const CHECKS: bool>(
+    heap: &mut Heap,
+    slot: &mut Value,
+    ends: impl Fn() -> bool,
+) -> Result<(), DeadCell> {
     match slot.as_cell() {
         Some(cell) => {
             *slot = Value::NIL;
-            heap.release(cell)
+            match CHECKS {
+                true => heap.end(cell, ends()),
+                false => heap.release(cell),
+            }
         }
         None => Ok(()),
     }

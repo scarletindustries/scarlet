@@ -12,16 +12,15 @@
 //! is on the way that gives `x`. With `b` in the register of `x` every way has
 //! one for the call, and the way that gives `best` one more.
 //!
-//! Sharing a register changes when a value is released, never whether: the
-//! value a register held is released when the next one is written over it,
-//! instead of when the frame ends, and by then nothing reads it. A `Drop`
-//! names its register, so a value keeps it until its `Drop`, unless that `Drop`
-//! does nothing.
+//! A `Drop` names its register, so a value keeps it until its `Drop`, unless that `Drop`
+//! is left out. A value whose `Drop` is, is released when the next one is written over it or
+//! the frame ends, and by then nothing reads it.
 
 use std::collections::HashSet;
 
-use super::ins::{Ins, Label, Lists, Makes, VReg};
+use super::ins::{Ins, Label, Lists, Makes, Role, VReg};
 use super::live::Held;
+use super::regset::RegSet;
 use super::translate::{Draft, Ints, Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit};
 use crate::frame::{CLOSURE, FIRST, LINK, WINDOW};
@@ -40,6 +39,11 @@ pub(super) struct Assigned {
     pub(super) params: Vec<VReg>,
     /// [`Draft::words`].
     pub(super) words: Vec<(Label, VReg)>,
+    /// Whether each value, by its number, is one that what is written over its register gives
+    /// up, or what ends the frame ([`Draft::late`]).
+    pub(super) late: Vec<bool>,
+    /// [`Held::doomed`], of each of `steps`.
+    pub(super) doomed: Vec<bool>,
     /// [`Draft::ints`].
     pub(super) ints: Ints,
     /// How many registers its frame has.
@@ -80,11 +84,13 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
         kinds: draft.kinds,
         params: draft.params,
         words: draft.words,
+        late: draft.late,
+        doomed: held.doomed.clone(),
         ints: draft.ints,
         own: room(end),
         closure: draft.closure,
     };
-    let idle = idle(held, &assigned.regs);
+    let idle = overwrite(held, &mut assigned)?;
     tidy(&mut assigned, &idle);
     Ok(assigned)
 }
@@ -122,7 +128,7 @@ fn passing(
 /// The two values of each `Move`.
 fn moves(draft: &Draft) -> impl Iterator<Item = (VReg, VReg)> {
     draft.steps.iter().filter_map(|step| match step {
-        Step::Ins(Ins::Move { dst, src }) => Some((dst.0, src.reg)),
+        Step::Ins(Ins::Move { dst, src }) => Some((dst.reg, src.reg)),
         Step::Ins(_) | Step::TailCall { .. } => None,
     })
 }
@@ -147,18 +153,29 @@ fn passed(draft: &Draft) -> Vec<(VReg, usize)> {
 /// The register of each value that has one, and one past the highest.
 type Coloured = (Vec<Option<Reg>>, usize);
 
-/// Whether each step does nothing, once the values have registers.
-fn idle(held: &Held, regs: &[Option<Reg>]) -> Vec<bool> {
+/// Whether each step does nothing, now that the values have registers. An instruction that
+/// writes over what ends straight behind it says so in the place of the `Drop`.
+fn overwrite(held: &Held, f: &mut Assigned) -> Result<Vec<bool>, Unfit> {
     let mut idle = held.idle.clone();
+    let regs = &f.regs;
     let reg = |v: VReg| regs.get(v.0 as usize).copied().flatten();
     for drop in &held.overwritten {
         if reg(drop.dropped) == reg(drop.written)
             && let Some(idle) = idle.get_mut(drop.step)
+            && let Some(Step::Ins(writer)) = f.steps.get_mut(drop.writer)
         {
             *idle = true;
+            let mut over = vec![drop.written];
+            writer.operands(&f.lists, &mut |v, role| match role {
+                Role::Write { over: true } | Role::WriteOnHit { over: true } => over.push(v),
+                Role::Write { over: false } | Role::WriteOnHit { over: false } => {}
+                Role::Look | Role::End(_) | Role::Share => {}
+                Role::Pass { .. } | Role::Take | Role::Drop => {}
+            });
+            writer.say_over(&mut f.lists, &mut |v| over.contains(&v));
         }
     }
-    idle
+    Ok(idle)
 }
 
 /// The register of the parameter that each of `passed` is for. A value passed for
@@ -345,76 +362,6 @@ struct Whole {
 
 const TOO_MANY: Unfit = Unfit::TooMany(Limit::Values);
 
-/// A set of registers, one bit each.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct RegSet([u64; 4]);
-
-impl RegSet {
-    /// How many there are.
-    pub(super) fn len(&self) -> u32 {
-        let words = self.0.iter().map(|word| word.count_ones());
-        words.fold(0, u32::saturating_add)
-    }
-
-    pub(super) fn add(&mut self, Reg(r): Reg) {
-        if let Some(word) = self.0.get_mut(usize::from(r / 64)) {
-            *word |= 1 << (r % 64);
-        }
-    }
-
-    pub(super) fn remove(&mut self, Reg(r): Reg) {
-        if let Some(word) = self.0.get_mut(usize::from(r / 64)) {
-            *word &= !(1 << (r % 64));
-        }
-    }
-
-    pub(super) fn has(&self, Reg(r): Reg) -> bool {
-        let word = self.0.get(usize::from(r / 64));
-        word.is_some_and(|word| word & (1 << (r % 64)) != 0)
-    }
-
-    /// Add everything in `other`.
-    pub(super) fn add_all(&mut self, other: &RegSet) {
-        for (word, more) in self.0.iter_mut().zip(other.0) {
-            *word |= more;
-        }
-    }
-
-    /// Leave only what is in `other` too.
-    pub(super) fn keep(&mut self, other: &RegSet) {
-        for (word, kept) in self.0.iter_mut().zip(other.0) {
-            *word &= kept;
-        }
-    }
-
-    /// Take out everything in `other`.
-    pub(super) fn remove_all(&mut self, other: &RegSet) {
-        for (word, gone) in self.0.iter_mut().zip(other.0) {
-            *word &= !gone;
-        }
-    }
-
-    /// Take out the highest register here.
-    pub(super) fn take_highest(&mut self) -> Option<Reg> {
-        let words = self.0.iter_mut().zip([0u8, 64, 128, 192]);
-        let (word, below) = words.rev().find(|(word, _)| **word != 0)?;
-        let bit = u8::try_from(word.ilog2()).ok()?;
-        *word &= !(1 << bit);
-        Some(Reg(below | bit))
-    }
-
-    /// The lowest register not here, or 256 when every one is.
-    fn lowest_free(&self) -> usize {
-        self.0
-            .iter()
-            .zip([0usize, 64, 128, 192])
-            .find(|(word, _)| **word != u64::MAX)
-            .map_or(256, |(word, below)| {
-                below.saturating_add(word.trailing_ones() as usize)
-            })
-    }
-}
-
 /// For each value, the values it clashes with.
 struct Clashes {
     /// Where each value's start in `all`, and one past the last one's end.
@@ -482,9 +429,26 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
     let mut stays = vec![false; f.steps.len()];
     let mut runs = vec![f.steps.len(); f.steps.len().saturating_add(1)];
     let mut next = f.steps.len();
+    let mut late = std::mem::take(&mut f.late);
+    let mut kinds = std::mem::take(&mut f.kinds);
     for (i, step) in f.steps.iter().enumerate().rev() {
         let nothing = if let Step::Ins(Ins::Move { dst, src }) = step {
-            reg(dst.0) == reg(src.reg)
+            let one = reg(dst.reg) == reg(src.reg);
+            if one {
+                let (to, from) = (dst.reg.0 as usize, src.reg.0 as usize);
+                // What ends late as the one is in its register from where the other was
+                // written, and is what the types of both say.
+                if late.get(to) == Some(&true)
+                    && let Some(late) = late.get_mut(from)
+                {
+                    *late = true;
+                }
+                let kind = kinds.get(to).copied().flatten();
+                if let (Some(kind), Some(Some(of))) = (kind, kinds.get_mut(from)) {
+                    *of = kind.min(*of);
+                }
+            }
+            one
         } else if let Step::Ins(Ins::Jump { to }) = step {
             let place = f.labels.get(to.0 as usize);
             place.and_then(|at| runs.get(*at)) == Some(&next)
@@ -501,6 +465,8 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
             *runs = next;
         }
     }
+    f.late = late;
+    f.kinds = kinds;
     // Where each step moves to, and where the next one does for one that goes.
     let mut moves_to = vec![0usize; f.steps.len().saturating_add(1)];
     let mut kept = 0usize;
@@ -511,8 +477,10 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
     for at in &mut f.labels {
         *at = moves_to.get(*at).copied().unwrap_or(kept);
     }
-    let mut stays = stays.into_iter();
-    f.steps.retain(|_| stays.next().unwrap_or(true));
+    let mut each = stays.iter();
+    f.doomed.retain(|_| each.next().copied().unwrap_or(true));
+    let mut each = stays.iter();
+    f.steps.retain(|_| each.next().copied().unwrap_or(true));
 }
 
 #[cfg(test)]

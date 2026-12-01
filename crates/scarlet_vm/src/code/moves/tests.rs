@@ -58,6 +58,8 @@ fn tail_call(params: u32, values: u32, step: Step) -> Body {
         labels: Vec::new(),
         regs: (0..values).map(|v| param(v as usize)).collect(),
         kinds: vec![Some(Makes::Any); values as usize],
+        late: vec![true; values as usize],
+        doomed: Vec::new(),
         params: (0..params).map(VReg).collect(),
         words: Vec::new(),
         ints: Ints::Stay,
@@ -157,7 +159,6 @@ fn a_tail_call_gives_up_what_it_does_not_pass() {
 fn a_tail_call_to_another_function_gives_up_the_closure() {
     let all = [
         (ReadsClosure::Nothing, false),
-        (ReadsClosure::Itself, true),
         (ReadsClosure::Captures, true),
     ];
     for (closure, keeps) in all {
@@ -398,6 +399,8 @@ fn a_tail_call_with_an_argument_that_has_no_place_is_refused() {
             labels: Vec::new(),
             regs,
             kinds: vec![Some(Makes::Any); 2],
+            late: vec![true; 2],
+            doomed: Vec::new(),
             params: vec![VReg(0), VReg(1)],
             words: Vec::new(),
             ints: Ints::Stay,
@@ -667,18 +670,18 @@ fn run_moves(body: &Body, regs: &mut [Holds], counts: &mut std::collections::BTr
                 } else if let Some((v, true)) = v {
                     *counts.get_mut(&v).expect("a cell that is held") += 1;
                 }
-                gone(std::mem::replace(&mut regs[at(dst.0)], v), counts);
+                gone(std::mem::replace(&mut regs[at(dst.reg)], v), counts);
             }
             Ins::Move2 { dsts, srcs } => {
                 let taken = srcs.map(|s| regs[at(s.0)].take());
                 for (dst, v) in dsts.iter().zip(taken) {
-                    gone(std::mem::replace(&mut regs[at(dst.0)], v), counts);
+                    gone(std::mem::replace(&mut regs[at(dst.reg)], v), counts);
                 }
             }
             Ins::Move3 { dsts, srcs } => {
                 let taken = srcs.map(|s| regs[at(s.0)].take());
                 for (dst, v) in dsts.iter().zip(taken) {
-                    gone(std::mem::replace(&mut regs[at(dst.0)], v), counts);
+                    gone(std::mem::replace(&mut regs[at(dst.reg)], v), counts);
                 }
             }
             Ins::Drop { reg } => gone(regs[at(reg.0)].take(), counts),
@@ -840,8 +843,10 @@ fn mix(of: impl IntoIterator<Item = u64>) -> u64 {
 /// runs that read the same give the same. This says what for `dst`th of those
 /// it writes.
 fn gives(ins: &Ins<VReg>, read: &[u64], dst: u64) -> u64 {
-    let kind = u64::from(ins.op() as u8);
-    mix(read.iter().copied().chain([kind, dst]))
+    // One whose operands are in a list does the same.
+    let kind = ins.op().name().trim_end_matches("Wide");
+    let kind = kind.bytes().map(u64::from);
+    mix(read.iter().copied().chain(kind).chain([dst]))
 }
 
 /// Where `ins` goes instead of on to the next, when it read `read`. No value in a cell
@@ -930,9 +935,9 @@ fn run_values(d: &Draft) -> Trace {
         let mut read = Vec::new();
         let mut writes = Vec::new();
         step.operands(&d.lists, &mut |v, role| match role {
-            Role::Write | Role::WriteOnHit => writes.push(v),
+            Role::Write { .. } | Role::WriteOnHit { .. } => writes.push(v),
             Role::Drop => {}
-            Role::Look | Role::Share | Role::Pass { .. } | Role::Take => {
+            Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take => {
                 read.push(values[v.0 as usize]);
             }
         });
@@ -945,7 +950,7 @@ fn run_values(d: &Draft) -> Trace {
             return trace;
         }
         if let Ins::Move { dst, src } = ins {
-            values[dst.0.0 as usize] = values[src.reg.0 as usize];
+            values[dst.reg.0 as usize] = values[src.reg.0 as usize];
             continue;
         }
         for (v, i) in writes.into_iter().zip(0..) {
@@ -995,19 +1000,25 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
         let mut read = Vec::new();
         let mut takes = Vec::new();
         let mut writes = Vec::new();
+        let mut jumping = Vec::new();
         let mut wrong = None;
         ins.operands(&body.lists, &mut |v, role| {
             let r = at_reg(v);
             match role {
-                Role::Write | Role::WriteOnHit => writes.push((v, r)),
+                Role::Write { .. } | Role::WriteOnHit { .. } => writes.push((v, r)),
                 Role::Drop => takes.push(r),
-                Role::Look | Role::Share | Role::Pass { .. } | Role::Take => {
+                Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take => {
                     match f.regs[r] {
                         Some(m) => read.push(m),
                         None => wrong = Some(format!("{here}: r{r} is empty")),
                     }
-                    if matches!(role, Role::Take | Role::Pass { moved: true }) {
+                    if role.empties() {
                         takes.push(r);
+                    }
+                    if let Role::End(on) = role
+                        && on.jumping()
+                    {
+                        jumping.push(r);
                     }
                 }
             }
@@ -1041,6 +1052,7 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
             return Ok(trace);
         }
         if let Some(to) = goes(ins, &by, &body.lists, words) {
+            jumping.iter().for_each(|r| f.regs[*r] = None);
             at = body.labels[to.0 as usize];
             continue;
         }

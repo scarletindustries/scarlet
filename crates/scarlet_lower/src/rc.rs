@@ -469,11 +469,13 @@ impl Counter<'_> {
     }
 
     /// Each way owns all of `args` that are not given on a hit, and one that does not read
-    /// them again drops them at its head. What a hit finds and nothing reads is put nowhere.
+    /// them again drops them at its head. What a hit finds and nothing reads is put nowhere, and
+    /// a write that nothing reads only asks whether the array has the index, so what it would
+    /// have written ends at its last read in front.
     fn probe(
         &mut self,
-        op: ProbeOp,
-        args: Vec<LocalId>,
+        mut op: ProbeOp,
+        mut args: Vec<LocalId>,
         mut binds: Vec<Option<CoreBind>>,
         hit: CoreExpr,
         miss: CoreExpr,
@@ -481,6 +483,10 @@ impl Counter<'_> {
         let (hit, mut live_h) = self.expr(hit)?;
         for bind in &mut binds {
             *bind = bind.filter(|b| live_h.remove(&b.id));
+        }
+        if op == ProbeOp::ArraySet && binds.iter().all(Option::is_none) {
+            op = ProbeOp::ArrayGet;
+            args.truncate(2);
         }
         let (miss, live_m) = self.expr(miss)?;
         let mut live = live_h.clone();

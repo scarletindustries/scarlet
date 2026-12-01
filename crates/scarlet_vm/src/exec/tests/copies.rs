@@ -193,7 +193,7 @@ fn copies_of_what_is_wrong_stop_the_run() {
         let frame: [Value; WINDOW] = frame.try_into().expect("a window");
         let args = [FROM, WITH, COUNT];
         let got = m.rest.builtin(Intrinsic::ArrayPushCopies, &frame, &args);
-        assert!(matches!(got, Err(Stop::NotBuiltYet(_))), "{got:?}");
+        assert!(matches!(got, Err(Stop::BadProgram(_))), "{got:?}");
         counted(m, "no count");
         all_given_up(m, "wrong");
     });
@@ -318,7 +318,7 @@ fn a_write_to_a_range_with_no_room_for_it_makes_nothing() {
             for moved in [false, true] {
                 let what = format!("{start}..{end} at {at}, takes {moved}");
                 let code = asks(Ins::ArraySet {
-                    dst: Hit(TO),
+                    dst: Hit::fresh(TO),
                     src: Arg { reg: FROM, moved },
                     index: Src(WITH),
                     value: Arg::shared(COUNT),
@@ -376,14 +376,14 @@ fn build(m: &mut Machine<'_, '_>, builds: Builds, regs: &[Value], moved: bool) -
     let src = Arg { reg: FROM, moved };
     let x = Arg { reg: WITH, moved };
     let join = |a, b| {
-        let dst = Dst(TO);
+        let dst = Dst::fresh(TO);
         let join = Ins::ArrayJoin { dst, a, b };
         (join, Lists::default())
     };
     let (ins, lists) = match builds {
         Builds::Write => {
             let write = Ins::ArraySet {
-                dst: Hit(TO),
+                dst: Hit::fresh(TO),
                 src,
                 index: Src(UNTIL),
                 value: x,

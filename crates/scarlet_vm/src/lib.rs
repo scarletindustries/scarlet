@@ -74,7 +74,7 @@ pub use host::{
 };
 pub use listing::{Listing, listing};
 pub use os_host::OsHost;
-pub use stop::Stop;
+pub use stop::{Stop, Stopped, Trace};
 
 /// When a run checks its heap, and its values. Whatever a check finds is a bug in the VM or
 /// the compiler, and stops the run with [`Stop::BadProgram`].
@@ -98,18 +98,26 @@ fn checked(program: &Program) -> Result<Verified<'_>, Stop> {
 }
 
 /// Run `program` in `host`'s world.
-pub fn run(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<(), Stop> {
+pub fn run(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<(), Stopped> {
     let code = code::load(checked(program)?, audit)?;
-    let mut machine = exec::Machine::new(&code, host);
+    let machine = exec::Machine::new(&code, host);
+    let mut machine = match audit {
+        Audit::Never => machine,
+        Audit::AtEnd | Audit::EachInstruction => machine.checking(),
+    };
     let ended = machine.run()?;
-    machine.finish(ended, audit)
+    Ok(machine.finish(ended, audit)?)
 }
 
 /// Run `program` as [`run`] does, and say what the run counted: how often
 /// each kind of instruction ran, how many heap cells were made, and how large
 /// the heap grew. A run that stops early has no counts, because the counting is
 /// by whole blocks of instructions and a stop leaves some of them half run.
-pub fn run_counted(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<Counts, Stop> {
+pub fn run_counted(
+    program: &Program,
+    host: &mut dyn Host,
+    audit: Audit,
+) -> Result<Counts, Stopped> {
     let counted = code::load_counted(checked(program)?, audit)?;
     let mut machine = exec::Machine::counting(&counted, host);
     let ended = machine.run()?;
@@ -122,9 +130,9 @@ pub fn run_counted(program: &Program, host: &mut dyn Host, audit: Audit) -> Resu
 /// Run `program` as [`run`] does, and return its last value as `println`
 /// shows it, or `None` when that value is `Nil`. The REPL runs each entry this
 /// way, because an entry's last expression is the program's last value.
-pub fn run_showing(program: &Program, host: &mut dyn Host) -> Result<Option<String>, Stop> {
+pub fn run_showing(program: &Program, host: &mut dyn Host) -> Result<Option<String>, Stopped> {
     let code = code::load(checked(program)?, Audit::Never)?;
     let mut machine = exec::Machine::new(&code, host);
     let ended = machine.run()?;
-    machine.shown(ended)
+    Ok(machine.shown(ended)?)
 }

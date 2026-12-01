@@ -71,13 +71,23 @@ fn ends_once(d: &Draft, what: &str) -> usize {
         step.operands(&d.lists, &mut |v, role| operands.push((v, role)));
         operands.retain(|(v, _)| counted(*v));
         for (v, role) in &operands {
-            let written = matches!(role, Role::Write | Role::WriteOnHit);
+            let written = matches!(role, Role::Write { .. } | Role::WriteOnHit { .. });
             let there = !matches!(held.get(v), None | Some(Is::Gone));
             assert!(written || there, "{what}: {v:?} has ended {step:?}");
         }
-        // A jump takes nothing and writes nothing.
+        // A jump takes nothing and writes nothing, but an Int may end there.
+        let mut jumped = held.clone();
+        for (v, role) in &operands {
+            if let Role::End(on) = role
+                && on.jumping()
+            {
+                let was = jumped.insert(*v, Is::Gone);
+                assert_eq!(was, Some(Is::Owned), "{what}: {v:?} ends {step:?}");
+                ended += usize::from(!on.going_on());
+            }
+        }
         step.targets(&d.lists, &mut |Label(l)| {
-            let mut there = held.clone();
+            let mut there = jumped.clone();
             for (Label(at), v) in &d.words {
                 if *at == l && there.get(v) == Some(&Is::Owned) {
                     there.insert(*v, Is::Plain);
@@ -102,18 +112,14 @@ fn ends_once(d: &Draft, what: &str) -> usize {
             operands.dedup();
         }
         for (v, role) in &operands {
-            match role {
-                Role::Take | Role::Pass { moved: true } | Role::Drop => {
-                    let was = held.insert(*v, Is::Gone);
-                    assert_ne!(was, Some(Is::Gone), "{what}: {v:?} ends again {step:?}");
-                    ended += usize::from(was == Some(Is::Owned));
-                }
-                Role::Look | Role::Share | Role::Pass { moved: false } => {}
-                Role::Write | Role::WriteOnHit => {}
+            if role.empties() {
+                let was = held.insert(*v, Is::Gone);
+                assert_ne!(was, Some(Is::Gone), "{what}: {v:?} ends again {step:?}");
+                ended += usize::from(was == Some(Is::Owned));
             }
         }
         for (v, role) in &operands {
-            if let Role::Write | Role::WriteOnHit = role {
+            if let Role::Write { .. } | Role::WriteOnHit { .. } = role {
                 let is = match step {
                     Step::Ins(Ins::Const { .. }) => Is::Constant,
                     Step::Ins(_) | Step::TailCall { .. } => Is::Owned,

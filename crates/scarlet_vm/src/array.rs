@@ -1212,7 +1212,7 @@ fn write_alone(heap: &mut Heap, r: &Root, place: Place, x: Value) -> Option<Valu
 }
 
 /// `array` with `x` at index `i`. An index the array does not have changes nothing.
-#[inline]
+#[inline(always)]
 pub(crate) fn set(heap: &mut Heap, array: Stored, i: usize, x: Value) -> Result<Value, Fault> {
     match array {
         Stored::Empty => {
@@ -1314,7 +1314,7 @@ fn one(heap: &mut Heap, x: Value) -> Result<Value, Fault> {
 }
 
 /// `array` with `items`, in their order, at `end`.
-#[inline]
+#[inline(always)]
 pub(crate) fn extend(
     heap: &mut Heap,
     array: Stored,

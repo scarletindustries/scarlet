@@ -24,7 +24,7 @@ use crate::bigint;
 use crate::digits::Digits;
 use crate::heap::{Fault, Heap};
 use crate::ops::{Arith, Order};
-use crate::stop::{Broken, Stop};
+use crate::stop::{BadProgram, Broken};
 use crate::value::{Value, View};
 
 /// `a op b` for two Floats, by the rules above.
@@ -79,7 +79,7 @@ pub(crate) fn fast_compare(op: Order, x: Value, y: Value) -> Option<bool> {
 }
 
 /// The Float `v` is.
-pub(crate) fn read(v: Value) -> Result<f64, Stop> {
+pub(crate) fn read(v: Value) -> Result<f64, BadProgram> {
     match v.view() {
         View::Float(f) => Ok(f),
         v @ (View::Int(_)
@@ -89,14 +89,14 @@ pub(crate) fn read(v: Value) -> Result<f64, Stop> {
         | View::Func(_)
         | View::Cell(_)
         | View::Nullary(_)
-        | View::Frozen(_)) => Err(Stop::broken(Broken::FloatOperation(v))),
+        | View::Frozen(_)) => Err(Broken::FloatOperation(v).into()),
     }
 }
 
 /// Whether `x op y` holds, for a comparison with an operand that is no Float.
 #[cold]
 #[inline(never)]
-pub(crate) fn slow_compare(op: Order, x: Value, y: Value) -> Result<bool, Stop> {
+pub(crate) fn slow_compare(op: Order, x: Value, y: Value) -> Result<bool, BadProgram> {
     Ok(compare(op, read(x)?, read(y)?))
 }
 

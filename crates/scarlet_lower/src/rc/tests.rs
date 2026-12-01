@@ -1708,20 +1708,35 @@ fn a_probe_leaves_each_way_to_drop_its_own() {
             "    ret %0",
         ]
     );
-    // A hit reads the array again, a miss the value, and nothing what was found.
+    // A hit reads the array again, a miss the value, and nothing what was found, so nothing is
+    // written and the probe only asks for the index.
     let again = || bound(bind(5, t), call(&[0]), ret(5));
     assert_eq!(
         set(bind(4, t), again(), ret(2)),
         [
-            "probe ArraySet(copy %0, %1, %2)",
+            "probe ArrayGet(%0, %1)",
             "  | hit(_) ->",
-            "    drop %1",
+            "    drop %1, %2",
             "    let %5 = call fn#0(%0)",
             "    ret %5",
             "  | miss ->",
             "    drop %0, %1",
             "    ret %2",
         ]
+    );
+    // What it would have written ends where it is read in front.
+    let body = probe(
+        ProbeOp::ArraySet,
+        &[0, 1, 2],
+        Some(bind(4, t)),
+        ret(5),
+        ret(5),
+    );
+    let body = bound(bind(5, t), call(&[2]), body);
+    let params = vec![bind(0, t), bind(1, int), bind(2, t)];
+    assert_eq!(
+        lines(&p, func(params, body, t))[..2],
+        ["let %5 = call fn#0(%2)", "probe ArrayGet(%0, %1)"]
     );
     // What is found is dropped where it dies, as anything is.
     assert_eq!(

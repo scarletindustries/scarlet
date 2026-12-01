@@ -1,12 +1,13 @@
-use super::super::ins::{Arg, ArgList, Args, LastReg, MaybeDst, OwnRoom, Shared, Taken};
+use super::super::ins::{Arg, ArgList, Args, LastReg, MaybeDst, OwnRoom, Taken};
 use super::super::tests::{draft, of};
-use super::super::translate::{Draft, TailTo};
+use super::super::translate::Draft;
 use super::super::{DstList, tests::a_ctor};
 use super::*;
 
 /// Whether each operand `d`'s instructions hand on is taken, in order, once
-/// [`settle`] has been over it.
+/// [`settle`] has been over it. None of its values has a count.
 fn takes(mut d: Draft) -> Vec<bool> {
+    d.kinds.fill(Some(Makes::NoCell));
     settle(&mut d).expect("a function that loads");
     let mut out = Vec::new();
     for step in &d.steps {
@@ -30,12 +31,54 @@ fn a_move_takes_a_source_nothing_reads_later() {
     assert_eq!(takes(d), [true]);
 }
 
-/// A `Drop` after a copy does not read the register: it
-/// finds it empty and does nothing.
+/// What has a count is handed on as the compiler says, whatever is read behind it, and so is
+/// what is no cell when the instruction has no way to share it.
 #[test]
-fn a_move_takes_a_source_that_is_only_dropped_later() {
-    let d = draft(2, 1, vec![of::mv(1, 0), of::drop(0), of::ret(1)], &[]);
-    assert_eq!(takes(d), [true]);
+fn what_has_a_count_is_handed_on_as_it_was() {
+    for kind in [Makes::Int, Makes::Any] {
+        for moved in [false, true] {
+            let arg = Arg {
+                reg: VReg(0),
+                moved,
+            };
+            let mv = Ins::Move {
+                dst: Dst::fresh(VReg(1)),
+                src: arg,
+            };
+            for read in [of::len(2, 0), of::len(2, 1)] {
+                let mut d = draft(3, 1, vec![mv, read, of::ret(1)], &[]);
+                d.kinds.fill(Some(kind));
+                settle(&mut d).expect("a function that loads");
+                let Step::Ins(Ins::Move { src, .. }) = d.steps[0] else {
+                    panic!("a move is a move");
+                };
+                assert_eq!(src, arg);
+            }
+        }
+    }
+}
+
+/// An instruction that takes all it hands on becomes the one that says so, also when what it
+/// hands on has a count.
+#[test]
+fn what_takes_everything_has_the_form_for_it() {
+    let made = |moved: bool| {
+        let args = [0, 1].map(|v| Arg {
+            reg: VReg(v),
+            moved,
+        });
+        let tuple = Ins::Tuple {
+            dst: Dst::fresh(VReg(2)),
+            elements: Args::new(&args).expect("two"),
+        };
+        let mut d = draft(3, 2, vec![tuple, of::ret(2)], &[]);
+        settle(&mut d).expect("a function that loads");
+        match &d.steps[0] {
+            Step::Ins(ins) => ins.op().name(),
+            Step::TailCall { .. } => panic!("it is none"),
+        }
+    };
+    assert_eq!((made(true), made(false)), ("Tuple2", "Tuple"));
 }
 
 #[test]
@@ -122,6 +165,7 @@ fn an_argument_may_take_the_register_of_the_function_called() {
     let call = Ins::TailCallValue {
         callee: Arg::shared(VReg(0)),
         args: Args::new(&super::super::tests::shared(&[VReg(0), VReg(1)])).expect("room for two"),
+        gone: Default::default(),
         own: OwnRoom,
     };
     assert_eq!(takes(draft(2, 2, vec![call], &[])), [false, true, true]);
@@ -129,6 +173,7 @@ fn an_argument_may_take_the_register_of_the_function_called() {
     let call = Ins::TailCallValue {
         callee: Arg::shared(VReg(0)),
         args: Args::new(&super::super::tests::shared(&[VReg(1)])).expect("room for one"),
+        gone: Default::default(),
         own: OwnRoom,
     };
     assert_eq!(takes(draft(2, 2, vec![call], &[])), [true, true]);
@@ -270,11 +315,13 @@ fn a_function_may_hold_as_many_values_as_there_are_registers() {
 #[test]
 fn a_list_of_arguments_is_decided_as_the_others_are() {
     let mut d = draft(3, 3, Vec::<Step>::new(), &[]);
+    d.kinds.fill(Some(Makes::NoCell));
     let arg = |v| Arg::shared(VReg(v));
     d.lists.args.push(Box::new([arg(0), arg(1), arg(0)]));
     d.steps.push(Step::Ins(Ins::TailCallValueWide {
         callee: Arg::shared(VReg(1)),
         args: ArgList(0),
+        gone: Default::default(),
         own: OwnRoom,
     }));
     let held = settle(&mut d).expect("a function that loads");
@@ -323,19 +370,38 @@ fn the_fields_of_a_cell_clash_with_each_other() {
 /// by hand.
 #[test]
 fn values_written_together_clash() {
-    let mut walk = Walk::new(6, 0, 0);
+    let mut walk = Walk {
+        held: Set::new(6),
+        labels: Vec::new(),
+        end: End::Other,
+        goes_on: false,
+        kinds: &[],
+        closes_nothing: &[],
+        late: &mut [],
+        parts: Vec::new(),
+        next: Vec::new(),
+        out: Held {
+            clashes: Vec::new(),
+            named: Vec::new(),
+            idle: Vec::new(),
+            overwritten: Vec::new(),
+            doomed: Vec::new(),
+        },
+        doomed: false,
+        operands: Vec::new(),
+        targets: Vec::new(),
+    };
     for v in [VReg(4), VReg(1)] {
         walk.held.add(v);
-        walk.read.add(v);
     }
     walk.operands = vec![
-        (VReg(1), Role::Write),
-        (VReg(2), Role::WriteOnHit),
-        (VReg(3), Role::Write),
+        (VReg(1), Role::Write { over: false }),
+        (VReg(2), Role::WriteOnHit { over: false }),
+        (VReg(3), Role::Write { over: false }),
         (VReg(5), Role::Look),
     ];
-    walk.clash(Role::WriteOnHit);
-    walk.clash(Role::Write);
+    walk.clash(0, |role| matches!(role, Role::WriteOnHit { .. }));
+    walk.clash(0, |role| matches!(role, Role::Write { .. }));
     let mut clashes: Vec<_> = walk.out.clashes.iter().map(|(a, b)| (a.0, b.0)).collect();
     clashes.sort_unstable();
     let want = [
@@ -351,183 +417,6 @@ fn values_written_together_clash() {
     assert_eq!(clashes, want);
 }
 
-/// The steps of `d` that do nothing, by their number.
-fn idle(mut d: Draft) -> Vec<usize> {
-    let held = settle(&mut d).expect("a function that loads");
-    let idle = held.idle.iter().enumerate();
-    idle.filter(|(_, idle)| **idle).map(|(i, _)| i).collect()
-}
-
-/// A drop of what every way to it took does nothing, and its value gives its
-/// register up where it was taken. One that some way finds its value is done.
-#[test]
-fn a_drop_of_what_was_taken_does_nothing() {
-    // Taken, then dropped: by a copy, an array, a call, or a cell taken apart.
-    let open = of::open([Some(1), None], 0);
-    for taking in [of::mv(1, 0), of::push(1, 0, 2), of::call(1, &[0]), open] {
-        let d = draft(3, 3, vec![taking, of::drop(0), of::halt(1)], &[]);
-        assert_eq!(idle(d), [1], "{taking:?}");
-    }
-    // Only looked at, shared, or read again later on the way.
-    let d = draft(2, 1, vec![of::len(1, 0), of::drop(0), of::halt(1)], &[]);
-    assert_eq!(idle(d), [0; 0]);
-    let ins = vec![of::mv(1, 0), of::len(2, 0), of::drop(0), of::halt(1)];
-    assert_eq!(idle(draft(3, 1, ins, &[])), [0; 0]);
-    let shared = Ins::ToString {
-        dst: Dst(VReg(1)),
-        a: Shared(VReg(0)),
-    };
-    let ins = vec![shared, of::drop(0), of::halt(1)];
-    assert_eq!(idle(draft(3, 3, ins, &[])), [0; 0]);
-    // Never read at all, whether it came in or was made.
-    assert_eq!(
-        idle(draft(1, 1, vec![of::drop(0), of::halt(0)], &[])),
-        [0; 0]
-    );
-    let ins = vec![of::len(1, 0), of::drop(1), of::halt(0)];
-    assert_eq!(idle(draft(2, 1, ins, &[])), [0; 0]);
-}
-
-/// A value that is written on a hit and dropped after a miss is held for that
-/// drop before it, so what is written between keeps clear of it. A drop that
-/// the hit leads to says nothing of it.
-#[test]
-fn what_a_miss_drops_is_held_until_then() {
-    // Value 2 is made, and then written again by the write unless it misses. On
-    // the hit it is passed on, and its drop there does nothing. On the miss the
-    // first is dropped.
-    let ins = vec![
-        of::push(2, 0, 1),
-        of::constant(3),
-        of::write(2, [0, 3, 1], 0),
-        of::mv(5, 2),
-        of::drop(2),
-        of::halt(5),
-        of::drop(2),
-        of::halt(1),
-    ];
-    let mut d = draft(6, 2, ins, &[6]);
-    let held = settle(&mut d).expect("a function that loads");
-    let mut clashes = held.clashes.iter().map(|(x, y)| (x.0, y.0));
-    assert!(clashes.any(|pair| [(2, 3), (3, 2)].contains(&pair)));
-    assert!(held.idle[4] && !held.idle[6]);
-}
-
-/// Each drop is decided by itself, and two that one way leads to are decided
-/// together.
-#[test]
-fn a_drop_on_each_way_is_decided_by_the_ways_to_it() {
-    // One side takes and the other only looks.
-    let sides = |other: Ins<VReg>| {
-        let ins = vec![
-            of::unless(1, 0),
-            of::mv(2, 0),
-            of::drop(0),
-            of::halt(2),
-            other,
-            of::drop(0),
-            of::halt(2),
-        ];
-        draft(3, 2, ins, &[4])
-    };
-    assert_eq!(idle(sides(of::len(2, 0))), [2]);
-    assert_eq!(idle(sides(of::mv(2, 0))), [2, 5]);
-    // Both sides take it, or one, and it is dropped after they meet.
-    let meet = |other: Ins<VReg>| {
-        let ins = vec![
-            of::unless(1, 0),
-            of::mv(2, 0),
-            of::jump(1),
-            other,
-            of::drop(0),
-            of::halt(2),
-        ];
-        draft(3, 2, ins, &[3, 4])
-    };
-    assert_eq!(idle(meet(of::mv(2, 0))), [4]);
-    assert_eq!(idle(meet(of::len(2, 0))), [0; 0]);
-    assert_eq!(idle(meet(of::constant(2))), [0; 0]);
-    // Taken before the ways part, and dropped on both.
-    let ins = vec![
-        of::mv(2, 0),
-        of::unless(1, 0),
-        of::drop(0),
-        of::halt(2),
-        of::drop(0),
-        of::halt(1),
-    ];
-    assert_eq!(idle(draft(3, 2, ins, &[4])), [2, 4]);
-    // Read on one way and dropped on the other, so not taken before.
-    let ins = vec![
-        of::mv(2, 0),
-        of::unless(1, 0),
-        of::drop(0),
-        of::halt(2),
-        of::halt(0),
-    ];
-    assert_eq!(idle(draft(3, 2, ins.clone(), &[4])), [0; 0]);
-    // The other way round: read by what follows, dropped where it jumps.
-    let ins = vec![
-        of::mv(2, 0),
-        of::unless(1, 0),
-        of::halt(0),
-        of::drop(0),
-        of::halt(2),
-    ];
-    assert_eq!(idle(draft(3, 2, ins, &[3])), [0; 0]);
-}
-
-/// A write that misses takes nothing, so a drop where it goes then finds the
-/// array, and one where it goes on does not.
-#[test]
-fn a_drop_after_a_miss_finds_what_the_write_left() {
-    let after = |after_a_miss: Vec<Ins<VReg>>| {
-        let mut ins = vec![of::write(3, [0, 1, 2], 0), of::drop(0), of::halt(3)];
-        ins.extend(after_a_miss);
-        draft(5, 3, ins, &[3])
-    };
-    assert_eq!(idle(after(vec![of::drop(0), of::halt(1)])), [1]);
-    assert_eq!(idle(after(vec![of::halt(0)])), [1]);
-    // Both go on to one drop, and only the one that missed leaves it the array.
-    let meet = |on_a_miss: Ins<VReg>| {
-        let ins = vec![
-            of::write(3, [0, 1, 2], 0),
-            of::jump(1),
-            on_a_miss,
-            of::drop(0),
-            of::halt(3),
-        ];
-        draft(4, 3, ins, &[2, 3])
-    };
-    assert_eq!(idle(meet(of::mv(3, 0))), [3]);
-    assert_eq!(idle(meet(of::len(3, 0))), [0; 0]);
-    assert_eq!(idle(meet(of::constant(3))), [0; 0]);
-}
-
-/// A value held only for drops that do nothing clashes with nothing, and one
-/// held for a drop that finds it clashes with what is written before it.
-#[test]
-fn a_value_held_for_a_drop_that_does_nothing_clashes_with_nothing() {
-    let clashes = |first: Ins<VReg>| {
-        let ins = vec![
-            first,
-            of::constant(2),
-            of::drop(0),
-            of::add(3, 1, 2),
-            of::ret(3),
-        ];
-        let mut d = draft(4, 1, ins, &[]);
-        let held = settle(&mut d).expect("a function that loads");
-        assert_eq!(held.idle[2], first.op().name() == "Move");
-        held.clashes
-    };
-    let (zero, one, two) = (VReg(0), VReg(1), VReg(2));
-    assert_eq!(clashes(of::mv(1, 0)), [(two, one)]);
-    // The constant is straight in front of the drop, so it may take the place of
-    // what is dropped.
-    assert_eq!(clashes(of::len(1, 0)), [(two, one), (one, zero)]);
-}
-
 /// What an instruction writes may take the place of a value that is dropped
 /// straight after it. Then the drop goes, because the write gives the value up.
 #[test]
@@ -536,11 +425,13 @@ fn a_write_gives_up_what_is_dropped_straight_after() {
         let mut d = draft(8, 3, ins, labels);
         settle(&mut d).expect("a function that loads")
     };
-    let over = |step, dropped, written| Overwritten {
+    let over_by = |writer, step, dropped, written| Overwritten {
         step,
         dropped: VReg(dropped),
+        writer,
         written: VReg(written),
     };
+    let over = |step, dropped, written| over_by(0, step, dropped, written);
     let after = |drops: &[u32]| {
         let drops = drops.iter().map(|v| of::drop(*v));
         let ends = [of::add(5, 4, 4), of::ret(5)];
@@ -571,7 +462,7 @@ fn a_write_gives_up_what_is_dropped_straight_after() {
         of::ret(5),
     ];
     let held = settled(ins, &[]);
-    assert_eq!(held.overwritten, [over(2, 0, 6)]);
+    assert_eq!(held.overwritten, [over_by(1, 2, 0, 6)]);
     assert!(held.clashes.contains(&(VReg(4), VReg(0))));
     let ins = vec![
         of::constant(4),
@@ -584,7 +475,7 @@ fn a_write_gives_up_what_is_dropped_straight_after() {
     let held = settled(ins.clone(), &[3]);
     assert_eq!(held.overwritten, []);
     assert!(held.clashes.contains(&(VReg(4), VReg(0))));
-    assert_eq!(settled(ins, &[4]).overwritten, [over(3, 0, 4)]);
+    assert_eq!(settled(ins, &[4]).overwritten, [over_by(2, 3, 0, 4)]);
     // A write that may miss gives up what is dropped straight after a hit, and where it
     // jumps the register is as it was.
     let ins = vec![
@@ -629,6 +520,7 @@ fn a_drop_in_front_of_a_return_does_nothing() {
     assert_eq!(idle(two, &[]), (vec![1, 2], Vec::new()));
     let closure = Ins::RetClosure {
         src: Taken(VReg(4)),
+        gone: Default::default(),
         last: LastReg,
     };
     let ins = vec![of::len(4, 0), of::drop(0), closure];
@@ -654,14 +546,14 @@ fn a_drop_with_little_between_it_and_a_return_does_nothing() {
     let idle = |ins: Vec<Ins<VReg>>, labels: &[usize]| idle_steps(ins, labels).0;
     let none: [usize; 0] = [];
     let field = |dst: u32, src: u32| Ins::Field {
-        dst: Dst(VReg(dst)),
+        dst: Dst::fresh(VReg(dst)),
         src: Src(VReg(src)),
         index: 0,
     };
     let lt = |dst: u32, a: u32, b: u32| Ins::IntLt {
-        dst: Dst(VReg(dst)),
-        a: Src(VReg(a)),
-        b: Src(VReg(b)),
+        dst: Dst::fresh(VReg(dst)),
+        a: Src(VReg(a)).into(),
+        b: Src(VReg(b)).into(),
     };
     let ins = vec![
         of::drop(0),
@@ -727,7 +619,7 @@ fn a_drop_of_what_may_hold_the_cell_stays_in_front_of_taking_it_apart() {
     let none: [usize; 0] = [];
     let element = |dst: u32, src: u32| of::split(&[Some(dst)], None, src, 0);
     let field = |dst: u32, src: u32| Ins::Field {
-        dst: Dst(VReg(dst)),
+        dst: Dst::fresh(VReg(dst)),
         src: Src(VReg(src)),
         index: 0,
     };
@@ -747,10 +639,7 @@ fn a_drop_of_what_may_hold_the_cell_stays_in_front_of_taking_it_apart() {
         let ins = vec![read, of::drop(0), opened(), of::ret(4), of::ret(1)];
         assert_eq!(idle(ins, &[4]), none);
     }
-    // One that takes an array apart takes it, unless it is looked at again.
     for read in [element(3, 0), of::uncons(Some(3), 2, 0, 0)] {
-        let ins = vec![read, of::drop(0), opened(), of::ret(4), of::ret(1)];
-        assert_eq!(idle(ins, &[4]), [1]);
         let ins = vec![
             read,
             of::unless(0, 0),
@@ -761,32 +650,6 @@ fn a_drop_of_what_may_hold_the_cell_stays_in_front_of_taking_it_apart() {
         ];
         assert_eq!(idle(ins, &[5]), none);
     }
-}
-
-/// Groups of drops that meet are found together, whichever of them is, and
-/// before they meet or after.
-#[test]
-fn drops_that_meet_are_found_together() {
-    let mut all = AllDrops::default();
-    let drops: Vec<Drops> = (10..16).map(|step| all.add(step)).collect();
-    all.join(drops[0], drops[1]);
-    all.join(drops[2], drops[3]);
-    all.find(drops[3]);
-    assert!(all.find_it(drops[2]) && !all.find_it(drops[1]));
-    all.join(drops[1], drops[2]);
-    assert!((0..4).all(|i| all.find_it(drops[i])));
-    all.join(drops[4], drops[5]);
-    assert!(!all.find_it(drops[4]));
-    all.find(drops[5]);
-    assert!(all.find_it(drops[4]));
-    all.join(drops[4], drops[0]);
-    assert!((0..6).all(|i| all.find_it(drops[i])));
-    let steps: Vec<(usize, bool)> = (10..16).map(|step| (step, false)).collect();
-    assert_eq!(all.steps(), steps);
-    let lone = all.add(16);
-    assert_eq!(all.steps()[6], (16, true));
-    all.find(lone);
-    assert_eq!(all.steps()[6], (16, false));
 }
 
 /// Adding, removing and asking agree with a plain set, in any order.
@@ -821,259 +684,38 @@ fn a_set_holds_what_was_added_and_not_removed() {
     assert!(!set.has(VReg(50)), "past the values there are");
 }
 
-/// Whether each join of `ins` takes its first part, in order, once [`settle`] has been over
-/// them. Each asks to.
-fn joins(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Vec<bool> {
-    let mut d = draft(10, 4, ins, labels);
-    settle(&mut d).expect("a function that loads");
-    let joins = d.steps.iter().filter_map(|step| match step {
-        Step::Ins(Ins::Concat { parts, .. }) => Some(parts.taken().is_some()),
-        _ => None,
-    });
-    joins.collect()
-}
-
-/// A string gets no `Drop`. What says that its register is dead behind a join is that nothing
-/// that may run there reads it, and that no other part is in it.
+/// A step is doomed when every way on from it stops the run. A return, a tail call and a place
+/// that one way comes back from are none of those.
 #[test]
-fn a_join_takes_a_first_part_that_is_read_for_the_last_time() {
-    // Values 0 to 3 are parameters.
-    assert_eq!(joins(vec![of::join(5, &[0, 1]), of::ret(5)], &[]), [true]);
-    let three = vec![of::join(5, &[0, 1, 1]), of::ret(5)];
-    assert_eq!(joins(three, &[]), [true]);
-    // It is read again: as the result, by a copy, and by whatever else reads it.
-    assert_eq!(joins(vec![of::join(5, &[0, 1]), of::ret(0)], &[]), [false]);
-    let reads = [
-        of::mv(6, 0),
-        of::len(6, 0),
-        of::join(6, &[1, 0]),
-        of::open([Some(6), None], 0),
-        Ins::SetGlobal {
-            slot: scarlet_ir::core_ir::GlobalSlot(0),
-            src: Arg::shared(VReg(0)),
-        },
-    ];
-    for read in reads {
-        let ins = vec![of::join(5, &[0, 1]), read, of::ret(5)];
-        assert!(!joins(ins, &[])[0], "{read:?}");
-        // What comes before it and what reads the other part are nothing to it.
-        if matches!(read, Ins::Open2 { .. }) {
-            continue;
-        }
-        let ins = vec![read, of::join(5, &[0, 1]), of::len(7, 1), of::ret(5)];
-        assert_eq!(joins(ins, &[]).pop(), Some(true), "{read:?}");
-    }
-}
-
-/// The other parts are read behind the first, so it is not taken when it is one of them.
-#[test]
-fn a_join_does_not_take_what_is_another_of_its_parts() {
-    for parts in [&[0, 0][..], &[0, 0, 1], &[0, 1, 0], &[0, 0, 0]] {
-        let ins = vec![of::join(5, parts), of::ret(5)];
-        assert_eq!(joins(ins, &[]), [false], "{parts:?}");
-    }
-}
-
-/// A chain of joins takes each string that the one in front made, up to one that is read
-/// again.
-#[test]
-fn joins_behind_each_other_take_what_the_one_before_made() {
-    let chain = |end: u32| {
-        let ins = vec![
-            of::join(4, &[0, 1]),
-            of::join(5, &[4, 2]),
-            of::join(6, &[5, 3]),
-            of::len(7, end),
-            of::ret(6),
-        ];
-        joins(ins, &[])
+fn a_step_is_doomed_when_every_way_stops() {
+    let stop = || {
+        Step::from(Ins::Bad {
+            why: super::super::WhyId(0),
+        })
     };
-    assert_eq!(chain(1), [true; 3]);
-    for (end, kept) in [(0, 0), (4, 1), (5, 2)] {
-        let mut want = [true; 3];
-        want[kept] = false;
-        assert_eq!(chain(end), want, "{end}");
-    }
-}
-
-/// Every way on counts, a `Drop` does not, and a way that does not run behind the join does
-/// not either.
-#[test]
-fn a_join_takes_what_no_way_on_reads() {
-    let branch = |there: u32, here: u32| {
-        let ins = vec![
-            of::join(5, &[0, 1]),
-            of::unless(2, 0),
-            of::ret(here),
-            of::ret(there),
-        ];
-        joins(ins, &[3])
+    let doomed = |steps: Vec<Step>, labels: &[usize]| {
+        let held = settle(&mut draft(4, 2, steps, labels)).expect("it loads");
+        let said: String = held
+            .doomed
+            .iter()
+            .map(|d| if *d { 'x' } else { '.' })
+            .collect();
+        said
     };
-    assert_eq!(branch(5, 5), [true]);
-    assert_eq!(branch(0, 5), [false]);
-    assert_eq!(branch(5, 0), [false]);
-    let other = vec![
-        of::unless(2, 0),
-        of::join(5, &[0, 1]),
-        of::ret(5),
-        of::ret(0),
-    ];
-    assert_eq!(joins(other, &[3]), [true]);
-    let dropped = vec![of::join(5, &[0, 1]), of::drop(0), of::ret(5)];
-    assert_eq!(joins(dropped, &[]), [true]);
-    // What a probe's miss reads is read.
-    let missed = vec![
-        of::join(5, &[0, 1]),
-        of::uncons(None, 6, 2, 0),
-        of::ret(5),
-        of::ret(0),
-    ];
-    assert_eq!(joins(missed, &[3]), [false]);
-}
-
-/// A tail call passes its arguments on, so one of those is not dead in front of it. A turn of
-/// a loop reads nothing else of the turn before.
-#[test]
-fn a_turn_of_a_loop_takes_the_string_it_goes_on_with() {
-    let turn = |args: [u32; 4]| {
-        let mut d = draft(10, 4, vec![of::join(5, &[0, 1])], &[]);
-        d.steps.push(Step::TailCall {
-            to: TailTo::Own,
-            args: args.map(VReg).into(),
-        });
-        settle(&mut d).expect("a function that loads");
-        match d.steps.first() {
-            Some(Step::Ins(Ins::Concat { parts, .. })) => parts.taken().is_some(),
-            _ => panic!("a join"),
-        }
+    let get = |miss| Step::from(of::get(Some(2), [0, 1], miss));
+    let (len, ret) = (|| of::len(3, 0).into(), || Step::from(of::ret(1)));
+    assert_eq!(doomed(vec![len(), stop()], &[]), "xx");
+    assert_eq!(doomed(vec![len(), ret()], &[]), "..");
+    assert_eq!(doomed(vec![len(), of::again(&[0, 1])], &[]), "..");
+    // A miss that stops, and a hit that does.
+    assert_eq!(doomed(vec![get(0), ret(), len(), stop()], &[2]), "..xx");
+    assert_eq!(doomed(vec![get(0), stop(), len(), ret()], &[2]), ".x..");
+    assert_eq!(doomed(vec![get(0), stop(), len(), stop()], &[2]), "xxxx");
+    // Two ways that come together where the run stops, and where it does not.
+    let meet = |end: Step| {
+        let jump = Step::from(of::jump(1));
+        vec![get(0), jump, len(), end]
     };
-    assert!(turn([5, 1, 2, 3]));
-    assert!(!turn([5, 1, 2, 0]));
-    assert!(turn([5, 5, 5, 5]));
-}
-
-/// What an edit of a map takes of its map, its key and its value, and which of the
-/// instructions do nothing, once [`settle`] has been over them.
-fn edits(ins: Vec<Ins<VReg>>, labels: &[usize]) -> (Vec<bool>, Vec<bool>) {
-    let mut d = draft(10, 4, ins, labels);
-    let held = settle(&mut d).expect("a function that loads");
-    let taken = d.steps.iter().find_map(|step| match step {
-        Step::Ins(Ins::MapSet {
-            map, key, value, ..
-        }) => Some(vec![map.moved, key.moved, value.moved]),
-        Step::Ins(Ins::MapDelete { map, .. }) => Some(vec![map.moved]),
-        _ => None,
-    });
-    (taken.expect("an edit"), held.idle)
-}
-
-fn set(dst: u32, args: [u32; 3]) -> Ins<VReg> {
-    let [map, key, value] = args.map(|v| Arg::shared(VReg(v)));
-    let dst = Dst(VReg(dst));
-    Ins::MapSet {
-        dst,
-        map,
-        key,
-        value,
-    }
-}
-
-fn delete(dst: u32, map: u32, key: u32) -> Ins<VReg> {
-    Ins::MapDelete {
-        dst: Dst(VReg(dst)),
-        map: Arg::shared(VReg(map)),
-        key: Src(VReg(key)),
-    }
-}
-
-/// What nothing reads behind an edit is taken, and a `Drop` of it does nothing. Of operands in
-/// one register the last is taken. A map that is the key to delete stays.
-#[test]
-fn an_edit_of_a_map_takes_what_no_way_on_reads() {
-    let drops = |args: [u32; 3]| {
-        let mut ins = vec![set(5, args)];
-        ins.extend([0, 1, 2].map(of::drop));
-        ins.extend([of::len(6, 5), of::ret(6)]);
-        edits(ins, &[])
-    };
-    let idle = |drops: [bool; 3]| [&[false][..], &drops, &[false; 2]].concat();
-    for (args, taken, gone) in [
-        ([0, 1, 2], [true, true, true], [true, true, true]),
-        ([2, 0, 1], [true, true, true], [true, true, true]),
-        ([0, 1, 1], [true, false, true], [true, true, false]),
-        ([0, 0, 1], [false, true, true], [true, true, false]),
-        ([0, 1, 0], [false, true, true], [true, true, false]),
-        ([0, 0, 0], [false, false, true], [true, false, false]),
-        ([3, 1, 2], [true, true, true], [false, true, true]),
-    ] {
-        let want = (taken.to_vec(), idle(gone));
-        assert_eq!(drops(args), want, "{args:?}");
-    }
-    let dropped = |edit: Ins<VReg>| {
-        edits(
-            vec![edit, of::drop(0), of::drop(1), of::len(6, 5), of::ret(6)],
-            &[],
-        )
-    };
-    let idle = |drops: [bool; 2]| [&[false][..], &drops, &[false; 2]].concat();
-    assert_eq!(dropped(delete(5, 0, 1)), (vec![true], idle([true, false])));
-    assert_eq!(dropped(delete(5, 1, 0)), (vec![true], idle([false, true])));
-    assert_eq!(dropped(delete(5, 0, 0)), (vec![false], idle([false; 2])));
-    // Whatever reads one of them behind the edit, on any way there, has it stay.
-    for (v, kept) in [(0, 0), (1, 1), (2, 2)] {
-        let mut want = vec![true; 3];
-        want[kept] = false;
-        for read in [
-            of::len(6, v),
-            of::mv(6, v),
-            set(6, [3, v, 3]),
-            delete(6, v, 3),
-        ] {
-            let ins = vec![set(5, [0, 1, 2]), read, of::drop(v), of::ret(5)];
-            assert_eq!(edits(ins, &[]).0, want, "{read:?}");
-        }
-        let branch = vec![set(5, [0, 1, 2]), of::unless(3, 0), of::ret(5), of::ret(v)];
-        assert_eq!(edits(branch, &[3]).0, want);
-    }
-    let other = vec![of::unless(3, 0), set(5, [0, 1, 2]), of::ret(5), of::ret(0)];
-    assert_eq!(edits(other, &[3]).0, [true; 3]);
-}
-
-/// An append takes its first binary as a join takes its first string. A binary gets a `Drop`,
-/// which is no read, and one of what was taken does nothing.
-#[test]
-fn an_append_takes_a_binary_that_is_read_for_the_last_time() {
-    let takes = |ins: Vec<Ins<VReg>>| {
-        let mut d = draft(10, 4, ins, &[]);
-        let held = settle(&mut d).expect("a function that loads");
-        let taken = d.steps.iter().find_map(|step| match step {
-            Step::Ins(Ins::Bits { args, .. }) => Some(args.taken().is_some()),
-            _ => None,
-        });
-        (taken.expect("an append"), held.idle)
-    };
-    let dropped = |first: u32, second: u32| {
-        takes(vec![
-            of::append(5, 0, 1),
-            of::drop(first),
-            of::drop(second),
-            of::len(6, 5),
-            of::ret(6),
-        ])
-    };
-    assert_eq!(
-        dropped(0, 1),
-        (true, vec![false, true, false, false, false])
-    );
-    assert_eq!(
-        dropped(1, 0),
-        (true, vec![false, false, true, false, false])
-    );
-    let twice = vec![of::append(5, 0, 0), of::drop(0), of::ret(5)];
-    assert!(!takes(twice).0);
-    for read in [of::len(6, 0), of::mv(6, 0), of::append(6, 1, 0)] {
-        let ins = vec![of::append(5, 0, 1), read, of::drop(0), of::ret(5)];
-        assert!(!takes(ins).0, "{read:?}");
-    }
-    assert!(!takes(vec![of::append(5, 0, 1), of::ret(0)]).0);
+    assert_eq!(doomed(meet(stop()), &[2, 3]), "xxxx");
+    assert_eq!(doomed(meet(ret()), &[2, 3]), "....");
 }

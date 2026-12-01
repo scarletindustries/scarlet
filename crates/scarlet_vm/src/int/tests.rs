@@ -191,7 +191,7 @@ fn a_negate_agrees_with_num_bigint() {
         assert_eq!(heap.live(), 0, "-{n}");
     }
     let nil = neg(&mut heap, Value::NIL).map(Value::bits);
-    assert_eq!(nil, Err(Stop::missing(Missing::IntOperation(View::Nil))));
+    assert_eq!(nil, Err(Stop::broken(Broken::IntOperation(View::Nil))));
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn an_int_becomes_the_nearest_float() {
     assert_eq!(float(huge.clone()), bits(f64::MAX));
     assert_eq!(float(-huge), bits(f64::MIN));
     let nil = to_float(&heap, Value::NIL).map(Value::bits);
-    assert_eq!(nil, Err(Stop::missing(Missing::IntOperation(View::Nil))));
+    assert_eq!(nil, Err(Broken::IntOperation(View::Nil).into()));
 }
 
 /// Ints where a conversion changes its way: both sides of the small Int's ends, of 64 and
@@ -398,13 +398,16 @@ fn a_conversion_with_no_room_or_no_int_stops() {
     let mut heap = Heap::default();
     let s = Value::cell(heap.string(b"7").expect("room"));
     for v in [Value::NIL, Value::float(1.0), s] {
-        let wrong = Stop::missing(Missing::IntOperation(v.view()));
+        let wrong = Stop::broken(Broken::IntOperation(v.view()));
         assert_eq!(string(&mut heap, v).err().as_ref(), Some(&wrong));
         assert_eq!(binary(&mut heap, v, Base::Hex).err().as_ref(), Some(&wrong));
         assert_eq!(
             write(&heap, v, &mut Vec::new()).err().as_ref(),
             Some(&wrong)
         );
-        assert_eq!(to_float(&heap, v).err().as_ref(), Some(&wrong));
+        assert_eq!(
+            to_float(&heap, v).err().map(Stop::from).as_ref(),
+            Some(&wrong)
+        );
     }
 }

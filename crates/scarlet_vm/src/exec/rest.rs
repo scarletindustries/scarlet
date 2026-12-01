@@ -17,7 +17,9 @@ use crate::Stop;
 use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
 use crate::binary::{self, Bits, Opened, Uint};
-use crate::code::{Arg, BitsOp, Built, Code, CtorOf, Dead, Entry, MaybeHit, Pc, PlaceList, Reg};
+use crate::code::{
+    Arg, BitsOp, Built, Checked, CtorOf, Dead, Elements, Entry, Lists, Pc, PlaceList, Reg,
+};
 use crate::concat::concat;
 use crate::digits::{Base, Digits};
 use crate::float;
@@ -33,7 +35,7 @@ use crate::map;
 use crate::ops::{Arith, Compare, NumOp};
 use crate::replace::replace;
 use crate::show;
-use crate::stop::{Broken, Missing, fault};
+use crate::stop::{BadProgram, Broken, Missing, fault};
 use crate::text::{self, Cuts, Text};
 use crate::value::{Value, View};
 
@@ -44,7 +46,9 @@ mod net;
 // an instruction more at each use.
 #[repr(C)]
 pub(super) struct Rest<'c, 'h> {
-    pub(super) code: &'c Code,
+    pub(super) code: &'c Checked,
+    /// The code's, which a switch finds here with one load fewer.
+    pub(super) tables: &'c [Pc],
     pub(super) host: &'h mut dyn Host,
     pub(super) globals: Vec<Value>,
     /// `os.env` as a map, made the first time it is asked for. The
@@ -82,6 +86,13 @@ impl Operands<'_> {
 }
 
 impl<'c> Rest<'c, '_> {
+    // The loop asks for these where it uses them. Kept through it they would take a machine
+    // register from what each instruction uses.
+    #[inline(always)]
+    pub(super) fn lists(&self) -> &'c Lists<Reg> {
+        &self.code.lists
+    }
+
     /// What built-in `i` gives for the values in `args`, which it only reads.
     /// The loader checked how many there are (`code::built`). The result
     /// holds its own reference.
@@ -1360,22 +1371,22 @@ impl<'c> Rest<'c, '_> {
     }
 
     /// The map `v` is.
-    pub(super) fn map(&self, v: Value) -> Result<Cell, Stop> {
+    pub(super) fn map(&self, v: Value) -> Result<Cell, BadProgram> {
         v.as_cell()
             .filter(|&cell| self.heap.is(cell, Kind::Map))
-            .ok_or_else(|| Stop::broken(Broken::NotAMap(v.view())))
+            .ok_or_else(|| Broken::NotAMap(v.view()).into())
     }
 
     /// The array `v` is.
     #[inline(always)]
-    pub(super) fn seq(&self, v: Value) -> Result<Seq, Stop> {
+    pub(super) fn seq(&self, v: Value) -> Result<Seq, BadProgram> {
         array::seq(&self.heap, v).ok_or_else(|| not_an_array(v))
     }
 
     /// The array `v`, which stores its elements. No array of strings or of binaries is a
     /// range.
     fn stored_array(&self, v: Value) -> Result<Stored, Stop> {
-        self.seq(v)?.stored().ok_or_else(|| not_an_array(v))
+        Ok(self.seq(v)?.stored().ok_or_else(|| not_an_array(v))?)
     }
 
     /// The elements of the array `v`, with no reference added, or `None` when it is a
@@ -1483,7 +1494,7 @@ impl<'c> Rest<'c, '_> {
 
     /// Whether the array `a` has an element `index`.
     #[inline(never)]
-    pub(super) fn has_index(&self, a: Value, index: Value) -> Result<bool, Stop> {
+    pub(super) fn has_index(&self, a: Value, index: Value) -> Result<bool, BadProgram> {
         let s = self.seq(a)?;
         let at = self.position(index)?;
         Ok(at.is_some_and(|i| (i as u64) < s.len(&self.heap)))
@@ -1512,7 +1523,7 @@ impl<'c> Rest<'c, '_> {
 
     /// [`Self::position`], where the Int is nearly always a small one.
     #[inline(always)]
-    pub(super) fn position_in(&self, v: Value) -> Result<Option<usize>, Stop> {
+    pub(super) fn position_in(&self, v: Value) -> Result<Option<usize>, BadProgram> {
         match v.small_int() {
             Some(i) => Ok(usize::try_from(i).ok()),
             None => self.position(v),
@@ -1522,7 +1533,7 @@ impl<'c> Rest<'c, '_> {
     /// The Int `v` as a position in an array, or `None` when it is one that no array
     /// has. A range may be longer than any small Int.
     #[inline(never)]
-    fn position(&self, v: Value) -> Result<Option<usize>, Stop> {
+    fn position(&self, v: Value) -> Result<Option<usize>, BadProgram> {
         match v.view() {
             View::Int(i) => Ok(usize::try_from(i).ok()),
             View::Cell(cell) if self.heap.is(cell, Kind::BigInt) => {
@@ -1535,7 +1546,7 @@ impl<'c> Rest<'c, '_> {
             | View::Func(_)
             | View::Cell(_)
             | View::Nullary(_)
-            | View::Frozen(_)) => Err(Stop::broken(Broken::Position(v))),
+            | View::Frozen(_)) => Err(Broken::Position(v).into()),
         }
     }
 
@@ -1590,11 +1601,11 @@ impl<'c> Rest<'c, '_> {
 
     /// Put the elements of the tree `r` from `from` on in `out`, with no reference added.
     #[inline(always)]
-    pub(super) fn run(&self, r: &Root, from: usize, out: &mut [Value]) -> Result<(), Stop> {
+    pub(super) fn run(&self, r: &Root, from: usize, out: &mut [Value]) -> Result<(), BadProgram> {
         let found = array::run(&self.heap, r, from, out);
         if found < out.len() {
             let index = from.saturating_add(found);
-            return Err(Stop::broken(Broken::NoArrayElement { index }));
+            return Err(Broken::NoArrayElement { index }.into());
         }
         Ok(())
     }
@@ -1602,13 +1613,13 @@ impl<'c> Rest<'c, '_> {
     /// Put the Ints from `from` on that are `wanted` in `out`, each with a reference of
     /// its own. They are elements of a range, and so none is past its end.
     #[inline(never)]
-    pub(super) fn run_of_range(
+    pub(super) fn run_of_range<E: Elements + ?Sized>(
         &mut self,
         from: i64,
-        wanted: &[MaybeHit<Reg>],
+        wanted: &E,
         out: &mut [Value],
     ) -> Result<(), Stop> {
-        for (i, hit) in wanted.iter().enumerate() {
+        for (i, hit) in wanted.each().enumerate() {
             if hit.hit().is_none() {
                 continue;
             }
@@ -1703,7 +1714,7 @@ impl<'c> Rest<'c, '_> {
         }
     }
 
-    pub(super) fn int_of(&self, v: Value) -> Result<Int, Stop> {
+    pub(super) fn int_of(&self, v: Value) -> Result<Int, BadProgram> {
         int::read(&self.heap, v)
     }
 
@@ -1732,13 +1743,13 @@ impl<'c> Rest<'c, '_> {
     /// Whether `v`, which is not the word of the string `lit`, is that string all
     /// the same.
     #[inline(never)]
-    pub(super) fn is_text(&self, v: Value, lit: Lit) -> Result<bool, Stop> {
+    pub(super) fn is_text(&self, v: Value, lit: Lit) -> Result<bool, BadProgram> {
         // A string is one literal, so a word for another is another string.
         if v.as_frozen().is_some() {
             return Ok(false);
         }
         let text = text::of_literal(self.heap.frozen(), lit);
-        let text = text.ok_or_else(|| Stop::broken(Broken::NoPlace))?;
+        let text = text.ok_or_else(|| BadProgram::from(Broken::NoPlace))?;
         Ok(text::of(&self.heap, v) == Some(text))
     }
 
@@ -1788,9 +1799,9 @@ impl<'c> Rest<'c, '_> {
     /// closure register: that value, with the register's reference or one more, when the
     /// function keeps the closure it runs as.
     #[inline(never)]
-    pub(super) fn callee(
+    pub(super) fn callee<const C: bool>(
         &mut self,
-        mut win: Window<'_>,
+        mut win: Window<'_, C>,
         callee: Arg<Reg>,
         argc: usize,
     ) -> Result<(&'c Entry, Value), Stop> {
@@ -1836,7 +1847,12 @@ impl<'c> Rest<'c, '_> {
 
     /// Where `of[start..end]` is, when that range is inside the array.
     #[inline(always)]
-    pub(super) fn span(&self, of: Value, start: Value, end: Value) -> Result<Option<Span>, Stop> {
+    pub(super) fn span(
+        &self,
+        of: Value,
+        start: Value,
+        end: Value,
+    ) -> Result<Option<Span>, BadProgram> {
         let of = self.seq(of)?;
         let (Some(from), Some(to)) = (self.position(start)?, self.position(end)?) else {
             return Ok(None);
@@ -1898,15 +1914,15 @@ fn not_binary(v: Value) -> Stop {
 /// The stop for an array operation on `v`, which is no array.
 #[cold]
 #[inline(never)]
-pub(super) fn not_an_array(v: Value) -> Stop {
-    Stop::broken(Broken::NotAnArray(v.view()))
+pub(super) fn not_an_array(v: Value) -> BadProgram {
+    Broken::NotAnArray(v.view()).into()
 }
 
 /// The stop for an array's cell that has no elements.
 #[cold]
 #[inline(never)]
-pub(super) fn empty_cell() -> Stop {
-    Stop::broken(Broken::EmptyCell)
+pub(super) fn empty_cell() -> BadProgram {
+    Broken::EmptyCell.into()
 }
 
 /// `x` shifted `count` bits, left (times 2^count, exactly) or right (divided

@@ -7,7 +7,7 @@ use crate::binary;
 /// The byte of what `r0` holds at what `r1` does.
 fn byte_at(dst: u8) -> Ins<Reg> {
     Ins::ByteAt {
-        dst: Dst(r(dst)),
+        dst: Dst::fresh(r(dst)),
         bin: Src(r(0)),
         index: Src(r(1)),
     }
@@ -103,7 +103,7 @@ fn a_byte_is_not_read_of_what_is_no_binary() {
         let code = function(2, 5, vec![byte_at(2), ret(2)]);
         let mut m = Machine::new(code, &mut host);
         let args = [v(&mut m.rest.heap), at(&mut m.rest.heap)];
-        let got = m.call(&code.toplevels[0], &args);
+        let got = m.calls(&code.toplevels[0], &args);
         (got, args)
     };
     let owner = |heap: &mut Heap| Value::cell(binary::from_bytes(heap, b"ab").expect("room"));
@@ -122,14 +122,14 @@ fn a_byte_is_not_read_of_what_is_no_binary() {
     }
     for at in [string, nil] {
         let (got, args) = call(owner, at);
-        let stop = Stop::missing(Missing::IntOperation(args[1].view()));
+        let stop = Stop::broken(Broken::IntOperation(args[1].view()));
         assert_eq!(got.err(), Some(stop));
     }
 }
 
 fn append(dst: u8, args: Joins<Reg, 8>) -> Ins<Reg> {
     Ins::Bits {
-        dst: Dst(r(dst)),
+        dst: Dst::fresh(r(dst)),
         op: BitsOp::Append,
         args,
     }
@@ -268,7 +268,7 @@ fn a_first_with_two_holders_is_not_written_to() {
         // The other holder is a slice, which is the other part too.
         for (from, len) in [(0, 16), (3, 8)] {
             let view = Ins::Bits {
-                dst: Dst(r(3)),
+                dst: Dst::fresh(r(3)),
                 op: BitsOp::View,
                 args: Joins::looking(&[r(0), r(1), r(2)]).expect("three"),
             };
@@ -364,7 +364,7 @@ fn a_long_append_is_in_place_while_there_is_room() {
                 let cell = binary::make(&mut m.rest.heap, &bytes, len);
                 Value::cell(cell.expect("room"))
             });
-            let got = m.call(&code.toplevels[0], &args);
+            let got = m.calls(&code.toplevels[0], &args);
             ends_as(&mut m, got, &want, if fits { 2 } else { 3 });
         }
     }
@@ -439,7 +439,7 @@ fn a_part_that_is_no_binary_stops_the_run() {
 fn op(dst: u8, op: BitsOp, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Bits {
-        dst: Dst(r(dst)),
+        dst: Dst::fresh(r(dst)),
         op,
         args: Joins::looking(&regs).expect("a few"),
     }

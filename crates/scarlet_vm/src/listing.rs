@@ -4,7 +4,10 @@
 //! then the registers it writes, its kind, and the rest of it in the order its
 //! fields are declared. A register is `r3`. A frame's first two are its own
 //! (`frame.rs`), so its parameters start at `r2`. An operand written `move r3`
-//! gives up the register's reference instead of adding one. `_` is a field of a
+//! gives up the register's reference instead of adding one. One written `end r3` is looked at
+//! and given up then, `end r3 if on` when the run goes on at the next instruction and
+//! `end r3 if not` when it jumps. A register written `over r3` gives up what it holds when it
+//! is written, and `drop r3` is one that a return or a tail call gives up. `_` is a field of a
 //! cell or a piece of an array that goes to no register. A length is `3` for three
 //! elements and `3..` for three or more. A constructor is its type and
 //! its variant, `10.0`, and a test of one is the variant alone, because the test
@@ -25,8 +28,9 @@ use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
     Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Hit, HitList, Hits, IntTable, Joins, Last, Length, LookList, Looks, Makes, MaybeDst, MaybeHit,
-    Near, Newline, Pc, PlaceList, Room, Sets, Shared, Split, Src, Table, Taken, Why, WhyId,
+    Fields, Fill, Gone, GoneList, Hit, HitList, Hits, IntSrc, IntTable, Joins, Last, Length,
+    LookList, Looks, Makes, MaybeDst, MaybeHit, Near, Newline, On, Pc, PlaceList, ResultReg, Room,
+    Sets, Shared, Split, Src, Table, Taken, Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Lit, LitKind};
@@ -152,9 +156,12 @@ impl Line<'_> {
     }
 
     /// `dst` as one more of the registers written, or as none of them.
-    fn writes(&mut self, dst: Option<Reg>) {
-        let shown = dst.map_or_else(|| "_".to_string(), |r| r.to_string());
-        self.dsts.push(shown);
+    fn writes(&mut self, dst: Option<Dst<Reg>>) {
+        self.dsts.push(match dst {
+            Some(Dst { reg, over: true }) => format!("over {reg}"),
+            Some(Dst { reg, over: false }) => reg.to_string(),
+            None => "_".to_string(),
+        });
     }
 }
 
@@ -217,19 +224,25 @@ fn literal(code: &Code, lit: Lit) -> String {
 
 impl Show for Dst<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(Some(self.0));
+        line.writes(Some(self));
+    }
+}
+
+impl Show for ResultReg {
+    fn show(self, line: &mut Line<'_>) {
+        line.writes(Some(self.dst()));
     }
 }
 
 impl Show for MaybeDst<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(self.dst().map(|dst| dst.0));
+        line.writes(self.dst().copied());
     }
 }
 
-impl<const N: usize> Show for [MaybeDst<Reg>; N] {
+impl<const N: usize> Show for Fields<Reg, N> {
     fn show(self, line: &mut Line<'_>) {
-        self.into_iter().for_each(|dst| dst.show(line));
+        self.dsts().for_each(|dst| dst.show(line));
     }
 }
 
@@ -240,21 +253,26 @@ impl Show for DstList {
     }
 }
 
-impl Show for MaybeHit<Reg> {
+impl Show for Hit<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(self.hit().map(|hit| hit.0));
+        let Hit { reg, over } = self;
+        line.writes(Some(Dst { reg, over }));
     }
 }
 
-impl Show for Hit<Reg> {
+impl Show for MaybeHit<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(Some(self.0));
+        match self.hit() {
+            Some(hit) => hit.show(line),
+            None => line.writes(None),
+        }
     }
 }
 
 impl<const N: usize> Show for Hits<Reg, N> {
     fn show(self, line: &mut Line<'_>) {
-        self.regs().iter().for_each(|hit| hit.show(line));
+        self.elements().for_each(|hit| hit.show(line));
+        self.tail().show(line);
     }
 }
 
@@ -300,6 +318,34 @@ impl Show for Taken<Reg> {
     }
 }
 
+impl Show for IntSrc<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        let reg = self.reg;
+        match self.ends {
+            None => line.part(reg),
+            Some(On::Every) => line.part(format_args!("end {reg}")),
+            Some(On::Next) => line.part(format_args!("end {reg} if on")),
+            Some(On::Jumping) => line.part(format_args!("end {reg} if not")),
+        }
+    }
+}
+
+impl Show for Gone {
+    fn show(self, line: &mut Line<'_>) {
+        self.regs()
+            .for_each(|r| line.part(format_args!("drop {r}")));
+    }
+}
+
+impl Show for GoneList {
+    fn show(self, line: &mut Line<'_>) {
+        let mut gone = self.of(&line.code.lists);
+        while let Some(r) = gone.take_highest() {
+            line.part(format_args!("drop {r}"));
+        }
+    }
+}
+
 /// The fields that are one register an instruction does not write.
 macro_rules! registers {
     ($($ty:ty),*) => {$(
@@ -322,6 +368,13 @@ impl Show for Arg<Reg> {
 impl<const N: usize> Show for Args<Reg, N> {
     fn show(self, line: &mut Line<'_>) {
         self.iter().for_each(|a| line.part(a));
+    }
+}
+
+impl<const N: usize> Show for Fill<Reg, N> {
+    fn show(self, line: &mut Line<'_>) {
+        self.dst().show(line);
+        self.args().show(line);
     }
 }
 
@@ -402,7 +455,7 @@ impl Show for Pc {
 
 impl Show for Table {
     fn show(self, line: &mut Line<'_>) {
-        let entries = (0..=self.last).filter_map(|i| self.at(i, &line.code.lists));
+        let entries = (0..=self.last).filter_map(|i| self.at(i, &line.code.lists.tables));
         line.cases(entries.zip(0..).map(|(to, i)| (to, format!(".{i}"))));
     }
 }
@@ -410,10 +463,10 @@ impl Show for Table {
 /// An entry that goes where the last one does is not shown by itself.
 impl Show for IntTable {
     fn show(self, line: &mut Line<'_>) {
-        let other = self.other(&line.code.lists);
+        let other = self.other(&line.code.lists.tables);
         let ints = (0..self.table.last).zip(i64::from(self.first)..);
         let own = ints.filter_map(|(i, n)| {
-            let to = self.table.at(i, &line.code.lists)?;
+            let to = self.table.at(i, &line.code.lists.tables)?;
             (Some(to) != other).then(|| (to, n.to_string()))
         });
         let other = other.map(|to| (to, "_".to_string()));

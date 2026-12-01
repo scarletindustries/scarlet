@@ -16,7 +16,7 @@ struct Updater {
     n: usize,
     base: Arg<Reg>,
     sets: Vec<(usize, Arg<Reg>)>,
-    code: &'static Code,
+    code: &'static Checked,
 }
 
 impl Updater {
@@ -74,7 +74,7 @@ fn updaters(n: usize, at: &[usize], regs: &[Reg], dst: Reg) -> Vec<Updater> {
             });
         };
         add(Ins::UpdateWide {
-            dst: Dst(dst),
+            dst: Dst::fresh(dst),
             base,
             layout,
             sets: AssignList(0),
@@ -82,7 +82,7 @@ fn updaters(n: usize, at: &[usize], regs: &[Reg], dst: Reg) -> Vec<Updater> {
         macro_rules! form {
             ($($name:ident)*) => {
                 $(if let Some(sets) = Sets::new(Arg::shared(BASE), layout, &listed) {
-                    let mut ins = Ins::$name { dst: Dst(dst), sets };
+                    let mut ins = Ins::$name { dst: Dst::fresh(dst), sets };
                     let all = sets.each().map(|(_, a)| a.reg).count() + 1;
                     let mut moved = [base.moved].into_iter().chain(listed.iter().map(|s| s.value.moved));
                     let mut asked = 0;

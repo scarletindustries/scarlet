@@ -105,11 +105,36 @@ pub fn main() {
     );
 }
 
+/// Under the reason are the functions that the run was in, the one that was running first.
+#[test]
+fn a_stop_says_which_functions_it_was_in() {
+    let src = r#"import scarlet/int
+
+fn never(f b) a { never(f) }
+
+fn shifts(n Int) Int {
+	if n == 0 { never(shifts) } else { int::bitwise_shift_left(1, n) }
+}
+
+fn calls(n Int) Int {
+	if n == 0 { never(calls) } else { shifts(n) + 1 }
+}
+
+pub fn main() {
+	println(calls(int::max_value))
+}
+"#;
+    let want = "the program ran out of heap\n  in main.shifts\n  in main.calls\n  in main.main\n";
+    let out = run("stopped", src);
+    assert_failed_with(&out, want);
+    assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("", want));
+}
+
 /// A recursion too deep for a stack is told so. No test can fill one, so this
 /// asks for the words alone, and the VM's own tests stop runs with it.
 #[test]
 fn a_full_stack_has_a_message() {
-    let says = scarlet::stop::message(&scarlet_vm::Stop::StackFull);
+    let says = scarlet::stop::message(&scarlet_vm::Stop::StackFull.into());
     assert_eq!(says.as_deref(), Some("the program ran out of stack"));
 }
 

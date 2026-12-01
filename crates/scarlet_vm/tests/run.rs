@@ -3,7 +3,7 @@
 
 use scarlet_core::core_ir::{Atom, CoreExpr, Counted, FuncIdx};
 use scarlet_ir::rty::RTy;
-use scarlet_vm::{Audit, OsHost, Stop};
+use scarlet_vm::{Audit, OsHost, Stop, Stopped};
 
 mod common;
 
@@ -1180,7 +1180,7 @@ fn a_closed_output_stops_the_run_quietly() {
             &mut OsHost::new(Vec::new(), Vec::new(), Closed),
             Audit::AtEnd
         ),
-        Err(Stop::OutputClosed)
+        Err(Stop::OutputClosed.into())
     );
 }
 
@@ -2930,7 +2930,7 @@ fn the_listing_shows_a_write_and_where_a_miss_goes() {
         .last()
         .expect("strike is listed");
     let write = "    2  r2 = ArraySet(move r2, r3, move r4) -> 4\n";
-    let ends = "    3  Ret(move r2)\n    4  Ret(move r2)\n";
+    let ends = "    3  Ret(move r2, drop r3)\n    4  Ret(move r2, drop r3)\n";
     assert!(strike.ends_with(&format!("{write}{ends}")), "{strike}");
 }
 
@@ -3454,7 +3454,16 @@ fn a_lambda_in_a_copy_stops_when_it_did() {
     for src in [src, &apart(src)] {
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
         let ran = scarlet_vm::run(&compile(src), &mut host, Audit::AtEnd);
-        assert!(matches!(ran, Err(Stop::NotBuiltYet(_))), "{ran:?}");
+        assert!(
+            matches!(
+                ran,
+                Err(Stopped {
+                    stop: Stop::NotBuiltYet(_),
+                    ..
+                })
+            ),
+            "{ran:?}"
+        );
         assert_eq!(std::mem::take(host.out()), b"1\n2\n3\n");
     }
 }
@@ -4820,7 +4829,11 @@ fn a_type_that_says_what_is_not_so_is_found() {
             f
         });
         lies.fns = changed.collect();
-        let Err(Stop::BadProgram(why)) = ran(&lies) else {
+        let Err(Stopped {
+            stop: Stop::BadProgram(why),
+            ..
+        }) = ran(&lies)
+        else {
             panic!("the check finds it in {name}");
         };
         let why = why.to_string();
@@ -4921,10 +4934,14 @@ fn a_program_whose_counts_do_not_balance_is_not_run() {
         scarlet_vm::run(&program, first, Audit::Never).err(),
         scarlet_vm::run_counted(&program, second, Audit::AtEnd).err(),
         scarlet_vm::run_showing(&program, third).err(),
-        scarlet_vm::listing(&program).err(),
+        scarlet_vm::listing(&program).err().map(Stopped::from),
     ];
     for stop in stops {
-        let Some(Stop::BadProgram(why)) = stop else {
+        let Some(Stopped {
+            stop: Stop::BadProgram(why),
+            ..
+        }) = stop
+        else {
             panic!("{stop:?}");
         };
         assert_eq!(
@@ -5200,7 +5217,16 @@ fn a_counted_run_that_stops_has_no_counts() {
                }\n";
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let stopped = scarlet_vm::run_counted(&compile(src), &mut host, Audit::AtEnd);
-    assert!(matches!(stopped, Err(Stop::NotBuiltYet(_))), "{stopped:?}");
+    assert!(
+        matches!(
+            stopped,
+            Err(Stopped {
+                stop: Stop::NotBuiltYet(_),
+                ..
+            })
+        ),
+        "{stopped:?}"
+    );
     assert_eq!(std::mem::take(host.out()), b"before\n");
 }
 
@@ -5219,7 +5245,7 @@ fn the_listing_shows_the_loaded_instructions() {
         "{fib}"
     );
     assert!(fib.contains("= Call1(fn#0, move r"), "{fib}");
-    assert!(fib.contains("= IntAdd(r"), "{fib}");
+    assert!(fib.contains("= IntAdd(end r"), "{fib}");
     let main = listing.function(1).expect("main is the second");
     assert!(main.contains("r2 = Call1(fn#0, move r2)\n"), "{main}");
     assert!(main.contains("r2 = Print(r2, newline)\n"), "{main}");
@@ -5277,17 +5303,19 @@ fn the_listing_shows_a_tail_call_as_moves_and_a_jump() {
     assert_eq!(
         down,
         "; loaded: 6 registers, parameters in r2 to r5\n    \
-         0  JumpUnlessIntEqK(r2, 0) -> 4\n    \
+         0  JumpUnlessIntEqK(end r2 if on, 0) -> 4\n    \
          1  Drop(r5)\n    \
          2  r2 = Move(move r4)\n    \
          3  Enter(fn#1)\n    \
-         4  r2 = IntSubK(r2, 1)\n    \
+         4  r2 = IntSubK(end r2, 1)\n    \
          5  r3, r4, r5 = Move3(move r4, move r5, move r3)\n    \
          6  Jump -> 0\n"
     );
     let up = listing.function(1).expect("up is the second");
     assert!(
-        up.ends_with("2  r2 = IntAdd(r2, r3)\n    3  r3 = IntAddK(r3, 1)\n    4  Jump -> 0\n"),
+        up.ends_with(
+            "2  r2 = IntAdd(end r2, r3)\n    3  r3 = IntAddK(end r3, 1)\n    4  Jump -> 0\n"
+        ),
         "{up}"
     );
     let turn = listing.function(2).expect("turn is the third");
@@ -5699,7 +5727,11 @@ fn a_function_may_hold_254_values_at_once() {
     prints(&holds(254), "before\n64262\n");
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let stopped = scarlet_vm::run(&compile(&holds(255)), &mut host, Audit::AtEnd);
-    let Err(Stop::NotBuiltYet(what)) = stopped else {
+    let Err(Stopped {
+        stop: Stop::NotBuiltYet(what),
+        ..
+    }) = stopped
+    else {
         panic!("{stopped:?}");
     };
     let says = "main.wide, which holds more than 254 values at once,";

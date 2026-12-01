@@ -79,19 +79,18 @@ pub(super) fn program(src: &str) -> Program {
 }
 
 /// Load `program` whether or not its counts balance.
-pub(super) fn load(program: &Program, audit: Audit) -> Result<Code, Stop> {
-    load_as(
-        program,
-        &|_, _, _| Ok(()),
-        emit::Extra { count: None, audit },
-    )
+pub(super) fn load(program: &Program, audit: Audit) -> Result<Checked, Stop> {
+    let extra = emit::Extra { count: None, audit };
+    let made = make(program, &|_, _, _| Ok(()), extra)?;
+    Ok(Checked::trust(made.code))
 }
 
 /// [`load`], counted.
 pub(super) fn load_counted(program: &Program, audit: Audit) -> Result<CountedCode, Stop> {
     let mut blocks = Vec::new();
     let count = Some(&mut blocks);
-    let code = load_as(program, &|_, _, _| Ok(()), emit::Extra { count, audit })?;
+    let made = make(program, &|_, _, _| Ok(()), emit::Extra { count, audit })?;
+    let code = Checked::trust(made.code);
     Ok(CountedCode { code, blocks })
 }
 
@@ -148,7 +147,8 @@ impl From<Ins<VReg>> for Step {
 }
 
 /// A function's steps before its values have registers, for a test that writes
-/// them out. `labels` are where each label stands.
+/// them out. `labels` are where each label stands. Each value that nothing gives up ends all the
+/// same.
 pub(super) fn draft(
     values: u32,
     params: u32,
@@ -164,6 +164,7 @@ pub(super) fn draft(
         words: Vec::new(),
         kinds: vec![Some(Makes::Any); values as usize],
         closes_nothing: vec![false; values as usize],
+        late: vec![true; values as usize],
         ints: Ints::Stay,
         closure: ReadsClosure::Nothing,
         misses: Vec::new(),
@@ -200,11 +201,13 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
             tables: d.lists.tables.clone(),
             places: d.lists.places.clone(),
             splits: d.lists.splits.clone(),
+            gone: d.lists.gone.clone(),
         },
         labels: d.labels.clone(),
         values: d.values,
         params: d.params.clone(),
         closes_nothing: d.closes_nothing.clone(),
+        late: d.late.clone(),
         ints: d.ints,
         words: d.words.clone(),
         kinds: d.kinds.clone(),
@@ -229,14 +232,14 @@ pub(super) mod of {
 
     pub(crate) fn constant(dst: u32) -> Ins<VReg> {
         Ins::Const {
-            dst: Dst(VReg(dst)),
+            dst: Dst::fresh(VReg(dst)),
             value: Value::NIL,
         }
     }
 
     pub(crate) fn mv(dst: u32, src: u32) -> Ins<VReg> {
         Ins::Move {
-            dst: Dst(VReg(dst)),
+            dst: Dst::fresh(VReg(dst)),
             src: Arg::shared(VReg(src)),
         }
     }
@@ -244,6 +247,7 @@ pub(super) mod of {
     pub(crate) fn ret(src: u32) -> Ins<VReg> {
         Ins::Ret {
             src: Taken(VReg(src)),
+            gone: Default::default(),
             last: LastReg,
         }
     }
@@ -260,6 +264,7 @@ pub(super) mod of {
         Ins::TailCallValue {
             callee: Arg::shared(VReg(f)),
             args: Args::new(&shared(&[])).expect("room for none"),
+            gone: Default::default(),
             own: OwnRoom,
         }
     }
@@ -274,7 +279,7 @@ pub(super) mod of {
     /// each that is to have one.
     pub(crate) fn open(dsts: [Option<u32>; 2], src: u32) -> Ins<VReg> {
         Ins::Open2 {
-            dsts: dsts.map(|dst| MaybeDst::new(dst.map(VReg))),
+            dsts: Fields::new(&dsts.map(|dst| MaybeDst::new(dst.map(VReg)))).expect("two"),
             src: Taken(VReg(src)),
             ctor: a_ctor(),
         }
@@ -282,7 +287,7 @@ pub(super) mod of {
 
     pub(crate) fn len(dst: u32, src: u32) -> Ins<VReg> {
         Ins::ArrayLen {
-            dst: Dst(VReg(dst)),
+            dst: Dst::fresh(VReg(dst)),
             src: Src(VReg(src)),
         }
     }
@@ -300,36 +305,18 @@ pub(super) mod of {
 
     pub(crate) fn add(dst: u32, a: u32, b: u32) -> Ins<VReg> {
         Ins::IntAdd {
-            dst: Dst(VReg(dst)),
-            a: Src(VReg(a)),
-            b: Src(VReg(b)),
+            dst: Dst::fresh(VReg(dst)),
+            a: Src(VReg(a)).into(),
+            b: Src(VReg(b)).into(),
         }
     }
 
     pub(crate) fn push(dst: u32, rest: u32, item: u32) -> Ins<VReg> {
         Ins::ArrayPush {
-            dst: Dst(VReg(dst)),
+            dst: Dst::fresh(VReg(dst)),
             src: Arg::shared(VReg(rest)),
             item: Arg::shared(VReg(item)),
             end: End::Back,
-        }
-    }
-
-    /// A join that takes the first of `parts` if it may.
-    pub(crate) fn join(dst: u32, parts: &[u32]) -> Ins<VReg> {
-        let parts: Vec<VReg> = parts.iter().copied().map(VReg).collect();
-        Ins::Concat {
-            dst: Dst(VReg(dst)),
-            parts: Joins::asking(&parts, false).expect("a few parts"),
-        }
-    }
-
-    /// An append of `b` to `a` that takes `a` if it may.
-    pub(crate) fn append(dst: u32, a: u32, b: u32) -> Ins<VReg> {
-        Ins::Bits {
-            dst: Dst(VReg(dst)),
-            op: BitsOp::Append,
-            args: Joins::asking(&[a, b].map(VReg), false).expect("two"),
         }
     }
 
@@ -338,7 +325,7 @@ pub(super) mod of {
     pub(crate) fn uncons(head: Option<u32>, tail: u32, src: u32, miss: u32) -> Ins<VReg> {
         Ins::ArrayUncons {
             head: MaybeHit::new(head.map(VReg)),
-            tail: Hit(VReg(tail)),
+            tail: Hit::fresh(VReg(tail)),
             src: Arg::shared(VReg(src)),
             miss: Label(miss),
         }
@@ -359,8 +346,7 @@ pub(super) mod of {
         };
         let elements: Vec<_> = elements.iter().map(hit).collect();
         Ins::ArraySplit {
-            elements: Hits::new(&elements).expect("room for a few"),
-            tail: hit(&tail),
+            to: Hits::new(&elements, hit(&tail)).expect("room for a few"),
             src: Arg::shared(VReg(src)),
             split: Near::new(Split { length, from: 0 }).expect("it is small"),
             miss: Label(miss),
@@ -371,7 +357,7 @@ pub(super) mod of {
     /// continues at `miss`.
     pub(crate) fn write(dst: u32, [src, index, value]: [u32; 3], miss: u32) -> Ins<VReg> {
         Ins::ArraySet {
-            dst: Hit(VReg(dst)),
+            dst: Hit::fresh(VReg(dst)),
             src: Arg::shared(VReg(src)),
             index: Src(VReg(index)),
             value: Arg::shared(VReg(value)),
@@ -415,10 +401,10 @@ pub(super) mod of {
 
     pub(crate) fn call(dst: u32, args: &[u32]) -> Ins<VReg> {
         let args: Vec<VReg> = args.iter().copied().map(VReg).collect();
+        let args = Args::new(&shared(&args)).expect("a few arguments");
         Ins::Call {
-            dst: Dst(VReg(dst)),
             to: super::super::ins::Callee(FuncIdx(0)),
-            args: Args::new(&shared(&args)).expect("a few arguments"),
+            args: Fill::new(Dst::fresh(VReg(dst)), args),
             own: OwnRoom,
         }
     }
@@ -552,8 +538,8 @@ fn a_main_that_reads_captures_is_refused() {
         seen.push(entry.closure);
     }
     seen.sort();
-    let (nothing, itself) = (ReadsClosure::Nothing, ReadsClosure::Itself);
-    assert_eq!(seen, [nothing, nothing, itself, ReadsClosure::Captures]);
+    let nothing = ReadsClosure::Nothing;
+    assert_eq!(seen, [nothing, nothing, nothing, ReadsClosure::Captures]);
 }
 
 /// Every instruction but the first is some function's, and knows which.
@@ -723,4 +709,50 @@ fn the_stdlibs_constructors_are_as_the_vm_needs() {
         abi.tls.is_some(),
     ];
     assert_eq!(there, [true; 7]);
+}
+
+// Tests name a register one way, whatever the field is that has it.
+
+impl<R> From<Src<R>> for IntSrc<R> {
+    fn from(Src(reg): Src<R>) -> IntSrc<R> {
+        IntSrc::kept(reg)
+    }
+}
+
+impl From<Dst<VReg>> for super::ins::CallDst {
+    fn from(dst: Dst<VReg>) -> Self {
+        super::ins::CallDst(dst)
+    }
+}
+
+impl From<Dst<Reg>> for ResultReg {
+    fn from(dst: Dst<Reg>) -> ResultReg {
+        ResultReg::new(dst)
+    }
+}
+
+impl<R: super::ins::Names> Ins<R> {
+    /// Make each register the instruction hands on one it takes, or not, as `moved` says.
+    pub(crate) fn decide(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
+        self.hand_over(lists, &mut |r, _| moved(r));
+    }
+}
+
+impl Ins<Reg> {
+    /// The size of the frame that the instruction calls from or leaves.
+    pub(crate) fn frame(&self) -> Option<Room> {
+        self.own()
+    }
+
+    /// Whether the instruction ends the frame, or makes it another function's.
+    pub(crate) fn ends_frame(&self) -> bool {
+        self.gives_up_all()
+    }
+}
+
+/// No set there is, for a tail call that gives up nothing.
+impl Default for GoneList {
+    fn default() -> GoneList {
+        GoneList(u16::MAX)
+    }
 }

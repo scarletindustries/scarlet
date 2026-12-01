@@ -56,15 +56,20 @@ mod layout;
 mod literals;
 mod live;
 mod moves;
+mod regset;
 mod translate;
+mod verify;
 
 pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
-    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Hands, Hit, HitList, Hits, Ins, IntTable, Joins, Last, Length, Lists, LookList, Looks, Makes,
-    MaybeDst, MaybeHit, Near, Newline, Op, Pc, PlaceList, Reg, Room, Sets, Shared, Split,
-    SplitWide, Src, Table, Taken, WhyId,
+    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList,
+    Elements, EntryPc, Fields, Fill, Gone, GoneList, Hands, Hit, HitList, Hits, Ins, IntSrc,
+    IntTable, Joins, Last, Length, Lists, LookList, Looks, Makes, MaybeDst, MaybeHit, Near,
+    Newline, On, Op, Pc, PlaceList, Reg, ResultReg, Room, Sets, Shared, Split, SplitWide, Src,
+    Table, Taken, WhyId,
 };
+pub(crate) use regset::RegSet;
+pub(crate) use verify::{Checked, Unchecked};
 
 use forms::Forms;
 use literals::Cuts;
@@ -127,6 +132,12 @@ impl Code {
         all.find(|e| (e.pc.index()..e.end.index()).contains(&pc))
     }
 
+    /// The same, when that is not a module's toplevel.
+    pub(crate) fn named_at(&self, pc: usize) -> Option<&Entry> {
+        let mut all = (&self.funcs).into_iter();
+        all.find(|e| (e.pc.index()..e.end.index()).contains(&pc))
+    }
+
     #[cold]
     #[inline(never)]
     pub(crate) fn why(&self, why: WhyId) -> Stop {
@@ -150,22 +161,16 @@ pub(crate) enum Why {
 pub(crate) enum ReadsClosure {
     #[default]
     Nothing,
-    /// The closure as a value. One that runs as none is its function's value.
-    Itself,
     /// A capture, so it has to run as a closure, and a call by name to it is
-    /// refused ([`emit`]).
+    /// refused ([`emit`]). One that reads itself and no capture is its function's value.
     Captures,
 }
 
 impl ReadsClosure {
-    /// Whether the function's frame keeps the closure in a register.
+    /// Whether the function's frame keeps the closure in a register, and so can run only as
+    /// one.
     #[inline(always)]
     pub(crate) fn keeps(self) -> bool {
-        self != ReadsClosure::Nothing
-    }
-
-    /// Whether the function can run only as a closure.
-    fn needs_one(self) -> bool {
         self == ReadsClosure::Captures
     }
 }
@@ -190,7 +195,7 @@ pub(crate) struct Entry {
 /// ran ([`load_counted`]).
 pub(crate) struct CountedCode {
     /// The program, with an [`Ins::Count`] at the head of every basic block.
-    pub(crate) code: Code,
+    pub(crate) code: Checked,
     /// The kinds of the instructions in each block, by the number the
     /// block's `Count` holds.
     pub(crate) blocks: Vec<Box<[Op]>>,
@@ -199,7 +204,7 @@ pub(crate) struct CountedCode {
 /// Load `program` for a run that checks its heap when `audit` says. One that
 /// is to check before every instruction gets an [`Ins::Audit`] in front of
 /// each, and any other gets none.
-pub(crate) fn load(program: Verified<'_>, audit: Audit) -> Result<Code, Stop> {
+pub(crate) fn load(program: Verified<'_>, audit: Audit) -> Result<Checked, Stop> {
     let extra = emit::Extra { count: None, audit };
     load_as(program.program(), &recheck(program), extra)
 }
@@ -226,7 +231,26 @@ fn recheck(
     move |f, body, core| program.in_place_of(f, body, core)
 }
 
-fn load_as(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Result<Code, Stop> {
+fn load_as(
+    program: &Program,
+    recheck: Recheck<'_>,
+    extra: emit::Extra<'_>,
+) -> Result<Checked, Stop> {
+    let maps = extra.audits_each();
+    let made = make(program, recheck, extra)?;
+    verify::check(made, maps)
+}
+
+/// A program's instructions before they are checked, and what they were made from.
+struct Made {
+    code: Code,
+    funcs: TiVec<FuncIdx, Fitted>,
+    toplevels: Vec<Fitted>,
+    /// Where those are, the functions first.
+    laid: Vec<emit::Laid>,
+}
+
+fn make(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Result<Made, Stop> {
     let full = |_| Stop::broken(Broken::TooManyFunctions);
     let source = &Source::new(program)?;
     let mut tables = Tables::default();
@@ -243,13 +267,13 @@ fn load_as(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> R
         toplevels.push(fit(recheck, source, f, None, &mut tables)?);
     }
     if let Some(main) = program.main.and_then(|main| funcs.get(main))
-        && main.body.closure.needs_one()
+        && main.body.closure.keeps()
     {
         return Err(main.called_by_name());
     }
     let placed = emit::emit(&funcs, &toplevels, extra)?;
     let empty = Empty::new(&mut tables.frozen).map_err(|_| Stop::ProgramTooLong)?;
-    Ok(Code {
+    let code = Code {
         ins: placed.ins,
         lists: placed.lists,
         frozen: tables.frozen.finish(),
@@ -263,6 +287,12 @@ fn load_as(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> R
         names,
         abi: source.abi,
         empty,
+    };
+    Ok(Made {
+        code,
+        funcs,
+        toplevels,
+        laid: placed.laid,
     })
 }
 

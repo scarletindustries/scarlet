@@ -541,7 +541,8 @@ impl std::fmt::Debug for Assigned {
 
 fn kind(step: &Step) -> &'static str {
     match step {
-        Step::Ins(ins) => ins.op().name(),
+        // One whose operands are in a list does the same.
+        Step::Ins(ins) => ins.op().name().trim_end_matches("Wide"),
         Step::TailCall { .. } => "tail call",
     }
 }
@@ -616,43 +617,6 @@ fn a_jump_over_nothing_is_left_out() {
     let (kinds, labels) = left(draft(2, 1, ins, &[2]));
     assert_eq!(kinds, ["Jump", "ArrayLen", "Ret"]);
     assert_eq!(labels, [2]);
-}
-
-/// A set of registers knows what is in it, and gives them from the highest down.
-#[test]
-fn a_set_of_registers_gives_the_highest_first() {
-    let mut set = RegSet::default();
-    let regs = [255u8, 192, 191, 128, 127, 64, 63, 1, 0];
-    for r in regs {
-        assert!(!set.has(Reg(r)));
-        set.add(Reg(r));
-        assert!(set.has(Reg(r)));
-    }
-    set.remove(Reg(64));
-    set.remove(Reg(65));
-    let mut more = RegSet::default();
-    more.add(Reg(70));
-    set.add_all(&more);
-    let mut down = Vec::new();
-    while let Some(Reg(r)) = set.take_highest() {
-        down.push(r);
-    }
-    assert_eq!(down, [255, 192, 191, 128, 127, 70, 63, 1, 0]);
-    assert!((0..=u8::MAX).all(|r| !set.has(Reg(r))));
-}
-
-#[test]
-fn the_lowest_free_register_is_found_at_every_word() {
-    for n in [0u8, 1, 63, 64, 127, 128, 191, 192, 254] {
-        let mut taken = RegSet::default();
-        (0..n).for_each(|r| taken.add(Reg(r)));
-        assert_eq!(taken.lowest_free(), usize::from(n));
-        taken.add(Reg(n));
-        assert_eq!(taken.lowest_free(), usize::from(n) + 1);
-    }
-    let mut all = RegSet::default();
-    (0..=u8::MAX).for_each(|r| all.add(Reg(r)));
-    assert_eq!(all.lowest_free(), 256);
 }
 
 /// What a register holds, as far as the code before it says on every path.
@@ -788,9 +752,9 @@ fn wrong_register(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
                 return;
             };
             // A drop that is left out does nothing, and the register may be
-            // another value's by then. A return gives up every register.
+            // another value's by then. What is written there says that it gives it up.
             if role == Role::Drop && idle[i] {
-                if returns_soon(d, idle, i, v) {
+                if d.late[v.0 as usize] || returns_soon(d, idle, i, v) {
                     return;
                 }
                 for (r, held) in now.iter() {
@@ -801,14 +765,14 @@ fn wrong_register(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
                 return;
             }
             match role {
-                Role::Write | Role::WriteOnHit => written.push((r, v)),
+                Role::Write { .. } | Role::WriteOnHit { .. } => written.push((r, v)),
                 Role::Drop => {
                     if now.get(&r).is_none_or(|h| h.value() != v) {
                         wrong = Some(format!("{i} drops {v:?} in r{r}: {now:?}"));
                     }
                     taken.push((r, v));
                 }
-                Role::Look | Role::Share | Role::Pass { .. } | Role::Take => {
+                Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take => {
                     if now.get(&r) != Some(&Holds::Value(v)) {
                         wrong = Some(format!("{i} reads {v:?} in r{r}: {now:?}"));
                     }
@@ -859,7 +823,7 @@ fn wrong_jump(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
                     at = labels[to.0 as usize];
                     continue;
                 }
-                Step::Ins(Ins::Move { dst, src }) if reg(dst.0) == reg(src.reg) => {}
+                Step::Ins(Ins::Move { dst, src }) if reg(dst.reg) == reg(src.reg) => {}
                 _ if idle(at) => {}
                 step => out.push(kind(step)),
             }
@@ -880,6 +844,18 @@ fn wrong_jump(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
     let before = follow(&d.steps, &|i| idle[i], &d.labels, 0);
     let now = follow(&f.steps, &|_| false, &f.labels, 0);
     (before != now).then(|| format!("the start led to {before:?} and leads to {now:?}"))
+}
+
+/// Whether each step of what was [`settle`]d does nothing with these registers.
+fn idle(held: &Held, regs: &[Option<Reg>]) -> Vec<bool> {
+    let mut idle = held.idle.clone();
+    let reg = |v: VReg| regs[v.0 as usize];
+    for drop in &held.overwritten {
+        if reg(drop.dropped) == reg(drop.written) {
+            idle[drop.step] = true;
+        }
+    }
+    idle
 }
 
 /// Check every register given to `d`. Gives how many registers that is, or

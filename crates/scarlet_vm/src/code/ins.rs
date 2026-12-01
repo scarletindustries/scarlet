@@ -7,7 +7,10 @@
 //! values registers turns one into the other ([`Place`]).
 //!
 //! Each field's type says what the instruction does with it. A [`Dst`] is
-//! written, a [`Src`] is only looked at, and a [`Taken`] is emptied. So there
+//! written, a [`Src`] is only looked at, and a [`Taken`] is emptied. Where a value ends
+//! at an instruction that has no other use for it, a bit beside the register says so: an
+//! [`IntSrc`] that ends where it is looked at, and a [`Dst`] that is written over what ends
+//! there. So there
 //! is one list of the registers an instruction names and of what happens to
 //! each, which is the fields themselves ([`Ins::operands`]). Liveness, register
 //! allocation and the listing all read it. The interpreter has a method for
@@ -30,12 +33,13 @@ use crate::value::{Float, SmallInt, Tag, Value};
 mod fields;
 
 pub(crate) use fields::{
-    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Hands, Hit, HitList, Hits, IntTable, Joins, Last, Length, Lists, LookList, Looks, MaybeDst,
-    MaybeHit, Names, Near, Newline, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets,
-    Shared, Split, SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
+    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList,
+    Elements, EntryPc, Fields, Fill, Gone, GoneList, Hands, Hit, HitList, Hits, IntSrc, IntTable,
+    Joins, Last, Length, Lists, LookList, Looks, MaybeDst, MaybeHit, Names, Near, Newline, On,
+    Part, Pc, Place, PlaceList, Places, Reg, ResultReg, Role, Room, Sets, Shared, Split, SplitWide,
+    Src, Table, Taken, Unplaced, VReg, WhyId,
 };
-pub(super) use fields::{Callee, Label, LastReg, OwnEntry, OwnRoom};
+pub(super) use fields::{CallDst, Callee, Label, LastReg, OwnEntry, OwnRoom, RetGives, TailGives};
 
 /// Declares [`Ins`] and everything that is one case for each of its kinds. An
 /// instruction is added here and in the interpreter's `match`, and nowhere
@@ -98,17 +102,40 @@ macro_rules! instructions {
                 }
             }
 
-            /// Make each register the instruction hands on one it takes, or
-            /// one it shares, as `moved` says. They come in the order
+            /// Make each register the instruction hands on one it takes, or one it shares, as
+            /// `moved` says of it and of which of the two it was. They come in the order
             /// [`Self::operands`] has them.
-            pub(crate) fn decide(
+            pub(crate) fn hand_over(
                 &mut self,
                 lists: &mut Lists<R>,
-                moved: &mut impl FnMut(R) -> bool,
+                moved: &mut impl FnMut(R, bool) -> bool,
             ) {
                 match self {
                     $(Ins::$name $({ $($field),* })? => {
-                        $($(Part::<R>::decide($field, lists, moved);)*)?
+                        $($(Part::<R>::hand_over($field, lists, moved);)*)?
+                    })*
+                }
+            }
+
+            /// Say of each register the instruction writes whether it is written over, as
+            /// `over` does.
+            pub(super) fn say_over(
+                &mut self,
+                lists: &mut Lists<R>,
+                over: &mut impl FnMut(R) -> bool,
+            ) {
+                match self {
+                    $(Ins::$name $({ $($field),* })? => {
+                        $($(Part::<R>::write_over($field, lists, over);)*)?
+                    })*
+                }
+            }
+
+            /// Call `f` with each Int it looks at that has a bit for where it ends.
+            pub(super) fn int_sources(&mut self, f: &mut impl FnMut(&mut IntSrc<R>)) {
+                match self {
+                    $(Ins::$name $({ $($field),* })? => {
+                        $($(Part::<R>::int_sources($field, f);)*)?
                     })*
                 }
             }
@@ -189,28 +216,28 @@ instructions! {
     // operator holds the first. Not every operator has one of each. `>` and
     // `>=` of two registers are `<` and `<=` with the registers swapped. A
     // comparison gives a Bool.
-    IntAdd { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntSub { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntMul { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntDiv { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntRem { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntAddK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntSubK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntMulK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntDivK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntRemK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntRSubK { dst: Dst<R>, k: SmallInt, a: Src<R> },
-    IntEq { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntNe { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntLt { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntLe { dst: Dst<R>, a: Src<R>, b: Src<R> },
-    IntEqK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntNeK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntLtK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntLeK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntGtK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntGeK { dst: Dst<R>, a: Src<R>, k: SmallInt },
-    IntNeg { dst: Dst<R>, a: Src<R> },
+    IntAdd { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntSub { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntMul { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntDiv { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntRem { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntAddK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntSubK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntMulK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntDivK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntRemK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntRSubK { dst: Dst<R>, k: SmallInt, a: IntSrc<R> },
+    IntEq { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntNe { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntLt { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntLe { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
+    IntEqK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntNeK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntLtK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntLeK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntGtK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntGeK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntNeg { dst: Dst<R>, a: IntSrc<R> },
     FloatAdd { dst: Dst<R>, a: Src<R>, b: Src<R> },
     FloatSub { dst: Dst<R>, a: Src<R>, b: Src<R> },
     FloatMul { dst: Dst<R>, a: Src<R>, b: Src<R> },
@@ -230,7 +257,7 @@ instructions! {
     FloatGeK { dst: Dst<R>, a: Src<R>, k: Float },
     FloatNeg { dst: Dst<R>, a: Src<R> },
     /// The Float nearest the Int in `a`.
-    FloatFromInt { dst: Dst<R>, a: Src<R> },
+    FloatFromInt { dst: Dst<R>, a: IntSrc<R> },
     /// An operator whose operands were only known to be "a number" when the
     /// program compiled. It does Int or Float arithmetic, picked when it
     /// runs, and `+` of two strings.
@@ -258,7 +285,7 @@ instructions! {
     Ctor7 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 7] },
     Ctor8 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 8] },
     /// The same, for a constructor that shares a field.
-    Ctor { dst: Dst<R>, ctor: Ctor, fields: Args<R, 8> },
+    Ctor { ctor: Ctor, fields: Fill<R, 8> },
     CtorWide { dst: Dst<R>, ctor: Ctor, fields: ArgList },
     /// A constructor with other values at some of its fields, as `sets` says.
     /// When it is taken and nothing else holds its cell, the values are written
@@ -275,14 +302,14 @@ instructions! {
     /// is freed, and a field that nothing reads, which has no register, is given
     /// up. The constructor is `ctor`, as the test in front found. One with a
     /// number at its end has that many fields.
-    Open1 { dsts: [MaybeDst<R>; 1], src: Taken<R>, ctor: Ctor },
-    Open2 { dsts: [MaybeDst<R>; 2], src: Taken<R>, ctor: Ctor },
-    Open3 { dsts: [MaybeDst<R>; 3], src: Taken<R>, ctor: Ctor },
-    Open4 { dsts: [MaybeDst<R>; 4], src: Taken<R>, ctor: Ctor },
-    Open5 { dsts: [MaybeDst<R>; 5], src: Taken<R>, ctor: Ctor },
-    Open6 { dsts: [MaybeDst<R>; 6], src: Taken<R>, ctor: Ctor },
-    Open7 { dsts: [MaybeDst<R>; 7], src: Taken<R>, ctor: Ctor },
-    Open8 { dsts: [MaybeDst<R>; 8], src: Taken<R>, ctor: Ctor },
+    Open1 { dsts: Fields<R, 1>, src: Taken<R>, ctor: Ctor },
+    Open2 { dsts: Fields<R, 2>, src: Taken<R>, ctor: Ctor },
+    Open3 { dsts: Fields<R, 3>, src: Taken<R>, ctor: Ctor },
+    Open4 { dsts: Fields<R, 4>, src: Taken<R>, ctor: Ctor },
+    Open5 { dsts: Fields<R, 5>, src: Taken<R>, ctor: Ctor },
+    Open6 { dsts: Fields<R, 6>, src: Taken<R>, ctor: Ctor },
+    Open7 { dsts: Fields<R, 7>, src: Taken<R>, ctor: Ctor },
+    Open8 { dsts: Fields<R, 8>, src: Taken<R>, ctor: Ctor },
     OpenWide { dsts: DstList, src: Taken<R>, ctor: Ctor },
     /// Gives up the reference in `reg` now, where the compiler says that it ends.
     Drop { reg: Dead<R> },
@@ -293,40 +320,39 @@ instructions! {
     /// how far above it the callee's frame starts. One with a number at its
     /// end has that many arguments and takes each of them, so it has nothing to
     /// share ([`Ins::taking`]).
-    Call0 { dst: Dst<R>, own: R::Own, to: R::Entry },
-    Call1 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R> },
-    Call2 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R> },
-    Call3 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R>, c: Taken<R> },
+    Call0 { dst: R::ResultReg, own: R::Own, to: R::Entry },
+    Call1 { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Taken<R> },
+    Call2 { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R> },
+    Call3 { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R>, c: Taken<R> },
     /// The same, for a call that shares an argument.
-    Call1Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R> },
-    Call2Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R> },
-    Call3Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R>, c: Arg<R> },
-    Call { dst: Dst<R>, own: R::Own, to: R::Entry, args: Args<R, 6> },
-    CallWide { dst: Dst<R>, own: R::Own, to: R::Entry, args: ArgList },
+    Call1Share { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Arg<R> },
+    Call2Share { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R> },
+    Call3Share { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R>, c: Arg<R> },
+    Call { own: R::Own, to: R::Entry, args: Fill<R, 6> },
+    CallWide { dst: R::ResultReg, own: R::Own, to: R::Entry, args: ArgList },
     /// A call to the function running now, as the same closure. One that keeps
     /// no closure is called by name.
-    CallSelf { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: Args<R, 6> },
-    CallSelfWide { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: ArgList },
+    CallSelf { own: R::Own, to: R::OwnEntry, args: Fill<R, 6> },
+    CallSelfWide { dst: R::ResultReg, own: R::Own, to: R::OwnEntry, args: ArgList },
     /// A call to the function value in `callee`, with or without captures.
-    CallValue { dst: Dst<R>, callee: Arg<R>, own: R::Own, args: Args<R, 6> },
-    CallValueWide { dst: Dst<R>, callee: Arg<R>, own: R::Own, args: ArgList },
-    TailCallValue { callee: Arg<R>, args: Args<R, 6>, own: R::Own } => ends,
-    TailCallValueWide { callee: Arg<R>, args: ArgList, own: R::Own } => ends,
+    CallValue { dst: R::ResultReg, callee: Arg<R>, own: R::Own, args: Args<R, 6> },
+    CallValueWide { dst: R::ResultReg, callee: Arg<R>, own: R::Own, args: ArgList },
+    TailCallValue { callee: Arg<R>, args: Args<R, 6>, gone: R::GoneList, own: R::Own } => ends,
+    TailCallValueWide { callee: Arg<R>, args: ArgList, gone: R::GoneList, own: R::Own } => ends,
     /// A new closure cell running `func` over `captures`. A function with no
     /// captures needs no cell, so it is an [`Ins::Const`] instead.
-    Closure { dst: Dst<R>, func: FuncIdx, captures: Args<R, 8> },
+    Closure { func: FuncIdx, captures: Fill<R, 8> },
     ClosureWide { dst: Dst<R>, func: FuncIdx, captures: ArgList },
     /// Capture `index` of the closure running now.
     GetCapture { dst: Dst<R>, index: u32 },
-    /// The closure running now, as a value. `this` is its function, for when
-    /// it runs as a plain function, with no closure cell.
-    GetSelf { dst: Dst<R>, this: FuncIdx },
-    /// The value in `src`, for the caller. The registers from the first
-    /// parameter to `last` are given up.
-    Ret { src: Taken<R>, last: R::Last } => ends,
+    /// The closure running now, as a value.
+    GetSelf { dst: Dst<R> },
+    /// The value in `src`, for the caller. The registers in `gone` are given up. Those from
+    /// the first parameter to `last` are swept for any other that holds a cell.
+    Ret { src: Taken<R>, gone: R::Gone, last: R::Last } => ends,
     /// [`Ins::Ret`], for a function that keeps the closure it runs as, which is
     /// given up after the rest.
-    RetClosure { src: Taken<R>, last: R::Last } => ends,
+    RetClosure { src: Taken<R>, gone: R::Gone, last: R::Last } => ends,
     Jump { to: R::To } => ends,
     /// Go on as the function at `to`, in this frame. Its arguments are in its
     /// parameters, and no other register holds a cell. It is how a tail call to
@@ -336,16 +362,16 @@ instructions! {
     JumpIfFalse { cond: Src<R>, to: R::To },
     // Continue at `to` unless a comparison holds, for an `if` on a comparison
     // nothing else reads. Each is the comparison above with its name.
-    JumpUnlessIntEq { a: Src<R>, b: Src<R>, to: R::To },
-    JumpUnlessIntNe { a: Src<R>, b: Src<R>, to: R::To },
-    JumpUnlessIntLt { a: Src<R>, b: Src<R>, to: R::To },
-    JumpUnlessIntLe { a: Src<R>, b: Src<R>, to: R::To },
-    JumpUnlessIntEqK { a: Src<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntNeK { a: Src<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntLtK { a: Src<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntLeK { a: Src<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntGtK { a: Src<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntGeK { a: Src<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntEq { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
+    JumpUnlessIntNe { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
+    JumpUnlessIntLt { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
+    JumpUnlessIntLe { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
+    JumpUnlessIntEqK { a: IntSrc<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntNeK { a: IntSrc<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntLtK { a: IntSrc<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntLeK { a: IntSrc<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntGtK { a: IntSrc<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntGeK { a: IntSrc<R>, k: SmallInt, to: R::To },
     JumpUnlessFloatLt { a: Src<R>, b: Src<R>, to: R::To },
     JumpUnlessFloatLe { a: Src<R>, b: Src<R>, to: R::To },
     JumpUnlessFloatLtK { a: Src<R>, k: Float, to: R::To },
@@ -419,13 +445,7 @@ instructions! {
     /// Some elements of the array in `src`, which has the length that `split` says, and
     /// the array of what is behind those that it counts. An array of another length is
     /// a miss, as for [`Ins::ArrayUncons`].
-    ArraySplit {
-        elements: Hits<R, 4>,
-        tail: MaybeHit<R>,
-        src: Arg<R>,
-        split: Near,
-        miss: R::To,
-    },
+    ArraySplit { to: Hits<R, 4>, src: Arg<R>, split: Near, miss: R::To },
     ArraySplitWide { elements: HitList, tail: MaybeHit<R>, src: Arg<R>, miss: R::To },
     /// `[..a, ..b]`. It runs again for as long as there is more to join than one step does,
     /// with what is left in `a` and `b`. Either may change in place.
@@ -469,12 +489,13 @@ impl<R: Names> Ins<R> {
             };
             return two.or_else(three);
         }
-        if let Ins::Ctor { dst, ctor, fields } = *self {
+        if let Ins::Ctor { ctor, fields } = *self {
+            let dst = fields.dst();
             // The one of these with as many fields.
             macro_rules! one_of {
                 ($($name:ident)*) => {
                     None$(.or_else(|| {
-                        fields.taken().map(|fields| Ins::$name { dst, ctor, fields })
+                        fields.args().taken().map(|fields| Ins::$name { dst, ctor, fields })
                     }))*
                 };
             }
@@ -507,6 +528,96 @@ impl<R: Names> Ins<R> {
                 b,
                 c,
             });
+        }
+        None
+    }
+}
+
+impl Ins<VReg> {
+    /// Say that the Int in `v` ends at this instruction on the ways that `on` says, where it
+    /// looks at it. `false` when it has no bit for that.
+    pub(super) fn end_int(&mut self, v: VReg, on: On) -> bool {
+        let mut left = 0u32;
+        self.int_sources(&mut |int| left = left.saturating_add(u32::from(int.reg == v)));
+        let looks = left > 0;
+        // The last that names it, because the others are still to be read.
+        self.int_sources(&mut |int| {
+            if int.reg == v {
+                left = left.saturating_sub(1);
+                if left == 0 {
+                    int.ends = Some(match int.ends {
+                        None => on,
+                        Some(has) if has == on => on,
+                        Some(_) => On::Every,
+                    });
+                }
+            }
+        });
+        looks
+    }
+}
+
+/// The function that an instruction runs, when it names one.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Calls {
+    /// This one, and it goes on when that is done.
+    Named(EntryPc),
+    /// Its own, as the same closure, and then it goes on.
+    Own(EntryPc),
+    /// This one, in its own place.
+    Enters(EntryPc),
+}
+
+impl Ins<Reg> {
+    pub(super) fn callee(&self) -> Option<Calls> {
+        if let Ins::Call0 { to, .. }
+        | Ins::Call1 { to, .. }
+        | Ins::Call2 { to, .. }
+        | Ins::Call3 { to, .. }
+        | Ins::Call1Share { to, .. }
+        | Ins::Call2Share { to, .. }
+        | Ins::Call3Share { to, .. }
+        | Ins::Call { to, .. }
+        | Ins::CallWide { to, .. } = *self
+        {
+            return Some(Calls::Named(to));
+        }
+        if let Ins::CallSelf { to, .. } | Ins::CallSelfWide { to, .. } = *self {
+            return Some(Calls::Own(to));
+        }
+        if let Ins::Enter { to } = *self {
+            return Some(Calls::Enters(to));
+        }
+        None
+    }
+
+    /// The size that a call or the end of a frame has of its frame.
+    pub(super) fn own(&self) -> Option<Room> {
+        if let Ins::Call0 { own, .. }
+        | Ins::Call1 { own, .. }
+        | Ins::Call2 { own, .. }
+        | Ins::Call3 { own, .. }
+        | Ins::Call1Share { own, .. }
+        | Ins::Call2Share { own, .. }
+        | Ins::Call3Share { own, .. }
+        | Ins::Call { own, .. }
+        | Ins::CallWide { own, .. }
+        | Ins::CallSelf { own, .. }
+        | Ins::CallSelfWide { own, .. }
+        | Ins::CallValue { own, .. }
+        | Ins::CallValueWide { own, .. }
+        | Ins::TailCallValue { own, .. }
+        | Ins::TailCallValueWide { own, .. } = *self
+        {
+            return Some(own);
+        }
+        None
+    }
+
+    /// The last register of the frame, as a return has it.
+    pub(super) fn last(&self) -> Option<Last> {
+        if let Ins::Ret { last, .. } | Ins::RetClosure { last, .. } = *self {
+            return Some(last);
         }
         None
     }
@@ -661,6 +772,14 @@ impl<R: Names> Ins<R> {
     /// no longer than its reader, and is in front of every other return.
     pub(super) fn waits(&self) -> bool {
         matches!(self, Ins::Builtin { intrinsic, .. } if intrinsic.waits())
+    }
+
+    /// Whether what the instruction writes is what it reads.
+    pub(super) fn moves(&self) -> bool {
+        matches!(
+            self,
+            Ins::Move { .. } | Ins::Move2 { .. } | Ins::Move3 { .. }
+        )
     }
 
     /// Whether the instruction takes a cell apart.

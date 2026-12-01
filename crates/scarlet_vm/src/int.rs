@@ -13,7 +13,7 @@ use crate::binary;
 use crate::digits::{self, Base, Digits};
 use crate::heap::{Cell, Fault, Heap, Kind};
 use crate::ops::{Arith, Compare};
-use crate::stop::{Broken, Missing, Stop, fault};
+use crate::stop::{BadProgram, Broken, Stop, fault};
 use crate::text;
 use crate::value::{SmallInt, Value, View};
 
@@ -42,7 +42,7 @@ pub(crate) fn fast_neg(a: SmallInt) -> Option<Value> {
 }
 
 /// The Int `v` holds.
-pub(crate) fn read(heap: &Heap, v: Value) -> Result<Int, Stop> {
+pub(crate) fn read(heap: &Heap, v: Value) -> Result<Int, BadProgram> {
     match v.view() {
         View::Int(n) => Ok(Int::Small(n)),
         View::Cell(cell) if heap.is(cell, Kind::BigInt) => Ok(Int::Big(heap.read_big_int(cell))),
@@ -53,7 +53,7 @@ pub(crate) fn read(heap: &Heap, v: Value) -> Result<Int, Stop> {
         | View::Func(_)
         | View::Cell(_)
         | View::Nullary(_)
-        | View::Frozen(_)) => Err(Stop::missing(Missing::IntOperation(v))),
+        | View::Frozen(_)) => Err(Broken::IntOperation(v).into()),
     }
 }
 
@@ -83,19 +83,25 @@ pub(crate) fn neg(heap: &mut Heap, x: Value) -> Result<Value, Stop> {
 }
 
 /// Whether `x op y` holds, on Ints of any size.
+#[inline(always)]
+pub(crate) fn compare(heap: &Heap, op: Compare, x: Value, y: Value) -> Result<bool, BadProgram> {
+    match (bigint::wide(heap, x), bigint::wide(heap, y)) {
+        (Some(a), Some(b)) => Ok(op.holds(a.cmp(&b))),
+        (Some(_) | None, _) => compare_long(heap, op, x, y),
+    }
+}
+
+/// [`compare`] of an Int of several words.
 #[cold]
 #[inline(never)]
-pub(crate) fn compare(heap: &Heap, op: Compare, x: Value, y: Value) -> Result<bool, Stop> {
-    let order = match (bigint::wide(heap, x), bigint::wide(heap, y)) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        _ => read(heap, x)?.big().cmp(&read(heap, y)?.big()),
-    };
+fn compare_long(heap: &Heap, op: Compare, x: Value, y: Value) -> Result<bool, BadProgram> {
+    let order = read(heap, x)?.big().cmp(&read(heap, y)?.big());
     Ok(op.holds(order))
 }
 
 /// The Float nearest an Int of any size. One too large stops at the largest
 /// Float.
-pub(crate) fn to_float(heap: &Heap, x: Value) -> Result<Value, Stop> {
+pub(crate) fn to_float(heap: &Heap, x: Value) -> Result<Value, BadProgram> {
     Ok(Value::float(match x.small_int() {
         Some(n) => n as f64,
         None => match bigint::big_word(heap, x) {

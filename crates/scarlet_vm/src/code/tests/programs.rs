@@ -3,7 +3,7 @@
 
 use scarlet_ir::core_ir::{FuncIdx, LoweredFn, Program, verify};
 
-use super::super::ins::{Ins, Makes, Role, VReg};
+use super::super::ins::{Makes, Role, VReg};
 use super::super::live::settle;
 use super::super::translate::{Draft, Ints, Step, translate};
 use super::super::{Atom, CoreExpr, CoreFn, Cuts, Source, Tables, literals};
@@ -55,7 +55,7 @@ pub(super) fn each_draft(
 
 /// Give `each` every program in the repository that is one file, with its name,
 /// and the one of [`SHAPES`].
-pub(super) fn every_program(each: &mut impl FnMut(&Program, &str)) {
+pub(in super::super) fn every_program(each: &mut impl FnMut(&Program, &str)) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for dir in ["examples", "crates/scarlet/tests/programs"] {
@@ -199,56 +199,37 @@ fn taken(d: &Draft) -> Vec<Vec<(VReg, bool)>> {
         let mut all = Vec::new();
         step.operands(&d.lists, &mut |v, role| match role {
             Role::Take | Role::Pass { moved: true } => all.push((v, true)),
-            Role::Look | Role::Share | Role::Pass { moved: false } => all.push((v, false)),
-            Role::Drop | Role::Write | Role::WriteOnHit => {}
+            Role::Look | Role::End(_) | Role::Share | Role::Pass { moved: false } => {
+                all.push((v, false))
+            }
+            Role::Drop | Role::Write { .. } | Role::WriteOnHit { .. } => {}
         });
         all
     };
     d.steps.iter().map(operands).collect()
 }
 
-/// What the compiler says of each operand that hands a value on is what the loader finds out
-/// again, in every function. There is one thing that the compiler does not see: a number that
-/// the program spells is held by the instructions behind that read it, so what reads it last
-/// by its register takes it. A tail call takes each of its operands, and its moves are made
-/// later.
+/// The loader hands on what has a count as the compiler says, in every function.
 #[test]
 fn the_loader_takes_what_the_compiler_gives() {
-    let (mut given, mut copied, mut spelt) = (0, 0, 0);
+    let (mut given, mut copied) = (0, 0);
     every_draft(&mut |mut d, what| {
         let marks = taken(&d);
-        let mut constants = Vec::new();
-        for step in &d.steps {
-            if let Step::Ins(Ins::Const { dst, .. }) = step {
-                constants.push(dst.0);
-            }
-        }
         if settle(&mut d).is_err() {
             return false;
         }
-        for ((marks, found), step) in marks.iter().zip(taken(&d)).zip(&d.steps) {
-            if matches!(step, Step::TailCall { .. }) {
-                continue;
-            }
+        for (marks, found) in marks.iter().zip(taken(&d)) {
             assert_eq!(marks.len(), found.len(), "{what}");
             for ((v, mark), (w, found)) in marks.iter().zip(found) {
                 assert_eq!(*v, w, "{what}");
-                let counted = d.kinds[v.0 as usize] != Some(Makes::NoCell);
-                if !counted {
-                    continue;
+                if d.kinds[v.0 as usize] != Some(Makes::NoCell) {
+                    assert_eq!(*mark, found, "{what}: {v:?}");
+                    given += usize::from(found);
+                    copied += usize::from(!found);
                 }
-                let constant = constants.contains(v);
-                spelt += usize::from(*mark != found);
-                assert!(
-                    *mark == found || constant && found,
-                    "{what}: {v:?} {step:?}"
-                );
-                given += usize::from(found);
-                copied += usize::from(!found);
             }
         }
         true
     });
-    assert!(given > 20_000 && copied > 20_000, "{given} {copied}");
-    assert!((1..20).contains(&spelt), "{spelt}");
+    assert!(given > 20_000 && copied > 15_000, "{given} {copied}");
 }

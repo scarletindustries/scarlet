@@ -1,11 +1,17 @@
 //! What we tell someone when a run stops before its program finishes. `scarlet run` and the
 //! REPL share this wording.
 
-use scarlet_vm::Stop;
+use scarlet_vm::{Stop, Stopped};
 
-/// Says why `stop` ended the run, or `None` when there is nothing to say. Closed output, like a
-/// pipe into `head`, means the reader has left, and that isn't a failure.
-pub fn message(stop: &Stop) -> Option<String> {
+/// Says why `stopped` ended the run and which functions it was in, or `None` when there is nothing
+/// to say. Closed output, like a pipe into `head`, means the reader has left, and that isn't a
+/// failure.
+pub fn message(stopped: &Stopped) -> Option<String> {
+    let why = why(&stopped.stop)?;
+    Some(format!("{why}{}", stopped.trace))
+}
+
+fn why(stop: &Stop) -> Option<String> {
     match stop {
         Stop::OutputClosed => None,
         Stop::NotBuiltYet(what) => Some(format!("cannot run: the new VM does not run {what} yet")),

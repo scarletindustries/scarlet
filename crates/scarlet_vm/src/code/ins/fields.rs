@@ -8,6 +8,8 @@ use scarlet_ir::intrinsic::Intrinsic;
 
 use super::Makes;
 use crate::array::End;
+use crate::code::RegSet;
+use crate::frame::FIRST;
 use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
@@ -34,6 +36,12 @@ pub(crate) trait Names: Copy + PartialEq + fmt::Debug {
     type Own: Part<Self> + fmt::Debug;
     /// The last of them.
     type Last: Part<Self> + fmt::Debug;
+    /// Where the result of a call goes.
+    type ResultReg: Part<Self> + fmt::Debug;
+    /// What a return gives up.
+    type Gone: Part<Self> + fmt::Debug;
+    /// What a tail call of a function value gives up.
+    type GoneList: Part<Self> + fmt::Debug;
     /// What fills a place for an operand that an instruction does not use.
     const UNUSED: Self;
     /// What is no register an instruction writes. The loader gives no value
@@ -47,6 +55,9 @@ impl Names for VReg {
     type OwnEntry = OwnEntry;
     type Own = OwnRoom;
     type Last = LastReg;
+    type ResultReg = CallDst;
+    type Gone = RetGives;
+    type GoneList = TailGives;
     const UNUSED: VReg = VReg(0);
     const NONE: VReg = VReg(u32::MAX);
 }
@@ -57,6 +68,9 @@ impl Names for Reg {
     type OwnEntry = EntryPc;
     type Own = Room;
     type Last = Last;
+    type ResultReg = ResultReg;
+    type Gone = Gone;
+    type GoneList = GoneList;
     const UNUSED: Reg = Reg(0);
     const NONE: Reg = Reg(0);
 }
@@ -102,7 +116,7 @@ pub(crate) struct OwnRoom;
 pub(crate) struct LastReg;
 
 /// A frame's last register.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Last(pub(crate) Reg);
 
 /// How many registers a frame has, the two that are for its link and its
@@ -111,6 +125,9 @@ pub(crate) struct Last(pub(crate) Reg);
 pub(crate) struct Room(pub(crate) u16);
 
 impl Room {
+    /// As many as there are in a window.
+    pub(crate) const WHOLE: Room = Room(256);
+
     /// The last of them. A frame has no more than a window of them
     /// (`super::alloc`).
     pub(crate) fn last(self) -> Last {
@@ -134,6 +151,8 @@ impl Room {
 pub(crate) enum Role {
     /// Reads it, and leaves it as it was.
     Look,
+    /// Reads it, and gives up the reference it holds on some way on from here.
+    End(On),
     /// Reads it and adds a reference to what it holds, for somewhere new.
     Share,
     /// Hands what it holds on. When `moved` the reference goes too and the
@@ -143,10 +162,63 @@ pub(crate) enum Role {
     Take,
     /// Gives up the reference it holds and leaves it empty.
     Drop,
-    /// Writes it.
-    Write,
-    /// Writes it, unless the instruction jumps.
-    WriteOnHit,
+    /// Writes it. When `over`, what it held ends there and is given up, and
+    /// otherwise it held no cell.
+    Write { over: bool },
+    /// The same, unless the instruction jumps.
+    WriteOnHit { over: bool },
+}
+
+impl Role {
+    /// Whether the instruction writes the register.
+    pub(crate) fn writes(self) -> bool {
+        match self {
+            Role::Write { .. } | Role::WriteOnHit { .. } => true,
+            Role::Look
+            | Role::End(_)
+            | Role::Share
+            | Role::Pass { .. }
+            | Role::Take
+            | Role::Drop => false,
+        }
+    }
+
+    /// Whether the register's reference is another's, or gone, once the run goes on at the
+    /// next instruction.
+    pub(crate) fn empties(self) -> bool {
+        match self {
+            Role::End(on) => on.going_on(),
+            Role::Pass { moved } => moved,
+            Role::Take | Role::Drop => true,
+            Role::Look | Role::Share | Role::Write { .. } | Role::WriteOnHit { .. } => false,
+        }
+    }
+}
+
+/// The ways on from an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum On {
+    Every,
+    /// At the next instruction.
+    Next,
+    /// Where it jumps to.
+    Jumping,
+}
+
+impl On {
+    pub(crate) fn going_on(self) -> bool {
+        match self {
+            On::Every | On::Next => true,
+            On::Jumping => false,
+        }
+    }
+
+    pub(crate) fn jumping(self) -> bool {
+        match self {
+            On::Every | On::Jumping => true,
+            On::Next => false,
+        }
+    }
 }
 
 /// One field of an instruction.
@@ -154,9 +226,16 @@ pub(crate) trait Part<R: Names>: Copy {
     /// Call `f` with each register here, and what the instruction does with it.
     fn operands(self, _: &Lists<R>, _: &mut impl FnMut(R, Role)) {}
 
-    /// Make each [`Arg`] here one the instruction takes, or not, as `moved`
-    /// says of its register.
-    fn decide(&mut self, _: &mut Lists<R>, _: &mut impl FnMut(R) -> bool) {}
+    /// Make each [`Arg`] here one that the instruction takes, or not, as `moved` says of its
+    /// register and of what it was.
+    fn hand_over(&mut self, _: &mut Lists<R>, _: &mut impl FnMut(R, bool) -> bool) {}
+
+    /// Make each register written here one that is written over when `over` says so, and
+    /// otherwise one that is not.
+    fn write_over(&mut self, _: &mut Lists<R>, _: &mut impl FnMut(R) -> bool) {}
+
+    /// Call `f` with each Int here that has a bit for where it ends.
+    fn int_sources(&mut self, _: &mut impl FnMut(&mut IntSrc<R>)) {}
 
     /// Call `f` with each place the instruction may jump to that this says.
     fn targets(self, _: &Lists<R>, _: &mut impl FnMut(R::To)) {}
@@ -196,6 +275,8 @@ pub(crate) trait Places {
     fn table(&self, table: Table) -> Result<Table, Unplaced>;
     fn place_list(&self, i: u32) -> Result<u32, Unplaced>;
     fn split_list(&self, i: u32) -> Result<u32, Unplaced>;
+    /// The number in the program of a set of registers that a tail call gives up.
+    fn gone(&self, gone: RegSet) -> Result<GoneList, Unplaced>;
 }
 
 impl Part<VReg> for Label {
@@ -276,10 +357,6 @@ macro_rules! registers {
 }
 
 registers! {
-    /// A register the instruction writes.
-    Dst Role::Write;
-    /// A register the instruction writes unless it jumps.
-    Hit Role::WriteOnHit;
     /// A register the instruction only looks at.
     Src Role::Look;
     /// A register whose value the instruction shares.
@@ -288,6 +365,235 @@ registers! {
     Taken Role::Take;
     /// A register given up ([`Ins::Drop`]).
     Dead Role::Drop;
+}
+
+/// Declares the field that is one register the instruction writes.
+macro_rules! written {
+    ($($(#[$doc:meta])* $name:ident $role:ident;)*) => {$(
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct $name<R> {
+            pub(crate) reg: R,
+            /// Whether what the register held ends here, so that this gives it up.
+            pub(crate) over: bool,
+        }
+
+        impl<R> $name<R> {
+            pub(crate) fn fresh(reg: R) -> $name<R> {
+                $name { reg, over: false }
+            }
+        }
+
+        impl<R: Names> Part<R> for $name<R> {
+            fn operands(self, _: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+                f(self.reg, Role::$role { over: self.over });
+            }
+
+            fn write_over(&mut self, _: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+                self.over = over(self.reg);
+            }
+        }
+
+        impl Place for $name<VReg> {
+            type Placed = $name<Reg>;
+            fn place(self, at: &impl Places) -> Result<$name<Reg>, Unplaced> {
+                let reg = at.reg(self.reg)?;
+                Ok($name { reg, over: self.over })
+            }
+        }
+    )*};
+}
+
+written! {
+    /// A register the instruction writes.
+    Dst Write;
+    /// A register the instruction writes unless it jumps.
+    Hit WriteOnHit;
+}
+
+/// The [`Dst`] that a call's result goes to, before its register is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CallDst(pub(crate) Dst<VReg>);
+
+impl Part<VReg> for CallDst {
+    fn operands(self, lists: &Lists<VReg>, f: &mut impl FnMut(VReg, Role)) {
+        self.0.operands(lists, f);
+    }
+
+    fn write_over(&mut self, lists: &mut Lists<VReg>, over: &mut impl FnMut(VReg) -> bool) {
+        self.0.write_over(lists, over);
+    }
+}
+
+impl Place for CallDst {
+    type Placed = ResultReg;
+    fn place(self, at: &impl Places) -> Result<ResultReg, Unplaced> {
+        self.0.place(at).map(ResultReg::new)
+    }
+}
+
+/// The bit that says that the register in the byte beside it is written over.
+const OVER: u8 = 1 << 7;
+
+/// [`CallDst`], as a [`Link`](crate::frame::Link) has it: the register in the low byte, and whether
+/// it is written over in the top bit. The bits between say nothing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResultReg(u16);
+
+impl ResultReg {
+    pub(crate) fn new(dst: Dst<Reg>) -> ResultReg {
+        let over = if dst.over { OVER } else { 0 };
+        ResultReg(u16::from_le_bytes([dst.reg.0, over]))
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_bits(bits: u16) -> ResultReg {
+        ResultReg(bits)
+    }
+
+    #[inline(always)]
+    pub(crate) fn bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) fn dst(self) -> Dst<Reg> {
+        let [reg, over] = self.0.to_le_bytes();
+        Dst {
+            reg: Reg(reg),
+            over: over & OVER != 0,
+        }
+    }
+}
+
+impl Part<Reg> for ResultReg {
+    fn operands(self, lists: &Lists<Reg>, f: &mut impl FnMut(Reg, Role)) {
+        self.dst().operands(lists, f);
+    }
+
+    fn write_over(&mut self, lists: &mut Lists<Reg>, over: &mut impl FnMut(Reg) -> bool) {
+        let mut dst = self.dst();
+        dst.write_over(lists, over);
+        *self = ResultReg::new(dst);
+    }
+}
+
+/// An Int that the instruction looks at. Where it ends there, the register's reference is given
+/// up, which only a big Int has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntSrc<R> {
+    pub(crate) reg: R,
+    /// The ways on which it ends here.
+    pub(crate) ends: Option<On>,
+}
+
+impl<R> IntSrc<R> {
+    pub(crate) fn kept(reg: R) -> IntSrc<R> {
+        IntSrc { reg, ends: None }
+    }
+}
+
+impl<R: Names> Part<R> for IntSrc<R> {
+    fn operands(self, _: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        f(self.reg, self.ends.map_or(Role::Look, Role::End));
+    }
+
+    fn int_sources(&mut self, f: &mut impl FnMut(&mut IntSrc<R>)) {
+        f(self);
+    }
+}
+
+impl Place for IntSrc<VReg> {
+    type Placed = IntSrc<Reg>;
+    fn place(self, at: &impl Places) -> Result<IntSrc<Reg>, Unplaced> {
+        let reg = at.reg(self.reg)?;
+        Ok(IntSrc {
+            reg,
+            ends: self.ends,
+        })
+    }
+}
+
+/// What a return gives up, before the values that are named have registers. Which registers
+/// those are is known once they have ([`super::super::moves`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RetGives(pub(crate) Gone);
+
+/// The same of a tail call of a function value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TailGives(pub(crate) RegSet);
+
+impl Part<VReg> for RetGives {}
+impl Part<VReg> for TailGives {}
+
+impl Place for RetGives {
+    type Placed = Gone;
+    fn place(self, _: &impl Places) -> Result<Gone, Unplaced> {
+        Ok(self.0)
+    }
+}
+
+impl Place for TailGives {
+    type Placed = GoneList;
+    fn place(self, at: &impl Places) -> Result<GoneList, Unplaced> {
+        at.gone(self.0)
+    }
+}
+
+/// The registers from a frame's first parameter on that its return gives up. One further up
+/// than there is room for here has a `Drop` in front of the return.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Gone(u64);
+
+impl Gone {
+    /// Take out of `regs` all that there is room for.
+    pub(crate) fn of(regs: &mut RegSet) -> Gone {
+        let mut gone = Gone::default();
+        for (bit, r) in (0..u64::BITS).zip(FIRST.0..) {
+            if regs.has(Reg(r)) {
+                gone.0 |= 1 << bit;
+                regs.remove(Reg(r));
+            }
+        }
+        gone
+    }
+
+    #[inline(always)]
+    pub(crate) fn has(self, Reg(r): Reg) -> bool {
+        let bit = u32::from(r.wrapping_sub(FIRST.0));
+        self.0.checked_shr(bit).is_some_and(|bits| bits & 1 == 1)
+    }
+
+    pub(crate) fn regs(self) -> impl Iterator<Item = Reg> {
+        (FIRST.0..=u8::MAX).map(Reg).filter(move |r| self.has(*r))
+    }
+}
+
+impl Part<Reg> for Gone {
+    fn operands(self, _: &Lists<Reg>, f: &mut impl FnMut(Reg, Role)) {
+        self.regs().for_each(|r| f(r, Role::Drop));
+    }
+}
+
+/// The registers that a tail call of a function value gives up, the closure of the frame among
+/// them, as their number in [`Lists::gone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GoneList(pub(crate) u16);
+
+impl GoneList {
+    pub(crate) fn of(self, lists: &Lists<Reg>) -> RegSet {
+        let gone = lists.gone.get(usize::from(self.0));
+        gone.copied().unwrap_or_default()
+    }
+}
+
+impl Part<Reg> for GoneList {
+    fn operands(self, lists: &Lists<Reg>, f: &mut impl FnMut(Reg, Role)) {
+        let mut gone = self.of(lists);
+        while let Some(r) = gone.take_highest() {
+            f(r, Role::Drop);
+        }
+    }
 }
 
 /// Declares the field that is `N` registers with one role.
@@ -309,8 +615,28 @@ macro_rules! registers_of_one_role {
 }
 
 registers_of_one_role! {
-    Dst Role::Write;
     Taken Role::Take;
+}
+
+impl<R: Names, const N: usize> Part<R> for [Dst<R>; N] {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        self.iter().for_each(|dst| dst.operands(lists, f));
+    }
+
+    fn write_over(&mut self, _: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+        self.iter_mut().for_each(|dst| dst.over = over(dst.reg));
+    }
+}
+
+impl<const N: usize> Place for [Dst<VReg>; N] {
+    type Placed = [Dst<Reg>; N];
+    fn place(self, at: &impl Places) -> Result<[Dst<Reg>; N], Unplaced> {
+        let mut placed = [Dst::fresh(Reg::NONE); N];
+        for (to, from) in placed.iter_mut().zip(self) {
+            *to = from.place(at)?;
+        }
+        Ok(placed)
+    }
 }
 
 /// Each of `regs` as the register it was given.
@@ -322,21 +648,21 @@ fn place_each<const N: usize>(regs: [VReg; N], at: &impl Places) -> Result<[Reg;
     Ok(placed)
 }
 
-/// Declares the field that is one register with a role, or none.
-macro_rules! registers_or_none {
+/// Declares the field that is one register the instruction writes, or none.
+macro_rules! written_or_none {
     ($($(#[$doc:meta])* $name:ident $some:ident $get:ident;)*) => {$(
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub(crate) struct $name<R>(R);
+        pub(crate) struct $name<R>($some<R>);
 
         impl<R: Names> $name<R> {
             pub(crate) fn new(reg: Option<R>) -> $name<R> {
-                $name(reg.unwrap_or(R::NONE))
+                $name($some::fresh(reg.unwrap_or(R::NONE)))
             }
 
             #[inline(always)]
-            pub(crate) fn $get(self) -> Option<$some<R>> {
-                (self.0 != R::NONE).then_some($some(self.0))
+            pub(crate) fn $get(&self) -> Option<&$some<R>> {
+                (self.0.reg != R::NONE).then_some(&self.0)
             }
         }
 
@@ -346,41 +672,124 @@ macro_rules! registers_or_none {
                     reg.operands(lists, f);
                 }
             }
+
+            fn write_over(&mut self, lists: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+                if self.0.reg != R::NONE {
+                    self.0.write_over(lists, over);
+                }
+            }
         }
 
         impl Place for $name<VReg> {
             type Placed = $name<Reg>;
             fn place(self, at: &impl Places) -> Result<$name<Reg>, Unplaced> {
-                let reg = self.$get().map(|reg| at.reg(reg.0)).transpose()?;
-                Ok($name::new(reg))
+                match self.$get() {
+                    Some(reg) => reg.place(at).map($name),
+                    None => Ok($name::new(None)),
+                }
             }
         }
     )*};
 }
 
-registers_or_none! {
+written_or_none! {
     /// A register the instruction writes, or none, for what it has nowhere to put.
     MaybeDst Dst dst;
     /// A register the instruction writes unless it jumps, or none.
     MaybeHit Hit hit;
 }
 
-impl<R: Names, const N: usize> Part<R> for [MaybeDst<R>; N] {
-    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
-        for dst in self {
-            dst.operands(lists, f);
-        }
+/// A register, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MaybeReg<R>(R);
+
+impl<R: Names> MaybeReg<R> {
+    #[inline(always)]
+    pub(crate) fn reg(self) -> Option<R> {
+        (self.0 != R::NONE).then_some(self.0)
     }
 }
 
-impl<const N: usize> Place for [MaybeDst<VReg>; N] {
-    type Placed = [MaybeDst<Reg>; N];
-    fn place(self, at: &impl Places) -> Result<[MaybeDst<Reg>; N], Unplaced> {
-        let mut placed = [MaybeDst(Reg::NONE); N];
-        for (to, from) in placed.iter_mut().zip(self) {
-            *to = from.place(at)?;
+/// The registers that the `N` fields of a cell go to, in order.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fields<R, const N: usize> {
+    regs: [MaybeReg<R>; N],
+    /// Bit `i` is the `i`th register's [`Dst::over`]. One for no register is set, because what
+    /// would go there ends too.
+    over: u8,
+}
+
+impl<R: Names, const N: usize> Fields<R, N> {
+    const FITS: () = assert!(N <= 8);
+
+    /// `of`, when there are `N` of them.
+    pub(crate) fn new(of: &[MaybeDst<R>]) -> Option<Self> {
+        let () = Self::FITS;
+        let of: &[MaybeDst<R>; N] = of.try_into().ok()?;
+        let bits = of.iter().rev();
+        let ends = |dst: &MaybeDst<R>| dst.0.over || dst.0.reg == R::NONE;
+        let over = bits.fold(0, |bits, dst| bits << 1 | u8::from(ends(dst)));
+        let regs = of.map(|dst| MaybeReg(dst.0.reg));
+        Some(Fields { regs, over })
+    }
+
+    /// The register of each, or none.
+    #[inline(always)]
+    pub(crate) fn regs(&self) -> &[MaybeReg<R>; N] {
+        &self.regs
+    }
+
+    /// Whether what was in the register of `bit` ends, or what goes there when that is none.
+    #[inline(always)]
+    pub(crate) fn is_over(&self, bit: u8) -> bool {
+        self.over & bit != 0
+    }
+
+    pub(crate) fn dsts(&self) -> impl Iterator<Item = MaybeDst<R>> {
+        let bits = [1, 2, 4, 8, 16, 32, 64, 128];
+        self.regs.iter().zip(bits).map(|(reg, bit)| {
+            let reg = reg.reg();
+            let mut dst = MaybeDst::new(reg);
+            dst.0.over = reg.is_some() && self.is_over(bit);
+            dst
+        })
+    }
+
+    /// [`Self::dsts`], as they are in a list.
+    pub(crate) fn each(&self) -> [MaybeDst<R>; N] {
+        let mut dsts = [MaybeDst::new(None); N];
+        for (to, dst) in dsts.iter_mut().zip(self.dsts()) {
+            *to = dst;
         }
-        Ok(placed)
+        dsts
+    }
+}
+
+impl<R: Names, const N: usize> Part<R> for Fields<R, N> {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        self.dsts().for_each(|dst| dst.operands(lists, f));
+    }
+
+    fn write_over(&mut self, _: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+        let mut bits = 0u8;
+        for reg in self.regs.iter().rev() {
+            bits = bits << 1 | u8::from(reg.reg().is_none_or(&mut *over));
+        }
+        self.over = bits;
+    }
+}
+
+impl<const N: usize> Place for Fields<VReg, N> {
+    type Placed = Fields<Reg, N>;
+    fn place(self, at: &impl Places) -> Result<Fields<Reg, N>, Unplaced> {
+        let mut regs = [MaybeReg(Reg::NONE); N];
+        for (to, from) in regs.iter_mut().zip(self.regs) {
+            if let Some(from) = from.reg() {
+                *to = MaybeReg(at.reg(from)?);
+            }
+        }
+        let over = self.over;
+        Ok(Fields { regs, over })
     }
 }
 
@@ -410,8 +819,8 @@ impl<R: Names> Part<R> for Arg<R> {
         f(self.reg, Role::Pass { moved: self.moved });
     }
 
-    fn decide(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        self.moved = moved(self.reg);
+    fn hand_over(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        self.moved = moved(self.reg, self.moved);
     }
 }
 
@@ -581,16 +990,21 @@ impl<R: Copy, const N: usize> Args<R, N> {
 
     #[inline(always)]
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Arg<R>> {
-        let mut moved = self.moved;
-        self.regs.regs().iter().map(move |reg| {
-            let arg = Arg {
-                reg: *reg,
-                moved: moved & 1 == 1,
-            };
-            moved >>= 1;
-            arg
-        })
+        each_arg(self.regs.regs(), self.moved)
     }
+}
+
+/// Each of `regs`, the first with the lowest bit of `moved`.
+#[inline(always)]
+fn each_arg<R: Copy>(regs: &[R], mut moved: u8) -> impl ExactSizeIterator<Item = Arg<R>> {
+    regs.iter().map(move |reg| {
+        let arg = Arg {
+            reg: *reg,
+            moved: moved & 1 == 1,
+        };
+        moved >>= 1;
+        arg
+    })
 }
 
 impl<R: Names, const N: usize> Part<R> for Args<R, N> {
@@ -600,11 +1014,10 @@ impl<R: Names, const N: usize> Part<R> for Args<R, N> {
         }
     }
 
-    fn decide(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        let mut bit = 1u8;
-        let mut bits = 0u8;
-        for reg in self.regs.regs() {
-            if moved(*reg) {
+    fn hand_over(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        let (mut bit, mut bits) = (1u8, 0u8);
+        for a in self.iter() {
+            if moved(a.reg, a.moved) {
                 bits |= bit;
             }
             bit = bit.wrapping_shl(1);
@@ -623,6 +1036,94 @@ impl<const N: usize> Place for Args<VReg, N> {
     }
 }
 
+/// A register the instruction writes, and the up to `N` [`Arg`]s it hands on for what goes there.
+#[derive(Debug, Clone, Copy)]
+// The register and what is said of it are beside each other, as a [`ResultReg`] has them.
+#[repr(C)]
+pub(crate) struct Fill<R, const N: usize> {
+    dst: R,
+    /// How many there are, with [`OVER`] when the register is written over.
+    n: u8,
+    /// [`Args::moved`].
+    moved: u8,
+    regs: [R; N],
+}
+
+impl<R: Names, const N: usize> Fill<R, N> {
+    pub(crate) fn new(dst: Dst<R>, args: Args<R, N>) -> Fill<R, N> {
+        let Args { regs, moved } = args;
+        let over = if dst.over { OVER } else { 0 };
+        Fill {
+            dst: dst.reg,
+            n: regs.n | over,
+            moved,
+            regs: regs.regs,
+        }
+    }
+}
+
+impl<R: Copy, const N: usize> Fill<R, N> {
+    #[inline(always)]
+    pub(crate) fn dst(&self) -> Dst<R> {
+        Dst {
+            reg: self.dst,
+            over: self.n & OVER != 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn args(&self) -> Args<R, N> {
+        Args {
+            regs: Few {
+                n: self.n & !OVER,
+                regs: self.regs,
+            },
+            moved: self.moved,
+        }
+    }
+
+    /// [`Self::args`], one after another.
+    #[inline(always)]
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Arg<R>> {
+        let n = usize::from(self.n & !OVER).min(N);
+        each_arg(self.regs.get(..n).unwrap_or_default(), self.moved)
+    }
+}
+
+impl<const N: usize> Fill<Reg, N> {
+    /// Where a call that this is of puts its result.
+    #[inline(always)]
+    pub(crate) fn result(&self) -> ResultReg {
+        ResultReg(u16::from_le_bytes([self.dst.0, self.n]))
+    }
+}
+
+impl<R: Names, const N: usize> Part<R> for Fill<R, N> {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        self.dst().operands(lists, f);
+        self.args().operands(lists, f);
+    }
+
+    fn hand_over(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        let mut args = self.args();
+        args.hand_over(lists, moved);
+        *self = Fill::new(self.dst(), args);
+    }
+
+    fn write_over(&mut self, lists: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+        let mut dst = self.dst();
+        dst.write_over(lists, over);
+        *self = Fill::new(dst, self.args());
+    }
+}
+
+impl<const N: usize> Place for Fill<VReg, N> {
+    type Placed = Fill<Reg, N>;
+    fn place(self, at: &impl Places) -> Result<Fill<Reg, N>, Unplaced> {
+        Ok(Fill::new(self.dst().place(at)?, self.args().place(at)?))
+    }
+}
+
 /// Up to `N` registers, held in the instruction, which puts them together or reads them. It
 /// may hand the first on, and only looks at the others.
 #[derive(Debug, Clone, Copy)]
@@ -635,8 +1136,6 @@ pub(crate) struct Joins<R, const N: usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum First {
     Looks,
-    /// It is not known yet whether it takes it.
-    Asks,
     Takes,
 }
 
@@ -648,11 +1147,10 @@ impl<R: Names, const N: usize> Joins<R, N> {
         Some(Joins { regs, first })
     }
 
-    /// [`Self::looking`], of which it takes the first if nothing reads that behind it, as
-    /// `moved` says for now.
-    pub(crate) fn asking(of: &[R], moved: bool) -> Option<Self> {
+    /// [`Self::looking`], of which it takes the first.
+    pub(crate) fn taking(of: &[R]) -> Option<Self> {
         let regs = Few::new(of)?;
-        let first = if moved { First::Takes } else { First::Asks };
+        let first = First::Takes;
         Some(Joins { regs, first })
     }
 }
@@ -668,7 +1166,7 @@ impl<R: Copy, const N: usize> Joins<R, N> {
     pub(crate) fn taken(&self) -> Option<Taken<R>> {
         match self.first {
             First::Takes => self.regs().first().copied().map(Taken),
-            First::Looks | First::Asks => None,
+            First::Looks => None,
         }
     }
 }
@@ -677,21 +1175,12 @@ impl<R: Names, const N: usize> Part<R> for Joins<R, N> {
     fn operands(self, _: &Lists<R>, f: &mut impl FnMut(R, Role)) {
         let mut role = match self.first {
             First::Looks => Role::Look,
-            First::Asks => Role::Pass { moved: false },
-            First::Takes => Role::Pass { moved: true },
+            First::Takes => Role::Take,
         };
         for reg in self.regs() {
             f(*reg, role);
             role = Role::Look;
         }
-    }
-
-    fn decide(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        if self.first == First::Looks {
-            return;
-        }
-        let takes = self.regs().first().is_some_and(|r| moved(*r));
-        self.first = if takes { First::Takes } else { First::Looks };
     }
 }
 
@@ -793,12 +1282,13 @@ impl<R: Names, const N: usize> Part<R> for Sets<R, N> {
         }
     }
 
-    fn decide(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        let mut bits = u8::from(moved(self.base));
+    fn hand_over(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        let base = self.base();
+        let mut bits = u8::from(moved(base.reg, base.moved));
         let mut bit = 1u8;
-        for reg in self.values {
+        for (_, value) in self.each() {
             bit = bit.wrapping_shl(1);
-            if moved(reg) {
+            if moved(value.reg, value.moved) {
                 bits |= bit;
             }
         }
@@ -841,6 +1331,13 @@ impl<const N: usize> Hands for Args<Reg, N> {
     }
 }
 
+impl<const N: usize> Hands for Fill<Reg, N> {
+    #[inline(always)]
+    fn hands(&self) -> impl ExactSizeIterator<Item = Arg<Reg>> {
+        self.iter()
+    }
+}
+
 impl Hands for [Arg<Reg>] {
     #[inline(always)]
     fn hands(&self) -> impl ExactSizeIterator<Item = Arg<Reg>> {
@@ -865,11 +1362,9 @@ impl<R: Names> Part<R> for ArgList {
         }
     }
 
-    fn decide(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        if let Some(args) = lists.args.get_mut(self.0 as usize) {
-            for a in args {
-                a.moved = moved(a.reg);
-            }
+    fn hand_over(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        for a in lists.args.get_mut(self.0 as usize).into_iter().flatten() {
+            a.moved = moved(a.reg, a.moved);
         }
     }
 }
@@ -898,6 +1393,12 @@ impl<R: Names> Part<R> for DstList {
             dst.operands(lists, f);
         }
     }
+
+    fn write_over(&mut self, lists: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+        for dst in lists.dsts.get_mut(self.0 as usize).into_iter().flatten() {
+            dst.0.over = dst.0.reg != R::NONE && over(dst.0.reg);
+        }
+    }
 }
 
 impl Place for DstList {
@@ -907,43 +1408,113 @@ impl Place for DstList {
     }
 }
 
-/// The registers that elements of an array go to, up to `N` of them in order.
+/// The registers that elements of an array go to, up to `N` of them in order, and the one for the
+/// array of what is behind them. Each is written unless the instruction jumps, and any may be none.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Hits<R, const N: usize> {
+    /// How many elements there are, in the low bits, then whether the tail is written over, and
+    /// then a bit for each element that is.
     n: u8,
-    regs: [MaybeHit<R>; N],
+    regs: [R; N],
+    tail: R,
 }
 
 impl<R: Names, const N: usize> Hits<R, N> {
-    /// `of`, or `None` when there is no room for it here.
-    pub(crate) fn new(of: &[MaybeHit<R>]) -> Option<Self> {
-        let mut regs = [MaybeHit(R::NONE); N];
-        regs.get_mut(..of.len())?.copy_from_slice(of);
-        let n = u8::try_from(of.len()).ok()?;
-        Some(Hits { n, regs })
+    const COUNT: u8 = 0b111;
+    const TAIL: u8 = 1 << 3;
+    const FIRST: u8 = 1 << 4;
+    const FITS: () = assert!(N <= 4);
+
+    /// `of` and `tail`, or `None` when there is no room for them here.
+    pub(crate) fn new(of: &[MaybeHit<R>], tail: MaybeHit<R>) -> Option<Self> {
+        let () = Self::FITS;
+        let mut regs = [R::NONE; N];
+        let mut n = u8::try_from(of.len()).ok()?;
+        let mut bit = Self::FIRST;
+        for (to, from) in regs.get_mut(..of.len())?.iter_mut().zip(of) {
+            *to = from.0.reg;
+            n |= if from.0.over { bit } else { 0 };
+            bit = bit.wrapping_shl(1);
+        }
+        n |= if tail.0.over { Self::TAIL } else { 0 };
+        let tail = tail.0.reg;
+        Some(Hits { n, regs, tail })
     }
 
     #[inline(always)]
-    pub(crate) fn regs(&self) -> &[MaybeHit<R>] {
-        let n = usize::from(self.n).min(N);
-        self.regs.get(..n).unwrap_or_default()
+    pub(crate) fn tail(&self) -> MaybeHit<R> {
+        MaybeHit(Hit {
+            reg: self.tail,
+            over: self.n & Self::TAIL != 0,
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn elements(&self) -> impl ExactSizeIterator<Item = MaybeHit<R>> + Clone + '_ {
+        let n = usize::from(self.n & Self::COUNT).min(N);
+        let mut over = self.n;
+        let regs = self.regs.get(..n).unwrap_or_default();
+        regs.iter().map(move |reg| {
+            let hit = Hit {
+                reg: *reg,
+                over: over & Self::FIRST != 0,
+            };
+            over >>= 1;
+            MaybeHit(hit)
+        })
     }
 }
 
 impl<R: Names, const N: usize> Part<R> for Hits<R, N> {
     fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
-        self.regs().iter().for_each(|hit| hit.operands(lists, f));
+        let all = self.elements().chain([self.tail()]);
+        all.for_each(|hit| hit.operands(lists, f));
+    }
+
+    fn write_over(&mut self, lists: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+        let mut bit = Self::FIRST;
+        let mut bits = 0;
+        for mut hit in self.elements() {
+            hit.write_over(lists, over);
+            bits |= if hit.0.over { bit } else { 0 };
+            bit = bit.wrapping_shl(1);
+        }
+        let mut tail = self.tail();
+        tail.write_over(lists, over);
+        bits |= if tail.0.over { Self::TAIL } else { 0 };
+        self.n = self.n & Self::COUNT | bits;
     }
 }
 
 impl<const N: usize> Place for Hits<VReg, N> {
     type Placed = Hits<Reg, N>;
     fn place(self, at: &impl Places) -> Result<Hits<Reg, N>, Unplaced> {
-        let mut regs = [MaybeHit(Reg::NONE); N];
-        for (to, from) in regs.iter_mut().zip(self.regs()) {
-            *to = from.place(at)?;
+        let mut regs = [Reg::NONE; N];
+        for (to, from) in regs.iter_mut().zip(self.elements()) {
+            *to = from.place(at)?.0.reg;
         }
-        Ok(Hits { n: self.n, regs })
+        let tail = self.tail().place(at)?.0.reg;
+        let n = self.n;
+        Ok(Hits { n, regs, tail })
+    }
+}
+
+/// The registers that the elements of an array go to.
+pub(crate) trait Elements {
+    fn each(&self) -> impl ExactSizeIterator<Item = MaybeHit<Reg>> + Clone + '_;
+}
+
+impl Elements for [MaybeHit<Reg>] {
+    #[inline(always)]
+    fn each(&self) -> impl ExactSizeIterator<Item = MaybeHit<Reg>> + Clone + '_ {
+        self.iter().copied()
+    }
+}
+
+impl<const N: usize> Elements for Hits<Reg, N> {
+    #[inline(always)]
+    fn each(&self) -> impl ExactSizeIterator<Item = MaybeHit<Reg>> + Clone + '_ {
+        self.elements()
     }
 }
 
@@ -1015,6 +1586,13 @@ impl<R: Names> Part<R> for HitList {
         let elements = self.of(lists).into_iter().flat_map(|s| s.elements.iter());
         elements.for_each(|hit| hit.operands(lists, f));
     }
+
+    fn write_over(&mut self, lists: &mut Lists<R>, over: &mut impl FnMut(R) -> bool) {
+        let wide = lists.splits.get_mut(self.0 as usize);
+        for hit in wide.into_iter().flat_map(|wide| &mut wide.elements) {
+            hit.0.over = hit.0.reg != R::NONE && over(hit.0.reg);
+        }
+    }
 }
 
 impl Place for HitList {
@@ -1049,11 +1627,9 @@ impl<R: Names> Part<R> for AssignList {
         }
     }
 
-    fn decide(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        if let Some(sets) = lists.sets.get_mut(self.0 as usize) {
-            for set in sets {
-                set.value.moved = moved(set.value.reg);
-            }
+    fn hand_over(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        for set in lists.sets.get_mut(self.0 as usize).into_iter().flatten() {
+            set.value.moved = moved(set.value.reg, set.value.moved);
         }
     }
 }
@@ -1083,11 +1659,11 @@ impl Table {
         (self.first as usize).wrapping_add(i)
     }
 
-    /// Entry `i`.
+    /// Entry `i`, of the program's `tables`.
     #[inline(always)]
-    pub(crate) fn at(self, i: u16, lists: &Lists<Reg>) -> Option<Pc> {
+    pub(crate) fn at(self, i: u16, tables: &[Pc]) -> Option<Pc> {
         match i <= self.last {
-            true => lists.tables.get(self.place(usize::from(i))).copied(),
+            true => tables.get(self.place(usize::from(i))).copied(),
             false => None,
         }
     }
@@ -1122,18 +1698,18 @@ pub(crate) struct IntTable {
 impl IntTable {
     /// The entry for `n`.
     #[inline(always)]
-    pub(crate) fn at(self, n: i64, lists: &Lists<Reg>) -> Option<Pc> {
+    pub(crate) fn at(self, n: i64, tables: &[Pc]) -> Option<Pc> {
         let past = n.wrapping_sub(i64::from(self.first)).cast_unsigned();
         let i = past.min(u64::from(self.table.last));
         let i = usize::try_from(i).unwrap_or(usize::MAX);
-        lists.tables.get(self.table.place(i)).copied()
+        tables.get(self.table.place(i)).copied()
     }
 
     /// The entry for what is no small Int. The table has none for a big one, because
     /// it has fewer entries than there are small Ints past any `first`.
     #[inline(always)]
-    pub(crate) fn other(self, lists: &Lists<Reg>) -> Option<Pc> {
-        self.table.at(self.table.last, lists)
+    pub(crate) fn other(self, tables: &[Pc]) -> Option<Pc> {
+        self.table.at(self.table.last, tables)
     }
 }
 
@@ -1190,6 +1766,9 @@ pub(crate) struct Lists<R: Names> {
     pub(crate) tables: Vec<R::To>,
     pub(crate) places: Vec<PlacesByInt<R::To>>,
     pub(crate) splits: Vec<SplitWide<R>>,
+    /// The sets of registers that tail calls of function values give up, each once. They have
+    /// none before the values have registers.
+    pub(crate) gone: Vec<RegSet>,
 }
 
 impl<R: Names> Default for Lists<R> {
@@ -1202,6 +1781,7 @@ impl<R: Names> Default for Lists<R> {
             tables: Vec::new(),
             places: Vec::new(),
             splits: Vec::new(),
+            gone: Vec::new(),
         }
     }
 }

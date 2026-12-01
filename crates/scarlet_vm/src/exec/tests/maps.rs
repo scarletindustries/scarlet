@@ -77,7 +77,7 @@ impl Edit {
             key,
             value,
         } = self;
-        let dst = Dst(dst);
+        let dst = Dst::fresh(dst);
         match does {
             Does::Set => Ins::MapSet {
                 dst,
@@ -305,7 +305,7 @@ fn a_map_may_be_its_own_key_and_value() {
             (share(FROM), share(WITH), take(WITH)),
         ] {
             let what = format!("{dst:?} {map:?} {key:?} {value:?}");
-            let dst = Dst(dst);
+            let dst = Dst::fresh(dst);
             let ins = Ins::MapSet {
                 dst,
                 map,
@@ -314,7 +314,7 @@ fn a_map_may_be_its_own_key_and_value() {
             };
             on_three(ins, |m, from, stop| {
                 assert!(found(&stop), "{what}: {stop:?}");
-                let got = in_register(m, dst.0).as_cell().expect("a map");
+                let got = in_register(m, dst.reg).as_cell().expect("a map");
                 let new = [FROM, WITH].contains(&key.reg);
                 let size = if new { 4 } else { 3 };
                 let got_size = map::size(&m.rest.heap, got).small_int();
@@ -334,7 +334,7 @@ fn a_map_may_be_its_own_key_and_value() {
         }
         // A map is not among its own keys.
         let ins = Ins::MapDelete {
-            dst: Dst(dst),
+            dst: Dst::fresh(dst),
             map: Arg::shared(FROM),
             key: Src(FROM),
         };
@@ -397,7 +397,7 @@ fn an_edit_with_a_freed_operand_stops_the_run() {
         (false, true, true),
     ] {
         let ins = Ins::MapSet {
-            dst: Dst(AWAY),
+            dst: Dst::fresh(AWAY),
             map: Arg {
                 reg: FROM,
                 moved: !held,

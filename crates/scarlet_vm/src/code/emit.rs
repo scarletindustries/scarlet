@@ -6,13 +6,17 @@
 //! reads captures finds them only when it runs as a closure, so a call by name
 //! to one is refused here, where what every callee reads is known.
 
+use std::collections::BTreeMap;
+
 use scarlet_ir::core_ir::FuncIdx;
 use scarlet_ir::tivec::TiVec;
 
 use super::ins::{
-    Assign, Ins, Label, Lists, Makes, Places, Role, SplitWide, Src, Table, Taken, Unplaced, VReg,
+    Assign, GoneList, Ins, Label, Lists, Makes, Places, SplitWide, Src, Table, TailGives, Taken,
+    Unplaced, VReg,
 };
 use super::moves::{Body, Fitted};
+use super::regset::RegSet;
 use super::{BlockId, Entry, EntryPc, Op, Pc, Reg, Room};
 use crate::Audit;
 use crate::frame::RESULT;
@@ -32,7 +36,7 @@ pub(super) struct Extra<'a> {
 }
 
 impl Extra<'_> {
-    fn audits_each(&self) -> bool {
+    pub(super) fn audits_each(&self) -> bool {
         match self.audit {
             Audit::EachInstruction => true,
             Audit::Never | Audit::AtEnd => false,
@@ -46,6 +50,36 @@ pub(super) struct Placed {
     pub(super) lists: Lists<Reg>,
     pub(super) funcs: TiVec<FuncIdx, Entry>,
     pub(super) toplevels: Vec<Entry>,
+    /// Where each function's instructions are, the functions first and then the toplevels.
+    pub(super) laid: Vec<Laid>,
+}
+
+/// Where the instructions of one function are.
+pub(super) struct Laid {
+    /// Where each starts, with what was put in front of it.
+    starts: Vec<u32>,
+    /// Where each is itself.
+    real: Vec<u32>,
+}
+
+impl Laid {
+    /// Where instruction `at` is.
+    pub(super) fn real(&self, at: usize) -> Option<usize> {
+        self.real.get(at).map(|pc| *pc as usize)
+    }
+
+    /// Every place from where instruction `at` starts to where it is.
+    pub(super) fn pcs(&self, at: usize) -> std::ops::RangeInclusive<u32> {
+        match (self.starts.get(at), self.real.get(at)) {
+            (Some(start), Some(real)) => *start..=*real,
+            (Some(_) | None, _) => std::ops::RangeInclusive::new(1, 0),
+        }
+    }
+
+    /// The instruction that a jump to `pc` goes to.
+    pub(super) fn index_of(&self, pc: u32) -> Option<usize> {
+        self.starts.binary_search(&pc).ok()
+    }
 }
 
 pub(super) fn emit(
@@ -75,14 +109,16 @@ pub(super) fn emit(
         funcs,
         plans: &func_plans,
         lists: Lists::default(),
+        gone: BTreeMap::new(),
         extra: &mut extra,
     };
     ins.reserve_exact(end.saturating_sub(ins.len()));
+    let mut laid = Vec::new();
     for (f, plan) in funcs.into_iter().zip(&func_plans) {
-        out.write(&mut ins, &f.body, plan)?;
+        laid.push(out.write(&mut ins, &f.body, plan)?);
     }
     for (f, plan) in toplevels.iter().zip(&top_plans) {
-        out.write(&mut ins, &f.body, plan)?;
+        laid.push(out.write(&mut ins, &f.body, plan)?);
     }
     let lists = out.lists;
     let entry = |(f, plan): (&Fitted, &Plan)| {
@@ -98,6 +134,7 @@ pub(super) fn emit(
     Ok(Placed {
         ins,
         lists,
+        laid,
         funcs: funcs
             .into_iter()
             .zip(&func_plans)
@@ -197,14 +234,22 @@ struct Out<'a, 'x> {
     funcs: &'a TiVec<FuncIdx, Fitted>,
     plans: &'a TiVec<FuncIdx, Plan>,
     lists: Lists<Reg>,
+    /// The number of each set in [`Lists::gone`].
+    gone: BTreeMap<RegSet, GoneList>,
     extra: &'a mut Extra<'x>,
 }
 
 impl Out<'_, '_> {
-    fn write(&mut self, out: &mut Vec<Ins<Reg>>, body: &Body, plan: &Plan) -> Result<(), Stop> {
+    fn write(&mut self, out: &mut Vec<Ins<Reg>>, body: &Body, plan: &Plan) -> Result<Laid, Stop> {
+        for ins in &body.ins {
+            if let Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } = ins {
+                self.number(*gone)?;
+            }
+        }
         let at = At {
             funcs: self.funcs,
             plans: self.plans,
+            gone: &self.gone,
             body,
             plan,
             start: EntryPc(position(plan.start)?),
@@ -270,9 +315,10 @@ impl Out<'_, '_> {
         };
         made(out, None)?;
         let mut block: Vec<Op> = Vec::new();
+        let mut real = Vec::with_capacity(body.ins.len());
         for (ins, head) in body.ins.iter().zip(&plan.heads) {
             if let Some(number) = head {
-                self.close(&mut block);
+                Self::close(self.extra, &mut block);
                 out.extend(audit);
                 out.push(Ins::Count { block: *number });
             }
@@ -280,16 +326,28 @@ impl Out<'_, '_> {
                 block.push(ins.op());
             }
             out.extend(audit);
+            real.push(position(out.len())?);
             out.push(ins.place(&at).map_err(stop)?);
             made(out, Some(ins))?;
         }
-        self.close(&mut block);
+        Self::close(self.extra, &mut block);
+        let starts = plan.places.clone();
+        Ok(Laid { starts, real })
+    }
+
+    /// Give a set of registers its number, when it has none yet.
+    fn number(&mut self, TailGives(regs): TailGives) -> Result<(), Stop> {
+        if !self.gone.contains_key(&regs) {
+            let at = u16::try_from(self.lists.gone.len()).map_err(|_| Stop::ProgramTooLong)?;
+            self.lists.gone.push(regs);
+            self.gone.insert(regs, GoneList(at));
+        }
         Ok(())
     }
 
     /// Put `block` on the list of blocks, for a load that has one.
-    fn close(&mut self, block: &mut Vec<Op>) {
-        if let Some(blocks) = &mut self.extra.count
+    fn close(extra: &mut Extra<'_>, block: &mut Vec<Op>) {
+        if let Some(blocks) = &mut extra.count
             && !block.is_empty()
         {
             blocks.push(std::mem::take(block).into_boxed_slice());
@@ -310,9 +368,10 @@ fn audits(body: &Body, ins: Option<&Ins<VReg>>) -> Vec<Ins<VReg>> {
     };
     match ins {
         None => body.params.iter().for_each(|p| check(*p, Makes::Any)),
-        Some(ins) => ins.operands(&body.lists, &mut |v, role| match role {
-            Role::Write | Role::WriteOnHit => check(v, ins.makes()),
-            Role::Look | Role::Share | Role::Pass { .. } | Role::Take | Role::Drop => {}
+        Some(ins) => ins.operands(&body.lists, &mut |v, role| {
+            if role.writes() {
+                check(v, ins.makes());
+            }
         }),
     }
     checks
@@ -333,6 +392,7 @@ fn unplaced(funcs: &TiVec<FuncIdx, Fitted>, why: Unplaced) -> Stop {
 struct At<'a> {
     funcs: &'a TiVec<FuncIdx, Fitted>,
     plans: &'a TiVec<FuncIdx, Plan>,
+    gone: &'a BTreeMap<RegSet, GoneList>,
     body: &'a Body,
     plan: &'a Plan,
     start: EntryPc,
@@ -362,7 +422,7 @@ impl Places for At<'_> {
         let (Some(callee), Some(plan)) = (self.funcs.get(f), self.plans.get(f)) else {
             return Err(Unplaced::NoPlace);
         };
-        if callee.body.closure.needs_one() {
+        if callee.body.closure.keeps() {
             return Err(Unplaced::NeedsClosure(f));
         }
         let start = u32::try_from(plan.start);
@@ -406,6 +466,10 @@ impl Places for At<'_> {
 
     fn place_list(&self, i: u32) -> Result<u32, Unplaced> {
         list(self.body.lists.places.get(i as usize), self.places, i)
+    }
+
+    fn gone(&self, gone: RegSet) -> Result<GoneList, Unplaced> {
+        self.gone.get(&gone).copied().ok_or(Unplaced::NoPlace)
     }
 
     fn split_list(&self, i: u32) -> Result<u32, Unplaced> {
