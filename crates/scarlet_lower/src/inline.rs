@@ -56,7 +56,7 @@ const HOLDS: usize = 64;
 /// How many values more than by itself a function may hold for a body that is put in the
 /// place of its one call. That is where each run of the function comes to the call, and half
 /// of it where half of them may. A frame takes as much of the stack as the most that is held
-/// anywhere in its function, and the VM goes over all of it at each return.
+/// anywhere in its function.
 const MORE: usize = 16;
 
 /// A function with what is put in it holds no more than twice what it held, or than this.

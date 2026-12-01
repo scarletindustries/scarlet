@@ -3,10 +3,15 @@
 //!
 //! Programs run one instruction at a time, each in a copy of the program in which every other
 //! instruction stops the run. So the registers are there to be looked at in front of it and behind
-//! it. One that the instruction only looks at is as it was, one that it takes from or gives up has
-//! no cell, and one that it does not name is as it was. And the heap is checked against what the
-//! loader says is held there: a reference that the instruction added or gave up, and does not say
-//! so, makes some count wrong.
+//! it. One that the instruction only looks at is as it was, one that it takes a cell from or gives
+//! one up has what nothing may read, and one that it does not name is as it was. And the heap is
+//! checked against what the loader says is held there: a reference that the instruction added or
+//! gave up, and does not say so, makes some count wrong.
+//!
+//! The same programs run again with a cell of another's in every register that the loader says is
+//! stale, in front of each instruction: those that a frame starts with, those that a value was
+//! moved out of, and those that a callee left. What reads one as a value prints something else,
+//! and what takes a reference to it or gives one up makes its count wrong.
 
 use std::cell::Cell as Switch;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +34,8 @@ struct Steps<'f> {
     globals: Vec<Value>,
     env: Option<Cell>,
     heap: Heap,
+    /// What is put in every stale register.
+    ghost: Option<Value>,
 }
 
 /// What stops the run where an instruction is left out.
@@ -51,7 +58,17 @@ impl<'f> Steps<'f> {
             globals: vec![Value::NIL; real.globals as usize],
             env: None,
             heap: Heap::new(real.ctors.clone(), real.frozen.clone()),
+            ghost: None,
         }
+    }
+
+    /// The same, with a cell that one more global holds in every stale register.
+    fn haunted(program: &Program, host: Fake<'f>) -> Steps<'f> {
+        let mut steps = Steps::new(program, host);
+        let ghost = steps.heap.string(b"a ghost").expect("room");
+        steps.ghost = Some(Value::cell(ghost));
+        steps.globals.extend(steps.ghost);
+        steps
     }
 
     /// Do something with the stack and the rest of the run of `code`.
@@ -86,7 +103,7 @@ impl<'f> Steps<'f> {
     fn step(&mut self, at: At) -> Result<At, Stop> {
         // Room for any call from here.
         let room = at.base as usize + 2 * WINDOW;
-        self.stack.resize(room, Value::NIL);
+        self.stack.resize(room, self.ghost.unwrap_or(Value::POISON));
         self.blank.ins_mut()[at.pc] = self.real.ins[at.pc];
         let of = (
             &mut self.stack,
@@ -95,17 +112,26 @@ impl<'f> Steps<'f> {
             &mut self.heap,
         );
         let ran = Steps::with(&self.blank, of, &mut self.host, |stack, rest| {
-            steps::<true>(stack, rest, at)
+            steps(stack, rest, at)
         });
         self.blank.ins_mut()[at.pc] = Ins::Bad { why: self.stops };
         match ran {
             Err(Halted {
                 stop,
                 after: Some(after),
-            }) if stop == left_out() => Ok(At {
-                pc: after.pc - 1,
-                base: after.base,
-            }),
+            }) if stop == left_out() => {
+                let next = At {
+                    pc: after.pc - 1,
+                    base: after.base,
+                };
+                let calls = next.base > at.base;
+                // A jump takes nothing, and a frame that has ended holds nothing.
+                let ins = &self.real.ins[at.pc];
+                if calls || next.pc == at.pc + 1 && !ins.ends_frame() {
+                    forget_taken(&mut self.stack, at, self.real, !calls);
+                }
+                Ok(next)
+            }
             Err(halted) => Err(halted.stop),
             Ok(_) => panic!("the run goes on"),
         }
@@ -125,7 +151,14 @@ impl<'f> Steps<'f> {
         );
         Steps::with(self.real, of, &mut self.host, |stack, rest| {
             check_running(stack, rest, after)
-        })
+        })?;
+        // The audit has found those that are stale.
+        if let Some(ghost) = self.ghost {
+            let stale = self.stack.iter_mut();
+            let stale = stale.filter(|v| v.bits() == Value::POISON.bits());
+            stale.for_each(|v| *v = ghost);
+        }
+        Ok(())
     }
 
     /// Run `entry` for as long as `steps` lasts, and give its result. Each kind of instruction that
@@ -136,11 +169,10 @@ impl<'f> Steps<'f> {
         steps: &mut usize,
         seen: &mut Seen,
     ) -> Result<Option<Value>, Stop> {
-        self.stack.resize(WINDOW, Value::NIL);
-        let link = Link::new(0, Room(0), ResultReg::new(Dst::fresh(RESULT)));
-        window::<true>(&mut self.stack, 0)
-            .expect("a window")
-            .start(link);
+        self.stack
+            .resize(WINDOW, self.ghost.unwrap_or(Value::POISON));
+        let link = Link::new(0, Room(0), Dst(RESULT));
+        window(&mut self.stack, 0).expect("a window").start(link);
         let mut at = At {
             pc: entry.pc.index(),
             base: 0,
@@ -179,7 +211,7 @@ impl<'f> Steps<'f> {
             at = next;
         }
         let result = usize::from(RESULT.0);
-        Ok(Some(std::mem::replace(&mut self.stack[result], Value::NIL)))
+        Ok(Some(self.stack[result]))
     }
 
     /// Run the whole program, or as much of it as `steps` lasts for.
@@ -202,8 +234,12 @@ impl<'f> Steps<'f> {
 #[derive(Default)]
 struct Seen {
     ops: BTreeSet<&'static str>,
-    /// How often a register with a cell had each role.
-    roles: BTreeMap<String, usize>,
+    /// Each role that a register with a cell had.
+    roles: BTreeSet<String>,
+    /// The kinds of instruction that wrote over a cell and gave it up, and those that gave up a big
+    /// Int that they looked at.
+    over: BTreeSet<&'static str>,
+    ended: BTreeSet<&'static str>,
 }
 
 /// An instruction that ran.
@@ -245,7 +281,13 @@ impl Moved<'_> {
             let roles = roles.get(&r).unwrap_or(&none);
             if was.as_cell().is_some() {
                 for (_, name) in roles {
-                    *seen.roles.entry(name.clone()).or_default() += 1;
+                    seen.roles.insert(name.clone());
+                    let kind = self.ins.op().name();
+                    if name.ends_with("over: true }") {
+                        seen.over.insert(kind);
+                    } else if name.starts_with("End") {
+                        seen.ended.insert(kind);
+                    }
                 }
             }
             // A call writes its result when it returns, and a probe that misses writes nothing.
@@ -256,16 +298,18 @@ impl Moved<'_> {
             if writes {
                 continue;
             }
-            let empties = roles.iter().any(|(role, name)| match jumped {
+            let gives = roles.iter().any(|(role, name)| match jumped {
                 // A probe that misses takes nothing.
                 true => ["End(Every)", "End(Jumping)"].contains(&name.as_str()),
-                false => role.empties(),
+                false => role.gives_away(),
             });
             let names: Vec<&String> = roles.iter().map(|(_, name)| name).collect();
             let what = format!("{:?}, r{r} is {names:?}", self.ins);
-            match empties {
-                true => assert!(is.as_cell().is_none(), "{what}"),
-                false => assert_eq!(was.bits(), is.bits(), "{what}"),
+            let ends = roles.iter().any(|(_, name)| name.starts_with("End"));
+            match (gives && was.as_cell().is_some(), ends) {
+                (true, true) => assert!(is.as_cell().is_none(), "{what}"),
+                (true, false) => assert_eq!(is.bits(), Value::POISON.bits(), "{what}"),
+                (false, _) => assert_eq!(was.bits(), is.bits(), "{what}"),
             }
         }
         assert_eq!(
@@ -286,8 +330,8 @@ impl Moved<'_> {
             return;
         }
         let mut stack = before.to_vec();
-        let win = window::<true>(&mut stack, self.at.base - self.from as u32);
-        let to = usize::from(win.expect("a window").link().dst().reg.0);
+        let win = window(&mut stack, self.at.base - self.from as u32);
+        let to = usize::from(win.expect("a window").link().dst().0.0);
         for at in (0..start).filter(|at| !returned || *at != to) {
             assert_eq!(before[at].bits(), after[at].bits(), "{:?} {at}", self.ins);
         }
@@ -295,14 +339,18 @@ impl Moved<'_> {
 }
 
 fn bits(values: &[Value]) -> Vec<u64> {
-    let longest = values.iter().rposition(|v| v.bits() != Value::NIL.bits());
+    let longest = values
+        .iter()
+        .rposition(|v| v.bits() != Value::POISON.bits());
     let values = &values[..longest.map_or(0, |last| last + 1)];
     values.iter().map(|v| v.bits()).collect()
 }
 
 /// Programs of the kinds of instruction that the others have not.
 const MORE: &str = r#"import scarlet/array
+import scarlet/binary
 import scarlet/internal
+import scarlet/map
 import scarlet/string
 
 type Wide {
@@ -549,6 +597,35 @@ fn flip(x) {
 	}
 }
 
+fn asks(xs Array(Int), n Int) Int {
+	if 1 == 2 {
+		never(asks)
+	} else {
+		a = xs[big(n)] or 4
+		b = array::length(array::put(xs, big(n), 5))
+		c = array::length(xs[big(n)..big(n)] or [9])
+		d = binary::byte_at(<<7, 8>>, big(n))
+		m = map::set(map::new(), 1, 6)
+		e = map::get(m, big(n)) or 7
+		f = map::size(map::delete(m, big(n)))
+		a + b + c + d + e + f
+	}
+}
+
+fn more_than(xs Array(String), s String) Int {
+	if 1 == 2 {
+		never(more_than)
+	} else {
+		match [..xs, s] {
+			[] -> 1
+			[_] -> 2
+			[_, _] -> 5
+			[_, _, _] -> 3
+			_ -> 4
+		}
+	}
+}
+
 fn big(n Int) Int {
 	if 1 == 2 {
 		never(big)
@@ -600,6 +677,9 @@ pub fn main() {
 	println(fixed(s)(3))
 	println(deep(3))
 	println(flip(s |> string::length))
+	println(flip(big(3)))
+	println(more_than(["a", s], s))
+	println(asks([1, 2], 1))
 	println(big_tests(big(1), big(2), s) + big_tests(big(2), big(1), s))
 	println(big_tests(big(2), 5, s))
 }
@@ -618,14 +698,33 @@ fn each_instruction_does_to_its_registers_what_it_says() {
             return;
         };
         let (fails, missed) = (Switch::new(false), Switch::new(false));
-        let host = Fake::new(&fails, &missed);
-        let ran = Steps::new(&program, host).run(steps, seen);
-        if let Err(stop) = ran {
-            assert!(
-                matches!(stop, Stop::NotBuiltYet(_) | Stop::HeapFull),
-                "{stop:?} of {src}"
-            );
+        let mut ran = Vec::new();
+        for haunted in [false, true] {
+            let host = Fake::new(&fails, &missed);
+            let mut run = match haunted {
+                true => Steps::haunted(&program, host),
+                false => Steps::new(&program, host),
+            };
+            let end = run.run(steps, seen);
+            if let Err(stop) = &end {
+                assert!(
+                    matches!(stop, Stop::NotBuiltYet(_) | Stop::HeapFull),
+                    "{stop:?} of {src}"
+                );
+            }
+            if let Some(ghost) = run.ghost.and_then(Value::as_cell) {
+                assert_eq!(run.heap.held_by(ghost), Some(1));
+                assert_eq!(run.heap.discard(ghost), Ok(()));
+            }
+            let words: Vec<u64> = run.globals[..run.real.globals as usize]
+                .iter()
+                .map(|v| v.as_cell().map_or(v.bits(), |_| 0))
+                .collect();
+            let printed = run.host.printed;
+            ran.push((end, words, run.heap.live(), printed));
         }
+        // A stale register's word changes nothing.
+        assert_eq!(ran[0], ran[1], "{src}");
         programs += 1;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -663,6 +762,42 @@ fn each_instruction_does_to_its_registers_what_it_says() {
         "Write { over: true }",
         "WriteOnHit { over: true }",
     ] {
-        assert!(seen.roles.contains_key(role), "{role}: {:?}", seen.roles);
+        assert!(seen.roles.contains(role), "{role}: {:?}", seen.roles);
     }
+    // And each kind that can give up what it writes over was seen to, and each that asks for
+    // something by an Int.
+    let over = [
+        "ArrayGet",
+        "ArrayLen",
+        "Bits",
+        "BitsWide",
+        "Builtin",
+        "ByteAt",
+        "Concat",
+        "ConcatWide",
+        "ConstOver",
+        "Equal",
+        "FieldOver",
+        "MapGet",
+        "MoveOver",
+        "Neg",
+        "NotEqual",
+        "Num",
+        "Print",
+        "ToString",
+    ];
+    let not: Vec<_> = over.iter().filter(|k| !seen.over.contains(*k)).collect();
+    assert_eq!(not, Vec::<&&str>::new());
+    let ended = [
+        "ArrayGet",
+        "ArraySet",
+        "ArraySlice",
+        "ByteAt",
+        "JumpUnlessInt",
+        "MapDelete",
+        "MapGet",
+        "Range",
+    ];
+    let not: Vec<_> = ended.iter().filter(|k| !seen.ended.contains(*k)).collect();
+    assert_eq!(not, Vec::<&&str>::new());
 }

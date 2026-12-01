@@ -1,8 +1,11 @@
 use super::*;
 use crate::code::RegSet;
 use crate::code::tests::{a_ctor, body, named, program, targets};
-use crate::code::tests::{load, shared};
+use crate::code::tests::{load, of, shared};
 use crate::ops::{Arith, Compare, Order};
+use crate::value::{SMALL_INT_MAX, SMALL_INT_MIN};
+
+mod marks;
 
 /// The registers `ins` names and what it does with each, in order.
 fn operands<R: Names>(ins: &Ins<R>, lists: &Lists<R>) -> Vec<(R, Role)> {
@@ -16,7 +19,7 @@ fn operands<R: Names>(ins: &Ins<R>, lists: &Lists<R>) -> Vec<(R, Role)> {
 /// the same operands.
 #[test]
 fn every_operator_instruction_names_its_operands() {
-    let (dst, a, b) = (Dst::fresh(VReg(5)), Src(VReg(6)), Src(VReg(7)));
+    let (dst, a, b) = (Dst(VReg(5)), Src(VReg(6)), Src(VReg(7)));
     let k = SmallInt::new(-3).expect("small");
     let x = Float::new(0.5);
     let to = Label(9);
@@ -117,7 +120,6 @@ fn only_these_instructions_end_or_jump() {
             || ["Halt", "Ret", "RetClosure", "Jump", "Enter", "Bad"].contains(&name);
         assert_eq!(looks, ends, "{name}");
     }
-    let (own, last) = (OwnRoom, LastReg);
     let (to, why) = (Callee(FuncIdx(0)), WhyId(0));
     let args = Args::new(&shared(&[])).expect("none");
     let callee = Arg::shared(VReg(0));
@@ -134,23 +136,19 @@ fn only_these_instructions_end_or_jump() {
             callee,
             args,
             gone: Default::default(),
-            own,
         },
         Ins::TailCallValueWide {
             callee,
             args: ArgList(0),
             gone: Default::default(),
-            own,
         },
         Ins::Ret {
             src: Taken(VReg(0)),
             gone: Default::default(),
-            last,
         },
         Ins::RetClosure {
             src: Taken(VReg(0)),
             gone: Default::default(),
-            last,
         },
         Ins::Jump { to: Label(0) },
         Ins::Enter { to },
@@ -192,9 +190,9 @@ fn only_these_instructions_end_or_jump() {
     };
     assert!(targets::<VReg>(&lost, &lists).is_empty());
     let hit: Ins<VReg> = Ins::MapGet {
-        dst: MaybeHit::new(Some(VReg(0))),
+        dst: MaybeAnyHit::new(Some(VReg(0))),
         map: Src(VReg(1)),
-        key: Src(VReg(2)),
+        key: Src(VReg(2)).into(),
         miss: Label(4),
     };
     assert!(hit.falls_through());
@@ -205,8 +203,9 @@ fn only_these_instructions_end_or_jump() {
 /// Int, and one that says nothing may make anything.
 #[test]
 fn an_instruction_says_when_it_makes_no_cell() {
-    let (dst, a, b) = (Dst::fresh(VReg(0)), Src(VReg(1)), Src(VReg(2)));
-    let (k, x) = (SmallInt::new(1).expect("small"), Float::new(0.5));
+    let (dst, a, b) = (Dst(VReg(0)), Src(VReg(1)), Src(VReg(2)));
+    let small = |n| SmallInt::new(n).expect("small");
+    let (k, x) = (small(0), Float::new(0.5));
     let mut made = Vec::new();
     macro_rules! makes {
         ([$makes:ident $fields:tt] $($name:ident $op:path),*) => {
@@ -227,6 +226,11 @@ fn an_instruction_says_when_it_makes_no_cell() {
     float_compare!(makes NoCell { dst, a, b });
     float_compare_k!(makes NoCell { dst, a, k: x });
     assert_eq!(made.len(), 38);
+    // A remainder is nearer 0 than what divides, unless that is 0.
+    for n in [1, -1, SMALL_INT_MAX, SMALL_INT_MIN] {
+        let (a, k) = (a.into(), small(n));
+        made.push((Ins::IntRemK { dst, a, k }, Makes::NoCell));
+    }
     let (src, newline) = (Src(VReg(1)), Newline(true));
     let one: Ins<VReg> = Ins::Const {
         dst,
@@ -243,25 +247,52 @@ fn an_instruction_says_when_it_makes_no_cell() {
         (Ins::FloatFromInt { dst, a: a.into() }, Makes::NoCell),
         (
             Ins::ByteAt {
-                dst,
+                dst: dst.into(),
                 bin: a,
-                index: a,
+                index: a.into(),
             },
             Makes::NoCell,
         ),
-        (Ins::Print { dst, a, newline }, Makes::NoCell),
-        (Ins::Equal { dst, a, b }, Makes::NoCell),
-        (Ins::NotEqual { dst, a, b }, Makes::NoCell),
+        (
+            Ins::Print {
+                dst: dst.into(),
+                a,
+                newline,
+            },
+            Makes::NoCell,
+        ),
+        (
+            Ins::Equal {
+                dst: dst.into(),
+                a,
+                b,
+            },
+            Makes::NoCell,
+        ),
+        (
+            Ins::NotEqual {
+                dst: dst.into(),
+                a,
+                b,
+            },
+            Makes::NoCell,
+        ),
         (Ins::Not { dst, a }, Makes::NoCell),
         (Ins::IntNeg { dst, a: a.into() }, Makes::Int),
         (big, Makes::Int),
-        (Ins::ArrayLen { dst, src }, Makes::Int),
+        (
+            Ins::ArrayLen {
+                dst: dst.into(),
+                src,
+            },
+            Makes::Int,
+        ),
         (Ins::StackDepth { dst }, Makes::Int),
-        (Ins::Neg { dst, a }, Makes::Any),
+        (Ins::Neg { dst: dst.into(), a }, Makes::Any),
         (Ins::Field { dst, src, index: 0 }, Makes::Any),
         (
             Ins::Concat {
-                dst,
+                dst: dst.into(),
                 parts: Joins::looking(&[]).expect("none"),
             },
             Makes::Any,
@@ -269,7 +300,7 @@ fn an_instruction_says_when_it_makes_no_cell() {
         (Ins::GetCapture { dst, index: 0 }, Makes::Any),
         (
             Ins::Num {
-                dst,
+                dst: dst.into(),
                 op: NumOp::Arith(Arith::Add),
                 a,
                 b,
@@ -278,7 +309,7 @@ fn an_instruction_says_when_it_makes_no_cell() {
         ),
         (
             Ins::ToString {
-                dst,
+                dst: dst.into(),
                 a: Shared(VReg(1)),
             },
             Makes::Any,
@@ -286,8 +317,8 @@ fn an_instruction_says_when_it_makes_no_cell() {
         (
             Ins::Range {
                 dst,
-                start: a,
-                end: b,
+                start: a.into(),
+                end: b.into(),
             },
             Makes::Any,
         ),
@@ -315,9 +346,8 @@ fn an_instruction_holds_as_many_operands_as_fit() {
     assert_eq!(args.len(), 6);
 }
 
-fn filled<const N: usize>(dst: u32, of: &[VReg]) -> Fill<VReg, N> {
-    let args = Args::new(&shared(of)).expect("it fits");
-    Fill::new(Dst::fresh(VReg(dst)), args)
+fn filled<const N: usize>(of: &[VReg]) -> Args<VReg, N> {
+    Args::new(&shared(of)).expect("it fits")
 }
 
 /// What an argument is decided to be is what it says it is, for each of the
@@ -327,8 +357,9 @@ fn each_argument_is_decided_on_its_own() {
     let regs: Vec<VReg> = (0..6).map(VReg).collect();
     for bits in 0..64u32 {
         let mut ins: Ins<VReg> = Ins::CallSelf {
+            dst: Dst(VReg(9)),
             to: OwnEntry,
-            args: filled(9, &regs),
+            args: filled(&regs),
             own: OwnRoom,
         };
         let mut lists = Lists::default();
@@ -345,9 +376,9 @@ fn each_argument_is_decided_on_its_own() {
     // An instruction's own operands that it only looks at are not asked about.
     let mut asked = Vec::new();
     let mut ins: Ins<VReg> = Ins::ArraySet {
-        dst: Hit::fresh(VReg(0)),
+        dst: Hit(VReg(0)),
         src: Arg::shared(VReg(1)),
-        index: Src(VReg(2)),
+        index: Src(VReg(2)).into(),
         value: Arg::shared(VReg(3)),
         miss: Label(0),
     };
@@ -387,8 +418,9 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
         let all = (1u32 << n) - 1;
         for bits in 0..=all {
             let mut ins: Ins<VReg> = Ins::Ctor {
+                dst: Dst(VReg(3)),
                 ctor: a_ctor(),
-                fields: filled(3, &regs[..n]),
+                fields: filled(&regs[..n]),
             };
             ins.decide(lists, &mut |v| bits >> (v.0 - 10) & 1 == 1);
             assert_eq!(ins.op(), Op::Ctor);
@@ -412,7 +444,7 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
         moved: true,
     }]));
     let wide: Ins<VReg> = Ins::CtorWide {
-        dst: Dst::fresh(VReg(0)),
+        dst: Dst(VReg(0)),
         ctor: a_ctor(),
         fields: ArgList(0),
     };
@@ -423,7 +455,7 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
 /// number at its end, and one that shares any of them stays as it is.
 #[test]
 fn a_call_that_takes_its_arguments_has_a_form_of_its_own() {
-    let (dst, own, to) = (Dst::fresh(VReg(3)), OwnRoom, Callee(FuncIdx(1)));
+    let (dst, own, to) = (Dst(VReg(3)), OwnRoom, Callee(FuncIdx(1)));
     let arg = |reg: u32, bits: u32| Arg {
         reg: VReg(reg),
         moved: bits >> (reg - 10) & 1 == 1,
@@ -431,30 +463,11 @@ fn a_call_that_takes_its_arguments_has_a_form_of_its_own() {
     for bits in 0..8 {
         let (a, b, c) = (arg(10, bits), arg(11, bits), arg(12, bits));
         let calls: [(Ins<VReg>, u32, Op); 3] = [
-            (
-                Ins::Call1Share {
-                    dst: dst.into(),
-                    own,
-                    to,
-                    a,
-                },
-                1,
-                Op::Call1,
-            ),
-            (
-                Ins::Call2Share {
-                    dst: dst.into(),
-                    own,
-                    to,
-                    a,
-                    b,
-                },
-                3,
-                Op::Call2,
-            ),
+            (Ins::Call1Share { dst, own, to, a }, 1, Op::Call1),
+            (Ins::Call2Share { dst, own, to, a, b }, 3, Op::Call2),
             (
                 Ins::Call3Share {
-                    dst: dst.into(),
+                    dst,
                     own,
                     to,
                     a,
@@ -493,8 +506,9 @@ fn a_new_cell_is_given_its_operands_in_order() {
     let all = shared(&regs);
     let listed: Vec<_> = all[..].hands().collect();
     assert_eq!(given(&listed), each(false));
-    let mut args = Args::<Reg, 8>::new(&shared(&regs)).expect("it fits");
-    Part::<Reg>::hand_over(&mut args, &mut Lists::default(), &mut |r, _| r == Reg(250));
+    let mut some = shared(&regs);
+    some[3].moved = true;
+    let args = Args::<Reg, 8>::new(&some).expect("it fits");
     let want = vec![(7, false), (3, false), (7, false), (250, true)];
     let some: Vec<_> = args.hands().collect();
     assert_eq!(given(&some), want);
@@ -575,9 +589,10 @@ impl Places for Shifted {
 #[test]
 fn placing_an_instruction_keeps_what_it_does() {
     let at = Shifted { fits: 50 };
-    let mut args = filled(3, &[VReg(1), VReg(2)]);
-    Part::<VReg>::hand_over(&mut args, &mut Lists::default(), &mut |v, _| v == VReg(2));
+    let args = Args::new(&[Arg::shared(VReg(1)), Arg::moved(VReg(2))]).expect("it fits");
+    let dst = Dst(VReg(3));
     let call: Ins<VReg> = Ins::Call {
+        dst,
         to: Callee(FuncIdx(1)),
         args,
         own: OwnRoom,
@@ -594,6 +609,7 @@ fn placing_an_instruction_keeps_what_it_does() {
     };
     assert_eq!((to.index(), own), (201, Room(9)));
     let call: Ins<VReg> = Ins::CallSelf {
+        dst,
         to: OwnEntry,
         args,
         own: OwnRoom,
@@ -604,7 +620,7 @@ fn placing_an_instruction_keeps_what_it_does() {
     assert_eq!((to.index(), own), (300, Room(9)));
 
     let wide: Ins<VReg> = Ins::CtorWide {
-        dst: Dst::fresh(VReg(0)),
+        dst: Dst(VReg(0)),
         ctor: a_ctor(),
         fields: ArgList(1),
     };
@@ -630,7 +646,7 @@ fn placing_an_instruction_keeps_what_it_does() {
     let Ins::Open3 { dsts, ctor, .. } = placed else {
         panic!("{placed:?}");
     };
-    let regs = dsts.each().map(|dst| dst.dst().map(|dst| dst.reg));
+    let regs = dsts.dsts().map(|dst| dst.dst().map(|dst| dst.0));
     assert_eq!(regs, [Some(Reg(8)), None, Some(Reg(1))]);
     assert_eq!(ctor, a_ctor());
     let dsts = DstList(1);
@@ -642,7 +658,7 @@ fn placing_an_instruction_keeps_what_it_does() {
 
     // The registers an instruction names one by one keep their order.
     let three: Ins<VReg> = Ins::Ctor3 {
-        dst: Dst::fresh(VReg(9)),
+        dst: Dst(VReg(9)),
         ctor: a_ctor(),
         fields: [VReg(6), VReg(4), VReg(5)].map(Taken),
     };
@@ -655,7 +671,7 @@ fn placing_an_instruction_keeps_what_it_does() {
     ];
     assert_eq!(operands(&placed, &Lists::default()), roles);
     let pair: Ins<VReg> = Ins::Tuple2 {
-        dst: Dst::fresh(VReg(9)),
+        dst: Dst(VReg(9)),
         elements: [VReg(6), VReg(4)].map(Taken),
     };
     let placed = pair.place(&at).expect("a place for everything");
@@ -668,7 +684,7 @@ fn placing_an_instruction_keeps_what_it_does() {
 
     // A join goes on taking its first part.
     let join: Ins<VReg> = Ins::Concat {
-        dst: Dst::fresh(VReg(9)),
+        dst: AnyDst::fresh(VReg(9)),
         parts: Joins::taking(&[VReg(6), VReg(4)]).expect("it fits"),
     };
     let placed = join.place(&at).expect("a place for everything");
@@ -681,7 +697,7 @@ fn placing_an_instruction_keeps_what_it_does() {
 
     // What is moved comes after where to, and each keeps its order.
     let moves: Ins<VReg> = Ins::Move3 {
-        dsts: [VReg(9), VReg(7), VReg(8)].map(Dst::fresh),
+        dsts: [VReg(9), VReg(7), VReg(8)].map(Dst),
         srcs: [VReg(7), VReg(8), VReg(9)].map(Taken),
     };
     let placed = moves.place(&at).expect("a place for everything");
@@ -704,12 +720,12 @@ fn placing_an_instruction_keeps_what_it_does() {
             ctor,
         },
         Ins::Ctor2 {
-            dst: Dst::fresh(VReg(0)),
+            dst: Dst(VReg(0)),
             ctor: a_ctor(),
             fields: [VReg(1), VReg(50)].map(Taken),
         },
         Ins::Tuple3 {
-            dst: Dst::fresh(VReg(0)),
+            dst: Dst(VReg(0)),
             elements: [VReg(50), VReg(1), VReg(2)].map(Taken),
         },
         Ins::Jump { to: Label(4) },
@@ -717,20 +733,21 @@ fn placing_an_instruction_keeps_what_it_does() {
             reg: Dead(VReg(50)),
         },
         Ins::Concat {
-            dst: Dst::fresh(VReg(0)),
+            dst: AnyDst::fresh(VReg(0)),
             parts: Joins::looking(&[VReg(1), VReg(50)]).expect("it fits"),
         },
         Ins::Move3 {
-            dsts: [VReg(1), VReg(50), VReg(2)].map(Dst::fresh),
+            dsts: [VReg(1), VReg(50), VReg(2)].map(Dst),
             srcs: [VReg(1), VReg(2), VReg(3)].map(Taken),
         },
         Ins::Move2 {
-            dsts: [VReg(1), VReg(2)].map(Dst::fresh),
+            dsts: [VReg(1), VReg(2)].map(Dst),
             srcs: [VReg(1), VReg(50)].map(Taken),
         },
         Ins::CallSelf {
+            dst: Dst(VReg(1)),
             to: OwnEntry,
-            args: filled(1, &[VReg(50)]),
+            args: filled(&[VReg(50)]),
             own: OwnRoom,
         },
     ];
@@ -775,7 +792,7 @@ fn the_listing_shows_every_operand() {
         let jumps = !targets(ins, &code.lists).is_empty();
         assert_eq!(line.contains(" -> "), jumps, "{line}");
     }
-    assert!(text.contains("= MapGet(r2, r3) -> "), "{text}");
+    assert!(text.contains("= MapGet(r2, end r3 if on) -> "), "{text}");
 }
 
 /// A test of a variant says which, and whether it has fields. A field of a
@@ -818,17 +835,18 @@ fn the_listing_shows_a_variant_by_its_number() {
     for part in [
         "Switch(r2, .0 -> 1, .1 -> 3, .2 -> 6)\n",
         "_, r2 = Open2(move r2, ",
-        "= Field(r2, 1)\n",
+        "over r2 = FieldOver(r2, 1)\n",
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
     let text = listing.function(1).expect("g");
-    assert!(text.contains("= Field(r2, 1)\n"), "{text}");
+    assert!(text.contains("over r2 = FieldOver(r2, 1)\n"), "{text}");
     for (f, part) in [
         (2, "JumpUnlessTag(r2, .1(..)) ->"),
         (3, "JumpUnlessTag(r2, .0) ->"),
         (4, "SwitchInt(r2, 1 3 -> 4, 2 -> 6, _ -> 1)\n"),
-        (4, "JumpUnlessInt(r2, 70) ->"),
+        (4, "JumpUnlessInt("),
+        (4, ", 70) ->"),
     ] {
         let text = listing.function(f).expect("a function");
         assert!(text.contains(part), "{part}: {text}");
@@ -930,11 +948,10 @@ fn an_update_names_its_base_and_then_its_values() {
         let role = |v: u32| Role::Pass {
             moved: takes(VReg(v)),
         };
-        let mut sets =
-            Sets::<VReg, 3>::new(Arg::shared(VReg(9)), a_layout(8), &listed).expect("three");
-        Part::<VReg>::hand_over(&mut sets, &mut Lists::default(), &mut |v, _| takes(v));
-        let dst = Dst::fresh(VReg(2));
-        let update: Ins<VReg> = Ins::Update3 { dst, sets };
+        let sets = Sets::<VReg, 3>::new(Arg::shared(VReg(9)), a_layout(8), &listed).expect("three");
+        let dst = Dst(VReg(2));
+        let mut update: Ins<VReg> = Ins::Update3 { dst, sets };
+        update.decide(&mut Lists::default(), &mut |v| takes(v));
         let want = [(VReg(2), Role::Write { over: false }), (VReg(9), role(9))];
         let values = [1, 4, 7].map(|v| (VReg(v), role(v)));
         let want: Vec<_> = want.into_iter().chain(values).collect();
@@ -989,14 +1006,14 @@ fn an_update_names_its_base_and_then_its_values() {
         listed[2].value.reg = bad;
         let sets = new(a_layout(8), &listed).expect("three");
         let placed = Ins::Update3 {
-            dst: Dst::fresh(VReg(0)),
+            dst: Dst(VReg(0)),
             sets,
         }
         .place(&at);
         assert_eq!(placed.is_ok(), bad == VReg(3));
         let sets = Sets::<VReg, 3>::new(Arg::shared(bad), a_layout(8), &listed).expect("three");
         let placed = Ins::Update3 {
-            dst: Dst::fresh(VReg(0)),
+            dst: Dst(VReg(0)),
             sets,
         }
         .place(&at);
@@ -1058,7 +1075,7 @@ fn a_join_takes_its_first_part_or_looks_at_it() {
     let lists = &mut Lists::default();
     let regs: Vec<VReg> = (10..18).map(VReg).collect();
     let join = |parts| Ins::Concat {
-        dst: Dst::fresh(VReg(3)),
+        dst: AnyDst::fresh(VReg(3)),
         parts,
     };
     for n in 1..=8 {
@@ -1126,36 +1143,17 @@ fn a_return_gives_up_what_there_is_room_for() {
     all.iter().for_each(|r| regs.add(*r));
     let gone = Gone::of(&mut regs);
     let had: Vec<Reg> = gone.regs().collect();
-    assert_eq!(had, [2, 3, 33, 64, 65].map(Reg));
+    assert_eq!(had, [65, 64, 33, 3, 2].map(Reg));
+    assert!(!gone.none() && Gone::default().none());
     assert_eq!(regs.len(), 3);
-    assert!((0..=255).map(Reg).all(|r| gone.has(r) == had.contains(&r)));
     assert_eq!(Gone::of(&mut RegSet::default()), Gone::default());
 }
 
-/// A link has any register and whether the result is written over something there.
-#[test]
-fn a_link_has_where_the_result_goes() {
-    for reg in (0..=255).map(Reg) {
-        for over in [false, true] {
-            let dst = Dst { reg, over };
-            let bits = ResultReg::new(dst).bits();
-            assert_eq!(ResultReg::from_bits(bits).dst(), dst);
-        }
-        // An instruction that has its arguments beside it has the same two, whatever they are.
-        for (n, over) in (0..=6).flat_map(|n| [(n, false), (n, true)]) {
-            let dst = Dst { reg, over };
-            let args = Args::<Reg, 6>::new(&vec![Arg::moved(Reg(9)); n]).expect("it fits");
-            let call = Fill::new(dst, args);
-            assert_eq!((call.result().dst(), call.dst()), (dst, dst));
-            assert_eq!(call.iter().len(), n);
-        }
-    }
-}
-
 /// An Int that is several operands ends at the last of them, and on both ways when it ends on
-/// each.
+/// each. One that is also handed on there does not end there.
 #[test]
 fn an_int_ends_at_its_last_operand() {
+    let lists = Lists::default();
     let int = |v| IntSrc {
         reg: VReg(v),
         ends: None,
@@ -1171,87 +1169,152 @@ fn an_int_ends_at_its_last_operand() {
         ends
     };
     let mut two = test(1, 1);
-    assert!(!two.end_int(VReg(2), On::Every));
+    assert!(!two.end_int(VReg(2), &lists, On::Every));
     assert_eq!(ended(two), [None, None]);
-    assert!(two.end_int(VReg(1), On::Next));
+    assert!(two.end_int(VReg(1), &lists, On::Next));
     assert_eq!(ended(two), [None, Some(On::Next)]);
-    assert!(two.end_int(VReg(1), On::Jumping));
+    assert!(two.end_int(VReg(1), &lists, On::Jumping));
     assert_eq!(ended(two), [None, Some(On::Every)]);
     let mut first = test(1, 2);
-    assert!(first.end_int(VReg(1), On::Jumping));
-    assert!(first.end_int(VReg(2), On::Every));
+    assert!(first.end_int(VReg(1), &lists, On::Jumping));
+    assert!(first.end_int(VReg(2), &lists, On::Every));
     assert_eq!(ended(first), [Some(On::Jumping), Some(On::Every)]);
+    let put = |value| of::write(9, [3, 1, value], 0);
+    assert!(!put(1).end_int(VReg(1), &lists, On::Every));
+    assert!(!put(2).end_int(VReg(2), &lists, On::Every));
+    assert!(put(2).end_int(VReg(1), &lists, On::Every));
 }
 
-/// An instruction with its operands in it says of each register that it writes whether that is
-/// written over, and it says so whatever else is said of it.
+/// Every kind that can give up what it writes over says so when it is asked to, and only of the
+/// register that it writes. Its other operands are as they were, and so they are once everything
+/// has its place.
 #[test]
-fn every_short_form_says_what_it_writes_over() {
-    let lists = &mut Lists::default();
-    let regs: Vec<VReg> = (10..18).map(VReg).collect();
-    let (own, ctor) = (OwnRoom, a_ctor());
-    let mut forms: Vec<Ins<VReg>> = Vec::new();
-    for n in 0..=8 {
-        let (fields, captures) = (filled(3, &regs[..n]), filled(3, &regs[..n]));
-        let func = FuncIdx(1);
-        forms.push(Ins::Ctor { ctor, fields });
-        forms.push(Ins::Closure { func, captures });
-        if n <= 6 {
-            let args = filled(3, &regs[..n]);
-            let (to, itself) = (Callee(func), OwnEntry);
-            forms.push(Ins::Call { own, to, args });
-            let to = itself;
-            forms.push(Ins::CallSelf { own, to, args });
-        }
+fn what_is_written_over_is_said_by_the_kinds_that_can() {
+    let (v, at) = (VReg(5), Shifted { fits: 50 });
+    let (dst, any) = (Dst(v), AnyDst::fresh(v));
+    let (src, other) = (Src(VReg(1)), IntSrc::kept(VReg(2)));
+    let found = MaybeAnyHit::new(Some(v));
+    let parts = Joins::looking(&[VReg(1), VReg(2)]).expect("it fits");
+    let list = LookList(0);
+    let can: [Ins<VReg>; 17] = [
+        Ins::Const {
+            dst,
+            value: Value::NIL,
+        },
+        Ins::Move {
+            dst,
+            src: Arg::moved(VReg(1)),
+        },
+        Ins::Field { dst, src, index: 1 },
+        Ins::Bits {
+            dst: any,
+            op: BitsOp::Concat,
+            args: parts,
+        },
+        Ins::BitsWide {
+            dst: any,
+            op: BitsOp::Concat,
+            args: list,
+        },
+        Ins::Num {
+            dst: any,
+            op: NumOp::Arith(Arith::Add),
+            a: src,
+            b: src,
+        },
+        Ins::Neg { dst: any, a: src },
+        Ins::Print {
+            dst: any,
+            a: src,
+            newline: Newline(true),
+        },
+        Ins::ToString {
+            dst: any,
+            a: Shared(VReg(1)),
+        },
+        Ins::Concat { dst: any, parts },
+        Ins::ConcatWide {
+            dst: any,
+            parts: list,
+        },
+        Ins::Builtin {
+            dst: any,
+            intrinsic: Intrinsic::StringLength,
+            args: Looks::new(&[VReg(1)]).expect("it fits"),
+        },
+        Ins::ByteAt {
+            dst: any,
+            bin: src,
+            index: other,
+        },
+        Ins::Equal {
+            dst: any,
+            a: src,
+            b: src,
+        },
+        Ins::NotEqual {
+            dst: any,
+            a: src,
+            b: src,
+        },
+        Ins::ArrayLen { dst: any, src },
+        Ins::ArrayGet {
+            dst: found,
+            src,
+            index: other,
+            miss: Label(1),
+        },
+    ];
+    let map = Ins::MapGet {
+        dst: found,
+        map: src,
+        key: other,
+        miss: Label(1),
+    };
+    let mut lists = Lists::default();
+    lists.regs.push(Box::new([VReg(1), VReg(3)]));
+    for ins in can.into_iter().chain([map]) {
+        let before = operands(&ins, &lists);
+        let mut none = ins;
+        assert!(!none.over(VReg(1)), "{ins:?}");
+        assert_eq!(operands(&none, &lists), before);
+        let mut over = ins;
+        assert!(over.over(v), "{ins:?}");
+        let want = before.iter().map(|(r, role)| match role {
+            Role::Write { over: false } => (*r, Role::Write { over: true }),
+            Role::WriteOnHit { over: false } => (*r, Role::WriteOnHit { over: true }),
+            role => (*r, *role),
+        });
+        assert_eq!(operands(&over, &lists), want.collect::<Vec<_>>(), "{ins:?}");
+        let placed = operands(&over.place(&at).expect("a place"), &Lists::default());
+        let roles = operands(&over, &lists).into_iter().map(|(_, role)| role);
+        // A list of registers is the program's once it has its place.
+        let roles: Vec<Role> = roles.take(placed.len()).collect();
+        let placed: Vec<Role> = placed.into_iter().map(|(_, role)| role).collect();
+        assert_eq!(placed, roles, "{ins:?}");
     }
-    for n in 0..=4 {
-        let element = |i: u32| MaybeHit::new((i % 3 != 2).then_some(VReg(20 + i)));
-        let elements: Vec<_> = (0..n).map(element).collect();
-        for tail in [None, Some(VReg(30))] {
-            forms.push(Ins::ArraySplit {
-                to: Hits::new(&elements, MaybeHit::new(tail)).expect("it fits"),
-                src: Arg::shared(VReg(1)),
-                split: Near::new(Split {
-                    length: Length { len: n, more: true },
-                    from: 0,
-                })
-                .expect("it is near"),
-                miss: Label(0),
-            });
-        }
-    }
-    for form in forms {
-        let before = operands(&form, lists);
-        let written = before.iter().filter(|(_, role)| role.writes()).count();
-        for bits in 0..1u32 << written {
-            let mut ins = form;
-            let mut nth = 0;
-            ins.say_over(lists, &mut |_| {
-                nth += 1;
-                bits >> (nth - 1) & 1 == 1
-            });
-            ins.decide(lists, &mut |v| v.0 % 2 == 1);
-            let mut nth = 0;
-            let mut over = || {
-                nth += 1;
-                bits >> (nth - 1) & 1 == 1
-            };
-            let want = before.iter().map(|(v, role)| match role {
-                Role::Write { .. } => (*v, Role::Write { over: over() }),
-                Role::WriteOnHit { .. } => (*v, Role::WriteOnHit { over: over() }),
-                _ => (
-                    *v,
-                    Role::Pass {
-                        moved: v.0 % 2 == 1,
-                    },
-                ),
-            });
-            assert_eq!(operands(&ins, lists), want.collect::<Vec<_>>());
-            let at = Shifted { fits: 50 };
-            let placed = operands(&ins.place(&at).expect("a place"), &Lists::default());
-            let roles = operands(&ins, lists).into_iter().map(|(_, role)| role);
-            let placed = placed.into_iter().map(|(_, role)| role);
-            assert!(placed.eq(roles), "{ins:?}");
-        }
+    let cannot: [Ins<VReg>; 4] = [
+        Ins::IntAdd {
+            dst,
+            a: other,
+            b: other,
+        },
+        Ins::Move2 {
+            dsts: [dst, Dst(VReg(8))],
+            srcs: [Taken(VReg(1)), Taken(VReg(2))],
+        },
+        Ins::ArraySet {
+            dst: Hit(v),
+            src: Arg::moved(VReg(1)),
+            index: other,
+            value: Arg::moved(VReg(3)),
+            miss: Label(1),
+        },
+        Ins::GetSelf { dst },
+    ];
+    for mut ins in cannot {
+        let before = operands(&ins, &lists);
+        assert!(!ins.over(v));
+        assert_eq!(operands(&ins, &lists), before);
     }
 }

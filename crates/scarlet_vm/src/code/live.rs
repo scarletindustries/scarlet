@@ -6,18 +6,15 @@
 //! label for the jumps there.
 //!
 //! It finds which values are held at once and so need a register each. A `Drop` is
-//! a read for that, because it names the register. But a `Drop` that a return comes
-//! soon after is left out, and the return gives the value up. What runs in between
-//! makes no cell and calls nothing ([`Ins::brief`]). For a string or an Int it need only call
-//! nothing, append to nothing and wait for nothing, because the end of one closes no handle.
-//! A value that has no count, which by its type is no cell, is handed on from wherever it is,
-//! and the compiler says so of each operand. But to take one empties its register while the
-//! interpreter stores `Nil` there. So one that is still to be read is made one that is shared,
-//! which adds nothing to it.
+//! a read for that, because it names the register, and so is a [`Step::End`]. But a `Drop` that
+//! a return comes soon after becomes a [`Step::End`], and the return gives the value up. What
+//! runs in between makes no cell and calls nothing ([`Ins::brief`]). For a string or an Int it
+//! need only call nothing, append to nothing and wait for nothing, because the end of one closes
+//! no handle.
 //!
-//! A `Drop` straight after an instruction that writes a register is left out when that
-//! register is the dropped value's, because the write gives up what the register held. So
-//! such a value does not keep its register from what is written there.
+//! A `Drop` or a [`Step::End`] straight after an instruction that writes a register is left out
+//! when that register is the dropped value's and the instruction has a form that gives up what
+//! it writes over. So such a value does not keep its register from what is written there.
 
 use super::Unfit;
 use super::ins::{Dst, Ins, Label, Lists, Makes, Role, Src, VReg};
@@ -33,21 +30,17 @@ pub(super) struct Held {
     pub(super) clashes: Vec<(VReg, VReg)>,
     /// Whether the instructions name each value, by its number.
     pub(super) named: Vec<bool>,
-    /// Whether each step does nothing: a constant that nothing names, or a `Drop` that a
-    /// return comes soon after.
+    /// Whether each step does nothing: a constant that nothing names.
     pub(super) idle: Vec<bool>,
-    /// The `Drop`s that do nothing when the value they are of shares its register
-    /// with one that the instruction in front writes.
+    /// The steps that do nothing when the value that they say ends shares its register
+    /// with one that the instruction in front writes, and that then gives it up.
     pub(super) overwritten: Vec<Overwritten>,
-    /// Whether every way on from each step stops the run. The compiler gives up nothing on
-    /// such a way.
-    pub(super) doomed: Vec<bool>,
 }
 
-/// A `Drop` behind an instruction that writes a value, with nothing but others between.
+/// A step that says where a value ends, behind an instruction that writes one, with nothing but
+/// others between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Overwritten {
-    /// The step that the `Drop` is.
     pub(super) step: usize,
     pub(super) dropped: VReg,
     /// The step that writes.
@@ -71,8 +64,8 @@ struct AtLabel {
 /// instructions and `Drop`s that do nothing. Of two ways the later one here counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum End {
-    /// A return, or a tail call of a function value, either of which gives up
-    /// every register.
+    /// A return, or a tail call of a function value, either of which can give up
+    /// any register.
     Return,
     /// The same, and a cell is taken apart on the way there. A value that holds
     /// that cell is better dropped before it, because then the cell has one holder
@@ -109,9 +102,7 @@ pub(super) fn settle(draft: &mut Draft) -> Result<Held, Unfit> {
         labels: vec![None; draft.labels.len()],
         end: End::Other,
         goes_on: false,
-        kinds: &draft.kinds,
         closes_nothing: &draft.closes_nothing,
-        late: &mut draft.late,
         parts,
         next: Vec::new(),
         out: Held {
@@ -119,17 +110,19 @@ pub(super) fn settle(draft: &mut Draft) -> Result<Held, Unfit> {
             named: vec![false; values],
             idle: vec![false; draft.steps.len()],
             overwritten: Vec::new(),
-            doomed: vec![false; draft.steps.len()],
         },
         doomed: false,
+        doomed_writes: Vec::new(),
         operands: Vec::new(),
         targets: Vec::new(),
     };
     let mut labels = labels_by_place(&draft.labels).into_iter().peekable();
     for (at, step) in draft.steps.iter_mut().enumerate().rev() {
-        walk.step(at, step, &mut draft.lists)?;
+        walk.step(at, step, &draft.lists)?;
         walk.stand(&mut labels, at);
     }
+    let written = std::mem::take(&mut walk.doomed_writes);
+    walk.keep_what_is_doomed(draft, written);
     // Where the function starts, only its parameters have values.
     if !walk.held.items.iter().all(|v| draft.params.contains(v)) {
         return Err(Unfit::Broken(Broken::ReadBeforeWritten));
@@ -149,18 +142,17 @@ struct Walk<'d> {
     /// appends to a string or a binary, which is done in place only where nothing else holds
     /// it. A tail call gives up what is left and would be held.
     goes_on: bool,
-    /// [`Held::doomed`] of here.
+    /// Whether every way on from here stops the run.
     doomed: bool,
-    /// [`Draft::kinds`].
-    kinds: &'d [Option<Makes>],
+    /// The steps from which every way stops, with each value that they write. The compiler gives up
+    /// nothing on such a way, so a value may have no end there.
+    doomed_writes: Vec<(usize, VReg)>,
     /// [`Draft::closes_nothing`].
     closes_nothing: &'d [bool],
-    /// [`Draft::late`].
-    late: &'d mut [bool],
     /// The values that something is read out of.
     parts: Vec<bool>,
-    /// The `Drop`s that run straight after here, as their steps and what they are
-    /// of, when nothing jumps to one of them.
+    /// The steps straight after here that say where a value ends, and what they say it of, when
+    /// nothing jumps to one of them.
     next: Vec<(usize, VReg)>,
     out: Held,
     // Space for one instruction's operands, kept between instructions.
@@ -190,14 +182,16 @@ impl Walk<'_> {
     }
 
     /// Go back over `step`, which is step `at`.
-    fn step(&mut self, at: usize, step: &mut Step, lists: &mut Lists<VReg>) -> Result<(), Unfit> {
+    fn step(&mut self, at: usize, step: &mut Step, lists: &Lists<VReg>) -> Result<(), Unfit> {
         // Every instruction that names a constant comes after it, so the walk
         // has met them all. One that names none is the case of a number that
         // each instruction reading it holds.
         if let Step::Ins(Ins::Const { dst, .. }) = step {
-            let Dst { reg: VReg(v), .. } = *dst;
+            let Dst(VReg(v)) = *dst;
             if self.out.named.get(v as usize) == Some(&false) {
-                self.leave_out(at);
+                if let Some(idle) = self.out.idle.get_mut(at) {
+                    *idle = true;
+                }
                 return Ok(());
             }
         }
@@ -210,13 +204,12 @@ impl Walk<'_> {
             };
             let closes_nothing = self.closes_nothing.get(v.0 as usize) == Some(&true);
             if given_up || closes_nothing && !self.goes_on {
-                if let Some(late) = self.late.get_mut(v.0 as usize) {
-                    *late = true;
-                }
-                self.leave_out(at);
-                return Ok(());
+                *step = Step::End(v);
             }
             self.next.push((at, v));
+        }
+        if let Step::End(v) = step {
+            self.next.push((at, *v));
         }
         step.targets(lists, &mut |l| self.targets.push(l));
         // A table names one place again and again.
@@ -224,6 +217,7 @@ impl Walk<'_> {
         self.targets.dedup();
         self.end = match step {
             Step::Ins(ins) => self.end_from(ins, lists),
+            Step::End(_) => self.end,
             Step::TailCall { .. } => End::Other,
         };
         if !step.falls_through() {
@@ -236,13 +230,15 @@ impl Walk<'_> {
         }
         self.operands.clear();
         step.operands(lists, &mut |v, role| self.operands.push((v, role)));
-        if let Step::Ins(ins) = step {
-            self.hand_over(ins, lists);
+        if self.doomed {
+            let writes = self.operands.iter().filter(|(_, role)| role.writes());
+            let writes = writes.map(|(v, _)| (at, *v));
+            self.doomed_writes.extend(writes);
         }
         let on_hit = |role| matches!(role, Role::WriteOnHit { .. });
         // A value that is written only when it does not jump clashes with what is held
         // on that way alone, so this comes before what the landing holds is added.
-        self.clash(at, on_hit);
+        self.clash(at, step, on_hit);
         let mut targets = std::mem::take(&mut self.targets);
         for Label(l) in &targets {
             let kept = self.labels.get(*l as usize).and_then(Option::as_ref);
@@ -251,7 +247,7 @@ impl Walk<'_> {
             self.doomed &= landing.doomed;
             landing.held.iter().for_each(|v| self.held.add(*v));
         }
-        self.clash(at, |role| role.writes() && !on_hit(role));
+        self.clash(at, step, |role| role.writes() && !on_hit(role));
         for (v, role) in &self.operands {
             if let Some(named) = self.out.named.get_mut(v.0 as usize) {
                 *named = true;
@@ -274,55 +270,24 @@ impl Walk<'_> {
         }
         targets.clear();
         self.targets = targets;
-        if let Some(doomed) = self.out.doomed.get_mut(at) {
-            *doomed = self.doomed;
+        // What ends straight behind an instruction may have the register of what that writes.
+        let ends = match step {
+            Step::Ins(Ins::Drop { .. }) | Step::End(_) => true,
+            Step::Ins(_) | Step::TailCall { .. } => false,
+        };
+        if ends {
+            return Ok(());
         }
-        if !matches!(step, Step::Ins(Ins::Drop { .. })) {
-            self.next.clear();
-        }
+        self.next.clear();
         if self.held.items.len() > MAX_VALUES {
             return Err(Unfit::TooMany(Limit::Values));
         }
         Ok(())
     }
 
-    /// Have `ins` take each value that has no count where nothing reads its register again, and
-    /// share it where something does.
-    fn hand_over(&mut self, ins: &mut Ins<VReg>, lists: &mut Lists<VReg>) {
-        let uncounted = |v: VReg| self.kinds.get(v.0 as usize) == Some(&Some(Makes::NoCell));
-        let passes = |role| matches!(role, Role::Pass { .. });
-        let mut left: &[(VReg, Role)] = &self.operands;
-        if left.iter().any(|(v, role)| passes(*role) && uncounted(*v)) {
-            ins.hand_over(lists, &mut |v, moved| {
-                // Those that come after this one.
-                while let Some(((of, role), rest)) = left.split_first() {
-                    left = rest;
-                    if passes(*role) && *of == v {
-                        break;
-                    }
-                }
-                let again = || left.iter().any(|(of, role)| *of == v && !role.writes());
-                match uncounted(v) {
-                    true => !self.held.has(v) && !again(),
-                    false => moved,
-                }
-            });
-        }
-        if let Some(taking) = ins.taking() {
-            *ins = taking;
-        }
-    }
-
-    /// Note that step `at` does nothing.
-    fn leave_out(&mut self, at: usize) {
-        if let Some(idle) = self.out.idle.get_mut(at) {
-            *idle = true;
-        }
-    }
-
     /// What every way from `ins` on comes to.
     fn end_from(&self, ins: &Ins<VReg>, lists: &Lists<VReg>) -> End {
-        if ins.gives_up_all() {
+        if ins.leaves_frame() {
             return End::Return;
         }
         if !ins.brief() {
@@ -342,15 +307,23 @@ impl Walk<'_> {
     /// Note what the values that step `at` writes with a role of `which` clash with:
     /// everything held where they are written, and each other written value, whether
     /// or not they are read.
-    fn clash(&mut self, at: usize, which: impl Fn(Role) -> bool) {
+    fn clash(&mut self, at: usize, step: &Step, which: impl Fn(Role) -> bool) {
         let mut written: &[(VReg, Role)] = &self.operands;
         while let Some(((v, role), rest)) = written.split_first() {
             written = rest;
             if !which(*role) {
                 continue;
             }
+            let over = match step {
+                Step::Ins(ins) if !self.next.is_empty() => {
+                    let mut form = *ins;
+                    form.over(*v)
+                }
+                Step::Ins(_) => false,
+                Step::End(_) | Step::TailCall { .. } => false,
+            };
             for h in self.held.items.iter().filter(|h| *h != v) {
-                let next = self.next.iter().find(|(_, of)| of == h);
+                let next = self.next.iter().find(|(_, of)| over && of == h);
                 match next {
                     Some((step, dropped)) => self.out.overwritten.push(Overwritten {
                         step: *step,
@@ -363,6 +336,27 @@ impl Walk<'_> {
             }
             let others = rest.iter().filter(|(w, role)| role.writes() && w != v);
             self.out.clashes.extend(others.map(|(w, _)| (*v, *w)));
+        }
+    }
+
+    /// Note that each value in `writes` clashes with every one that has a count and may be there,
+    /// so that it stays until the run stops. `writes` has the last step first.
+    fn keep_what_is_doomed(&mut self, draft: &Draft, mut writes: Vec<(usize, VReg)>) {
+        let counted = |w: &VReg| draft.kinds.get(w.0 as usize) != Some(&Some(Makes::NoCell));
+        let mut there: Vec<VReg> = draft.params.iter().copied().filter(counted).collect();
+        for (at, step) in draft.steps.iter().enumerate() {
+            while let Some((_, v)) = writes.pop_if(|(write, _)| *write == at) {
+                let others = there.iter().filter(|w| **w != v);
+                self.out.clashes.extend(others.map(|w| (v, *w)));
+            }
+            if writes.is_empty() {
+                return;
+            }
+            step.operands(&draft.lists, &mut |w, role| {
+                if role.writes() && counted(&w) {
+                    there.push(w);
+                }
+            });
         }
     }
 }
@@ -381,10 +375,6 @@ impl Set {
             items: Vec::new(),
             at: vec![0; values],
         }
-    }
-
-    fn has(&self, v: VReg) -> bool {
-        self.at.get(v.0 as usize).is_some_and(|at| *at != 0)
     }
 
     fn add(&mut self, v: VReg) {

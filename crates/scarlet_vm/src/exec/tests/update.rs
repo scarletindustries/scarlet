@@ -30,6 +30,13 @@ impl Updater {
         let args = self.sets.iter().map(|(_, a)| *a).chain([self.base]);
         args.filter(|a| a.moved).map(|a| a.reg)
     }
+
+    /// Whether the loader would have it write where it does: no operand is there, or one that it
+    /// takes.
+    fn may_be(&self) -> bool {
+        let read = self.dst == self.base.reg || self.regs().contains(&self.dst);
+        !read || self.taken().any(|r| r == self.dst)
+    }
 }
 
 /// Every instruction that sets the fields in `at` of a constructor of `n`, from
@@ -74,7 +81,7 @@ fn updaters(n: usize, at: &[usize], regs: &[Reg], dst: Reg) -> Vec<Updater> {
             });
         };
         add(Ins::UpdateWide {
-            dst: Dst::fresh(dst),
+            dst: Dst(dst),
             base,
             layout,
             sets: AssignList(0),
@@ -82,7 +89,7 @@ fn updaters(n: usize, at: &[usize], regs: &[Reg], dst: Reg) -> Vec<Updater> {
         macro_rules! form {
             ($($name:ident)*) => {
                 $(if let Some(sets) = Sets::new(Arg::shared(BASE), layout, &listed) {
-                    let mut ins = Ins::$name { dst: Dst::fresh(dst), sets };
+                    let mut ins = Ins::$name { dst: Dst(dst), sets };
                     let all = sets.each().map(|(_, a)| a.reg).count() + 1;
                     let mut moved = [base.moved].into_iter().chain(listed.iter().map(|s| s.value.moved));
                     let mut asked = 0;
@@ -137,7 +144,7 @@ fn value_registers(k: usize) -> Vec<Vec<Reg>> {
 enum Held {
     Nothing,
     Global,
-    /// The register that is written.
+    /// Nothing, but there is a stale word of it in the register that is written.
     Dst,
     /// The first value, so that it is to hold itself.
     Value,
@@ -149,7 +156,7 @@ enum Held {
 
 /// A frame to run `up` in: a constructor in [`BASE`] with cells and numbers for
 /// fields, some of the cells held by a global too, values that are cells and
-/// numbers by turns, and a cell in the register that is written. Gives the
+/// numbers by turns. Any other register holds what nothing may read. Gives the
 /// constructor, its fields, and what each register holds.
 fn to_update(m: &mut Machine<'_, '_>, up: &Updater, held: Held) -> (Cell, Vec<Value>, Vec<Value>) {
     m.rest.globals = Vec::new();
@@ -168,11 +175,11 @@ fn to_update(m: &mut Machine<'_, '_>, up: &Updater, held: Held) -> (Cell, Vec<Va
     }
     let ctor = as_wide_as_you_like().1[up.n];
     let cell = heap.ctor(ctor, &fields).expect("room");
-    let mut registers = vec![Value::NIL; WINDOW];
+    let mut registers = vec![Value::POISON; WINDOW];
     registers[usize::from(BASE.0)] = Value::cell(cell);
-    for (i, reg) in up.regs().into_iter().chain([up.dst]).enumerate() {
+    for (i, reg) in up.regs().into_iter().enumerate() {
         let slot = &mut registers[usize::from(reg.0)];
-        if slot.bits() == Value::NIL.bits() {
+        if slot.bits() == Value::POISON.bits() {
             *slot = if i % 2 == 0 {
                 Value::cell(heap.owner(12, 100 + i as u64))
             } else {
@@ -193,7 +200,11 @@ fn to_update(m: &mut Machine<'_, '_>, up: &Updater, held: Held) -> (Cell, Vec<Va
     match held {
         Held::Nothing => {}
         Held::Global => m.rest.globals.push(heap.own(itself).expect("live")),
-        Held::Dst => put(heap, up.dst),
+        Held::Dst => {
+            if registers[usize::from(up.dst.0)].bits() == Value::POISON.bits() {
+                registers[usize::from(up.dst.0)] = itself;
+            }
+        }
         Held::Value => put(heap, up.regs()[0]),
         Held::Everyone => heap.say_held(cell, i32::MIN),
         Held::Almost => heap.say_held(cell, i32::MAX),
@@ -213,8 +224,10 @@ fn updated(up: &Updater, fields: &[Value], registers: &[Value]) -> Vec<u64> {
 /// What the registers are to hold, `dst` left out.
 fn left(up: &Updater, registers: &[Value]) -> Vec<u64> {
     let mut left: Vec<u64> = registers.iter().map(|v| v.bits()).collect();
-    for reg in up.taken() {
-        left[usize::from(reg.0)] = Value::NIL.bits();
+    for reg in up.taken().map(|r| usize::from(r.0)) {
+        if registers[reg].as_cell().is_some() {
+            left[reg] = Value::POISON.bits();
+        }
     }
     left
 }
@@ -235,7 +248,8 @@ fn each_updater(widths: impl Iterator<Item = usize>, mut check: impl FnMut(&Upda
         for at in fields_set(n) {
             for regs in value_registers(at.len()) {
                 for dst in [BASE, regs[0], AWAY] {
-                    updaters(n, &at, &regs, dst).iter().for_each(&mut check);
+                    let all = updaters(n, &at, &regs, dst);
+                    all.iter().filter(|up| up.may_be()).for_each(&mut check);
                 }
             }
             // The base is to hold itself.
@@ -383,6 +397,7 @@ fn only_the_constructor_named_is_updated() {
             for up in fields_set(n)
                 .iter()
                 .flat_map(|at| updaters(n, at, &value_registers(at.len())[0], BASE))
+                .filter(Updater::may_be)
             {
                 m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
                 let (cell, _, registers) = to_update(m, &up, Held::Nothing);
@@ -438,7 +453,7 @@ fn only_the_constructor_named_is_updated() {
                 assert_eq!((m.rest.heap.live(), m.rest.heap.made()), before);
                 // Every value has the holders it had.
                 registers[base] = Value::NIL;
-                for v in registers.iter().filter_map(|v| v.as_cell()) {
+                for v in registers.iter().filter_map(|v| held_cell(*v)) {
                     assert_eq!(m.rest.heap.held_by(v), Some(1), "{:?}", up.ins);
                 }
             }
@@ -542,6 +557,7 @@ fn a_freed_field_that_a_copy_keeps_stops_it() {
                     let now = (m.rest.heap.live(), m.rest.heap.made());
                     if sets && alone {
                         assert_eq!(stop, Stop::broken(Broken::DeadCell), "{what}");
+                        forget_all_but_its_end(m, up.code);
                         is_left(m, up, &registers, &what);
                     } else if sets || alone {
                         went_on += 1;
@@ -604,8 +620,7 @@ fn a_copy_keeps_a_field_whose_count_is_at_its_end() {
 }
 
 /// A freed cell that the instruction has only to give up, as a field it writes
-/// over or as what the register it writes held, stops it once everything is in
-/// its place.
+/// over, stops it once everything is in its place.
 #[test]
 fn a_freed_cell_that_an_update_gives_up_stops_it_at_its_end() {
     on_a_machine(|m| {
@@ -614,21 +629,16 @@ fn a_freed_cell_that_an_update_gives_up_stops_it_at_its_end() {
                 return;
             }
             let fields: Vec<_> = up.sets.iter().map(|(at, _)| Some(*at)).collect();
-            let ends = [fields[0], *fields.last().expect("one"), None];
+            let ends = [fields[0], *fields.last().expect("one")];
             for at in ends {
                 let what = format!("{:?} {:?} {at:?}", up.ins, up.sets);
                 m.rest.heap = Heap::new(up.code.ctors.clone(), up.code.frozen.clone());
-                let (cell, fields, mut registers) = to_update(m, up, Held::Nothing);
+                let (cell, fields, registers) = to_update(m, up, Held::Nothing);
                 let dead = Value::cell(a_freed_cell(&mut m.rest.heap, 40));
                 match at {
                     Some(at) if up.base.moved => {
                         m.rest.heap.data_mut(cell)[at] = dead.bits();
                         m.rest.release(fields[at]).expect("live");
-                    }
-                    None if up.dst == AWAY => {
-                        let slot = &mut registers[usize::from(AWAY.0)];
-                        let old = std::mem::replace(slot, dead);
-                        m.rest.release(old).expect("live");
                     }
                     Some(_) | None => continue,
                 }
@@ -640,6 +650,7 @@ fn a_freed_cell_that_an_update_gives_up_stops_it_at_its_end() {
                 for (at, _) in &up.sets {
                     assert_eq!(have[*at], want[*at], "{what}");
                 }
+                forget_all_but_its_end(m, up.code);
                 is_left(m, up, &registers, &what);
                 assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{what}");
                 all_given_up(m);

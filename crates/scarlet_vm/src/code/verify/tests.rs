@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use super::super::alloc::allocate;
 use super::super::ins::{
-    BlockId, Dead, DeadList, Dst, Fields, Gone, GoneList, Last, Lists, MaybeDst, On, ResultReg,
-    Room, Src, Taken,
+    BlockId, Dead, DeadList, Dst, Fields, Gone, GoneList, IntTable, Lists, MaybeAnyHit, MaybeDst,
+    On, Over, PlaceList, Room, Src, Taken,
 };
 use super::super::layout::lay_out;
 use super::super::live::settle;
@@ -19,14 +19,116 @@ use crate::Audit;
 use scarlet_ir::core_ir::{FuncIdx, Program};
 
 impl Checked {
-    /// `code` as it is, for a test of what the interpreter does with it. An audit of it takes
-    /// every register for one that holds a reference.
+    /// `code` as it is, with no maps, for a test of what the interpreter does with it.
     pub(crate) fn trust(code: Code) -> Checked {
-        let mut all = RegSet::default();
-        (0..=u8::MAX).for_each(|r| all.add(Reg(r)));
-        let pcs = 0..u32::try_from(code.ins.len()).expect("a short program");
-        let held = pcs.map(|pc| (pc, all)).collect();
-        Checked { code, held }
+        let maps = BTreeMap::new();
+        Checked { code, maps }
+    }
+
+    /// `code`, which a test has written out, with what the loader adds: an Int and what is written
+    /// over end where that can say so, and a frame's end gives up what is held there. The maps are
+    /// of what is held then. Nothing is checked, so what is wrong with it runs.
+    pub(crate) fn finished(mut code: Code) -> Checked {
+        let mut maps = BTreeMap::new();
+        let mut brought: BTreeMap<usize, State> = BTreeMap::new();
+        let entries = (&code.funcs).into_iter().chain(&code.toplevels);
+        let mut starts: BTreeMap<usize, State> = BTreeMap::new();
+        for entry in entries {
+            let mut state = State::default();
+            let params = (0..entry.params).filter_map(param);
+            params.for_each(|r| state.fill(r, Makes::Any));
+            if entry.closure.keeps() {
+                state.fill(CLOSURE, Makes::Any);
+            }
+            starts.insert(entry.pc.index(), state);
+        }
+        let mut state = None;
+        for pc in 0..code.ins.len() {
+            state = match (state, brought.remove(&pc)) {
+                (Some(a), Some(b)) => Some(State::or(&a, &b)),
+                (a, b) => a.or(b),
+            };
+            let start = starts.range(..=pc).next_back().map(|(_, start)| *start);
+            // What nothing is seen to come to runs in a test that has something wrong.
+            let here = starts.get(&pc).copied().or(state);
+            let mut now = here.or(start).unwrap_or_default();
+            maps.insert(u32::try_from(pc).expect("a short program"), now.map());
+            let mut ins = code.ins[pc];
+            finish(&mut ins, &mut code.lists, &now);
+            let mut jumped = now;
+            let mut operands = Vec::new();
+            ins.operands(&code.lists, &mut |r, role| operands.push((r, role)));
+            for (r, role) in &operands {
+                match role {
+                    Role::End(on) => {
+                        if on.going_on() {
+                            now.clear(*r);
+                        }
+                        if on.jumping() {
+                            jumped.clear(*r);
+                        }
+                    }
+                    role if role.gives_away() && now.kind(*r) != Makes::NoCell => now.stale(*r),
+                    _ => {}
+                }
+            }
+            ins.targets(&code.lists, &mut |Pc(to)| {
+                let to = to as usize;
+                let there = brought.get(&to).map_or(jumped, |there| there.or(&jumped));
+                brought.insert(to, there);
+            });
+            let written = operands.iter().filter(|(_, role)| role.writes());
+            written.for_each(|(r, _)| now.fill(*r, ins.makes()));
+            state = ins.falls_through().then_some(now);
+            code.ins[pc] = ins;
+        }
+        Checked { code, maps }
+    }
+}
+
+/// Have `ins` give up what is `held` in front of it and not behind it, where it can.
+fn finish(ins: &mut Ins<Reg>, lists: &mut Lists<Reg>, held: &State) {
+    let (mut taken, mut written) = (RegSet::default(), RegSet::default());
+    ins.operands(lists, &mut |r, role| {
+        if role.gives_away() {
+            taken.add(r);
+        } else if role.writes() {
+            written.add(r);
+        }
+    });
+    let mut jumps = false;
+    ins.targets(lists, &mut |_| jumps = true);
+    let mut over = held.held().within(&written).without(&taken);
+    while let Some(r) = over.take_highest() {
+        let mut last = None;
+        let mut n = 0;
+        ins.int_sources(&mut |int| {
+            last = if int.reg == r { Some(n) } else { last };
+            n += 1;
+        });
+        let mut n = 0;
+        ins.int_sources(&mut |int| {
+            if last == Some(n) {
+                int.ends = Some(if jumps { On::Next } else { On::Every });
+            }
+            n += 1;
+        });
+        if last.is_none() {
+            ins.say_over(&mut |of, was| was || of == r);
+        }
+    }
+    let mut left = held.held().without(&taken);
+    if let Ins::Ret { gone, .. } | Ins::RetClosure { gone, .. } = ins
+        && gone.none()
+    {
+        left.remove(CLOSURE);
+        *gone = Gone::of(&mut left);
+    }
+    if let Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } = ins
+        && gone.regs(lists).is_empty()
+    {
+        lists.gone.push(left.highest_first().collect());
+        *gone = GoneList(u16::try_from(lists.gone.len() - 1).expect("a few"));
     }
 }
 
@@ -123,6 +225,8 @@ enum Bad {
     Read,
     /// It writes over a reference with no word of it.
     Over,
+    /// It gives up what may be a stale word.
+    Stale,
     /// It ends with a reference.
     Left,
     /// It needs a closure and has none, or calls with other than is taken.
@@ -130,16 +234,11 @@ enum Bad {
 }
 
 /// Every way through the function, as many as `most`. Gives what is wrong on one of them, or
-/// `None`, and whether it went down them all.
+/// `None`, and whether it went down them all. A register that nothing is known of is stale.
 fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
     let start = f.at_start();
     let regs: Vec<Option<Makes>> = (0..=u8::MAX)
-        .map(|r| match (start.full.has(Reg(r)), start.left.has(Reg(r))) {
-            (true, _) => Some(start.kind(Reg(r))),
-            // A turn before may have left an Int, or not.
-            (false, true) => Some(Makes::Int),
-            (false, false) => None,
-        })
+        .map(|r| start.full.has(Reg(r)).then(|| start.kind(Reg(r))))
         .collect();
     let readable = |r: u8| start.full.has(Reg(r));
     let live: Vec<bool> = (0..=u8::MAX).map(readable).collect();
@@ -193,6 +292,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 let r = *r;
                 match role {
                     Role::Write { .. } | Role::WriteOnHit { .. } => continue,
+                    Role::Drop if regs[r].is_none() => return (Some(Bad::Stale), true),
                     Role::Drop => {}
                     _ => {
                         if !live[r] || !live_there[r] {
@@ -200,30 +300,32 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                         }
                     }
                 }
-                if role.empties() {
-                    (regs[r], live[r]) = (None, false);
-                }
-                if let Role::End(on) = role
-                    && on.jumping()
-                {
-                    (there[r], live_there[r]) = (None, false);
+                let no_cell = regs[r] == Some(Makes::NoCell);
+                match role {
+                    // An Int that ends leaves no cell.
+                    Role::End(on) => {
+                        if on.going_on() {
+                            (regs[r], live[r]) = (Some(Makes::NoCell), false);
+                        }
+                        if on.jumping() {
+                            (there[r], live_there[r]) = (Some(Makes::NoCell), false);
+                        }
+                    }
+                    Role::Take | Role::Pass { moved: true } if no_cell => {}
+                    role if role.gives_away() => (regs[r], live[r]) = (None, false),
+                    _ => {}
                 }
             }
-            if let Ins::JumpUnlessTag { src, tag, .. } = &ins
-                && !tag.is_cell()
-            {
-                regs[usize::from(src.0.0)] = Some(Makes::NoCell);
+            if let Some(r) = ins.no_cell_next() {
+                regs[usize::from(r.0)] = Some(Makes::NoCell);
             }
             let held = |r: Option<Makes>| r.is_some_and(|kind| kind != Makes::NoCell);
             for target in to {
                 if target == 0 {
                     let params: BTreeSet<usize> =
                         f.made.params().map(|(r, _)| usize::from(r.0)).collect();
-                    let bad = (0..regs.len()).find(|r| {
-                        let left = f.made.body.left.has(Reg(u8::try_from(*r).expect("a byte")));
-                        let int = there[*r] == Some(Makes::Int);
-                        held(there[*r]) && !params.contains(r) && *r != closure && !(left && int)
-                    });
+                    let bad = (0..regs.len())
+                        .find(|r| held(there[*r]) && !params.contains(r) && *r != closure);
                     if bad.is_some() {
                         return (Some(Bad::Left), true);
                     }
@@ -233,7 +335,10 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     continue;
                 }
                 let mut regs = there.clone();
-                if let Ins::JumpUnlessTag { src, .. } | Ins::Switch { src, .. } = &ins
+                if let Ins::JumpUnlessTag { src, .. }
+                | Ins::Switch { src, .. }
+                | Ins::SwitchInt { src, .. }
+                | Ins::SwitchIntFar { src, .. } = &ins
                     && plain.contains(&target)
                 {
                     regs[usize::from(src.0.0)] = Some(Makes::NoCell);
@@ -269,8 +374,10 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     Role::Write { over } | Role::WriteOnHit { over } => *over,
                     _ => continue,
                 };
-                if held(regs[*r]) && !over {
-                    return (Some(Bad::Over), true);
+                match (regs[*r], over) {
+                    (None, true) => return (Some(Bad::Stale), true),
+                    (is, false) if held(is) => return (Some(Bad::Over), true),
+                    _ => {}
                 }
                 let makes = match ins.moves() {
                     true => moved.get(nth).copied().unwrap_or(Makes::Any),
@@ -280,7 +387,12 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 (regs[*r], live[*r]) = (Some(kind), true);
                 nth += 1;
             }
-            if ins.gives_up_all() && regs.iter().any(|r| held(*r)) {
+            // A callee writes what is past the frame.
+            if ins.calls() {
+                let own = f.made.entry.own.len();
+                regs.iter_mut().skip(own).for_each(|r| *r = None);
+            }
+            if ins.leaves_frame() && regs.iter().any(|r| held(*r)) {
                 return (Some(Bad::Left), true);
             }
             if !ins.falls_through() {
@@ -380,8 +492,8 @@ fn alone(body: Body) -> Made {
     made
 }
 
-/// The random functions of the other passes' tests balance, because what a value of one has no
-/// end for ends late.
+/// The random functions of the other passes' tests balance, whatever the loader has left to a
+/// write, a return or a drop.
 #[test]
 fn every_random_function_is_checked() {
     let mut fit = 0;
@@ -462,14 +574,16 @@ fn marks(ins: &Ins<Reg>, lists: &mut Lists<Reg>, own: usize) -> Vec<Mutant> {
         }
         if let Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } = &mut changed
         {
-            let mut regs = gone.of(lists);
-            match regs.has(r) {
-                true => regs.remove(r),
-                false => regs.add(r),
+            let mut regs = gone.regs(lists).to_vec();
+            match regs.iter().position(|of| *of == r) {
+                Some(at) => {
+                    regs.remove(at);
+                }
+                None => regs.push(r),
             }
-            let at = lists.gone.iter().position(|set| *set == regs);
+            let at = lists.gone.iter().position(|list| **list == *regs);
             let at = at.unwrap_or_else(|| {
-                lists.gone.push(regs);
+                lists.gone.push(regs.into());
                 lists.gone.len() - 1
             });
             *gone = GoneList(u16::try_from(at).expect("a few"));
@@ -492,11 +606,18 @@ type Marks = Vec<(Reg, bool)>;
 
 /// The marks of what `ins` passes and writes, in the order of its operands.
 fn passed_and_written(ins: &Ins<Reg>, lists: &Lists<Reg>) -> (Marks, Marks) {
-    let (mut passes, mut writes) = (Vec::new(), Vec::new());
-    ins.operands(lists, &mut |r, role| match role {
-        Role::Pass { moved } => passes.push((r, moved)),
-        Role::Write { over } | Role::WriteOnHit { over } => writes.push((r, over)),
-        Role::Look | Role::End(_) | Role::Share | Role::Take | Role::Drop => {}
+    let mut passes = Vec::new();
+    ins.operands(lists, &mut |r, role| {
+        if let Role::Pass { moved } = role {
+            passes.push((r, moved));
+        }
+    });
+    // Those that have a form for each.
+    let mut writes = Vec::new();
+    let mut form = *ins;
+    form.say_over(&mut |r, over| {
+        writes.push((r, over));
+        over
     });
     (passes, writes)
 }
@@ -510,9 +631,10 @@ fn turn(ins: &mut Ins<Reg>, lists: &mut Lists<Reg>, k: usize) {
         moved != (i - 1 == k)
     });
     let mut i = passes.len();
-    ins.say_over(lists, &mut |_| {
+    let turned = writes.len() + passes.len() > k;
+    ins.say_over(&mut |_, over| {
         i += 1;
-        writes[i - 1 - passes.len()].1 != (i - 1 == k)
+        over != (turned && i - 1 == k)
     });
 }
 
@@ -526,16 +648,27 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
         all.filter(move |o| *o != r.0).map(Reg)
     };
     match *ins {
-        Ins::Const { dst, value } => out.extend(others(dst.reg).map(|reg| Ins::Const {
-            dst: Dst { reg, ..dst },
+        Ins::Const { dst, value } => out.extend(others(dst.0).map(|reg| Ins::Const {
+            dst: Dst(reg),
+            value,
+        })),
+        Ins::ConstOver { dst, value } => out.extend(others(dst.0).map(|reg| Ins::ConstOver {
+            dst: Over(reg),
             value,
         })),
         Ins::Move { dst, src } => {
-            out.extend(others(dst.reg).map(|reg| Ins::Move {
-                dst: Dst { reg, ..dst },
+            out.extend(others(dst.0).map(|reg| Ins::Move { dst: Dst(reg), src }));
+            out.extend(others(src.reg).map(|reg| Ins::Move {
+                dst,
+                src: super::super::Arg { reg, ..src },
+            }));
+        }
+        Ins::MoveOver { dst, src } => {
+            out.extend(others(dst.0).map(|reg| Ins::MoveOver {
+                dst: Over(reg),
                 src,
             }));
-            out.extend(others(src.reg).map(|reg| Ins::Move {
+            out.extend(others(src.reg).map(|reg| Ins::MoveOver {
                 dst,
                 src: super::super::Arg { reg, ..src },
             }));
@@ -549,17 +682,16 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
                 src: Src(reg),
                 index,
             }));
-            out.extend(others(dst.reg).map(|reg| Ins::Field {
-                dst: Dst { reg, ..dst },
+            out.extend(others(dst.0).map(|reg| Ins::Field {
+                dst: Dst(reg),
                 src,
                 index,
             }));
         }
-        Ins::Ret { src, gone, last } => {
+        Ins::Ret { src, gone } => {
             out.extend(others(src.0).map(|reg| Ins::Ret {
                 src: Taken(reg),
                 gone,
-                last,
             }));
         }
         Ins::Call1 { dst, own, to, a } => {
@@ -619,7 +751,7 @@ fn a_changed_instruction_is_refused() {
             // A call's map is of while its callee runs, so what it passes is not there.
             let owns = |pc: usize, r: &Reg| {
                 held.get(&u32::try_from(pc).expect("a place"))
-                    .map(|h: &RegSet| h.has(*r))
+                    .map(|map: &Map| map.held.has(*r))
             };
             for at in 0..len {
                 let pc = real[at];
@@ -728,17 +860,20 @@ fn give_back(src: u8, gone: &[u8]) -> Ins<Reg> {
     Ins::Ret {
         src: Taken(Reg(src)),
         gone: Gone::of(&mut regs),
-        last: Last(Reg(5)),
     }
 }
 
 fn constant(reg: u8, over: bool) -> Ins<Reg> {
-    Ins::Const {
-        dst: Dst {
-            reg: Reg(reg),
-            over,
+    let value = crate::value::Value::NIL;
+    match over {
+        true => Ins::ConstOver {
+            dst: Over(Reg(reg)),
+            value,
         },
-        value: crate::value::Value::NIL,
+        false => Ins::Const {
+            dst: Dst(Reg(reg)),
+            value,
+        },
     }
 }
 
@@ -750,9 +885,10 @@ fn call(a: u8, own: u16, to: u32) -> Ins<Reg> {
     let a = Arg::moved(Reg(a));
     let args = Args::new(&[a, Arg::moved(Reg(3))]).expect("two");
     Ins::Call {
+        dst: Dst(Reg(4)),
         own: Room(own),
         to: EntryPc(to),
-        args: super::super::Fill::new(Dst::fresh(Reg(4)), args),
+        args,
     }
 }
 
@@ -796,7 +932,7 @@ fn each_rule_refuses_what_breaks_it() {
     let past = [constant(6, false), call(2, 6, START), give_back(4, &[])];
     assert_eq!(wrong(&past), Err((1, Wrong::NoPlace(r(6)))));
     let captures = Ins::GetCapture {
-        dst: Dst::fresh(r(4)),
+        dst: Dst(r(4)),
         index: 0,
     };
     let reads = [captures, give_back(4, &[2, 3])];
@@ -804,10 +940,10 @@ fn each_rule_refuses_what_breaks_it() {
     // One that keeps its closure gives it up with what it returns.
     let kept = |ins: &[Ins<Reg>]| small(ins, ReadsClosure::Captures).nth(0, |f| f.checks());
     assert_eq!(kept(&reads), Err((1, Wrong::Left(CLOSURE))));
-    let Ins::Ret { src, gone, last } = give_back(4, &[2, 3]) else {
+    let Ins::Ret { src, gone } = give_back(4, &[2, 3]) else {
         panic!("it is a return");
     };
-    let back = Ins::RetClosure { src, gone, last };
+    let back = Ins::RetClosure { src, gone };
     assert_eq!(kept(&[captures, back]), Ok(()));
     assert_eq!(wrong(&[constant(4, false), back]), Err((1, Wrong::Closure)));
     // Nor is it called by name, which would leave it with none.
@@ -818,21 +954,12 @@ fn each_rule_refuses_what_breaks_it() {
     assert_eq!(calls(call(2, 6, START + 1)), Err((0, Wrong::Callee)));
     assert_eq!(calls(call(2, 5, START)), Err((0, Wrong::Frame)));
     let one = Ins::Call1 {
-        dst: ResultReg::new(Dst::fresh(r(4))),
+        dst: Dst(r(4)),
         own: Room(6),
         to: EntryPc(START),
         a: Taken(r(2)),
     };
     assert_eq!(wrong(&[one, give_back(4, &[3])]), Err((0, Wrong::Arity)));
-    let short = Ins::Ret {
-        src: Taken(r(2)),
-        gone: match give_back(2, &[3]) {
-            Ins::Ret { gone, .. } => gone,
-            _ => panic!("it is a return"),
-        },
-        last: Last(r(4)),
-    };
-    assert_eq!(wrong(&[short]), Err((0, Wrong::Frame)));
     // It goes on past its end, or jumps there.
     assert_eq!(wrong(&[constant(4, false)]), Err((0, Wrong::Target)));
     let jump = |to: u32| Ins::Jump { to: Pc(START + to) };
@@ -844,7 +971,7 @@ fn each_rule_refuses_what_breaks_it() {
     let turn = [constant(4, false), drop(2), constant(2, false), jump(0)];
     assert_eq!(wrong(&turn), Ok(()));
     let field = Ins::Field {
-        dst: Dst::fresh(r(4)),
+        dst: Dst(r(4)),
         src: Src(r(3)),
         index: 0,
     };
@@ -866,10 +993,18 @@ fn wrong_when(
 
 /// `r4` with whatever the cell in `r3` holds.
 fn field(to: u8, over: bool) -> Ins<Reg> {
-    Ins::Field {
-        dst: Dst { reg: Reg(to), over },
-        src: Src(Reg(3)),
-        index: 0,
+    let (src, index) = (Src(Reg(3)), 0);
+    match over {
+        true => Ins::FieldOver {
+            dst: Over(Reg(to)),
+            src,
+            index,
+        },
+        false => Ins::Field {
+            dst: Dst(Reg(to)),
+            src,
+            index,
+        },
     }
 }
 
@@ -899,11 +1034,9 @@ fn a_tail_call_of_a_value_gives_up_its_frame() {
         callee: Arg::moved(Reg(3)),
         args: Args::new(&[]).expect("none"),
         gone: GoneList(0),
-        own: Room(6),
     };
     let gives = |ins: &[Ins<Reg>], gone: &[u8]| {
-        let mut regs = RegSet::default();
-        gone.iter().for_each(|r| regs.add(Reg(*r)));
+        let regs: Box<[Reg]> = gone.iter().copied().map(Reg).collect();
         wrong_when(ins, |_, lists| lists.gone = vec![regs])
     };
     assert_eq!(gives(&[leave], &[2]), Ok(()));
@@ -926,13 +1059,8 @@ fn a_frame_ends_at_its_last_register() {
         callee: Arg::moved(Reg(3)),
         args: Args::new(&[Arg::moved(Reg(6))]).expect("one"),
         gone: GoneList(0),
-        own: Room(6),
     };
-    let of = |regs: &[u8]| {
-        let mut all = RegSet::default();
-        regs.iter().for_each(|r| all.add(Reg(*r)));
-        vec![all]
-    };
+    let of = |regs: &[u8]| -> Vec<Box<[Reg]>> { vec![regs.iter().copied().map(Reg).collect()] };
     // As an argument it goes with the call.
     let ins = [field(6, false), leave];
     let passed = wrong_when(&ins, |_, lists| lists.gone = of(&[2]));
@@ -942,34 +1070,156 @@ fn a_frame_ends_at_its_last_register() {
     assert_eq!(dropped, Err((2, Wrong::NoPlace(Reg(7)))));
 }
 
-/// A turn may leave an Int in a register that the loader names, and nothing else there.
+/// A turn leaves nothing behind but its parameters, not even an Int, and what a turn before had in
+/// a register is stale.
 #[test]
-fn a_turn_leaves_ints_where_it_says() {
-    let sum = |over| Ins::IntAddK {
-        dst: Dst { reg: Reg(4), over },
+fn a_turn_leaves_nothing() {
+    let sum = Ins::IntAddK {
+        dst: Dst(Reg(4)),
         a: super::super::IntSrc::kept(Reg(2)),
         k: crate::value::SmallInt::new(1).expect("small"),
     };
     let again = Ins::Jump { to: Pc(START) };
-    let turns = |ins: &[Ins<Reg>], left: &[u8]| {
-        let mut regs = RegSet::default();
-        left.iter().for_each(|r| regs.add(Reg(*r)));
-        wrong_when(ins, |body, _| body.left = regs)
+    let left = Err((1, Wrong::Left(Reg(4))));
+    assert_eq!(wrong(&[sum, again]), left);
+    assert_eq!(wrong(&[sum, drop(4), again]), Ok(()));
+    assert_eq!(wrong(&[field(4, false), again]), left);
+    assert_eq!(wrong(&[constant(4, false), again]), Ok(()));
+    assert_eq!(
+        wrong(&[give_back(4, &[2, 3])]),
+        Err((0, Wrong::Read(Reg(4))))
+    );
+    let over = [constant(4, true), again];
+    assert_eq!(wrong(&over), Err((0, Wrong::NotOver(Reg(4)))));
+}
+
+/// A register that holds a reference when the run came one way, and may hold a stale word when it
+/// came another, can be neither given up nor left, nor written over. It may be when the other way
+/// has what is no cell for certain: a value that has no reference, one that was there and is not
+/// read any more, or an Int that ended where it was looked at.
+#[test]
+fn what_may_be_stale_is_not_given_up() {
+    let r = Reg;
+    let test = |to: u32| Ins::JumpIfFalse {
+        cond: Src(r(5)),
+        to: Pc(START + to),
     };
-    assert_eq!(turns(&[sum(true), again], &[4]), Ok(()));
-    assert_eq!(
-        turns(&[sum(false), again], &[]),
-        Err((1, Wrong::Left(Reg(4))))
-    );
-    assert_eq!(
-        turns(&[sum(false), again], &[4]),
-        Err((0, Wrong::Over(Reg(4))))
-    );
-    let other = [field(4, true), again];
-    assert_eq!(turns(&other, &[4]), Err((1, Wrong::Left(Reg(4)))));
-    // Nothing reads it.
-    let read = [give_back(4, &[2, 3, 4])];
-    assert_eq!(turns(&read, &[4]), Err((0, Wrong::Read(Reg(4)))));
+    let int = |ends| super::super::IntSrc { reg: r(2), ends };
+    // Register 4 has a field's value on the one side and what `other` leaves on the other.
+    let met = |other: &[Ins<Reg>], end: &[Ins<Reg>]| {
+        let there = u32::try_from(other.len()).expect("a few") + 3;
+        let mut ins = vec![constant(5, false), test(there)];
+        ins.extend(other);
+        ins.push(Ins::Jump {
+            to: Pc(START + there + 1),
+        });
+        ins.push(field(4, false));
+        ins.extend(end);
+        wrong(&ins)
+    };
+    let at = |other: &[Ins<Reg>], i: usize| other.len() + 4 + i;
+    let (gone, kept) = (give_back(2, &[3, 4]), give_back(2, &[3]));
+    let taken = [
+        field(4, false),
+        Ins::Ctor1 {
+            dst: Dst(r(5)),
+            ctor: super::super::tests::a_ctor(),
+            fields: [Taken(r(4))],
+        },
+        drop(5),
+    ];
+    let dropped = [field(4, false), drop(4)];
+    let stale: [&[Ins<Reg>]; 3] = [&[], &taken, &dropped];
+    for other in stale {
+        let torn = |i| Err((at(other, i), Wrong::Torn(r(4))));
+        assert_eq!(met(other, &[gone]), torn(0));
+        assert_eq!(met(other, &[kept]), Err((at(other, 0), Wrong::Left(r(4)))));
+        assert_eq!(met(other, &[drop(4), kept]), torn(0));
+        assert_eq!(met(other, &[constant(4, true), kept]), torn(0));
+        let over = Err((at(other, 0), Wrong::Over(r(4))));
+        assert_eq!(met(other, &[constant(4, false), kept]), over);
+        let again = Ins::Jump { to: Pc(START) };
+        assert_eq!(met(other, &[again]), Err((at(other, 0), Wrong::Left(r(4)))));
+        assert_eq!(
+            met(other, &[give_back(4, &[2, 3])]),
+            Err((at(other, 0), Wrong::Read(r(4))))
+        );
+    }
+    let nil = [constant(4, false)];
+    let held = [field(4, false)];
+    for other in [&nil[..], &held[..]] {
+        assert_eq!(met(other, &[gone]), Ok(()));
+        assert_eq!(met(other, &[kept]), Err((at(other, 0), Wrong::Left(r(4)))));
+        assert_eq!(met(other, &[drop(4), kept]), Ok(()));
+        assert_eq!(met(other, &[constant(4, true), kept]), Ok(()));
+    }
+    // An Int that ends where it is looked at, on one way alone.
+    let compare = |ends| Ins::JumpUnlessIntEqK {
+        a: int(ends),
+        k: crate::value::SmallInt::new(1).expect("small"),
+        to: Pc(START + 2),
+    };
+    let left = |ends, gone: &[u8]| wrong(&[compare(ends), constant(4, false), give_back(3, gone)]);
+    assert_eq!(left(None, &[2]), Ok(()));
+    assert_eq!(left(Some(On::Next), &[2]), Ok(()));
+    assert_eq!(left(Some(On::Jumping), &[2]), Ok(()));
+    assert_eq!(left(Some(On::Every), &[2]), Err((2, Wrong::NotHeld(r(2)))));
+    assert_eq!(left(Some(On::Every), &[]), Ok(()));
+    assert_eq!(left(Some(On::Next), &[]), Err((2, Wrong::Left(r(2)))));
+    // What is past the frame is its callees' to write, so nothing is known of it behind a call.
+    let call = call(2, 6, START);
+    let past = [
+        constant(6, false),
+        constant(7, false),
+        call,
+        give_back(4, &[]),
+    ];
+    assert_eq!(wrong(&past), Err((2, Wrong::NoPlace(r(7)))));
+    // Not even that it holds no cell.
+    let emptied = Ins::JumpUnlessIntEqK {
+        a: super::super::IntSrc {
+            reg: r(7),
+            ends: Some(On::Every),
+        },
+        k: crate::value::SmallInt::new(1).expect("small"),
+        to: Pc(START + 4),
+    };
+    let one_way = |before: Ins<Reg>| {
+        let on = Ins::Jump { to: Pc(START + 8) };
+        let ways = [test(6), constant(7, false), emptied, before, on];
+        let other = [field(7, false), field(4, false)];
+        let end = [drop(7), give_back(2, &[3, 4])];
+        wrong(&[&[constant(5, false)], &ways[..], &other, &end].concat())
+    };
+    let shared = [2, 3].map(|v| Arg::shared(r(v)));
+    let call = Ins::Call {
+        dst: Dst(r(4)),
+        own: Room(6),
+        to: EntryPc(START),
+        args: Args::new(&shared).expect("two"),
+    };
+    assert_eq!(one_way(call), Err((8, Wrong::Torn(r(7)))));
+    assert_eq!(one_way(field(4, false)), Ok(()));
+}
+
+/// What has no reference is where it was when something has taken it, and may be read and taken
+/// again.
+#[test]
+fn what_has_no_reference_may_be_taken_again() {
+    let r = Reg;
+    let made = |to: u8, of: u8| Ins::Ctor2 {
+        dst: Dst(r(to)),
+        ctor: super::super::tests::a_ctor(),
+        fields: [Taken(r(of)), Taken(r(of))],
+    };
+    let twice = [constant(4, false), made(4, 4), give_back(4, &[2, 3])];
+    assert_eq!(wrong(&twice), Ok(()));
+    let again = [constant(4, false), made(5, 4), give_back(4, &[2, 3, 5])];
+    assert_eq!(wrong(&again), Ok(()));
+    let counted = [made(4, 3), give_back(4, &[2])];
+    assert_eq!(wrong(&counted), Err((0, Wrong::Read(r(3)))));
+    let given_up = [constant(4, false), drop(4), give_back(2, &[3])];
+    assert_eq!(wrong(&given_up), Err((1, Wrong::NotHeld(r(4)))));
 }
 
 /// A register that a probe writes is as it was where the probe jumps.
@@ -977,12 +1227,12 @@ fn a_turn_leaves_ints_where_it_says() {
 fn a_miss_writes_nothing() {
     let get = |over| {
         let mut ins = Ins::ArrayGet {
-            dst: super::super::MaybeHit::new(Some(Reg(4))),
+            dst: MaybeAnyHit::new(Some(Reg(4))),
             src: Src(Reg(3)),
-            index: Src(Reg(2)),
+            index: Src(Reg(2)).into(),
             miss: Pc(START + 2),
         };
-        ins.say_over(&mut Lists::default(), &mut |_| over);
+        ins.say_over(&mut |_, _| over);
         ins
     };
     let ways = |first: &[Ins<Reg>], on: Ins<Reg>, jumping: Ins<Reg>| {
@@ -1071,20 +1321,70 @@ fn a_value_with_no_fields_is_let_go() {
     assert_eq!(switches(held, let_go, &[0, 1]), Ok(()));
 }
 
-/// What one way gives up and another leaves may not be read behind both, and has to be given up
-/// there. What is there on both may be read.
+/// Where a switch on an Int goes only with a small one, there is nothing to give up. The place of
+/// a big Int, or of every other, has it still, and so has one that is for both.
+#[test]
+fn an_int_with_a_case_of_its_own_is_let_go() {
+    let r2 = || Src(Reg(2));
+    let (held, let_go) = (give_back(3, &[2]), give_back(3, &[]));
+    let table = super::super::ins::Table { last: 2, first: 0 };
+    let table = IntTable { table, first: 0 };
+    // The places of 0, of 1 and of every other Int.
+    let near = |places: [usize; 3], first, second| {
+        let by = Ins::SwitchInt { src: r2(), table };
+        wrong_when(&[by, first, second], |body, lists| {
+            let at = |at: &usize| Pc(START + u32::try_from(*at).expect("small"));
+            lists.tables = places.iter().map(at).collect();
+            body.lists.tables = [0, 1, 2].map(Label).to_vec();
+            let src = Src(VReg(0));
+            body.ins[0] = Ins::SwitchInt { src, table };
+            body.labels = places.to_vec();
+        })
+    };
+    let left = |at| Err((at, Wrong::Left(Reg(2))));
+    let not = |at| Err((at, Wrong::NotHeld(Reg(2))));
+    assert_eq!(near([1, 1, 2], let_go, held), Ok(()));
+    assert_eq!(near([1, 1, 2], held, held), not(1));
+    assert_eq!(near([1, 1, 2], let_go, let_go), left(2));
+    assert_eq!(near([1, 2, 2], let_go, let_go), left(2));
+    assert_eq!(near([1, 2, 2], let_go, held), Ok(()));
+    // The places of 7, of `n` and of every other Int.
+    let far = |n: i64, first, second| {
+        let places = PlaceList(0);
+        let to = Pc(START + 2);
+        let src = r2();
+        let by = Ins::SwitchIntFar { src, places, to };
+        wrong_when(&[by, first, second], |body, lists| {
+            lists.places = vec![Box::new([(7, Pc(START + 2)), (n, Pc(START + 1))])];
+            body.lists.places = vec![Box::new([(7, Label(1)), (n, Label(0))])];
+            let (src, to) = (Src(VReg(0)), Label(1));
+            body.ins[0] = Ins::SwitchIntFar { src, places, to };
+            body.labels = vec![1, 2];
+        })
+    };
+    assert_eq!(far(9, let_go, held), Ok(()));
+    assert_eq!(far(9, held, held), not(1));
+    assert_eq!(far(i64::MAX, held, held), Ok(()));
+    assert_eq!(far(i64::MAX, let_go, held), left(1));
+}
+
+/// What one way gives up and another leaves may not be read behind both. What is there on both may
+/// be read, and has to be given up when it has a reference on one.
 #[test]
 fn what_one_way_leaves_is_only_given_up() {
     let r = Reg;
-    let branch = Ins::JumpUnlessInt {
-        src: Src(r(2)),
-        n: 3,
+    let branch = Ins::JumpUnlessIntEqK {
+        a: Src(r(2)).into(),
+        k: crate::value::SmallInt::new(3).expect("small"),
         to: Pc(START + 2),
     };
-    let met = |end: Ins<Reg>| wrong(&[branch, drop(3), end]);
+    let met = |end: Ins<Reg>| wrong(&[branch, constant(3, true), end]);
     assert_eq!(met(give_back(2, &[3])), Ok(()));
     assert_eq!(met(give_back(2, &[])), Err((2, Wrong::Left(r(3)))));
-    assert_eq!(met(give_back(3, &[2])), Err((2, Wrong::Read(r(3)))));
+    assert_eq!(met(give_back(3, &[2])), Ok(()));
+    let dropped = |end: Ins<Reg>| wrong(&[branch, drop(3), end]);
+    assert_eq!(dropped(give_back(2, &[3])), Err((2, Wrong::Torn(r(3)))));
+    assert_eq!(dropped(give_back(3, &[2])), Err((2, Wrong::Read(r(3)))));
     let both = [branch, constant(4, false), give_back(2, &[3])];
     assert_eq!(wrong(&both), Ok(()));
     let only = [branch, constant(4, false), give_back(4, &[2, 3])];
@@ -1157,14 +1457,17 @@ fn a_map_says_what_is_held_at_a_call() {
     let audited = load(Audit::EachInstruction).expect("it balances");
     let mut calls = 0;
     for (pc, ins) in audited.ins.iter().enumerate().skip(1) {
-        let held = audited.held_at(pc);
+        let map = audited.map_at(pc);
         let asked = matches!(ins, Ins::Audit) || ins.calls();
-        assert!(held.is_some() || !asked, "{pc} {ins:?}");
-        if let (Ins::Call1 { a, .. }, Some(held)) = (ins, held) {
-            calls += usize::from(!held.has(a.0));
+        assert!(map.is_some() || !asked, "{pc} {ins:?}");
+        if let Some(Map { held, plain }) = map {
+            assert_eq!(held.within(plain).len(), 0, "{pc}");
+            if let Ins::Call1 { a, .. } = ins {
+                calls += usize::from(!held.has(a.0));
+            }
         }
     }
     assert!(calls > 0);
     let plain = load(Audit::Never).expect("it balances");
-    assert!((0..plain.ins.len()).all(|pc| plain.held_at(pc).is_none()));
+    assert!((0..plain.ins.len()).all(|pc| plain.map_at(pc).is_none()));
 }

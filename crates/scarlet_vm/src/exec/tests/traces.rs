@@ -48,7 +48,7 @@ fn entry(src: &str) -> &'static Checked {
 const FORMS: &[(&str, &str, &str, &str)] = &[
     (
         "{ at(xs, 1) + at(xs, 2) + at(xs, 3) + at(xs, 4) + at(xs, 5) } % 7",
-        "big(1)..big(1) + 9",
+        "1125899906842625..1125899906842634",
         "Array(Int)",
         "ArrayGet",
     ),
@@ -77,20 +77,20 @@ const FORMS: &[(&str, &str, &str, &str)] = &[
         "ArraySet",
     ),
     (
-        "match xs {\n[a, b, ..] -> { a + b } % 7\n_ -> 0\n}",
-        "big(1)..big(1) + 9",
+        "match xs {\n[a, b, c, d, ..] -> { a + b + c + d } % 7\n_ -> 0\n}",
+        "1125899906842625..1125899906842634",
         "Array(Int)",
         "ArraySplit",
     ),
     (
         "match xs {\n[a, ..rest] -> array::length(rest) + a % 5 + array::length(xs)\n_ -> 0\n}",
-        "big(1)..big(1) + 9",
+        "1125899906842625..1125899906842634",
         "Array(Int)",
         "ArrayUncons",
     ),
     (
         "match xs {\n[a, b, c, d, e, f, ..rest] -> { a + b + c + d + e + f } % 7 + array::length(rest)\n_ -> 0\n}",
-        "big(1)..big(1) + 9",
+        "1125899906842625..1125899906842634",
         "Array(Int)",
         "ArraySplitWide",
     ),

@@ -32,6 +32,26 @@ fn parameters_have_the_first_registers() {
     assert_eq!(regs[3], Some(2));
 }
 
+/// A value that ends straight behind a `Move` of it has the register of the other, and then
+/// neither the `Move` nor the end is anything. One that ends behind a `Move` of another is written
+/// over by that.
+#[test]
+fn a_move_may_be_over_what_ends_behind_it() {
+    let calls = |args: &[u32]| [of::call(5, args).into(), Step::from(of::ret(5))];
+    let end = || Step::End(VReg(2));
+    let mut steps = vec![of::push(2, 0, 0).into(), of::mv(3, 2).into(), end()];
+    steps.extend(calls(&[3, 0, 1]));
+    let f = fitted(draft(6, 2, steps, &[])).expect("it fits");
+    let reg = |f: &Assigned, v: usize| f.regs[v];
+    assert_eq!(reg(&f, 2), reg(&f, 3));
+    assert_eq!((f.steps.len(), f.over.len()), (3, 0));
+    let mut steps = vec![of::push(2, 0, 0).into(), of::mv(3, 1).into(), end()];
+    steps.extend(calls(&[3, 0, 1]));
+    let f = fitted(draft(6, 2, steps, &[])).expect("it fits");
+    assert_eq!(reg(&f, 2), reg(&f, 3));
+    assert_eq!((f.steps.len(), f.over.clone()), (4, vec![(1, VReg(3))]));
+}
+
 /// Two values held at once have two registers, and one that is held no more
 /// gives its register to the next. A `Drop` holds its value until it runs.
 #[test]
@@ -368,10 +388,11 @@ fn what_a_tail_call_wants_makes_no_frame_larger() {
             names.collect::<Vec<_>>().join(", ")
         );
         let program = program(&src);
-        let f = (&program.fns).into_iter().find(|f| f.name == "depth");
-        let f = f.expect("depth");
+        let mut all = (&program.fns).into_iter().zip(0..);
+        let (f, at) = all.find(|(f, _)| f.name == "depth").expect("depth");
         let source = Source::new(&program).expect("a whole program");
-        let d = translate(&source, &f.core, None, &mut Tables::default());
+        let this = Some(FuncIdx(at));
+        let d = translate(&source, &f.core, this, &mut Tables::default());
         let f = fitted(d.expect("it loads")).expect("it fits");
         assert_eq!(f.own, Room(want), "{params}");
     }
@@ -408,14 +429,14 @@ fn fields_go_to_the_registers_they_are_passed_in() {
         regs(draft(4, 2, steps, &[])),
         [Some(2), Some(3), Some(3), Some(2)]
     );
-    // A `Drop` that does nothing does not hold the array past the push.
+    // A `Drop` holds the array past a push, which cannot give up what it writes over.
     let steps = vec![
         of::push(2, 0, 1).into(),
         of::drop(0).into(),
         of::again(&[2, 1]),
     ];
-    assert_eq!(regs(draft(3, 2, steps, &[]))[2], Some(2));
-    // One that does holds it, but not from what is written straight before it.
+    assert_eq!(regs(draft(3, 2, steps, &[]))[2], Some(4));
+    // It does not hold it from what is written straight before it and can.
     let steps = vec![
         of::len(2, 0).into(),
         of::len(3, 1).into(),
@@ -543,6 +564,7 @@ fn kind(step: &Step) -> &'static str {
     match step {
         // One whose operands are in a list does the same.
         Step::Ins(ins) => ins.op().name().trim_end_matches("Wide"),
+        Step::End(_) => "end",
         Step::TailCall { .. } => "tail call",
     }
 }
@@ -657,8 +679,8 @@ fn meet(a: &State, b: &State) -> State {
 
 /// Whether every way from step `at` of `d`, which drops `v`, comes to a return, or to a tail
 /// call of a function value, past nothing but steps that make no cell and call nothing.
-/// Those that `idle` says do nothing do not count. For a string or an Int it need only call
-/// nothing, append to nothing and wait for nothing, whatever it comes to.
+/// What is no instruction, and what `idle` says does nothing, do not count. For a string or an
+/// Int it need only call nothing, append to nothing and wait for nothing, whatever it comes to.
 fn returns_soon(d: &Draft, idle: &[bool], at: usize, v: VReg) -> bool {
     let closes_nothing = d.closes_nothing[v.0 as usize];
     let brief = |name: &str| {
@@ -680,8 +702,8 @@ fn returns_soon(d: &Draft, idle: &[bool], at: usize, v: VReg) -> bool {
             continue;
         }
         let step = &d.steps[at];
-        if !idle[at] {
-            let name = kind(step);
+        let name = kind(step);
+        if !idle[at] && name != "end" {
             if name.starts_with("Ret")
                 || name.starts_with("TailCall")
                     && (closes_nothing || name.starts_with("TailCallValue"))
@@ -754,9 +776,6 @@ fn wrong_register(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
             // A drop that is left out does nothing, and the register may be
             // another value's by then. What is written there says that it gives it up.
             if role == Role::Drop && idle[i] {
-                if d.late[v.0 as usize] || returns_soon(d, idle, i, v) {
-                    return;
-                }
                 for (r, held) in now.iter() {
                     if held.value() == v && *held != Holds::Taken(v) {
                         wrong = Some(format!("{i} drops {v:?}, which is in r{r}: {now:?}"));
@@ -776,7 +795,9 @@ fn wrong_register(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
                     if now.get(&r) != Some(&Holds::Value(v)) {
                         wrong = Some(format!("{i} reads {v:?} in r{r}: {now:?}"));
                     }
-                    if matches!(role, Role::Take | Role::Pass { moved: true }) {
+                    // What has no count is there still.
+                    let counted = d.kinds[v.0 as usize] != Some(Makes::NoCell);
+                    if counted && matches!(role, Role::Take | Role::Pass { moved: true }) {
                         taken.push((r, v));
                     }
                 }
@@ -823,7 +844,7 @@ fn wrong_jump(d: &Draft, f: &Assigned, idle: &[bool]) -> Option<String> {
                     at = labels[to.0 as usize];
                     continue;
                 }
-                Step::Ins(Ins::Move { dst, src }) if reg(dst.reg) == reg(src.reg) => {}
+                Step::Ins(Ins::Move { dst, src }) if reg(dst.0) == reg(src.reg) => {}
                 _ if idle(at) => {}
                 step => out.push(kind(step)),
             }
@@ -861,11 +882,18 @@ fn idle(held: &Held, regs: &[Option<Reg>]) -> Vec<bool> {
 /// Check every register given to `d`. Gives how many registers that is, or
 /// `None` when it does not fit.
 fn check(mut d: Draft, what: &str) -> Option<usize> {
+    let written = copy_of(&d);
     let held = match settle(&mut d) {
         Ok(held) => held,
         Err(Unfit::TooMany(Limit::Values)) => return None,
         Err(why) => panic!("{what}: {why:?}"),
     };
+    for (i, (was, is)) in written.steps.iter().zip(&d.steps).enumerate() {
+        if let (Step::Ins(Ins::Drop { reg }), Step::End(v)) = (was, is) {
+            let soon = reg.0 == *v && returns_soon(&d, &held.idle, i, *v);
+            assert!(soon, "{what}: step {i} drops {v:?}");
+        }
+    }
     let before = copy_of(&d);
     let f = match allocate(d, &held) {
         Ok(f) => f,

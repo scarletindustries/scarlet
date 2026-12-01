@@ -6,7 +6,7 @@ use super::probes::{
     is_array, miss, number, registers, rest_is, small,
 };
 use super::*;
-use crate::code::MaybeHit;
+use crate::code::{MaybeAnyHit, MaybeHit};
 
 const FROM: Reg = Reg(FIRST.0);
 const WITH: Reg = Reg(FIRST.0 + 1);
@@ -235,9 +235,9 @@ fn a_range_is_read_at_an_index_that_is_a_big_int() {
             for dst in [None, Some(TO)] {
                 let what = format!("{start}..{end} at {at} to {dst:?}");
                 let code = asks(Ins::ArrayGet {
-                    dst: MaybeHit::new(dst),
+                    dst: MaybeAnyHit::new(dst),
                     src: Src(FROM),
-                    index: Src(WITH),
+                    index: Src(WITH).into(),
                     miss: miss(),
                 });
                 on_an_empty_machine(|m| {
@@ -276,8 +276,8 @@ fn a_range_is_cut_at_indices_that_are_big_ints() {
                 let code = asks(Ins::ArraySlice {
                     dst: MaybeHit::new(Some(TO)),
                     src: Arg::shared(FROM),
-                    start: Src(WITH),
-                    end: Src(UNTIL),
+                    start: Src(WITH).into(),
+                    end: Src(UNTIL).into(),
                     miss: miss(),
                 });
                 on_an_empty_machine(|m| {
@@ -318,9 +318,9 @@ fn a_write_to_a_range_with_no_room_for_it_makes_nothing() {
             for moved in [false, true] {
                 let what = format!("{start}..{end} at {at}, takes {moved}");
                 let code = asks(Ins::ArraySet {
-                    dst: Hit::fresh(TO),
+                    dst: Hit(TO),
                     src: Arg { reg: FROM, moved },
-                    index: Src(WITH),
+                    index: Src(WITH).into(),
                     value: Arg::shared(COUNT),
                     miss: miss(),
                 });
@@ -376,16 +376,16 @@ fn build(m: &mut Machine<'_, '_>, builds: Builds, regs: &[Value], moved: bool) -
     let src = Arg { reg: FROM, moved };
     let x = Arg { reg: WITH, moved };
     let join = |a, b| {
-        let dst = Dst::fresh(TO);
+        let dst = Dst(TO);
         let join = Ins::ArrayJoin { dst, a, b };
         (join, Lists::default())
     };
     let (ins, lists) = match builds {
         Builds::Write => {
             let write = Ins::ArraySet {
-                dst: Hit::fresh(TO),
+                dst: Hit(TO),
                 src,
-                index: Src(UNTIL),
+                index: Src(UNTIL).into(),
                 value: x,
                 miss: miss(),
             };
@@ -442,8 +442,11 @@ fn a_range_with_no_room_for_it_makes_nothing() {
                         assert_eq!(build(m, builds, &regs, moved), Stop::HeapFull, "{what}");
                         assert_eq!(m.rest.heap.made(), made, "{what}");
                         assert_eq!(m.rest.heap.arena_room(), room, "{what}");
-                        counted(m, &what);
-                        all_given_up(m, &what);
+                        // Only a debug build tells what was taken before there was no room.
+                        if POISONS {
+                            counted(m, &what);
+                            all_given_up(m, &what);
+                        }
                     });
                 }
             }

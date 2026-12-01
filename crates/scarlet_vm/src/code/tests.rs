@@ -7,6 +7,7 @@ use crate::heap::{Ctor, Numbering};
 use crate::text;
 use scarlet_ir::core_ir::{Const, LocalId, Use, VariantRef};
 
+mod ended;
 mod mutants;
 pub(super) mod programs;
 pub(super) mod random;
@@ -147,8 +148,7 @@ impl From<Ins<VReg>> for Step {
 }
 
 /// A function's steps before its values have registers, for a test that writes
-/// them out. `labels` are where each label stands. Each value that nothing gives up ends all the
-/// same.
+/// them out. `labels` are where each label stands.
 pub(super) fn draft(
     values: u32,
     params: u32,
@@ -164,8 +164,6 @@ pub(super) fn draft(
         words: Vec::new(),
         kinds: vec![Some(Makes::Any); values as usize],
         closes_nothing: vec![false; values as usize],
-        late: vec![true; values as usize],
-        ints: Ints::Stay,
         closure: ReadsClosure::Nothing,
         misses: Vec::new(),
     }
@@ -175,7 +173,7 @@ pub(super) fn draft(
 pub(super) fn instructions(d: &Draft) -> Vec<Ins<VReg>> {
     let ins = |step: &Step| match step {
         Step::Ins(ins) => *ins,
-        Step::TailCall { .. } => panic!("{step:?}"),
+        Step::End(_) | Step::TailCall { .. } => panic!("{step:?}"),
     };
     d.steps.iter().map(ins).collect()
 }
@@ -183,6 +181,7 @@ pub(super) fn instructions(d: &Draft) -> Vec<Ins<VReg>> {
 pub(super) fn same_step(step: &Step) -> Step {
     match step {
         Step::Ins(ins) => Step::Ins(*ins),
+        Step::End(v) => Step::End(*v),
         Step::TailCall { to, args } => Step::TailCall {
             to: *to,
             args: args.clone(),
@@ -207,8 +206,6 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
         values: d.values,
         params: d.params.clone(),
         closes_nothing: d.closes_nothing.clone(),
-        late: d.late.clone(),
-        ints: d.ints,
         words: d.words.clone(),
         kinds: d.kinds.clone(),
         closure: d.closure,
@@ -226,20 +223,20 @@ pub(super) fn targets<R: super::ins::Names>(ins: &Ins<R>, lists: &Lists<R>) -> V
 
 /// The instructions a draft is written out with.
 pub(super) mod of {
-    use super::super::ins::{LastReg, OwnRoom};
+    use super::super::ins::OwnRoom;
     use super::*;
     use crate::value::Value;
 
     pub(crate) fn constant(dst: u32) -> Ins<VReg> {
         Ins::Const {
-            dst: Dst::fresh(VReg(dst)),
+            dst: Dst(VReg(dst)),
             value: Value::NIL,
         }
     }
 
     pub(crate) fn mv(dst: u32, src: u32) -> Ins<VReg> {
         Ins::Move {
-            dst: Dst::fresh(VReg(dst)),
+            dst: Dst(VReg(dst)),
             src: Arg::shared(VReg(src)),
         }
     }
@@ -248,7 +245,6 @@ pub(super) mod of {
         Ins::Ret {
             src: Taken(VReg(src)),
             gone: Default::default(),
-            last: LastReg,
         }
     }
 
@@ -265,7 +261,6 @@ pub(super) mod of {
             callee: Arg::shared(VReg(f)),
             args: Args::new(&shared(&[])).expect("room for none"),
             gone: Default::default(),
-            own: OwnRoom,
         }
     }
 
@@ -287,7 +282,7 @@ pub(super) mod of {
 
     pub(crate) fn len(dst: u32, src: u32) -> Ins<VReg> {
         Ins::ArrayLen {
-            dst: Dst::fresh(VReg(dst)),
+            dst: AnyDst::fresh(VReg(dst)),
             src: Src(VReg(src)),
         }
     }
@@ -305,7 +300,7 @@ pub(super) mod of {
 
     pub(crate) fn add(dst: u32, a: u32, b: u32) -> Ins<VReg> {
         Ins::IntAdd {
-            dst: Dst::fresh(VReg(dst)),
+            dst: Dst(VReg(dst)),
             a: Src(VReg(a)).into(),
             b: Src(VReg(b)).into(),
         }
@@ -313,7 +308,7 @@ pub(super) mod of {
 
     pub(crate) fn push(dst: u32, rest: u32, item: u32) -> Ins<VReg> {
         Ins::ArrayPush {
-            dst: Dst::fresh(VReg(dst)),
+            dst: Dst(VReg(dst)),
             src: Arg::shared(VReg(rest)),
             item: Arg::shared(VReg(item)),
             end: End::Back,
@@ -325,7 +320,7 @@ pub(super) mod of {
     pub(crate) fn uncons(head: Option<u32>, tail: u32, src: u32, miss: u32) -> Ins<VReg> {
         Ins::ArrayUncons {
             head: MaybeHit::new(head.map(VReg)),
-            tail: Hit::fresh(VReg(tail)),
+            tail: Hit(VReg(tail)),
             src: Arg::shared(VReg(src)),
             miss: Label(miss),
         }
@@ -357,9 +352,9 @@ pub(super) mod of {
     /// continues at `miss`.
     pub(crate) fn write(dst: u32, [src, index, value]: [u32; 3], miss: u32) -> Ins<VReg> {
         Ins::ArraySet {
-            dst: Hit::fresh(VReg(dst)),
+            dst: Hit(VReg(dst)),
             src: Arg::shared(VReg(src)),
-            index: Src(VReg(index)),
+            index: Src(VReg(index)).into(),
             value: Arg::shared(VReg(value)),
             miss: Label(miss),
         }
@@ -367,9 +362,9 @@ pub(super) mod of {
 
     pub(crate) fn find(dst: u32, [map, key]: [u32; 2], to: u32) -> Ins<VReg> {
         Ins::MapGet {
-            dst: MaybeHit::new(Some(VReg(dst))),
+            dst: MaybeAnyHit::new(Some(VReg(dst))),
             map: Src(VReg(map)),
-            key: Src(VReg(key)),
+            key: Src(VReg(key)).into(),
             miss: Label(to),
         }
     }
@@ -378,9 +373,9 @@ pub(super) mod of {
     /// or the run continues at `miss`.
     pub(crate) fn get(dst: Option<u32>, [src, index]: [u32; 2], miss: u32) -> Ins<VReg> {
         Ins::ArrayGet {
-            dst: MaybeHit::new(dst.map(VReg)),
+            dst: MaybeAnyHit::new(dst.map(VReg)),
             src: Src(VReg(src)),
-            index: Src(VReg(index)),
+            index: Src(VReg(index)).into(),
             miss: Label(miss),
         }
     }
@@ -404,7 +399,8 @@ pub(super) mod of {
         let args = Args::new(&shared(&args)).expect("a few arguments");
         Ins::Call {
             to: super::super::ins::Callee(FuncIdx(0)),
-            args: Fill::new(Dst::fresh(VReg(dst)), args),
+            dst: Dst(VReg(dst)),
+            args,
             own: OwnRoom,
         }
     }
@@ -719,34 +715,27 @@ impl<R> From<Src<R>> for IntSrc<R> {
     }
 }
 
-impl From<Dst<VReg>> for super::ins::CallDst {
-    fn from(dst: Dst<VReg>) -> Self {
-        super::ins::CallDst(dst)
+impl<R> From<Dst<R>> for AnyDst<R> {
+    fn from(Dst(reg): Dst<R>) -> AnyDst<R> {
+        AnyDst::fresh(reg)
     }
 }
 
-impl From<Dst<Reg>> for ResultReg {
-    fn from(dst: Dst<Reg>) -> ResultReg {
-        ResultReg::new(dst)
-    }
-}
-
-impl<R: super::ins::Names> Ins<R> {
-    /// Make each register the instruction hands on one it takes, or not, as `moved` says.
-    pub(crate) fn decide(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R) -> bool) {
-        self.hand_over(lists, &mut |r, _| moved(r));
+impl<R> From<Hit<R>> for AnyHit<R> {
+    fn from(Hit(reg): Hit<R>) -> AnyHit<R> {
+        AnyHit::fresh(reg)
     }
 }
 
 impl Ins<Reg> {
-    /// The size of the frame that the instruction calls from or leaves.
+    /// The size of the frame that the instruction calls from.
     pub(crate) fn frame(&self) -> Option<Room> {
         self.own()
     }
 
     /// Whether the instruction ends the frame, or makes it another function's.
     pub(crate) fn ends_frame(&self) -> bool {
-        self.gives_up_all()
+        self.leaves_frame()
     }
 }
 

@@ -478,9 +478,6 @@ pub(crate) struct Heap {
     made: usize,
     /// Times a string was made longer in its own cell (`internal.sca`).
     grown: usize,
-    /// References that the interpreter found where no instruction says that one ends
-    /// ([`Heap::end`]).
-    caught: usize,
     /// The numbers of handle cells freed since the last
     /// [`Heap::take_released`].
     released: Vec<u64>,
@@ -503,7 +500,6 @@ impl Heap {
             constants: Vec::new(),
             made: 0,
             grown: 0,
-            caught: 0,
             released: Vec::new(),
             ctors,
             frozen,
@@ -907,22 +903,6 @@ impl Heap {
             None => 0,
         };
         self.release_last(cell.index(), h)
-    }
-
-    /// [`Self::release`] of what a register held when something was written there or its frame
-    /// ended. Where no instruction says that it `ends`, it is counted as caught, because in a
-    /// program that balances there is none.
-    #[inline(never)]
-    pub(crate) fn end(&mut self, cell: Cell, ends: bool) -> Result<(), DeadCell> {
-        if !ends {
-            self.caught = self.caught.saturating_add(1);
-        }
-        self.release(cell)
-    }
-
-    /// How many references [`Self::end`] has found where no instruction says that one ends.
-    pub(crate) fn caught(&self) -> usize {
-        self.caught
     }
 
     /// [`Self::release`] out of line, for where there is seldom a cell.

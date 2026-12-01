@@ -7,10 +7,10 @@
 //! values registers turns one into the other ([`Place`]).
 //!
 //! Each field's type says what the instruction does with it. A [`Dst`] is
-//! written, a [`Src`] is only looked at, and a [`Taken`] is emptied. Where a value ends
-//! at an instruction that has no other use for it, a bit beside the register says so: an
-//! [`IntSrc`] that ends where it is looked at, and a [`Dst`] that is written over what ends
-//! there. So there
+//! written, a [`Src`] is only looked at, and a [`Taken`] is taken from. Where a value ends
+//! at an instruction that has no other use for it, the field says so: an
+//! [`IntSrc`] that ends where it is looked at, and an [`Over`] or an [`AnyDst`] that is written
+//! over what ends there. So there
 //! is one list of the registers an instruction names and of what happens to
 //! each, which is the fields themselves ([`Ins::operands`]). Liveness, register
 //! allocation and the listing all read it. The interpreter has a method for
@@ -33,16 +33,16 @@ use crate::value::{Float, SmallInt, Tag, Value};
 mod fields;
 
 pub(crate) use fields::{
-    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList,
-    Elements, EntryPc, Fields, Fill, Gone, GoneList, Hands, Hit, HitList, Hits, IntSrc, IntTable,
-    Joins, Last, Length, Lists, LookList, Looks, MaybeDst, MaybeHit, Names, Near, Newline, On,
-    Part, Pc, Place, PlaceList, Places, Reg, ResultReg, Role, Room, Sets, Shared, Split, SplitWide,
-    Src, Table, Taken, Unplaced, VReg, WhyId,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst,
+    DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit, HitList, Hits, IntSrc,
+    IntTable, Joins, Length, Lists, LookList, Looks, MaybeAnyHit, MaybeDst, MaybeHit, Names, Near,
+    Newline, On, Over, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets, Shared, Split,
+    SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
 };
-pub(super) use fields::{CallDst, Callee, Label, LastReg, OwnEntry, OwnRoom, RetGives, TailGives};
+pub(super) use fields::{Callee, Label, OwnEntry, OwnRoom, RetGives, TailGives};
 
 /// Declares [`Ins`] and everything that is one case for each of its kinds. An
-/// instruction is added here and in the interpreter's `match`, and nowhere
+/// instruction is added to [`each_instruction`] and to the interpreter's `match`, and nowhere
 /// else. One marked `ends` is never followed by the instruction after it.
 macro_rules! instructions {
     (@falls) => { true };
@@ -102,31 +102,11 @@ macro_rules! instructions {
                 }
             }
 
-            /// Make each register the instruction hands on one it takes, or one it shares, as
-            /// `moved` says of it and of which of the two it was. They come in the order
-            /// [`Self::operands`] has them.
-            pub(crate) fn hand_over(
-                &mut self,
-                lists: &mut Lists<R>,
-                moved: &mut impl FnMut(R, bool) -> bool,
-            ) {
+            /// Have its write of `r` give up what is there. `false` when there is none that can.
+            fn write_over(&mut self, r: R) -> bool {
                 match self {
                     $(Ins::$name $({ $($field),* })? => {
-                        $($(Part::<R>::hand_over($field, lists, moved);)*)?
-                    })*
-                }
-            }
-
-            /// Say of each register the instruction writes whether it is written over, as
-            /// `over` does.
-            pub(super) fn say_over(
-                &mut self,
-                lists: &mut Lists<R>,
-                over: &mut impl FnMut(R) -> bool,
-            ) {
-                match self {
-                    $(Ins::$name $({ $($field),* })? => {
-                        $($(Part::<R>::write_over($field, lists, over);)*)?
+                        false $($(| Part::<R>::write_over($field, r))*)?
                     })*
                 }
             }
@@ -176,7 +156,9 @@ macro_rules! instructions {
     };
 }
 
-instructions! {
+// The one list of the instructions. `each_instruction!(then)` hands it to the macro `then`, which
+// is the one above, and the tests', which reach into every field.
+macro_rules! each_instruction {($then:ident) => {$then! {
     /// The end of a run, and no function's. The first frame returns here, and
     /// the run's result is in `src`.
     Halt { src: Taken<R> } => ends,
@@ -193,14 +175,18 @@ instructions! {
     /// A value that is no cell of the heap, as the program's strings and binaries
     /// are not ([`crate::frozen`]).
     Const { dst: Dst<R>, value: Value },
+    /// The same over what ends there.
+    ConstOver { dst: Over<R>, value: Value },
     /// A binary operation ([`BitsOp`]).
-    Bits { dst: Dst<R>, op: BitsOp, args: Joins<R, 8> },
-    BitsWide { dst: Dst<R>, op: BitsOp, args: LookList },
+    Bits { dst: AnyDst<R>, op: BitsOp, args: Joins<R, 8> },
+    BitsWide { dst: AnyDst<R>, op: BitsOp, args: LookList },
     /// The big int `n`, for a constant past a small Int's range. Its cell is
     /// made the first time the constant is asked for and kept.
     BigInt { dst: Dst<R>, n: i64, id: ConstId },
     /// `dst` gets what `src` holds.
     Move { dst: Dst<R>, src: Arg<R> },
+    /// The same over what ends there.
+    MoveOver { dst: Over<R>, src: Arg<R> },
     /// Each of `dsts` gets what its `srcs` held before any of them is written.
     /// So a register may be among both, and two that trade places are one
     /// `Move2`. Only the moves of a tail call are these ([`super::moves`]).
@@ -261,17 +247,17 @@ instructions! {
     /// An operator whose operands were only known to be "a number" when the
     /// program compiled. It does Int or Float arithmetic, picked when it
     /// runs, and `+` of two strings.
-    Num { dst: Dst<R>, op: NumOp, a: Src<R>, b: Src<R> },
-    Neg { dst: Dst<R>, a: Src<R> },
+    Num { dst: AnyDst<R>, op: NumOp, a: Src<R>, b: Src<R> },
+    Neg { dst: AnyDst<R>, a: Src<R> },
     /// Write what `a` shows to the output, and a newline after it if
     /// `newline`.
-    Print { dst: Dst<R>, a: Src<R>, newline: Newline },
+    Print { dst: AnyDst<R>, a: Src<R>, newline: Newline },
     /// The text `${a}` shows. A string shows as itself.
-    ToString { dst: Dst<R>, a: Shared<R> },
+    ToString { dst: AnyDst<R>, a: Shared<R> },
     /// Every string in `parts`, joined in order. When it takes the first of two, the other
     /// goes behind it in its cell if nothing else holds that and it has room there.
-    Concat { dst: Dst<R>, parts: Joins<R, 8> },
-    ConcatWide { dst: Dst<R>, parts: LookList },
+    Concat { dst: AnyDst<R>, parts: Joins<R, 8> },
+    ConcatWide { dst: AnyDst<R>, parts: LookList },
     /// A new cell for constructor `ctor`, holding `fields`. A constructor with
     /// no fields needs no cell, so it is an [`Ins::Const`] instead. One with a
     /// number at its end has that many fields and takes each of them, so it has
@@ -285,7 +271,7 @@ instructions! {
     Ctor7 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 7] },
     Ctor8 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 8] },
     /// The same, for a constructor that shares a field.
-    Ctor { ctor: Ctor, fields: Fill<R, 8> },
+    Ctor { dst: Dst<R>, ctor: Ctor, fields: Args<R, 8> },
     CtorWide { dst: Dst<R>, ctor: Ctor, fields: ArgList },
     /// A constructor with other values at some of its fields, as `sets` says.
     /// When it is taken and nothing else holds its cell, the values are written
@@ -320,42 +306,41 @@ instructions! {
     /// how far above it the callee's frame starts. One with a number at its
     /// end has that many arguments and takes each of them, so it has nothing to
     /// share ([`Ins::taking`]).
-    Call0 { dst: R::ResultReg, own: R::Own, to: R::Entry },
-    Call1 { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Taken<R> },
-    Call2 { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R> },
-    Call3 { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R>, c: Taken<R> },
+    Call0 { dst: Dst<R>, own: R::Own, to: R::Entry },
+    Call1 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R> },
+    Call2 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R> },
+    Call3 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R>, c: Taken<R> },
     /// The same, for a call that shares an argument.
-    Call1Share { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Arg<R> },
-    Call2Share { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R> },
-    Call3Share { dst: R::ResultReg, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R>, c: Arg<R> },
-    Call { own: R::Own, to: R::Entry, args: Fill<R, 6> },
-    CallWide { dst: R::ResultReg, own: R::Own, to: R::Entry, args: ArgList },
+    Call1Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R> },
+    Call2Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R> },
+    Call3Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R>, c: Arg<R> },
+    Call { dst: Dst<R>, own: R::Own, to: R::Entry, args: Args<R, 6> },
+    CallWide { dst: Dst<R>, own: R::Own, to: R::Entry, args: ArgList },
     /// A call to the function running now, as the same closure. One that keeps
     /// no closure is called by name.
-    CallSelf { own: R::Own, to: R::OwnEntry, args: Fill<R, 6> },
-    CallSelfWide { dst: R::ResultReg, own: R::Own, to: R::OwnEntry, args: ArgList },
+    CallSelf { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: Args<R, 6> },
+    CallSelfWide { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: ArgList },
     /// A call to the function value in `callee`, with or without captures.
-    CallValue { dst: R::ResultReg, callee: Arg<R>, own: R::Own, args: Args<R, 6> },
-    CallValueWide { dst: R::ResultReg, callee: Arg<R>, own: R::Own, args: ArgList },
-    TailCallValue { callee: Arg<R>, args: Args<R, 6>, gone: R::GoneList, own: R::Own } => ends,
-    TailCallValueWide { callee: Arg<R>, args: ArgList, gone: R::GoneList, own: R::Own } => ends,
+    CallValue { dst: Dst<R>, callee: Arg<R>, own: R::Own, args: Args<R, 6> },
+    CallValueWide { dst: Dst<R>, callee: Arg<R>, own: R::Own, args: ArgList },
+    TailCallValue { callee: Arg<R>, args: Args<R, 6>, gone: R::GoneList } => ends,
+    TailCallValueWide { callee: Arg<R>, args: ArgList, gone: R::GoneList } => ends,
     /// A new closure cell running `func` over `captures`. A function with no
     /// captures needs no cell, so it is an [`Ins::Const`] instead.
-    Closure { func: FuncIdx, captures: Fill<R, 8> },
+    Closure { dst: Dst<R>, func: FuncIdx, captures: Args<R, 8> },
     ClosureWide { dst: Dst<R>, func: FuncIdx, captures: ArgList },
     /// Capture `index` of the closure running now.
     GetCapture { dst: Dst<R>, index: u32 },
     /// The closure running now, as a value.
     GetSelf { dst: Dst<R> },
-    /// The value in `src`, for the caller. The registers in `gone` are given up. Those from
-    /// the first parameter to `last` are swept for any other that holds a cell.
-    Ret { src: Taken<R>, gone: R::Gone, last: R::Last } => ends,
+    /// The value in `src`, for the caller. The registers in `gone` are given up.
+    Ret { src: Taken<R>, gone: R::Gone } => ends,
     /// [`Ins::Ret`], for a function that keeps the closure it runs as, which is
     /// given up after the rest.
-    RetClosure { src: Taken<R>, gone: R::Gone, last: R::Last } => ends,
+    RetClosure { src: Taken<R>, gone: R::Gone } => ends,
     Jump { to: R::To } => ends,
     /// Go on as the function at `to`, in this frame. Its arguments are in its
-    /// parameters, and no other register holds a cell. It is how a tail call to
+    /// parameters, and no other register holds a reference. It is how a tail call to
     /// another function ends ([`super::moves`]).
     Enter { to: R::Entry } => ends,
     /// Continue at `to` when `cond` is `False`, else at the next instruction.
@@ -383,9 +368,9 @@ instructions! {
     MapSet { dst: Dst<R>, map: Arg<R>, key: Arg<R>, value: Arg<R> },
     /// What the map in `map` has for `key`. When it has nothing the run continues at
     /// `miss`.
-    MapGet { dst: MaybeHit<R>, map: Src<R>, key: Src<R>, miss: R::To },
+    MapGet { dst: MaybeAnyHit<R>, map: Src<R>, key: IntSrc<R>, miss: R::To },
     /// The map in `map` without `key`, as [`Ins::MapSet`] is with one.
-    MapDelete { dst: Dst<R>, map: Arg<R>, key: Src<R> },
+    MapDelete { dst: Dst<R>, map: Arg<R>, key: IntSrc<R> },
     /// Continue at `to` unless the top half of the word in `src` is `tag`,
     /// which says which variant of its type the value is. No cell is looked at.
     JumpUnlessTag { src: Src<R>, tag: Tag, to: R::To },
@@ -398,7 +383,7 @@ instructions! {
     /// not there.
     SwitchIntFar { src: Src<R>, places: PlaceList, to: R::To } => ends,
     /// Continue at `to` unless `src` is the Int `n`.
-    JumpUnlessInt { src: Src<R>, n: i64, to: R::To },
+    JumpUnlessInt { src: IntSrc<R>, n: i64, to: R::To },
     /// Continue at `to` unless `src` is the Float `x`, compared as `==` does,
     /// so the two zeros match each other.
     JumpUnlessFloat { src: Src<R>, x: f64, to: R::To },
@@ -412,25 +397,25 @@ instructions! {
     Tuple { dst: Dst<R>, elements: Args<R, 8> },
     TupleWide { dst: Dst<R>, elements: ArgList },
     /// A call to a `@vm` built-in the VM runs ([`super::built`]).
-    Builtin { dst: Dst<R>, intrinsic: Intrinsic, args: Looks<R, 3> },
+    Builtin { dst: AnyDst<R>, intrinsic: Intrinsic, args: Looks<R, 3> },
     /// Byte `index` of the binary in `bin`, or -1 when it has no such whole byte.
-    ByteAt { dst: Dst<R>, bin: Src<R>, index: Src<R> },
+    ByteAt { dst: AnyDst<R>, bin: Src<R>, index: IntSrc<R> },
     /// How many frames there are. A tail call reuses its frame, so a million
     /// of them still count one.
     StackDepth { dst: Dst<R> },
     /// `a == b`, structurally ([`crate::eq`]).
-    Equal { dst: Dst<R>, a: Src<R>, b: Src<R> },
+    Equal { dst: AnyDst<R>, a: Src<R>, b: Src<R> },
     /// `a != b`.
-    NotEqual { dst: Dst<R>, a: Src<R>, b: Src<R> },
+    NotEqual { dst: AnyDst<R>, a: Src<R>, b: Src<R> },
     /// `!a`, on a Bool.
     Not { dst: Dst<R>, a: Src<R> },
     /// `start..end`, a range of Ints that stores only its two ends.
-    Range { dst: Dst<R>, start: Src<R>, end: Src<R> },
+    Range { dst: Dst<R>, start: IntSrc<R>, end: IntSrc<R> },
     /// A new array of `elements`.
     Array { dst: Dst<R>, elements: Args<R, 8> },
     ArrayWide { dst: Dst<R>, elements: ArgList },
     /// How many elements the array in `src` has.
-    ArrayLen { dst: Dst<R>, src: Src<R> },
+    ArrayLen { dst: AnyDst<R>, src: Src<R> },
     /// `[x, ..xs]` or `[..xs, x]`, which is the array in `src` with `item` at `end`.
     /// When it takes `src` it may change the array in place.
     ArrayPush { dst: Dst<R>, src: Arg<R>, item: Arg<R>, end: End },
@@ -452,24 +437,28 @@ instructions! {
     ArrayJoin { dst: Dst<R>, a: Taken<R>, b: Taken<R> },
     /// Element `index` of the array in `src`. When the array has no such index the run
     /// continues at `miss`.
-    ArrayGet { dst: MaybeHit<R>, src: Src<R>, index: Src<R>, miss: R::To },
+    ArrayGet { dst: MaybeAnyHit<R>, src: Src<R>, index: IntSrc<R>, miss: R::To },
     /// The elements of the array in `src` from `start` up to `end`. When that range is
     /// not inside it the run continues at `miss`, and nothing is taken. When it takes `src`
     /// it may change the array in place.
-    ArraySlice { dst: MaybeHit<R>, src: Arg<R>, start: Src<R>, end: Src<R>, miss: R::To },
+    ArraySlice { dst: MaybeHit<R>, src: Arg<R>, start: IntSrc<R>, end: IntSrc<R>, miss: R::To },
     /// The array in `src` with `value` at `index`. When the array has no such
     /// index, nothing is written and nothing is taken, and the run continues at
     /// `miss`. When it takes `src` the write may change the array in place.
-    ArraySet { dst: Hit<R>, src: Arg<R>, index: Src<R>, value: Arg<R>, miss: R::To },
+    ArraySet { dst: Hit<R>, src: Arg<R>, index: IntSrc<R>, value: Arg<R>, miss: R::To },
     /// Field `index` of the constructor in `src`, or element `index` of the
     /// tuple there.
     Field { dst: Dst<R>, src: Src<R>, index: u16 },
+    /// The same over what ends there, which is most often `src`.
+    FieldOver { dst: Over<R>, src: Src<R>, index: u16 },
     /// Stop the run, because the program broke a promise the compiler makes,
     /// or reached something the VM does not run yet. `why` says which. A
     /// function that needs something not built is one of these and nothing
     /// else.
     Bad { why: WhyId } => ends,
-}
+}}}
+
+each_instruction!(instructions);
 
 const _: () = assert!(size_of::<Ins<Reg>>() == 16);
 
@@ -489,13 +478,12 @@ impl<R: Names> Ins<R> {
             };
             return two.or_else(three);
         }
-        if let Ins::Ctor { ctor, fields } = *self {
-            let dst = fields.dst();
+        if let Ins::Ctor { dst, ctor, fields } = *self {
             // The one of these with as many fields.
             macro_rules! one_of {
                 ($($name:ident)*) => {
                     None$(.or_else(|| {
-                        fields.args().taken().map(|fields| Ins::$name { dst, ctor, fields })
+                        fields.taken().map(|fields| Ins::$name { dst, ctor, fields })
                     }))*
                 };
             }
@@ -534,12 +522,48 @@ impl<R: Names> Ins<R> {
 }
 
 impl Ins<VReg> {
+    /// Have its write of `v` give up what is in the register. `false`, and nothing is
+    /// changed, when it has no form that does.
+    pub(super) fn over(&mut self, v: VReg) -> bool {
+        if let Ins::Const { dst, value } = *self
+            && dst.0 == v
+        {
+            let dst = Over(v);
+            *self = Ins::ConstOver { dst, value };
+            return true;
+        }
+        if let Ins::Move { dst, src } = *self
+            && dst.0 == v
+        {
+            let dst = Over(v);
+            *self = Ins::MoveOver { dst, src };
+            return true;
+        }
+        if let Ins::Field { dst, src, index } = *self
+            && dst.0 == v
+        {
+            let dst = Over(v);
+            *self = Ins::FieldOver { dst, src, index };
+            return true;
+        }
+        self.write_over(v)
+    }
+
     /// Say that the Int in `v` ends at this instruction on the ways that `on` says, where it
-    /// looks at it. `false` when it has no bit for that.
-    pub(super) fn end_int(&mut self, v: VReg, on: On) -> bool {
+    /// looks at it. `false` when it has no bit for that, or reads it again behind that.
+    pub(super) fn end_int(&mut self, v: VReg, lists: &Lists<VReg>, on: On) -> bool {
+        let mut last = None;
+        self.operands(lists, &mut |r, role| {
+            if r == v && !role.writes() {
+                last = Some(role);
+            }
+        });
         let mut left = 0u32;
         self.int_sources(&mut |int| left = left.saturating_add(u32::from(int.reg == v)));
-        let looks = left > 0;
+        let looks = left > 0 && matches!(last, Some(Role::Look | Role::End(_)));
+        if !looks {
+            return false;
+        }
         // The last that names it, because the others are still to be read.
         self.int_sources(&mut |int| {
             if int.reg == v {
@@ -553,7 +577,7 @@ impl Ins<VReg> {
                 }
             }
         });
-        looks
+        true
     }
 }
 
@@ -591,7 +615,7 @@ impl Ins<Reg> {
         None
     }
 
-    /// The size that a call or the end of a frame has of its frame.
+    /// The size that a call has of its frame.
     pub(super) fn own(&self) -> Option<Room> {
         if let Ins::Call0 { own, .. }
         | Ins::Call1 { own, .. }
@@ -605,19 +629,9 @@ impl Ins<Reg> {
         | Ins::CallSelf { own, .. }
         | Ins::CallSelfWide { own, .. }
         | Ins::CallValue { own, .. }
-        | Ins::CallValueWide { own, .. }
-        | Ins::TailCallValue { own, .. }
-        | Ins::TailCallValueWide { own, .. } = *self
+        | Ins::CallValueWide { own, .. } = *self
         {
             return Some(own);
-        }
-        None
-    }
-
-    /// The last register of the frame, as a return has it.
-    pub(super) fn last(&self) -> Option<Last> {
-        if let Ins::Ret { last, .. } | Ins::RetClosure { last, .. } = *self {
-            return Some(last);
         }
         None
     }
@@ -691,6 +705,12 @@ impl<R: Names> Ins<R> {
     /// What the instruction makes, or [`Makes::Any`] when it does not say. A
     /// `Move` makes what its source holds, so it says nothing.
     pub(super) fn makes(&self) -> Makes {
+        // A remainder is nearer 0 than what divides. `x % 0` is `x`.
+        if let Ins::IntRemK { k, .. } = self
+            && k.get() != 0
+        {
+            return Makes::NoCell;
+        }
         macro_rules! any_of {
             ([] $($name:ident $op:path),*) => { $(Ins::$name { .. })|* };
             ([] $($name:ident $jump:ident $op:path),*) => { $(Ins::$name { .. })|* };
@@ -705,6 +725,7 @@ impl<R: Names> Ins<R> {
                 | float_compare!(any_of)
                 | float_compare_k!(any_of)
                 | Ins::Const { .. }
+                | Ins::ConstOver { .. }
                 | Ins::FloatNeg { .. }
                 | Ins::FloatFromInt { .. }
                 | Ins::ByteAt { .. }
@@ -730,9 +751,9 @@ impl<R: Names> Ins<R> {
         }
     }
 
-    /// Whether the instruction ends the frame, or makes it another function's, and
-    /// gives up every register it had.
-    pub(super) fn gives_up_all(&self) -> bool {
+    /// Whether the instruction ends the frame, or makes it another function's, and says
+    /// itself which registers it gives up.
+    pub(super) fn leaves_frame(&self) -> bool {
         matches!(
             self,
             Ins::Ret { .. }
@@ -745,7 +766,10 @@ impl<R: Names> Ins<R> {
     /// Whether the instruction puts something behind a string or a binary where that is, when
     /// nothing else holds it.
     pub(super) fn appends(&self) -> bool {
-        matches!(self, Ins::Concat { .. } | Ins::Bits { .. })
+        matches!(
+            self,
+            Ins::Concat { .. } | Ins::ConcatWide { .. } | Ins::Bits { .. } | Ins::BitsWide { .. }
+        )
     }
 
     /// Whether the instruction calls a function and goes on behind that.
@@ -778,7 +802,7 @@ impl<R: Names> Ins<R> {
     pub(super) fn moves(&self) -> bool {
         matches!(
             self,
-            Ins::Move { .. } | Ins::Move2 { .. } | Ins::Move3 { .. }
+            Ins::Move { .. } | Ins::MoveOver { .. } | Ins::Move2 { .. } | Ins::Move3 { .. }
         )
     }
 
@@ -798,11 +822,49 @@ impl<R: Names> Ins<R> {
         )
     }
 
+    /// The register that can hold no cell where the instruction does not jump, for a test that
+    /// nothing else passes.
+    pub(super) fn no_cell_next(&self) -> Option<R> {
+        if let Ins::JumpUnlessTag { src, tag, .. } = self
+            && !tag.is_cell()
+        {
+            return Some(src.0);
+        }
+        // A constant is a small Int where it fits one.
+        if let Ins::JumpUnlessInt { src, n, .. } = self
+            && Value::int(*n).is_some()
+        {
+            return Some(src.reg);
+        }
+        None
+    }
+
+    /// The register that a switch on an Int goes by. `f` is called with each place it goes to, and
+    /// whether that is the place of one Int that is small, which is no cell.
+    pub(super) fn int_cases(&self, lists: &Lists<R>, f: &mut impl FnMut(R::To, bool)) -> Option<R> {
+        if let Ins::SwitchInt { src, table } = self {
+            let (other, cases) = table.table.of(lists).split_last()?;
+            cases.iter().for_each(|to| f(*to, true));
+            f(*other, false);
+            return Some(src.0);
+        }
+        if let Ins::SwitchIntFar { src, places, to } = self {
+            for (n, to) in places.places(lists) {
+                f(*to, Value::int(*n).is_some());
+            }
+            f(*to, false);
+            return Some(src.0);
+        }
+        None
+    }
+
     /// The value the instruction reads something out of that the value goes on
     /// holding.
     pub(super) fn reads_part_of(&self) -> Option<Src<R>> {
-        if let Ins::Field { src, .. } | Ins::ArrayGet { src, .. } | Ins::MapGet { map: src, .. } =
-            *self
+        if let Ins::Field { src, .. }
+        | Ins::FieldOver { src, .. }
+        | Ins::ArrayGet { src, .. }
+        | Ins::MapGet { map: src, .. } = *self
         {
             return Some(src);
         }
@@ -836,10 +898,13 @@ impl<R: Names> Ins<R> {
                     | float_compare!(any_of)
                     | float_compare_k!(any_of)
                     | Ins::Const { .. }
+                    | Ins::ConstOver { .. }
                     | Ins::Move { .. }
+                    | Ins::MoveOver { .. }
                     | Ins::FloatNeg { .. }
                     | Ins::Not { .. }
                     | Ins::Field { .. }
+                    | Ins::FieldOver { .. }
                     | Ins::Jump { .. }
                     | Ins::JumpIfFalse { .. }
                     | Ins::JumpUnlessTag { .. }

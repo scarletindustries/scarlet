@@ -6,7 +6,7 @@ use super::*;
 fn taking(dst: u8, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Concat {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)).into(),
         parts: Joins::taking(&regs).expect("a few"),
     }
 }
@@ -15,7 +15,7 @@ fn taking(dst: u8, regs: &[u8]) -> Ins<Reg> {
 fn looking(dst: u8, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Concat {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)).into(),
         parts: Joins::looking(&regs).expect("a few"),
     }
 }
@@ -88,7 +88,6 @@ fn a_join_puts_the_other_part_behind_the_first() {
                 constant(1, literal(false)),
                 constant(2, Value::NIL),
                 taking(dst, &[0, 1]),
-                drop_of(4),
                 ret(dst),
             ];
             over(len, audited(body), |m, got| match len {
@@ -104,13 +103,11 @@ fn a_join_puts_the_other_part_behind_the_first() {
             });
             // The other part is a cell. It is still there behind the join, unless the join
             // goes over it.
-            let body = vec![
-                int(3, 12),
-                looking(1, &[3, 3]),
-                taking(dst, &[0, 1]),
-                drop_of(1 + u8::from(dst == 1)),
-                ret(dst),
-            ];
+            let mut body = vec![int(3, 12), looking(1, &[3, 3]), taking(dst, &[0, 1])];
+            if dst != 1 {
+                body.push(drop_of(1));
+            }
+            body.push(ret(dst));
             let mut want = text(len);
             want.extend(b"1212");
             over(len, audited(body), |m, got| {
@@ -126,7 +123,7 @@ fn a_join_puts_the_other_part_behind_the_first() {
 /// The first part's register is empty behind the join, whether a new string was made or not,
 /// and the string that the join was not put in is given up.
 #[test]
-fn a_join_empties_the_register_it_takes() {
+fn a_join_takes_the_register() {
     for (len, rest) in [
         (4, &[0u8, 1][..]),
         (8, &[0, 1]),
@@ -138,10 +135,10 @@ fn a_join_empties_the_register_it_takes() {
             taking(2, rest),
             drop_of(2),
             Ins::Audit,
-            ret(0),
+            ret(1),
         ];
         over(len, body, |m, got| {
-            assert_eq!(got.map(Value::bits), Ok(Value::NIL.bits()), "{len}");
+            assert_eq!(got.map(Value::bits), Ok(literal(false).bits()), "{len}");
             assert_eq!(m.rest.heap.live(), 0);
         });
     }

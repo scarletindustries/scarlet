@@ -29,6 +29,8 @@ pub(super) struct Fake<'f> {
     /// Set by what a probe's miss prints.
     missed: &'f Switch<bool>,
     handles: u64,
+    /// Everything printed.
+    pub(super) printed: Vec<u8>,
     argv: Vec<String>,
     env: Vec<(String, String)>,
 }
@@ -39,6 +41,7 @@ impl<'f> Fake<'f> {
             fails,
             missed,
             handles: 0,
+            printed: Vec::new(),
             argv: vec!["a".to_string()],
             env: vec![("k".to_string(), "v".to_string())],
         }
@@ -69,6 +72,7 @@ impl Host for Fake<'_> {
     }
     fn print(&mut self, text: &[u8]) -> Result<(), OutputClosed> {
         self.missed.set(text == b"True\n");
+        self.printed.extend(text);
         Ok(())
     }
     fn monotonic_ms(&self) -> u128 {
@@ -979,7 +983,7 @@ fn run_each(
                 "{:?}{:?} {:?} {:?}",
                 case.op, case.operands, case.given, case.binds
             );
-            let mut m = Machine::new(code, &mut host).checking();
+            let mut m = Machine::new(code, &mut host);
             let mut values = Vec::new();
             for name in &case.operands {
                 let make = code.funcs.get(makers[name]).expect("a function");
@@ -999,8 +1003,11 @@ fn run_each(
                 matches!(&got, Err(stop) if *stop == Stop::broken(Broken::NoArm)),
                 "{what}: {got:?}"
             );
-            check(&m.stack, &m.rest, Value::NIL).unwrap_or_else(|why| panic!("{what}: {why:?}"));
-            assert_eq!(m.rest.heap.caught(), 0, "{what}");
+            // Only a debug build tells what its frames hold still.
+            if POISONS {
+                let counts = check(&m.stack, &m.rest, Value::NIL);
+                counts.unwrap_or_else(|why| panic!("{what}: {why:?}"));
+            }
             let missed = missed.get();
             if matches!(case.op, Op::Probe(..)) {
                 ways.insert((case.op.name(), missed));
@@ -1012,7 +1019,8 @@ fn run_each(
                 let looks = takes != Takes::Keeps;
                 let given =
                     case.given[k] && !missed && !(looks && matches!(case.op, Op::Probe(..)));
-                if given && v.as_cell().is_some() {
+                // In a release build the word may be there still.
+                if given && v.as_cell().is_some() && POISONS {
                     assert!(!there, "{what}: operand {k} is still held");
                 }
                 if !given {

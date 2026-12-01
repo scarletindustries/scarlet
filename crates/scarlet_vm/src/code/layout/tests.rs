@@ -1,5 +1,4 @@
 use super::super::ReadsClosure;
-use super::super::RegSet;
 use super::super::alloc::{allocate, room};
 use super::super::ins::{Lists, VReg};
 use super::super::live::settle;
@@ -21,7 +20,6 @@ fn body_of(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Body {
         kinds: Vec::new(),
         params: Vec::new(),
         words: Vec::new(),
-        left: RegSet::default(),
         own: room(2),
         closure: ReadsClosure::Nothing,
     }
@@ -352,7 +350,6 @@ fn copy_of(body: &Body) -> Body {
         regs: body.regs.clone(),
         kinds: body.kinds.clone(),
         words: body.words.clone(),
-        left: body.left,
         params: body.params.clone(),
         own: body.own,
         closure: body.closure,

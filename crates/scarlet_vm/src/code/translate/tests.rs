@@ -26,6 +26,46 @@ fn moves(ins: &[Ins<Reg>]) -> Vec<bool> {
     ins.iter().filter_map(moved).collect()
 }
 
+/// A value that has no count is handed on as taken each time, so a call with it has nothing to share,
+/// and its register may be read again behind that. One with a count is shared but where it ends.
+#[test]
+fn the_loader_shares_nothing_that_has_no_count() {
+    let calls = |ty: &str, value: &str| {
+        let code = code(&format!(
+            "fn f(x {ty}, n Int) {ty} {{ if n == 0 {{ x }} else {{ f(x, n - 1 + g(x, n)) }} }}\n\
+             fn g(x {ty}, n Int) Int {{ if n == 0 {{ 0 }} else {{ _y = f(x, n)\n\t\t-1 }} }}\n\
+             fn both(x {ty}, n Int) ({ty}, {ty}) {{\n\
+             \ta = f(x, 5)\n\
+             \tb = f(x, 6)\n\
+             \tif n == 3 {{ (x, a) }} else {{ (a, b) }}\n\
+             }}\n\
+             pub fn main() {{ println(both({value}, 0)) }}\n"
+        ));
+        let ops = ops(&code, "main.both");
+        let calls = ops.into_iter().filter(|op| op.name().starts_with("Call"));
+        calls.collect::<Vec<_>>()
+    };
+    for (ty, value) in [("Float", "1.5"), ("Bool", "True")] {
+        assert_eq!(calls(ty, value), [Op::Call2, Op::Call2], "{ty}");
+    }
+    // A constant is small, and what its type allows is not asked.
+    let loaded = code(
+        "fn f(x Int, n Int) Int { if n == 0 { x } else { f(x, n - 1 + g(x, n)) } }\n\
+         fn g(x Int, n Int) Int { if n == 0 { 0 } else { _y = f(x, n)\n\t\t-1 } }\n\
+         pub fn main() {\n\
+         \tk = 9\n\
+         \tprintln(f(k, 5) + f(k, 6))\n\
+         \tprintln([k, k])\n\
+         }\n",
+    );
+    let of_main = ops(&loaded, "main.main").into_iter();
+    let of_main: Vec<Op> = of_main.filter(|op| op.name().starts_with("Call")).collect();
+    assert_eq!(of_main, [Op::Call2, Op::Call2]);
+    for (ty, value) in [("Int", "1"), ("String", "\"a\"")] {
+        assert_eq!(calls(ty, value)[0], Op::Call2Share, "{ty}");
+    }
+}
+
 /// `array::put` and `array::set` load as one write each. `put` gives
 /// the array back on a miss, which takes no instruction but the return, because what
 /// the write makes is in the array's register. `set` builds `Ok` or `Err(Nil)`. The
@@ -760,13 +800,8 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
         panic!("{ins:?}");
     };
     assert_eq!(
-        dsts.each().map(|d| d.dst().copied()),
-        [
-            Some(Dst::fresh(VReg(1))),
-            None,
-            None,
-            Some(Dst::fresh(VReg(4)))
-        ]
+        dsts.dsts().map(|d| d.dst().copied()),
+        [Some(Dst(VReg(1))), None, None, Some(Dst(VReg(4)))]
     );
     assert_eq!(
         (src, source.ctors.name(ctor)),
@@ -913,7 +948,8 @@ fn a_branch_on_a_comparison_is_one_jump() {
 }
 
 /// So is one on Ints that end there, which gives them up itself, on the ways where they end. So
-/// not even a clone that goes on behind a call of itself has a drop of one.
+/// not even a clone that goes on behind a call of itself has a drop of one. What ends where
+/// nothing looks at it, and has its register written next by a call, has one.
 #[test]
 fn a_branch_on_what_ends_is_one_jump() {
     let ops = loaded(
@@ -930,7 +966,8 @@ fn a_branch_on_what_ends_is_one_jump() {
          \tprintln(f([1, 2, 3], 2))\n\
          \tprintln(walk(9, fn(x) x * x < x - 5))\n}\n",
     );
-    assert!(!ops["fold[fn]"].contains(&Op::Drop), "{ops:?}");
+    let drops = ops["fold[fn]"].iter().filter(|op| **op == Op::Drop);
+    assert_eq!(drops.count(), 1, "{ops:?}");
     let clone = &ops["walk[fn]"];
     assert!(clone.contains(&Op::JumpUnlessIntLt), "{clone:?}");
     assert!(
@@ -963,7 +1000,7 @@ fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
         Op::ArrayGet,
         Op::Equal,
         Op::JumpIfFalse,
-        Op::Const,
+        Op::ConstOver,
         Op::Ret,
         Op::IntAddK,
         Op::Jump,
@@ -987,7 +1024,8 @@ fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
 }
 
 /// A string that ends gets no instruction where the function then returns and does nothing in
-/// between that calls a function, adds to a string or waits.
+/// between that calls a function, adds to a string or waits, and that does not write its register
+/// with an instruction that cannot give it up.
 #[test]
 fn a_string_that_a_return_gives_up_gets_no_drop() {
     let ops = loaded(
@@ -996,6 +1034,7 @@ fn a_string_that_a_return_gives_up_gets_no_drop() {
          import scarlet/string\n\
          fn g(n Int) Int { if n < 1 { 0 } else { 1 + g(n - 1) } }\n\
          fn brief(s String, n Int) Int { if n > 3 { n * 2 } else { string::length(s) } }\n\
+         fn known(s String, n Int) Int { if n > 3 { 2 } else { string::length(s) } }\n\
          fn built(s String, n Int) String { if n > 3 { int::to_string(n) } else { s + s } }\n\
          fn calls(s String, n Int) Int { if n > 3 { g(n) + 1 } else { string::length(s) } }\n\
          fn joins(s String, n Int) String { if n > 3 { \"${n}a\" } else { s } }\n\
@@ -1014,10 +1053,10 @@ fn a_string_that_a_return_gives_up_gets_no_drop() {
     );
     let drops = |name: &str| ops[name].iter().filter(|op| **op == Op::Drop).count();
     let all = [
-        "brief", "built", "calls", "joins", "past", "first", "sleeps",
+        "brief", "known", "built", "calls", "joins", "past", "first", "sleeps",
     ]
     .map(drops);
-    assert_eq!(all, [0, 0, 1, 1, 1, 0, 1], "{ops:?}");
+    assert_eq!(all, [1, 0, 0, 1, 1, 1, 0, 1], "{ops:?}");
 }
 
 /// An `if` right after a branch that gives its condition is not the branch's
@@ -1124,7 +1163,6 @@ fn translator<'c>(
         kinds: Vec::new(),
         closes_nothing: Vec::new(),
         ints: Ints::Stay,
-        late: Vec::new(),
         came_by: None,
         steps: Vec::new(),
         lists: Lists::default(),
@@ -1151,7 +1189,7 @@ fn a_comparison_something_jumps_past_is_kept() {
     let mut t = translator(&source, &mut tables, HashMap::from([(LocalId(2), 1)]));
     let compare = |t: &mut Translator<'_, '_>| {
         let (a, b) = (int(copied(0)), int(copied(1)));
-        t.push(int_compare(Compare::LT, Dst::fresh(VReg(2)), a, b));
+        t.push(int_compare(Compare::LT, Dst(VReg(2)), a, b));
     };
     let to = t.label().expect("a label");
     compare(&mut t);
@@ -1167,7 +1205,7 @@ fn a_comparison_something_jumps_past_is_kept() {
     // those are left as they were.
     let constant = |t: &mut Translator<'_, '_>, n: u32| {
         t.push(Ins::Const {
-            dst: Dst::fresh(VReg(n)),
+            dst: Dst(VReg(n)),
             value: Value::NIL,
         });
     };
@@ -1760,20 +1798,20 @@ fn a_switch_names_each_value_once() {
 fn shown(ins: &Ins<VReg>, lists: &Lists<VReg>) -> String {
     let wide = match ins {
         Ins::OpenWide { dsts, .. } => dsts.dsts(lists).to_vec(),
-        Ins::Open1 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open2 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open3 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open4 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open5 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open6 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open7 { dsts, .. } => dsts.each().to_vec(),
-        Ins::Open8 { dsts, .. } => dsts.each().to_vec(),
+        Ins::Open1 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open2 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open3 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open4 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open5 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open6 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open7 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open8 { dsts, .. } => dsts.dsts().to_vec(),
         _ => Vec::new(),
     };
     let reg = |v: VReg| v.0.to_string();
     let mut dsts: Vec<String> = wide
         .iter()
-        .map(|dst| dst.dst().map_or("_".to_string(), |dst| reg(dst.reg)))
+        .map(|dst| dst.dst().map_or("_".to_string(), |dst| reg(dst.0)))
         .collect();
     let mut reads = Vec::new();
     ins.operands(lists, &mut |v, role| match role {
@@ -2384,7 +2422,7 @@ fn a_jump_gives_each_parameter_its_value() {
         let f = crate::code::alloc::allocate(draft, &held).expect("it fits");
         let left = f.steps.iter().map(|step| match step {
             Step::Ins(ins) => ins.op(),
-            Step::TailCall { .. } => panic!("{step:?}"),
+            Step::End(_) | Step::TailCall { .. } => panic!("{step:?}"),
         });
         (made, left.collect())
     };
@@ -2617,12 +2655,12 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
         text(strike),
         [
             "JumpUnlessIntLe(end r3 if not, end r5 if not) -> 6",
-            "over r6 = IntSubK(r3, 1)",
+            "r6 = IntSubK(r3, 1)",
             "r7 = Const(false)",
-            "r2 = ArraySet(move r2, r6, move r7) -> 4",
+            "r2 = ArraySet(move r2, end r6, move r7) -> 4",
             "r3 = IntAdd(end r3, r4)",
             "Jump -> 0",
-            "Ret(move r2, drop r4, drop r6)",
+            "Ret(move r2, drop r4)",
         ]
     );
     // The same, when the miss has something to do. That is out of the loop.
@@ -2634,12 +2672,12 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
         text(&checked),
         [
             "JumpUnlessIntLe(end r3 if not, end r5 if not) -> 6",
-            "over r6 = IntSubK(r3, 1)",
+            "r6 = IntSubK(r3, 1)",
             "r7 = Const(false)",
-            "r2 = ArraySet(move r2, r6, move r7) -> 7",
+            "r2 = ArraySet(move r2, end r6, move r7) -> 7",
             "r3 = IntAdd(end r3, r4)",
             "Jump -> 0",
-            "Ret(move r2, drop r4, drop r6)",
+            "Ret(move r2, drop r4)",
             "Drop(r2)",
             "r2 = Const(true)",
             "r2 = Array(move r2)",
@@ -2682,7 +2720,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
                   \t\tNone -> 0\n\
                   \t}\n\
                   }\n";
-    assert_eq!(text(looked)[0], "over r2 = MapGet(r2, r3) -> 3");
+    assert_eq!(text(looked)[0], "over r2 = MapGet(r2, end r3) -> 3");
     // A hit that reads the array again keeps it, and a miss that does takes nothing.
     let both = "fn f(xs Array(Int), i Int) Array(Int) {\n\
                 \tmatch xs[i] {\n\
@@ -2690,14 +2728,14 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
                 \t\tNone -> [..xs, 0]\n\
                 \t}\n\
                 }\n";
-    assert_eq!(text(both)[0], "over r3 = ArrayGet(r2, r3) -> 3");
+    assert_eq!(text(both)[0], "r3 = ArrayGet(r2, end r3) -> 3");
     let kept = "fn f(xs Array(Int), i Int) Array(Int) {\n\
                 \tys = array::put(xs, i, 1)\n\
                 \t[..ys, ..xs]\n\
                 }\n";
     let kept = text(kept);
     assert!(
-        kept.iter().any(|l| l.contains("ArraySet(r2, r3, move")),
+        kept.iter().any(|l| l.contains("ArraySet(r2, end r3, move")),
         "{kept:?}"
     );
 }

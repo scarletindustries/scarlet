@@ -166,7 +166,6 @@ fn a_big_int_is_given_up_where_it_ends() {
         let program = result.into_runnable().expect("a clean compile is runnable");
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
         let counts = scarlet_vm::run_counted(&program, &mut host, Audit::AtEnd).expect("it runs");
-        assert_eq!(counts.cells_caught, 0);
         assert!(
             counts.heap_words < 400,
             "{form}: {} words",

@@ -5,6 +5,7 @@ use super::super::ins::{
     Table, VReg,
 };
 use super::super::translate::{Draft, Miss, Step};
+use super::ended::ended;
 use super::{draft, of};
 
 /// Numbers from a generator that gives the same ones each time.
@@ -151,8 +152,9 @@ impl Maker {
             }
         }
         self.place(after);
-        scope.push(joined);
-        self.push(of::len(joined, joined));
+        let len = self.value();
+        self.push(of::len(len, joined));
+        scope.extend([joined, len]);
     }
 
     /// A switch on a variant or on an Int, whose sides give one value.
@@ -209,8 +211,9 @@ impl Maker {
             self.push(of::jump(after));
         }
         self.place(after);
-        scope.push(joined);
-        self.push(of::len(joined, joined));
+        let len = self.value();
+        self.push(of::len(len, joined));
+        scope.extend([joined, len]);
     }
 
     /// A lookup with a side of its own for a key that is not there.
@@ -399,7 +402,7 @@ impl Maker {
 /// A function of `params` parameters and about so many steps.
 pub(in super::super) fn random_function(seed: u64, params: u32, steps: usize) -> Draft {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let values = u32::try_from(20_000.min(params as usize + steps * 100)).expect("few");
+    let values = u32::try_from(40_000.min(params as usize + steps * 150)).expect("few");
     let mut numbers: Vec<u32> = (params..values).collect();
     for i in (1..numbers.len()).rev() {
         numbers.swap(i, random.below(i + 1));
@@ -419,7 +422,7 @@ pub(in super::super) fn random_function(seed: u64, params: u32, steps: usize) ->
     m.end(&scope);
     let mut d = draft(values, params, m.steps, &m.labels);
     (d.lists, d.words, d.misses) = (m.lists, m.words, m.misses);
-    d
+    ended(d, &mut m.random)
 }
 
 /// Which variant of its type the value `by` stands for is.

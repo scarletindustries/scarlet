@@ -112,7 +112,7 @@ fn ends_once(d: &Draft, what: &str) -> usize {
             operands.dedup();
         }
         for (v, role) in &operands {
-            if role.empties() {
+            if role.gives_away() {
                 let was = held.insert(*v, Is::Gone);
                 assert_ne!(was, Some(Is::Gone), "{what}: {v:?} ends again {step:?}");
                 ended += usize::from(was == Some(Is::Owned));
@@ -122,7 +122,7 @@ fn ends_once(d: &Draft, what: &str) -> usize {
             if let Role::Write { .. } | Role::WriteOnHit { .. } = role {
                 let is = match step {
                     Step::Ins(Ins::Const { .. }) => Is::Constant,
-                    Step::Ins(_) | Step::TailCall { .. } => Is::Owned,
+                    Step::Ins(_) | Step::End(_) | Step::TailCall { .. } => Is::Owned,
                 };
                 let was = held.insert(*v, is);
                 let again = was == Some(Is::Owned);
@@ -131,7 +131,8 @@ fn ends_once(d: &Draft, what: &str) -> usize {
         }
         if !step.falls_through() {
             let ends = match step {
-                Step::Ins(ins) => ins.gives_up_all(),
+                Step::Ins(ins) => ins.leaves_frame(),
+                Step::End(_) => false,
                 Step::TailCall { .. } => true,
             };
             let left = held.iter().find(|(_, is)| **is == Is::Owned);

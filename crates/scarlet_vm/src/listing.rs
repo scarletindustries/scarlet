@@ -27,10 +27,10 @@ use crate::array::End;
 use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
-    Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst, DstList, EntryPc,
-    Fields, Fill, Gone, GoneList, Hit, HitList, Hits, IntSrc, IntTable, Joins, Last, Length,
-    LookList, Looks, Makes, MaybeDst, MaybeHit, Near, Newline, On, Pc, PlaceList, ResultReg, Room,
-    Sets, Shared, Split, Src, Table, Taken, Why, WhyId,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst,
+    DstList, EntryPc, Fields, Gone, GoneList, Hit, HitList, Hits, IntSrc, IntTable, Joins, Length,
+    LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Over, Pc,
+    PlaceList, Room, Sets, Shared, Split, Src, Table, Taken, Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Lit, LitKind};
@@ -155,13 +155,17 @@ impl Line<'_> {
         }
     }
 
-    /// `dst` as one more of the registers written, or as none of them.
-    fn writes(&mut self, dst: Option<Dst<Reg>>) {
-        self.dsts.push(match dst {
-            Some(Dst { reg, over: true }) => format!("over {reg}"),
-            Some(Dst { reg, over: false }) => reg.to_string(),
+    /// `reg` as one more of the registers written, or that is none.
+    fn writes(&mut self, reg: Option<Reg>) {
+        self.dsts.push(match reg {
+            Some(reg) => reg.to_string(),
             None => "_".to_string(),
         });
+    }
+
+    /// [`Self::writes`], of one that gives up what is there.
+    fn writes_over(&mut self, reg: Reg) {
+        self.dsts.push(format!("over {reg}"));
     }
 }
 
@@ -224,25 +228,34 @@ fn literal(code: &Code, lit: Lit) -> String {
 
 impl Show for Dst<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(Some(self));
+        line.writes(Some(self.0));
     }
 }
 
-impl Show for ResultReg {
+impl Show for Over<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(Some(self.dst()));
+        line.writes_over(self.0);
+    }
+}
+
+impl Show for AnyDst<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        match self.over {
+            true => line.writes_over(self.reg),
+            false => line.writes(Some(self.reg)),
+        }
     }
 }
 
 impl Show for MaybeDst<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        line.writes(self.dst().copied());
+        line.writes(self.dst().map(|dst| dst.0));
     }
 }
 
 impl<const N: usize> Show for Fields<Reg, N> {
     fn show(self, line: &mut Line<'_>) {
-        self.dsts().for_each(|dst| dst.show(line));
+        self.dsts().iter().for_each(|dst| dst.show(line));
     }
 }
 
@@ -255,12 +268,26 @@ impl Show for DstList {
 
 impl Show for Hit<Reg> {
     fn show(self, line: &mut Line<'_>) {
-        let Hit { reg, over } = self;
-        line.writes(Some(Dst { reg, over }));
+        line.writes(Some(self.0));
+    }
+}
+
+impl Show for AnyHit<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        match self.over {
+            true => line.writes_over(self.reg),
+            false => line.writes(Some(self.reg)),
+        }
     }
 }
 
 impl Show for MaybeHit<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        line.writes(self.hit().map(|hit| hit.0));
+    }
+}
+
+impl Show for MaybeAnyHit<Reg> {
     fn show(self, line: &mut Line<'_>) {
         match self.hit() {
             Some(hit) => hit.show(line),
@@ -339,10 +366,9 @@ impl Show for Gone {
 
 impl Show for GoneList {
     fn show(self, line: &mut Line<'_>) {
-        let mut gone = self.of(&line.code.lists);
-        while let Some(r) = gone.take_highest() {
-            line.part(format_args!("drop {r}"));
-        }
+        let code = line.code;
+        let gone = self.regs(&code.lists).iter();
+        gone.for_each(|r| line.part(format_args!("drop {r}")));
     }
 }
 
@@ -368,13 +394,6 @@ impl Show for Arg<Reg> {
 impl<const N: usize> Show for Args<Reg, N> {
     fn show(self, line: &mut Line<'_>) {
         self.iter().for_each(|a| line.part(a));
-    }
-}
-
-impl<const N: usize> Show for Fill<Reg, N> {
-    fn show(self, line: &mut Line<'_>) {
-        self.dst().show(line);
-        self.args().show(line);
     }
 }
 
@@ -579,10 +598,6 @@ impl Show for NumOp {
             NumOp::Order(op) => line.part(format_args!("{op:?}")),
         }
     }
-}
-
-impl Show for Last {
-    fn show(self, _: &mut Line<'_>) {}
 }
 
 /// A constant is shown by what it is, beside this.

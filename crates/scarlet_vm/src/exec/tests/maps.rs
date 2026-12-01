@@ -1,7 +1,8 @@
 //! The edits of a map, which change one in place that they take and nothing else holds.
 
 use super::probes::{
-    a_cell, all_given_up, asks, counted, found, in_register, registers, rest_is, small, with,
+    a_cell, all_given_up, asks, counted, found, in_register, may_write, old_in, registers, rest_is,
+    small, with,
 };
 use super::*;
 use crate::map;
@@ -77,7 +78,7 @@ impl Edit {
             key,
             value,
         } = self;
-        let dst = Dst::fresh(dst);
+        let dst = Dst(dst);
         match does {
             Does::Set => Ins::MapSet {
                 dst,
@@ -88,12 +89,12 @@ impl Edit {
             Does::Delete => Ins::MapDelete {
                 dst,
                 map,
-                key: Src(key.reg),
+                key: Src(key.reg).into(),
             },
         }
     }
 
-    /// The registers it empties.
+    /// The registers it takes from.
     fn gone(self) -> Vec<Reg> {
         let all = match self.does {
             Does::Set => vec![self.map, self.key, self.value],
@@ -103,7 +104,8 @@ impl Edit {
     }
 }
 
-/// Every edit whose operands are in registers of their own.
+/// Every edit whose operands are in registers of their own, and whose result goes where the loader
+/// may have it.
 fn all_edits() -> Vec<Edit> {
     let mut all = Vec::new();
     for dst in [FROM, AT, WITH, AWAY] {
@@ -113,13 +115,16 @@ fn all_edits() -> Vec<Edit> {
                 moved: bits & bit != 0,
             });
             for does in [Does::Set, Does::Delete] {
-                all.push(Edit {
+                let edit = Edit {
                     does,
                     dst,
                     map,
                     key,
                     value,
-                });
+                };
+                if dst == AWAY || may_write(asks(edit.ins()), dst) {
+                    all.push(edit);
+                }
             }
         }
     }
@@ -168,7 +173,7 @@ fn edited(edit: Edit, size: usize, n: usize, held: Held, more: Option<usize>) ->
         m.rest.globals = Vec::new();
         let heap = &mut m.rest.heap;
         let (from, before) = a_map(heap, size);
-        let (k, v, old) = (key(heap, n), a_cell(heap, 99), a_cell(heap, 77));
+        let (k, v, old) = (key(heap, n), a_cell(heap, 99), old_in(code, heap, AWAY));
         let other = hold_also(m, from, held);
         let regs = registers(&[(FROM, Value::cell(from)), (AT, k), (WITH, v), (AWAY, old)]);
         let mut after = before.clone();
@@ -192,6 +197,7 @@ fn edited(edit: Edit, size: usize, n: usize, held: Held, more: Option<usize>) ->
             // The map is where it was, and what else was taken has been given up.
             let mut gone = edit.gone();
             gone.retain(|r| *r != FROM);
+            forget(m, &gone);
             rest_is(m, &regs, None, &gone, &what);
         } else {
             room = true;
@@ -240,7 +246,7 @@ fn an_edit_takes_what_it_says_and_gives_the_new_map() {
             }
         }
     }
-    assert!(ran > 5000, "{ran}");
+    assert!(ran > 3000, "{ran}");
 }
 
 /// An edit that the heap has no room for stops the run wherever that is found. Nothing that it
@@ -292,6 +298,7 @@ fn on_three(ins: Ins<Reg>, check: impl FnOnce(&mut Machine<'_, '_>, Cell, Stop))
 #[test]
 fn a_map_may_be_its_own_key_and_value() {
     let (share, take) = (Arg::shared, Arg::moved);
+    let mut ran = 0;
     for dst in [FROM, AT, WITH, AWAY] {
         for (map, key, value) in [
             (share(FROM), share(FROM), take(FROM)),
@@ -305,16 +312,20 @@ fn a_map_may_be_its_own_key_and_value() {
             (share(FROM), share(WITH), take(WITH)),
         ] {
             let what = format!("{dst:?} {map:?} {key:?} {value:?}");
-            let dst = Dst::fresh(dst);
+            let dst = Dst(dst);
             let ins = Ins::MapSet {
                 dst,
                 map,
                 key,
                 value,
             };
+            if dst.0 != AWAY && !may_write(asks(ins), dst.0) {
+                continue;
+            }
+            ran += 1;
             on_three(ins, |m, from, stop| {
                 assert!(found(&stop), "{what}: {stop:?}");
-                let got = in_register(m, dst.reg).as_cell().expect("a map");
+                let got = in_register(m, dst.0).as_cell().expect("a map");
                 let new = [FROM, WITH].contains(&key.reg);
                 let size = if new { 4 } else { 3 };
                 let got_size = map::size(&m.rest.heap, got).small_int();
@@ -334,10 +345,13 @@ fn a_map_may_be_its_own_key_and_value() {
         }
         // A map is not among its own keys.
         let ins = Ins::MapDelete {
-            dst: Dst::fresh(dst),
+            dst: Dst(dst),
             map: Arg::shared(FROM),
-            key: Src(FROM),
+            key: Src(FROM).into(),
         };
+        if dst != AWAY && !may_write(asks(ins), dst) {
+            continue;
+        }
         on_three(ins, |m, from, stop| {
             assert!(found(&stop), "{stop:?}");
             let got = in_register(m, dst).as_cell().expect("a map");
@@ -346,6 +360,7 @@ fn a_map_may_be_its_own_key_and_value() {
             all_given_up(m, "a map without itself");
         });
     }
+    assert!(ran > 15, "{ran}");
 }
 
 /// What is no map stops the run, and so does a map that was freed. Nothing is made, and what
@@ -397,7 +412,7 @@ fn an_edit_with_a_freed_operand_stops_the_run() {
         (false, true, true),
     ] {
         let ins = Ins::MapSet {
-            dst: Dst::fresh(AWAY),
+            dst: Dst(AWAY),
             map: Arg {
                 reg: FROM,
                 moved: !held,
@@ -425,6 +440,10 @@ fn an_edit_with_a_freed_operand_stops_the_run() {
             assert_eq!(stop, Stop::broken(Broken::DeadCell), "{ins:?}");
             holds(m, all, &before, "as it was");
             let gone = if key_freed { AT } else { WITH };
+            // The key is taken first.
+            if other_moved && !key_freed {
+                forget(m, &[AT]);
+            }
             m.stack[usize::from(gone.0)] = Value::NIL;
             counted(m, "a freed operand");
             all_given_up(m, "a freed operand");

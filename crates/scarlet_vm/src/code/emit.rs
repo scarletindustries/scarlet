@@ -339,7 +339,7 @@ impl Out<'_, '_> {
     fn number(&mut self, TailGives(regs): TailGives) -> Result<(), Stop> {
         if !self.gone.contains_key(&regs) {
             let at = u16::try_from(self.lists.gone.len()).map_err(|_| Stop::ProgramTooLong)?;
-            self.lists.gone.push(regs);
+            self.lists.gone.push(regs.highest_first().collect());
             self.gone.insert(regs, GoneList(at));
         }
         Ok(())

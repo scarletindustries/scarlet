@@ -2929,8 +2929,8 @@ fn the_listing_shows_a_write_and_where_a_miss_goes() {
         .filter(|f| f.contains("ArraySet") && f.contains("parameters in r2 to r3"))
         .last()
         .expect("strike is listed");
-    let write = "    2  r2 = ArraySet(move r2, r3, move r4) -> 4\n";
-    let ends = "    3  Ret(move r2, drop r3)\n    4  Ret(move r2, drop r3)\n";
+    let write = "    2  r2 = ArraySet(move r2, end r3, move r4) -> 4\n";
+    let ends = "    3  Ret(move r2)\n    4  Ret(move r2)\n";
     assert!(strike.ends_with(&format!("{write}{ends}")), "{strike}");
 }
 
@@ -4907,6 +4907,139 @@ fn a_value_that_is_two_operands_ends_once() {
         \x20\x20(t1, t1t1),\n\
         \x20\x20t2t2t2\n\
         )\n";
+    prints_audited(src, want);
+}
+
+/// A big Int that ends where something is asked for by it is given up there, whether or not that
+/// is found, and a small one is none to give up.
+#[test]
+fn an_index_or_a_key_that_is_a_big_int_ends_where_it_is_used() {
+    let src = "import scarlet/array\n\
+        import scarlet/binary\n\
+        import scarlet/map\n\
+        fn big(n Int) Int { if n < 0 { big(0) } else { 9223372036854775807 * n } }\n\
+        fn xs() Array(Int) { [big(1), 2, 3] }\n\
+        fn byte(n Int) Int { binary::byte_at(<<7, 8>>, n) }\n\
+        fn get(n Int) Int { xs()[n] or 4 }\n\
+        fn has(n Int) Int {\n\tmatch xs()[n] {\n\t\tSome(_) -> 1\n\t\tNone -> 2\n\t}\n}\n\
+        fn set(n Int) Array(Int) { array::set(xs(), n, 5) or [] }\n\
+        fn held(ys Array(Int), n Int) Int { array::length(array::put(ys, n, 5)) + array::length(ys) }\n\
+        fn cut(a Int, b Int) Array(Int) { xs()[a..b] or [9] }\n\
+        fn range(a Int, b Int) Int { array::length(a..b) }\n\
+        fn key(k Int) Int { map::get(map::set(map::new(), 1, 6), k) or 7 }\n\
+        fn gone(k Int) Int { map::size(map::delete(map::set(map::new(), 1, 6), k)) }\n\
+        fn is(n Int) Int {\n\tmatch n {\n\t\t3 -> 1\n\t\t_ -> 2\n\t}\n}\n\
+        pub fn main() {\n\
+        \tprintln((byte(big(1)), byte(big(0) + 1), byte(0 - big(2))))\n\
+        \tprintln((get(big(1)), get(big(0) + 1), has(big(3)), has(big(0))))\n\
+        \tprintln((set(big(1)), set(big(0)), held([1], big(2)), held([1], big(0))))\n\
+        \tprintln((cut(0, big(1)), cut(big(1), big(2)), cut(big(1), 2), cut(big(0), 1)))\n\
+        \tprintln((range(0, big(1) / 4), range(big(0), 3)))\n\
+        \tprintln((key(big(1)), key(big(0) + 1), gone(big(1)), gone(big(0) + 1)))\n\
+        \tprintln((is(big(1)), is(big(0) + 3)))\n\
+        }\n";
+    let want = "\
+        (-1, 8, -1)\n\
+        (4, 2, 2, 1)\n\
+        (\n\
+        \x20\x20[],\n\
+        \x20\x20[5, 2, 3],\n\
+        \x20\x202,\n\
+        \x20\x202\n\
+        )\n\
+        (\n\
+        \x20\x20[9],\n\
+        \x20\x20[9],\n\
+        \x20\x20[9],\n\
+        \x20\x20[9223372036854775807]\n\
+        )\n\
+        (2305843009213693951, 3)\n\
+        (7, 6, 1, 0)\n\
+        (2, 1)\n";
+    prints_audited(src, want);
+}
+
+/// A big Int that ends on one of several ways is given up on that way, by the move that a turn
+/// has there or by a `Drop`. A remainder by a constant is small, but by 0 it is what was divided,
+/// and a case is for a small Int unless it names a big one.
+#[test]
+fn a_big_int_that_ends_on_one_way_is_given_up_there() {
+    let src = r#"fn big(n Int) Int { if n < 0 { big(0) } else { 9223372036854775807 * n } }
+fn rests(n Int, acc Int) Int {
+	if n == 0 { acc } else {
+		a = big(n) % 0
+		b = big(n) % 7
+		c = big(n) % -1125899906842624
+		rests(n - 1, if n % 2 == 0 { { a + acc } % 1000 } else { b + c + acc })
+	}
+}
+fn picks(n Int, x Int, y Int) Int {
+	if n == 0 { x + y } else {
+		a = big(n)
+		b = big(n) - x
+		match n % 5 {
+			0 -> picks(n - 1, a, y)
+			1 -> picks(n - 1, b, x)
+			2 -> picks(n - 1, y, b)
+			3 -> picks(n - 1, x, a - b)
+			_ -> picks(n - 1, y, x)
+		}
+	}
+}
+fn near(n Int, s String) String {
+	match n {
+		0 -> s
+		1 -> "one"
+		2 -> s + "two"
+		3 -> "three"
+		9223372036854775807 -> s + "most"
+		_ -> if n < 0 { "below" } else { s + "${n}" }
+	}
+}
+fn far(n Int, s String) String {
+	match n {
+		7 -> s
+		100007 -> "a"
+		2000000 -> s + "b"
+		9000000000 -> "c"
+		9223372036854775807 -> s + "d"
+		-5000000 -> s
+		-900000000 -> "e"
+		300000000 -> "f"
+		400000000 -> "g"
+		500000000 -> "h"
+		600000000 -> "i"
+		700000000 -> "j"
+		800000000 -> "k"
+		850000000 -> "l"
+		_ -> if n < 0 { "below" } else { s + "${n}" }
+	}
+}
+pub fn main() {
+	println((rests(9, 5), picks(12, 1, 2)))
+	println([near(0, "x"), near(2, "x"), near(3, "x"), near(big(1), "x"), near(big(2), "x"), near(0 - big(2), "x")])
+	println([far(7, "x"), far(9000000000, "x"), far(2000000, "x"), far(big(1), "x"), far(big(2), "x"), far(0 - big(2), "x"), far(-5000000, "x")])
+}
+"#;
+    let want = "\
+        (1125899906843240, 9223372036854775807)\n\
+        [\n\
+        \x20\x20x,\n\
+        \x20\x20xtwo,\n\
+        \x20\x20three,\n\
+        \x20\x20xmost,\n\
+        \x20\x20x18446744073709551614,\n\
+        \x20\x20below\n\
+        ]\n\
+        [\n\
+        \x20\x20x,\n\
+        \x20\x20c,\n\
+        \x20\x20xb,\n\
+        \x20\x20xd,\n\
+        \x20\x20x18446744073709551614,\n\
+        \x20\x20below,\n\
+        \x20\x20x\n\
+        ]\n";
     prints_audited(src, want);
 }
 

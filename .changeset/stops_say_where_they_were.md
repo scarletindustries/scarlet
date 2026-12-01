@@ -8,4 +8,4 @@ A big Int that an instruction looks at for the last time is freed there. Before,
 
 The instructions that a program loads as are checked before it runs, as its Core IR is. A program that the check refuses, which would be a bug in Scarlet, stops before it prints anything. To compile and load a program takes 1% to 4% more machine instructions.
 
-`scarlet dis --instrs` shows where each value ends: `end r3` on an Int that an instruction only looks at, `over r2 =` on a write to a register whose value ends, and `drop r3` in a return. `scarlet run --counters` has `cells_caught`, the cells that the VM gave up and no instruction said end there. It is 0, and a run with `--audit` stops if it is not.
+`scarlet dis --instrs` shows where each value ends: `end r3` on an Int that an instruction only looks at, `over r2 =` on a write to a register whose value ends, and `drop r3` in a return.

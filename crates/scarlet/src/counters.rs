@@ -15,8 +15,6 @@ use serde_json::{Map, Value, json};
 ///   instructions under the same names.
 /// - `cells_made`: heap cells handed out.
 /// - `cells_live`: cells not yet freed when the program ended.
-/// - `cells_caught`: references that the VM gave up where no instruction said so, which a
-///   checked program has none of.
 /// - `heap_words`: the words of 8 bytes the heap grew to, less those of cells too
 ///   long to be in it.
 pub fn json(counts: &Counts) -> String {
@@ -34,7 +32,6 @@ pub fn json(counts: &Counts) -> String {
         "ops": ops,
         "cells_made": counts.cells_made,
         "cells_live": counts.cells_live,
-        "cells_caught": counts.cells_caught,
         "heap_words": counts.heap_words,
     });
     format!("{all:#}\n")

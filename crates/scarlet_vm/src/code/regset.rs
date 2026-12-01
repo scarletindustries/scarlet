@@ -90,6 +90,11 @@ impl RegSet {
         Some(Reg(below | bit))
     }
 
+    /// Them all, from the highest down.
+    pub(super) fn highest_first(mut self) -> impl Iterator<Item = Reg> {
+        std::iter::from_fn(move || self.take_highest())
+    }
+
     /// The lowest register not here, or 256 when every one is.
     pub(super) fn lowest_free(&self) -> usize {
         self.0

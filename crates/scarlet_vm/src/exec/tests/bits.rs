@@ -7,9 +7,9 @@ use crate::binary;
 /// The byte of what `r0` holds at what `r1` does.
 fn byte_at(dst: u8) -> Ins<Reg> {
     Ins::ByteAt {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)).into(),
         bin: Src(r(0)),
-        index: Src(r(1)),
+        index: Src(r(1)).into(),
     }
 }
 
@@ -86,7 +86,7 @@ fn a_byte_is_read_where_there_is_one() {
                 after_given(5, body, given, |m, got| {
                     let got = got.expect("it returns");
                     assert_eq!(got.small_int(), Some(want.get()), "{at} {dst}");
-                    assert!(no_cell_on(&m.stack));
+                    assert!(ended_on(&m.stack));
                     assert_eq!(m.rest.heap.live(), 0);
                 });
             }
@@ -129,7 +129,7 @@ fn a_byte_is_not_read_of_what_is_no_binary() {
 
 fn append(dst: u8, args: Joins<Reg, 8>) -> Ins<Reg> {
     Ins::Bits {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)).into(),
         op: BitsOp::Append,
         args,
     }
@@ -204,20 +204,21 @@ fn an_append_puts_the_other_binary_behind_the_first() {
                 constant(1, literal()),
                 constant(2, Value::NIL),
                 taking(dst, [0, 1]),
-                drop_of(4),
                 ret(dst),
             ];
             let made = if room(3) { 1 } else { 2 };
             over(len, audited(body), |m, got| ends_as(m, got, &want, made));
             // The other is a cell. It is still there behind the append, unless the append goes
             // over it.
-            let body = vec![
+            let mut body = vec![
                 constant(3, literal()),
                 looking(1, [3, 3]),
                 taking(dst, [0, 1]),
-                drop_of(1 + u8::from(dst == 1)),
-                ret(dst),
             ];
+            if dst != 1 {
+                body.push(drop_of(1));
+            }
+            body.push(ret(dst));
             let mut want = first;
             want.extend([true, false, true, true, false, true]);
             let made = if room(6) { 2 } else { 3 };
@@ -229,17 +230,17 @@ fn an_append_puts_the_other_binary_behind_the_first() {
 /// The first's register is empty behind the append, whether a new binary was made or not, and
 /// the one that the append was not put in is given up.
 #[test]
-fn an_append_empties_the_register_it_takes() {
+fn an_append_takes_the_register() {
     for len in [32, 64, 24_000] {
         let body = vec![
             constant(1, literal()),
             taking(2, [0, 1]),
             drop_of(2),
             Ins::Audit,
-            ret(0),
+            ret(1),
         ];
         over(len, body, |m, got| {
-            assert_eq!(got.map(Value::bits), Ok(Value::NIL.bits()), "{len}");
+            assert_eq!(got.map(Value::bits), Ok(literal().bits()), "{len}");
             assert_eq!(m.rest.heap.live(), 0);
         });
     }
@@ -268,7 +269,7 @@ fn a_first_with_two_holders_is_not_written_to() {
         // The other holder is a slice, which is the other part too.
         for (from, len) in [(0, 16), (3, 8)] {
             let view = Ins::Bits {
-                dst: Dst::fresh(r(3)),
+                dst: Dst(r(3)).into(),
                 op: BitsOp::View,
                 args: Joins::looking(&[r(0), r(1), r(2)]).expect("three"),
             };
@@ -439,7 +440,7 @@ fn a_part_that_is_no_binary_stops_the_run() {
 fn op(dst: u8, op: BitsOp, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Bits {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)).into(),
         op,
         args: Joins::looking(&regs).expect("a few"),
     }

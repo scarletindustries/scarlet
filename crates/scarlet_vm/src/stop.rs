@@ -327,17 +327,12 @@ pub(crate) enum Broken {
     CellsLeft {
         cells: usize,
     },
-    /// Such a run found a cell in a register that the loader says holds no reference.
+    /// Such a run found a cell in a register that the loader says holds none.
     HeldApart(View),
     /// Such a run came to an instruction, by its number in the program, that the loader says
     /// nothing of.
     NoMap {
         at: usize,
-    },
-    /// Such a run had given up this many references to a cell where no instruction says that
-    /// one ends.
-    Caught {
-        cells: usize,
     },
 }
 
@@ -558,11 +553,7 @@ impl fmt::Display for BadProgram {
                     "instruction {at}, of which it is not known what is held there"
                 )
             }
-            Broken::HeldApart(v) => write!(f, "{v:?} in a register that should hold no reference"),
-            Broken::Caught { cells } => write!(
-                f,
-                "{cells} references were given up where no instruction says that they end"
-            ),
+            Broken::HeldApart(v) => write!(f, "{v:?} in a register that should hold no cell"),
         }
     }
 }

@@ -1640,15 +1640,9 @@ impl<'c> Rest<'c, '_> {
         text::is(&self.heap, v)
     }
 
-    pub(super) fn is_int(&self, v: Value, n: i64) -> bool {
-        match v.small_int() {
-            Some(m) => m == n,
-            None => self.is_big_int(v, n),
-        }
-    }
-
+    /// Whether `v` is a big Int and `n`.
     #[inline(never)]
-    fn is_big_int(&self, v: Value, n: i64) -> bool {
+    pub(super) fn is_big_int(&self, v: Value, n: i64) -> bool {
         match v.as_cell() {
             Some(cell) if self.heap.is(cell, Kind::BigInt) => {
                 self.heap.read_big_int(cell) == n.into()
@@ -1799,9 +1793,9 @@ impl<'c> Rest<'c, '_> {
     /// closure register: that value, with the register's reference or one more, when the
     /// function keeps the closure it runs as.
     #[inline(never)]
-    pub(super) fn callee<const C: bool>(
+    pub(super) fn callee(
         &mut self,
-        mut win: Window<'_, C>,
+        mut win: Window<'_>,
         callee: Arg<Reg>,
         argc: usize,
     ) -> Result<(&'c Entry, Value), Stop> {

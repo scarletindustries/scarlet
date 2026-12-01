@@ -100,11 +100,7 @@ fn checked(program: &Program) -> Result<Verified<'_>, Stop> {
 /// Run `program` in `host`'s world.
 pub fn run(program: &Program, host: &mut dyn Host, audit: Audit) -> Result<(), Stopped> {
     let code = code::load(checked(program)?, audit)?;
-    let machine = exec::Machine::new(&code, host);
-    let mut machine = match audit {
-        Audit::Never => machine,
-        Audit::AtEnd | Audit::EachInstruction => machine.checking(),
-    };
+    let mut machine = exec::Machine::new(&code, host);
     let ended = machine.run()?;
     Ok(machine.finish(ended, audit)?)
 }

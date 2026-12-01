@@ -152,7 +152,7 @@ fn cases() -> Vec<Case> {
 }
 
 /// A machine that is about to run an instruction on the array of a case. The array is in
-/// [`FROM`], and each register that may be written holds a cell of its own.
+/// [`FROM`], and every other register holds what nothing may read.
 fn set_up(
     m: &mut Machine<'_, '_>,
     code: &'static Checked,
@@ -176,16 +176,11 @@ fn set_up_in(m: &mut Machine<'_, '_>, case: Case) -> (Vec<Value>, Vec<Result<Val
         m.rest.globals.push(whole);
     }
     m.rest.globals.extend(other);
-    let heap = &mut m.rest.heap;
-    let mut given = vec![(FROM, whole), (AWAY, a_cell(heap, 77))];
-    for to in TO.iter().chain([&TAIL]) {
-        given.push((*to, a_cell(heap, 88)));
-    }
-    (registers(&given), items)
+    (registers(&[(FROM, whole)]), items)
 }
 
 /// What a taken array and what is found leave: every register as it was but those
-/// written, each of which lost what it held, and the kept array as it was.
+/// written, and the kept array as it was.
 fn checked(
     m: &mut Machine<'_, '_>,
     before: &[Value],
@@ -200,14 +195,9 @@ fn checked(
             continue;
         }
         let gone = case.moved && i == usize::from(FROM.0);
-        let left = m.stack[i].bits();
-        // The empty array has no reference to take, so it may be left where it is.
-        if gone && v.bits() == Value::EMPTY_ARRAY.bits() {
-            assert!([Value::NIL, *v].map(Value::bits).contains(&left), "{what}");
-            continue;
-        }
-        let want = if gone { Value::NIL } else { *v };
-        assert_eq!(left, want.bits(), "{what}: r{i}");
+        let gone = gone && v.as_cell().is_some();
+        let want = if gone { Value::POISON } else { *v };
+        assert_eq!(m.stack[i].bits(), want.bits(), "{what}: r{i}");
     }
     if case.held {
         let kept = m.rest.globals[0];
@@ -231,7 +221,7 @@ fn an_array_is_taken_apart_into_its_first_element_and_the_others() {
                 }
                 let code = asks(Ins::ArrayUncons {
                     head: MaybeHit::new(head),
-                    tail: Hit::fresh(tail),
+                    tail: Hit(tail),
                     src: Arg {
                         reg: FROM,
                         moved: case.moved,
@@ -348,7 +338,7 @@ fn extend_of(src: Arg<Reg>, items: &[Reg], end: End) -> (Ins<Reg>, Lists<Reg>) {
 
 pub(super) fn extend_taking(src: Arg<Reg>, items: &[Arg<Reg>], end: End) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayExtend {
-        dst: Dst::fresh(TAIL),
+        dst: Dst(TAIL),
         src,
         items: crate::code::ArgList(0),
         end,
@@ -363,7 +353,7 @@ pub(super) fn extend_taking(src: Arg<Reg>, items: &[Arg<Reg>], end: End) -> (Ins
 /// A literal of more elements than one cell has.
 fn literal_of(items: &[Arg<Reg>]) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayWide {
-        dst: Dst::fresh(TAIL),
+        dst: Dst(TAIL),
         elements: crate::code::ArgList(0),
     };
     let lists = Lists {
@@ -375,7 +365,7 @@ fn literal_of(items: &[Arg<Reg>]) -> (Ins<Reg>, Lists<Reg>) {
 
 pub(super) fn push_of(src: Arg<Reg>, item: Arg<Reg>, end: End) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayPush {
-        dst: Dst::fresh(TAIL),
+        dst: Dst(TAIL),
         src,
         item,
         end,
@@ -386,7 +376,7 @@ pub(super) fn push_of(src: Arg<Reg>, item: Arg<Reg>, end: End) -> (Ins<Reg>, Lis
 fn uncons_of(head: Option<Reg>, src: Arg<Reg>) -> (Ins<Reg>, Lists<Reg>) {
     let ins = Ins::ArrayUncons {
         head: MaybeHit::new(head),
-        tail: Hit::fresh(TAIL),
+        tail: Hit(TAIL),
         src,
         miss: miss(),
     };
@@ -567,7 +557,7 @@ fn what_is_no_array_is_not_taken_apart() {
     let others = [
         Ins::ArrayUncons {
             head: MaybeHit::new(Some(TO[0])),
-            tail: Hit::fresh(TAIL),
+            tail: Hit(TAIL),
             src,
             miss: miss(),
         },
@@ -577,11 +567,11 @@ fn what_is_no_array_is_not_taken_apart() {
             to: miss(),
         },
         Ins::ArrayLen {
-            dst: Dst::fresh(TO[0]),
+            dst: Dst(TO[0]).into(),
             src: Src(FROM),
         },
         Ins::ArrayPush {
-            dst: Dst::fresh(TO[0]),
+            dst: Dst(TO[0]),
             src,
             item: Arg::moved(AWAY),
             end: End::Back,
@@ -674,7 +664,7 @@ fn an_item_is_pushed_at_either_end() {
                     reg: FROM,
                     moved: case.moved,
                 };
-                let dst = Dst::fresh(dst);
+                let dst = Dst(dst);
                 let ins = match many {
                     false => Ins::ArrayPush {
                         dst,
@@ -710,7 +700,8 @@ fn an_item_is_pushed_at_either_end() {
                     let (mut before, mut items) = set_up(m, code, case);
                     let x = a_cell(&mut m.rest.heap, 5);
                     before[usize::from(WITH.0)] = x;
-                    let away = before[usize::from(AWAY.0)];
+                    let away = a_cell(&mut m.rest.heap, 77);
+                    before[usize::from(AWAY.0)] = away;
                     let stop = run_with(m, code, &before);
                     assert_eq!(stop, Stop::broken(Broken::NoArm), "{what}");
                     let kept = items.clone();
@@ -722,17 +713,17 @@ fn an_item_is_pushed_at_either_end() {
                         End::Front => items.splice(0..0, new),
                         End::Back => items.splice(kept.len().., new),
                     };
-                    let mut written = vec![dst.reg];
+                    let mut written = vec![dst.0];
                     if item_moved {
                         written.push(WITH);
-                        assert_eq!(in_register(m, WITH).bits(), Value::NIL.bits(), "{what}");
+                        assert_eq!(in_register(m, WITH).bits(), Value::POISON.bits(), "{what}");
                     }
                     if item_moved && many {
                         written.push(AWAY);
-                        assert_eq!(in_register(m, AWAY).bits(), Value::NIL.bits(), "{what}");
+                        assert_eq!(in_register(m, AWAY).bits(), Value::POISON.bits(), "{what}");
                     }
                     checked(m, &before, case, &written, &kept, &what);
-                    let pushed = in_register(m, dst.reg);
+                    let pushed = in_register(m, dst.0);
                     is_array(m, pushed, &items, &what);
                     all_given_up(m, &what);
                 });
@@ -759,7 +750,7 @@ fn arrays_are_joined_in_their_order() {
             }
             for (i, dst) in (0..12).zip([TAIL, FROM, WITH].into_iter().cycle()) {
                 let held = [i & 1 == 1, i & 2 == 2];
-                let dst = Dst::fresh(dst);
+                let dst = Dst(dst);
                 let join = Ins::ArrayJoin {
                     dst,
                     a: Taken(FROM),
@@ -783,7 +774,7 @@ fn arrays_are_joined_in_their_order() {
                     counted(m, &what);
                     let made = m.rest.heap.made() - made;
                     let items = [a_items.clone(), b_items.clone()].concat();
-                    let joined = in_register(m, dst.reg);
+                    let joined = in_register(m, dst.0);
                     is_array(m, joined, &items, &what);
                     let short = |of: Of| matches!(of, Of::Both(1..=32));
                     let s = m.rest.seq(joined).expect("an array");
@@ -809,7 +800,7 @@ fn arrays_are_joined_in_their_order() {
                     }
                     for reg in [FROM, WITH] {
                         let left = in_register(m, reg);
-                        assert!(reg == dst.reg || left.as_cell().is_none(), "{what}");
+                        assert!(reg == dst.0 || held_cell(left).is_none(), "{what}");
                     }
                     counted(m, &what);
                     all_given_up(m, &what);
@@ -822,7 +813,7 @@ fn arrays_are_joined_in_their_order() {
     for of in ARRAYS {
         for held in [false, true] {
             let code = asks(Ins::ArrayJoin {
-                dst: Dst::fresh(TAIL),
+                dst: Dst(TAIL),
                 a: Taken(FROM),
                 b: Taken(WITH),
             });
@@ -851,7 +842,7 @@ fn arrays_are_joined_in_their_order() {
 fn an_array_may_be_pushed_onto_itself() {
     for moved in [false, true] {
         let code = asks(Ins::ArrayPush {
-            dst: Dst::fresh(TAIL),
+            dst: Dst(TAIL),
             src: Arg::shared(FROM),
             item: Arg { reg: FROM, moved },
             end: End::Front,
@@ -1026,9 +1017,9 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
                     moved: item_moved,
                 };
                 let set = Ins::ArraySet {
-                    dst: Hit::fresh(TAIL),
+                    dst: Hit(TAIL),
                     src,
-                    index: Src(AT),
+                    index: Src(AT).into(),
                     value: item,
                     miss: miss(),
                 };
@@ -1070,15 +1061,15 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
                     let slice = |dst| Ins::ArraySlice {
                         dst: MaybeHit::new(dst),
                         src,
-                        start: Src(AT),
-                        end: Src(UNTIL),
+                        start: Src(AT).into(),
+                        end: Src(UNTIL).into(),
                         miss: miss(),
                     };
                     all.push((slice(Some(TAIL)), Lists::default()));
                     let joins = [(FROM, SHORT), (SHORT, FROM), (FROM, SAME)];
                     for (a, b) in joins.into_iter().filter(|_| moved) {
                         let join = Ins::ArrayJoin {
-                            dst: Dst::fresh(TAIL),
+                            dst: Dst(TAIL),
                             a: Taken(a),
                             b: Taken(b),
                         };
@@ -1116,6 +1107,10 @@ fn a_long_literal_takes_what_its_registers_give_up() {
                 .collect();
             let (ins, lists) = literal_of(&items);
             let code = asks_with(ins, lists);
+            // It writes over one that it may not have taken.
+            if items.iter().any(|a| a.reg == TAIL) && !items.contains(&Arg::moved(TAIL)) {
+                continue;
+            }
             on_a_machine(|m| {
                 m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                 m.rest.globals = Vec::new();
@@ -1186,19 +1181,23 @@ fn with_no_room(case: Case, ins: Ins<Reg>, lists: Lists<Reg>, item_moved: bool) 
                 return;
             }
             full += 1;
+            // Only a debug build tells what was taken before there was no room.
+            if !POISONS {
+                return;
+            }
             counted(m, &what);
             for (i, v) in before.iter().enumerate().skip(usize::from(FIRST.0)) {
                 let from = case.moved && i == usize::from(FROM.0);
                 let with = item_moved && i == usize::from(WITH.0);
                 let join = joins.iter().any(|reg| i == usize::from(reg.0));
                 let got = m.stack[i].bits();
-                let gone = (from || with || (case.moved && join)) && got == Value::NIL.bits();
+                let gone = (from || with || (case.moved && join)) && got == Value::POISON.bits();
                 assert!(gone || got == v.bits(), "{what}: r{i}");
             }
             // There may be no room to look at what a range has.
             if !matches!(case.of, Of::Range(..)) {
                 let left = in_register(m, FROM);
-                if left.as_cell().is_some() {
+                if held_cell(left).is_some() {
                     is_array(m, left, &items, &what);
                 }
                 if case.held {
@@ -1207,7 +1206,7 @@ fn with_no_room(case: Case, ins: Ins<Reg>, lists: Lists<Reg>, item_moved: bool) 
                 }
             }
             let left = in_register(m, SHORT);
-            if !joins.contains(&SHORT) || left.as_cell().is_some() {
+            if !joins.contains(&SHORT) || held_cell(left).is_some() {
                 is_array(m, left, &short_items, &what);
             }
             all_given_up(m, &what);
@@ -1232,7 +1231,7 @@ fn the_length_of_the_longest_range_is_a_big_int() {
         (i64::MAX, i64::MIN, BigInt::from(0)),
     ] {
         let code = asks(Ins::ArrayLen {
-            dst: Dst::fresh(TAIL),
+            dst: Dst(TAIL).into(),
             src: Src(FROM),
         });
         on_a_machine(|m| {
@@ -1330,7 +1329,7 @@ fn the_empty_array_is_grown_and_joined() {
         }
     }
     let join = Ins::ArrayJoin {
-        dst: Dst::fresh(TAIL),
+        dst: Dst(TAIL),
         a: Taken(FROM),
         b: Taken(WITH),
     };
@@ -1371,7 +1370,7 @@ fn the_empty_array_is_grown_and_joined() {
 fn an_array_of_no_elements_is_no_cell() {
     let elements = crate::code::ArgList(1);
     let wide = Ins::ArrayWide {
-        dst: Dst::fresh(r(0)),
+        dst: Dst(r(0)),
         elements,
     };
     for ins in [array_of(0, &[]), wide] {

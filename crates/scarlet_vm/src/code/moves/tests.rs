@@ -48,21 +48,23 @@ fn shown(body: &Body) -> Vec<String> {
 }
 
 /// What a tail call of a function of `params` parameters becomes, where value
-/// `v` is in register `v + 2`. Every value may hold a cell.
+/// `v` is in register `v + 2`. Every value may hold a cell, and what is not passed ends.
 fn tail_call(params: u32, values: u32, step: Step) -> Body {
     let made = (params..values).map(|v| of::push(v, 0, 0).into());
-    let steps: Vec<Step> = made.chain([step]).collect();
+    let mut passed = Vec::new();
+    step.operands(&Lists::default(), &mut |v, _| passed.push(v));
+    let ended = (0..values).map(VReg).filter(|v| !passed.contains(v));
+    let steps = made.chain(ended.map(Step::End)).chain([step]);
+    let steps: Vec<Step> = steps.collect();
     let f = Assigned {
         steps,
         lists: Lists::default(),
         labels: Vec::new(),
         regs: (0..values).map(|v| param(v as usize)).collect(),
         kinds: vec![Some(Makes::Any); values as usize],
-        late: vec![true; values as usize],
-        doomed: Vec::new(),
+        over: Vec::new(),
         params: (0..params).map(VReg).collect(),
         words: Vec::new(),
-        ints: Ints::Stay,
         own: room(values as usize + 2),
         closure: ReadsClosure::Nothing,
     };
@@ -78,19 +80,25 @@ fn a_tail_call_moves_what_is_not_in_place() {
     let moves = |params, values, args: &[u32]| shown(&tail_call(params, values, of::again(args)));
     assert_eq!(moves(2, 2, &[0, 1]), ["Jump -> 0"]);
     assert_eq!(moves(0, 0, &[]), ["Jump -> 0"]);
-    assert_eq!(moves(2, 3, &[0, 2]), ["Move 3 4!", "Jump -> 0"]);
-    assert_eq!(moves(2, 4, &[2, 3]), ["Move2 2 3 4! 5!", "Jump -> 0"]);
-    let three = moves(3, 6, &[3, 4, 5]);
+    // What has ended is given up first, or by the one move that writes there.
+    assert_eq!(moves(2, 3, &[0, 2]), ["MoveOver 3 4!", "Jump -> 0"]);
+    let behind = |params, values, args: &[u32]| {
+        let mut all = moves(params, values, args);
+        all.retain(|line| !line.starts_with("Drop"));
+        all
+    };
+    assert_eq!(behind(2, 4, &[2, 3]), ["Move2 2 3 4! 5!", "Jump -> 0"]);
+    let three = behind(3, 6, &[3, 4, 5]);
     assert_eq!(three, ["Move3 2 3 4 5! 6! 7!", "Jump -> 0"]);
-    let five = moves(5, 10, &[5, 6, 7, 8, 9]);
+    let five = behind(5, 10, &[5, 6, 7, 8, 9]);
     assert_eq!(
         five,
         ["Move3 2 3 4 7! 8! 9!", "Move2 5 6 10! 11!", "Jump -> 0"]
     );
     // A chain goes from its end: nothing is written while it is still read.
-    let chain = moves(3, 4, &[1, 2, 3]);
+    let chain = behind(3, 4, &[1, 2, 3]);
     assert_eq!(chain, ["Move3 2 3 4 3! 4! 5!", "Jump -> 0"]);
-    let chain = moves(3, 4, &[3, 0, 1]);
+    let chain = behind(3, 4, &[3, 0, 1]);
     assert_eq!(chain, ["Move3 4 3 2 3! 2! 5!", "Jump -> 0"]);
 }
 
@@ -118,29 +126,30 @@ fn a_cycle_is_turned_with_no_register_to_spare() {
 #[test]
 fn a_value_passed_twice_is_shared_once() {
     let moves = |params, values, args: &[u32]| shown(&tail_call(params, values, of::again(args)));
-    assert_eq!(moves(2, 3, &[2, 2]), ["Move 2 4", "Move 3 4!", "Jump -> 0"]);
-    assert_eq!(moves(2, 2, &[0, 0]), ["Move 3 2", "Jump -> 0"]);
-    assert_eq!(moves(2, 2, &[1, 1]), ["Move 2 3", "Jump -> 0"]);
+    let turn = ["MoveOver 2 4", "MoveOver 3 4!", "Jump -> 0"];
+    assert_eq!(moves(2, 3, &[2, 2]), turn);
+    assert_eq!(moves(2, 2, &[0, 0]), ["MoveOver 3 2", "Jump -> 0"]);
+    assert_eq!(moves(2, 2, &[1, 1]), ["MoveOver 2 3", "Jump -> 0"]);
     // One of two that trade places goes to a third as well.
     assert_eq!(
         moves(3, 3, &[1, 0, 0]),
-        ["Move 4 2", "Move2 2 3 3! 2!", "Jump -> 0"]
+        ["MoveOver 4 2", "Move2 2 3 3! 2!", "Jump -> 0"]
     );
 }
 
-/// Every other register that may hold a cell is given up before anything moves,
-/// from the top down, and nothing else is.
+/// What has ended and is in its register still is given up before anything moves, from the top
+/// down, a register that an argument goes to among them, and nothing else is.
 #[test]
-fn a_tail_call_gives_up_what_it_does_not_pass() {
+fn a_tail_call_gives_up_what_has_ended() {
     let moves = |params, values, step| shown(&tail_call(params, values, step));
     assert_eq!(
-        moves(1, 4, of::again(&[2])),
-        ["Drop 5", "Drop 3", "Move 2 4!", "Jump -> 0"]
+        moves(1, 3, of::again(&[2])),
+        ["Drop 3", "MoveOver 2 4!", "Jump -> 0"]
     );
     // A parameter past those the callee has, and one it writes.
     assert_eq!(
         moves(3, 3, of::enter(5, &[1])),
-        ["Drop 4", "Move 2 3!", "Enter"]
+        ["Drop 4", "MoveOver 2 3!", "Enter"]
     );
     assert_eq!(
         moves(2, 2, of::enter(5, &[])),
@@ -174,43 +183,29 @@ fn a_tail_call_to_another_function_gives_up_the_closure() {
     }
 }
 
-/// What an instruction that gives no cell, or a number, left in a register is
-/// known, along every way there.
+fn ended(v: u32) -> Step {
+    Step::End(VReg(v))
+}
+
+/// The instructions that `steps` become, of a function of two parameters.
+fn made_of(steps: Vec<Step>, labels: &[usize]) -> Vec<String> {
+    shown(&expanded(draft(9, 2, steps, labels)).expect("it fits"))
+}
+
+/// A value that ends and can be no cell there has nothing to give up, whichever way its register
+/// came by what is no cell.
 #[test]
 fn only_a_register_that_may_hold_a_cell_is_given_up() {
-    let shown = |steps: Vec<Step>, labels: &[usize]| {
-        shown(&expanded(draft(9, 2, steps, labels)).expect("it fits"))
-    };
-    // A constant has no count, and a sum may be a big Int, which stays in its
-    // register while the function goes round.
-    let unused = |ins: Ins<VReg>, end: Step| {
-        let steps = vec![ins.into(), of::unless(2, 0).into(), of::ret(0).into(), end];
-        shown(steps, &[3]).split_off(3)
+    let used = |made: Ins<VReg>, end: Step| {
+        let steps = vec![made.into(), of::call(3, &[2]).into(), ended(2), end];
+        made_of(steps, &[]).split_off(2)
     };
     let (again, enter) = (|| of::again(&[0, 1]), || of::enter(3, &[0, 1]));
-    assert_eq!(unused(of::constant(2), again()), ["Jump -> 0"]);
-    assert_eq!(unused(of::constant(2), enter()), ["Enter"]);
-    assert_eq!(unused(of::add(2, 0, 1), again()), ["Jump -> 0"]);
-    assert_eq!(unused(of::add(2, 0, 1), enter()), ["Drop 4", "Enter"]);
-    assert_eq!(unused(of::push(2, 0, 1), again()), ["Drop 4", "Jump -> 0"]);
-    // It stays there too when the function can leave for another, which gives
-    // it up then: what a turn left would be where that one does not look.
-    let both = |first: Step, second: Step| {
-        let steps = vec![
-            of::add(2, 0, 1).into(),
-            of::unless(2, 0).into(),
-            first,
-            second,
-        ];
-        shown(steps, &[3])
-    };
-    let want = ["IntAdd 4 2 3", "JumpIfFalse 4 -> 3"];
-    let left = both(again(), again());
-    assert_eq!(left, [&want[..], &["Jump -> 0", "Jump -> 0"]].concat());
-    let left = both(again(), enter());
-    assert_eq!(left[2..], ["Jump -> 0", "Drop 4", "Enter"]);
-    let left = both(enter(), again());
-    assert_eq!(left[2..], ["Drop 4", "Enter", "Jump -> 0"]);
+    for (end, last) in [(again(), "Jump -> 0"), (enter(), "Enter")] {
+        assert_eq!(used(of::constant(2), same_step(&end)), [last]);
+        assert_eq!(used(of::add(2, 0, 1), same_step(&end)), ["Drop 4", last]);
+        assert_eq!(used(of::push(2, 0, 1), end), ["Drop 4", last]);
+    }
     // A cell on one way there is a cell where they meet.
     let meet = |one: Ins<VReg>, other: Ins<VReg>| {
         let steps = vec![
@@ -218,11 +213,10 @@ fn only_a_register_that_may_hold_a_cell_is_given_up() {
             one.into(),
             of::jump(1).into(),
             other.into(),
-            of::unless(2, 2).into(),
-            of::ret(0).into(),
+            ended(2),
             of::again(&[0, 1]),
         ];
-        shown(steps, &[3, 4, 6]).split_off(6)
+        made_of(steps, &[3, 4]).split_off(4)
     };
     let (cell, none) = (of::push(2, 0, 1), of::constant(2));
     assert_eq!(meet(none, none), ["Jump -> 0"]);
@@ -232,130 +226,360 @@ fn only_a_register_that_may_hold_a_cell_is_given_up() {
     let steps = vec![
         of::unless(1, 0).into(),
         cell.into(),
+        ended(2),
         of::again(&[0, 1]),
         of::again(&[0, 1]),
     ];
-    let left = shown(steps, &[3]);
+    let left = made_of(steps, &[4]);
     assert_eq!(left[2..], ["Drop 4", "Jump -> 0", "Jump -> 0"]);
     // A copy of what is no cell is no cell.
     let steps = vec![
         none.into(),
         of::mv(3, 2).into(),
-        of::unless(2, 0).into(),
-        of::unless(3, 0).into(),
+        of::len(4, 3).into(),
+        of::len(5, 2).into(),
+        ended(3),
+        ended(2),
         of::enter(3, &[0, 1]),
     ];
-    let left = shown(steps, &[4]);
-    assert_eq!(left[left.len() - 2..], ["JumpIfFalse 5 -> 4", "Enter"]);
+    let left = made_of(steps, &[]);
+    assert_eq!(left.last().map(String::as_str), Some("Enter"));
+    assert!(
+        left.iter().all(|line| !line.starts_with("Drop")),
+        "{left:?}"
+    );
 }
 
-/// A way out to another function gives up the big Ints that any turn may have
-/// left, whichever way that turn went, and no other. A loop's exit pays for them
-/// and its turns do not.
+/// What ends goes where its register is written next, by a write that gives it up or with a
+/// `Drop` in front of one that does not, and at a return it is the return that gives it up.
 #[test]
-fn the_way_out_of_a_loop_gives_up_what_its_turns_left() {
-    let ints = |of: std::ops::Range<u32>| of.map(|v| of::add(v, 0, 1).into());
-    let keep = |of: std::ops::Range<u32>| of.map(|v| of::unless(v, 0).into());
-    // The exit comes first, as it does in most loops.
+fn what_ends_is_given_up_where_its_register_goes_to_something_else() {
+    // What comes behind reads the parameters, so each keeps its register.
+    let behind = || [of::call(4, &[0, 1, 3]).into(), Step::from(of::ret(4))];
+    let over = |ins: Ins<VReg>| {
+        let mut steps = vec![of::push(2, 0, 0).into(), ended(2), ins.into()];
+        steps.extend(behind());
+        let body = expanded(draft(5, 2, steps, &[])).expect("it fits");
+        let mut over = Vec::new();
+        for ins in body.ins.iter().take(3) {
+            ins.operands(&body.lists, &mut |_, role| match role {
+                Role::Write { over: is } | Role::WriteOnHit { over: is } => over.push(is),
+                _ => {}
+            });
+        }
+        (shown(&body), over)
+    };
+    let (lines, says) = over(of::len(3, 1));
+    assert_eq!(lines[1], "ArrayLen 4 3");
+    assert_eq!(says[..2], [false, true]);
+    let (lines, says) = over(of::constant(3));
+    assert_eq!(lines[1], "ConstOver 4");
+    assert_eq!(says[..2], [false, true]);
+    let (lines, says) = over(of::add(3, 0, 1));
+    assert_eq!(lines[1..3], ["Drop 4", "IntAdd 4 2 3"]);
+    assert_eq!(says[..2], [false, false]);
+    // A write that may miss gives it up in front, where it is not given up by the write.
+    let probe = |probe: Ins<VReg>| {
+        let mut steps = vec![of::push(2, 0, 0).into(), ended(2), probe.into()];
+        steps.extend(behind());
+        steps.push(of::ret(1).into());
+        expanded(draft(5, 2, steps, &[5])).expect("it fits")
+    };
+    let lines = shown(&probe(of::write(3, [0, 1, 1], 0)));
+    assert_eq!(lines[1..3], ["Drop 4", "ArraySet 4 2 3 3 -> 5"]);
+    // One that can leaves it there for a miss, which has it in its register.
+    let body = probe(of::get(Some(3), [0, 1], 0));
+    let gone = |at: usize| match body.ins[at] {
+        Ins::Ret { gone, .. } => gone.0.regs().collect::<Vec<_>>(),
+        _ => panic!("{:?}", body.ins[at]),
+    };
+    assert_eq!((gone(3), gone(4)), (vec![], vec![Reg(4)]));
+    // A return gives up what is left, and a call of a value too.
+    let steps = vec![
+        of::push(2, 0, 0).into(),
+        of::push(3, 2, 2).into(),
+        of::unless(1, 0).into(),
+        ended(2),
+        of::ret(3).into(),
+        ended(3),
+        of::leave(2).into(),
+    ];
+    let body = expanded(draft(4, 2, steps, &[5])).expect("it fits");
+    let mut gone = Vec::new();
+    for ins in &body.ins {
+        match ins {
+            Ins::Ret { gone: of, .. } => gone.push(of.0.regs().collect::<Vec<_>>()),
+            Ins::TailCallValue { gone: of, .. } => gone.push(of.0.highest_first().collect()),
+            _ => {}
+        }
+    }
+    // One is where its parameter was.
+    assert_eq!(gone, [vec![Reg(2)], vec![Reg(4)]]);
+}
+
+/// Where ways come together, what ended on one is left in its register only when each of them has
+/// a reference there or what is no cell. Otherwise each of those that come together is given up
+/// where it ends, and so is one that meets them further on.
+#[test]
+fn what_one_way_has_not_is_given_up_where_it_ends() {
+    let drops = |lines: &[String]| lines.iter().filter(|l| l.starts_with("Drop")).count();
+    // One side makes a value and ends it, and the other does what `other` is.
+    let meet = |other: Vec<Step>| {
+        let mut steps = vec![of::unless(1, 0).into(), of::push(2, 0, 0).into(), ended(2)];
+        steps.push(of::jump(1).into());
+        let here = steps.len();
+        steps.extend(other);
+        let there = steps.len();
+        // What comes behind reads the parameters, so each keeps its register.
+        steps.extend([of::call(8, &[0, 1]).into(), of::ret(8).into()]);
+        let mut d = draft(9, 2, steps, &[here, there]);
+        d.kinds[6] = Some(Makes::NoCell);
+        let body = expanded(d).expect("it fits");
+        let given = body.ins.iter().find_map(|ins| match ins {
+            Ins::Ret { gone, .. } => Some(gone.0.regs().count()),
+            _ => None,
+        });
+        (drops(&shown(&body)), given.expect("a return"))
+    };
+    // Its register is as it was when the function started, so it may be anything.
+    assert_eq!(meet(vec![]), (1, 0));
+    // It has one that ended there too, and one that was taken.
+    let same = vec![of::push(3, 0, 0).into(), ended(3)];
+    assert_eq!(meet(same), (0, 1));
+    let made = || Step::from(of::push(3, 0, 0));
+    let given = vec![
+        made(),
+        of::call(5, &[3]).into(),
+        of::drop(5).into(),
+        of::drop(3).into(),
+    ];
+    assert_eq!(meet(given), (3, 0));
+    // It has what is no cell.
+    assert_eq!(meet(vec![of::len(6, 0).into()]), (0, 1));
+    assert_eq!(
+        meet(vec![of::constant(6).into(), of::len(7, 6).into()]).0,
+        1
+    );
+
+    // Three sides: the first two meet and have one each, and then one that has none.
+    let steps = |third: bool| {
+        let mut steps: Vec<Step> = vec![
+            of::unless(0, 0).into(),
+            of::unless(1, 1).into(),
+            of::push(2, 0, 0).into(),
+            ended(2),
+            of::jump(2).into(),
+            of::push(3, 0, 0).into(),
+            ended(3),
+            of::unless(1, 3).into(),
+            of::jump(3).into(),
+        ];
+        steps.push(match third {
+            true => of::push(4, 0, 0).into(),
+            false => of::unless(1, 3).into(),
+        });
+        if third {
+            steps.push(ended(4));
+        }
+        let end = steps.len();
+        // What comes behind reads the parameters, so each keeps its register.
+        steps.extend([of::call(5, &[0, 1]).into(), of::ret(5).into()]);
+        made_of(steps, &[9, 5, 7, end])
+    };
+    assert_eq!(drops(&steps(true)), 0);
+    assert_eq!(drops(&steps(false)), 2);
+}
+
+/// What ends on one of two ways that meet, and would be given up by a `Drop` behind that, is given
+/// up where it ends, so the other way runs no `Drop` for it. What a return behind them gives up is
+/// left to that, and so is what ends before the ways part.
+#[test]
+fn a_drop_behind_where_ways_meet_goes_to_the_way_it_is_for() {
+    let meet = |ends: &[u32], behind: Vec<Step>| {
+        let mut steps = vec![of::unless(1, 0).into()];
+        steps.extend(ends.iter().map(|v| Step::from(of::push(*v, 0, 0))));
+        steps.extend(ends.iter().map(|v| ended(*v)));
+        steps.push(of::jump(1).into());
+        let here = steps.len();
+        // The other way has what is no cell there.
+        steps.extend(ends.iter().map(|v| Step::from(of::constant(v + 10))));
+        steps.extend(
+            ends.iter()
+                .map(|v| Step::from(of::call(30, &[v + 10, 0, 1]))),
+        );
+        let there = steps.len();
+        steps.extend(behind);
+        let mut d = draft(31, 2, steps, &[here, there]);
+        d.kinds[30] = Some(Makes::NoCell);
+        let lines = shown(&expanded(d).expect("it fits"));
+        let drops = lines.iter().zip(0..);
+        let drops = drops.filter(|(line, _)| line.starts_with("Drop"));
+        let drops = drops
+            .map(|(line, at)| (line.clone(), at))
+            .collect::<Vec<_>>();
+        (
+            drops,
+            lines.iter().position(|line| line.starts_with("Const")),
+        )
+    };
+    let turn = || vec![of::again(&[0, 1])];
+    let (drops, other) = meet(&[2], turn());
+    assert_eq!(drops, [("Drop 4".to_string(), 2)]);
+    assert!(other > Some(2));
+    let (drops, _) = meet(&[2], vec![of::enter(1, &[0, 1])]);
+    assert_eq!(drops, [("Drop 4".to_string(), 2)]);
+    // Several in a row are one instruction, in their order.
+    let (drops, _) = meet(&[2, 3, 4], turn());
+    assert_eq!(drops, [("DropWide 4 5 6".to_string(), 4)]);
+    let (drops, _) = meet(&[2], vec![of::ret(0).into()]);
+    assert_eq!(drops, []);
+
+    // Before the ways part, one of them has it for nothing.
+    let steps = vec![
+        of::push(2, 0, 0).into(),
+        ended(2),
+        of::unless(1, 0).into(),
+        of::again(&[0, 1]),
+        ended(1),
+        of::ret(0).into(),
+    ];
+    let lines = made_of(steps, &[4]);
+    assert_eq!(
+        lines[1..],
+        ["JumpIfFalse 3 -> 4", "Drop 4", "Jump -> 0", "Ret 2!"]
+    );
+}
+
+/// A switch on an Int goes to the place of a small Int only with one, which has nothing to give
+/// up, so only what is for the others drops it.
+#[test]
+fn a_switch_on_an_int_knows_that_a_case_is_small() {
+    use super::super::ins::{IntTable, PlaceList, Table};
+    let arms = |far: bool, big: Option<i64>| {
+        let mut lists: Lists<VReg> = Lists::default();
+        let by: Ins<VReg> = match far {
+            true => {
+                let places = vec![(2, Label(0)), (big.unwrap_or(9), Label(1))];
+                lists.places.push(places.into());
+                let places = PlaceList(0);
+                let (src, to) = (Src(VReg(2)), Label(2));
+                Ins::SwitchIntFar { src, places, to }
+            }
+            false => {
+                lists.tables = vec![Label(0), Label(1), Label(2)];
+                let table = Table { first: 0, last: 2 };
+                let table = IntTable { table, first: 0 };
+                Ins::SwitchInt {
+                    src: Src(VReg(2)),
+                    table,
+                }
+            }
+        };
+        let turn = || [ended(2), of::again(&[0, 1])];
+        let mut steps: Vec<Step> = vec![of::add(2, 0, 1).into(), by.into()];
+        steps.extend(turn().into_iter().chain(turn()).chain(turn()));
+        let mut d = draft(3, 2, steps, &[2, 4, 6]);
+        d.lists = lists;
+        d.kinds[2] = Some(Makes::Int);
+        shown(&expanded(d).expect("it fits")).split_off(2)
+    };
+    let all = ["Jump -> 0", "Jump -> 0", "Drop 4", "Jump -> 0"];
+    assert_eq!(arms(false, None), all);
+    assert_eq!(arms(true, None), all);
+    // The place of a big Int has it as a cell.
+    let one = ["Jump -> 0", "Drop 4", "Jump -> 0", "Drop 4", "Jump -> 0"];
+    assert_eq!(arms(true, Some(i64::MAX)), one);
+}
+
+/// What has no cell is in its register still once it has been handed on, so another way may leave
+/// what ended there.
+#[test]
+fn what_is_handed_on_and_is_no_cell_stays_no_cell() {
+    for (kind, drops, gone) in [(Makes::NoCell, 0, 1), (Makes::Any, 1, 0)] {
+        let take = Ins::SetGlobal {
+            slot: scarlet_ir::core_ir::GlobalSlot(0),
+            src: Arg::moved(VReg(3)),
+        };
+        let steps = vec![
+            of::unless(1, 0).into(),
+            of::push(2, 0, 0).into(),
+            ended(2),
+            of::jump(1).into(),
+            of::call(3, &[0]).into(),
+            take.into(),
+            of::call(5, &[0, 1]).into(),
+            of::ret(5).into(),
+        ];
+        let mut d = draft(6, 2, steps, &[4, 6]);
+        d.kinds[3] = Some(kind);
+        let body = expanded(d).expect("it fits");
+        let lines = shown(&body);
+        let dropped = lines.iter().filter(|l| l.starts_with("Drop")).count();
+        let left = body.ins.iter().find_map(|ins| match ins {
+            Ins::Ret { gone, .. } => Some(gone.0.regs().count()),
+            _ => None,
+        });
+        assert_eq!((dropped, left), (drops, Some(gone)), "{kind:?} {lines:?}");
+    }
+}
+
+/// An Int that ends where an instruction looks at it leaves what is no cell, so another way may
+/// have one that ended and is there still.
+#[test]
+fn an_int_that_ends_where_it_is_looked_at_leaves_no_cell() {
+    let lines = |ends: Option<super::super::ins::On>| {
+        let test = Ins::JumpUnlessIntLt {
+            a: super::super::ins::IntSrc { reg: VReg(2), ends },
+            b: Src(VReg(1)).into(),
+            to: Label(0),
+        };
+        let steps = vec![
+            of::add(2, 0, 1).into(),
+            test.into(),
+            of::len(3, 0).into(),
+            ended(2),
+            of::len(4, 3).into(),
+            of::ret(1).into(),
+        ];
+        let mut d = draft(5, 2, steps, &[5]);
+        d.kinds[2] = Some(Makes::Int);
+        let body = expanded(d).expect("it fits");
+        let gone = body.ins.iter().find_map(|ins| match ins {
+            Ins::Ret { gone, .. } => Some(gone.0.regs().collect::<Vec<_>>()),
+            _ => None,
+        });
+        (shown(&body), gone.expect("a return"))
+    };
+    let (on, gone) = lines(Some(super::super::ins::On::Jumping));
+    assert!(on.iter().all(|l| !l.starts_with("Drop")), "{on:?}");
+    assert_eq!(gone, [Reg(4)]);
+}
+
+/// A turn gives up what has ended, whichever of its registers it is in, and one that goes round
+/// leaves nothing for the next.
+#[test]
+fn a_turn_leaves_nothing_behind() {
     let body = |made: std::ops::Range<u32>, args: &[u32]| {
         let mut steps: Vec<Step> = vec![of::unless(0, 0).into(), of::enter(1, &[0, 1])];
-        steps.extend(ints(made.clone()).chain(keep(made.clone())));
-        steps.extend([of::again(args), of::ret(0).into()]);
-        let end = steps.len() - 1;
-        let mut d = draft(made.end, 2, steps, &[2, end]);
-        // Those that are read again go on to the function's end.
-        for step in &mut d.steps {
-            if let Step::Ins(Ins::JumpIfFalse { cond, to }) = step
-                && cond.0.0 >= 2
-            {
-                *to = Label(1);
-            }
-        }
-        shown(&expanded(d).expect("it fits"))
+        steps.extend(made.clone().map(|v| of::add(v, 0, 1).into()));
+        steps.push(of::call(8, &[0]).into());
+        let left = made.filter(|v| !args.contains(v));
+        steps.extend(left.map(ended));
+        let params = [0, 1].into_iter().filter(|v| !args.contains(v));
+        steps.extend(params.map(ended));
+        steps.push(of::again(args));
+        made_of(steps, &[2])
     };
     let out = body(2..4, &[0, 1]);
-    let turn = ["IntAdd 4 2 3", "IntAdd 5 2 3"];
-    assert_eq!(
-        out[1..6],
-        ["Drop 5", "Drop 4", "Enter", turn[0], turn[1]].map(String::from)
-    );
-    assert_eq!(out[8..], ["Jump -> 0", "Ret 2!"]);
-    // One that the turn passes is not left, and neither is what it is put over.
-    let out = body(2..4, &[2, 1]);
-    assert_eq!(out[1..3], ["Drop 5", "Enter"]);
-    let out = body(2..4, &[2, 3]);
     assert_eq!(out[1], "Enter");
-    // Many at once are one instruction.
+    assert_eq!(out[out.len() - 3..], ["Drop 5", "Drop 4", "Jump -> 0"]);
+    let out = body(2..4, &[2, 1]);
+    assert_eq!(
+        out[out.len() - 3..],
+        ["Drop 5", "MoveOver 2 4!", "Jump -> 0"]
+    );
     let out = body(2..5, &[0, 1]);
-    assert_eq!(out[1..3], ["DropWide 6 5 4", "Enter"]);
-    // Each of two turns leaves its own, and gives up the array it made.
-    let two = |out_to: Step| {
-        let steps = vec![
-            of::unless(0, 0).into(),
-            out_to,
-            of::unless(1, 1).into(),
-            of::add(2, 0, 1).into(),
-            of::again(&[0, 1]),
-            of::push(3, 0, 1).into(),
-            of::add(4, 0, 1).into(),
-            of::unless(3, 2).into(),
-            of::again(&[0, 1]),
-            of::ret(0).into(),
-        ];
-        let body = expanded(draft(5, 2, steps, &[2, 5, 9])).expect("it fits");
-        let lines = shown(&body).into_iter();
-        lines
-            .filter(|line| line.starts_with("Drop"))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(two(of::enter(1, &[0, 1])), ["Drop 5", "Drop 4", "Drop 4"]);
-    assert_eq!(two(of::ret(0).into()), ["Drop 4"]);
-    // What a way out gave up, no turn left.
-    let steps = vec![
-        of::unless(0, 0).into(),
-        of::add(2, 0, 1).into(),
-        of::enter(1, &[0, 1]),
-        of::unless(1, 1).into(),
-        of::enter(2, &[0, 1]),
-        of::again(&[0, 1]),
-    ];
-    let out = shown(&expanded(draft(3, 2, steps, &[3, 5])).expect("it fits"));
-    assert_eq!(out[2..4], ["Drop 4", "Enter"]);
-    assert_eq!(out[5..], ["Enter", "Jump -> 0"]);
-}
-
-/// Where Ints are given up, a turn gives up those that the next may call a function over, and
-/// leaves what each writes before it calls.
-#[test]
-fn a_turn_gives_up_the_ints_that_a_call_would_hold() {
-    // How many registers a turn and what is behind it give up. What the call gives is the
-    // second argument. Only the first test comes to `out`.
-    let given_up = |front: &[u32], behind: &[u32], ints: Ints, out: Step| {
-        let made =
-            |of: &[u32]| -> Vec<Step> { of.iter().map(|v| of::add(*v, 0, 1).into()).collect() };
-        let mut steps: Vec<Step> = vec![of::unless(0, 0).into()];
-        steps.extend(made(front));
-        steps.push(of::call(1, &[0]).into());
-        steps.extend(made(behind));
-        let read = front.iter().chain(behind);
-        steps.extend(read.map(|v| Step::from(of::unless(*v, 1))));
-        steps.extend([of::again(&[0, 1]), out, of::ret(0).into()]);
-        let end = steps.len() - 1;
-        let mut d = draft(5, 2, steps, &[end - 1, end]);
-        d.ints = ints;
-        let lines = shown(&expanded(d).expect("it fits"));
-        let drops = lines.iter().filter(|line| line.starts_with("Drop"));
-        drops.map(|line| line.split(' ').count() - 1).sum::<usize>()
-    };
-    let ret = || Step::from(of::ret(0));
-    assert_eq!(given_up(&[2], &[3, 4], Ints::Stay, ret()), 0);
-    assert_eq!(given_up(&[2], &[3, 4], Ints::Drop, ret()), 2);
-    assert_eq!(given_up(&[2, 3, 4], &[], Ints::Drop, ret()), 0);
-    assert_eq!(given_up(&[], &[2, 3, 4], Ints::Drop, ret()), 3);
-    // A way out to another function gives up what a turn left, and no more.
-    let enter = || of::enter(1, &[0, 1]);
-    assert_eq!(given_up(&[2, 3], &[], Ints::Drop, enter()), 2);
-    assert_eq!(given_up(&[], &[2, 3], Ints::Drop, enter()), 2);
+    assert_eq!(out[out.len() - 2..], ["DropWide 6 5 4", "Jump -> 0"]);
 }
 
 /// More than a few registers are given up by one instruction, from the top
@@ -363,19 +587,20 @@ fn a_turn_gives_up_the_ints_that_a_call_would_hold() {
 #[test]
 fn many_registers_are_given_up_at_once() {
     let body = tail_call(6, 6, of::enter(1, &[2]));
-    assert_eq!(shown(&body), ["DropWide 7 6 5 3", "Move 2 4!", "Enter"]);
-    let body = tail_call(5, 5, of::enter(1, &[2]));
-    assert_eq!(shown(&body), ["DropWide 6 5 3", "Move 2 4!", "Enter"]);
+    assert_eq!(shown(&body), ["DropWide 7 6 5 3 2", "Move 2 4!", "Enter"]);
     let body = tail_call(4, 4, of::enter(1, &[2]));
-    assert_eq!(shown(&body), ["Drop 5", "Drop 3", "Move 2 4!", "Enter"]);
-    let steps = vec![
-        of::unless(0, 0).into(),
-        of::enter(1, &[0]),
-        of::unless(1, 1).into(),
-        of::enter(2, &[0]),
-        of::enter(3, &[1]),
-    ];
-    let body = expanded(draft(6, 6, steps, &[2, 4])).expect("it fits");
+    assert_eq!(shown(&body), ["DropWide 5 3 2", "Move 2 4!", "Enter"]);
+    let body = tail_call(3, 3, of::enter(1, &[2]));
+    assert_eq!(shown(&body), ["Drop 3", "MoveOver 2 4!", "Enter"]);
+    let all_but = |v: u32| (0..6).filter(move |o| *o != v).map(ended);
+    let mut steps: Vec<Step> = vec![of::unless(0, 0).into()];
+    steps.extend(all_but(0));
+    steps.extend([of::enter(1, &[0]), of::unless(1, 1).into()]);
+    steps.extend(all_but(0));
+    steps.push(of::enter(2, &[0]));
+    steps.extend(all_but(1));
+    steps.push(of::enter(3, &[1]));
+    let body = expanded(draft(6, 6, steps, &[7, 14])).expect("it fits");
     let lists: Vec<u32> = body
         .ins
         .iter()
@@ -399,11 +624,9 @@ fn a_tail_call_with_an_argument_that_has_no_place_is_refused() {
             labels: Vec::new(),
             regs,
             kinds: vec![Some(Makes::Any); 2],
-            late: vec![true; 2],
-            doomed: Vec::new(),
+            over: Vec::new(),
             params: vec![VReg(0), VReg(1)],
             words: Vec::new(),
-            ints: Ints::Stay,
             own: room(4),
             closure: ReadsClosure::Nothing,
         };
@@ -427,10 +650,10 @@ fn a_tail_call_with_an_argument_that_has_no_place_is_refused() {
 #[test]
 fn a_value_is_what_its_type_says() {
     let left = |made: Ins<VReg>, kind: Makes, end: Step| {
-        let steps = vec![made.into(), of::unless(2, 0).into(), of::ret(0).into(), end];
-        let mut d = draft(3, 2, steps, &[3]);
+        let steps = vec![made.into(), of::call(3, &[2]).into(), ended(2), end];
+        let mut d = draft(4, 2, steps, &[]);
         d.kinds[2] = Some(kind);
-        shown(&expanded(d).expect("it fits")).split_off(3)
+        shown(&expanded(d).expect("it fits")).split_off(2)
     };
     let given_up = |made, kind| {
         let turn = left(made, kind, of::again(&[0, 1]));
@@ -441,24 +664,25 @@ fn a_value_is_what_its_type_says() {
     };
     let call = || of::call(2, &[0]);
     assert_eq!(given_up(call(), Makes::NoCell), (false, false));
-    assert_eq!(given_up(call(), Makes::Int), (false, true));
+    assert_eq!(given_up(call(), Makes::Int), (true, true));
     assert_eq!(given_up(call(), Makes::Any), (true, true));
     let drop = ["Drop 4", "Jump -> 0"];
     assert_eq!(left(call(), Makes::Any, of::again(&[0, 1])), drop);
     for kind in [Makes::NoCell, Makes::Int, Makes::Any] {
         assert_eq!(given_up(of::constant(2), kind), (false, false));
     }
-    assert_eq!(given_up(of::add(2, 0, 0), Makes::Any), (false, true));
+    assert_eq!(given_up(of::add(2, 0, 0), Makes::Any), (true, true));
     // A copy is what it is of, when its type says no more.
     let drops = |from: Makes, to: Makes| {
         let steps = vec![
             of::call(2, &[0]).into(),
             of::mv(3, 2).into(),
-            of::unless(2, 0).into(),
-            of::unless(3, 0).into(),
+            of::call(4, &[2, 3]).into(),
+            ended(2),
+            ended(3),
             of::enter(1, &[0, 1]),
         ];
-        let mut d = draft(4, 2, steps, &[4]);
+        let mut d = draft(5, 2, steps, &[]);
         (d.kinds[2], d.kinds[3]) = (Some(from), Some(to));
         let ins = shown(&expanded(d).expect("it fits"));
         ins.iter().filter(|i| i.starts_with("Drop")).count()
@@ -473,7 +697,13 @@ fn a_value_is_what_its_type_says() {
 #[test]
 fn a_parameter_is_what_its_type_says() {
     let out = |kind: Makes, end: Step| {
-        let mut d = draft(2, 2, [end], &[]);
+        let mut steps = vec![end];
+        let mut passed = false;
+        steps[0].operands(&Lists::default(), &mut |v, _| passed |= v == VReg(1));
+        if !passed {
+            steps.insert(0, ended(1));
+        }
+        let mut d = draft(2, 2, steps, &[]);
         d.kinds[1] = Some(kind);
         shown(&expanded(d).expect("it fits"))
     };
@@ -507,6 +737,7 @@ fn a_constructor_with_no_fields_is_no_cell() {
             test.into(),
             of::drop(1).into(),
             of::halt(0).into(),
+            ended(1),
             of::enter(1, &[0]),
         ];
         let body = expanded(draft(2, 2, steps, &[3])).expect("it fits");
@@ -532,8 +763,14 @@ fn a_case_for_no_fields_is_no_cell() {
         table: Table { first: 0, last: 2 },
     };
     let found = |words: &[u32]| {
-        let steps = vec![switch.into(), of::enter(1, &[0]), of::enter(2, &[0])];
-        let mut d = draft(2, 2, steps, &[1, 2]);
+        let steps = vec![
+            switch.into(),
+            ended(1),
+            of::enter(1, &[0]),
+            ended(1),
+            of::enter(2, &[0]),
+        ];
+        let mut d = draft(2, 2, steps, &[1, 3]);
         d.lists = lists();
         d.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
         let body = expanded(d).expect("it fits");
@@ -551,7 +788,7 @@ fn a_case_for_no_fields_is_no_cell() {
     assert_eq!(found(&[0, 1]), [1, 1]);
     // Two cases at one place, which it may be in for either.
     let here = |words: &[u32]| {
-        let steps = vec![switch.into(), of::enter(1, &[0])];
+        let steps = vec![switch.into(), ended(1), of::enter(1, &[0])];
         let mut d = draft(2, 2, steps, &[1, 1]);
         d.lists = lists();
         d.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
@@ -565,7 +802,13 @@ fn a_case_for_no_fields_is_no_cell() {
     let into = |words: &[u32]| {
         let test = of::unless(0, 0);
         let more = of::drop(0);
-        let steps = vec![test.into(), switch.into(), more.into(), of::enter(1, &[0])];
+        let steps = vec![
+            test.into(),
+            switch.into(),
+            more.into(),
+            ended(1),
+            of::enter(1, &[0]),
+        ];
         let mut d = draft(2, 2, steps, &[2, 3]);
         d.lists = lists();
         d.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
@@ -617,10 +860,12 @@ fn labels_stand_where_they_did() {
         of::unless(1, 0).into(),
         of::again(&[1, 0]),
         of::unless(0, 1).into(),
+        ended(0),
+        ended(1),
         of::enter(4, &[]),
         of::ret(1).into(),
     ];
-    let body = expanded(draft(2, 2, steps, &[2, 4])).expect("it fits");
+    let body = expanded(draft(2, 2, steps, &[2, 6])).expect("it fits");
     assert_eq!(
         shown(&body),
         [
@@ -653,13 +898,17 @@ fn a_register_is_named_once() {
 type Holds = Option<(u64, bool)>;
 
 /// Run the moves in `ins` over `regs`, counting the references to each cell in
-/// `counts`.
+/// `counts`. A write finds nothing there.
 fn run_moves(body: &Body, regs: &mut [Holds], counts: &mut std::collections::BTreeMap<u64, i64>) {
     let at = |v: VReg| usize::from(body.regs[v.0 as usize].expect("a register").0);
     let gone = |old: Holds, counts: &mut std::collections::BTreeMap<u64, i64>| {
-        if let Some((v, true)) = old {
-            *counts.get_mut(&v).expect("a cell that is held") -= 1;
-        }
+        let (v, cell) = old.expect("something is there");
+        assert!(cell, "only a cell is given up");
+        *counts.get_mut(&v).expect("a cell that is held") -= 1;
+    };
+    let put = |regs: &mut [Holds], dst: Dst<VReg>, v: Holds| {
+        let old = std::mem::replace(&mut regs[at(dst.0)], v);
+        assert_eq!(old, None, "a move is over a reference");
     };
     for ins in &body.ins {
         match *ins {
@@ -670,18 +919,28 @@ fn run_moves(body: &Body, regs: &mut [Holds], counts: &mut std::collections::BTr
                 } else if let Some((v, true)) = v {
                     *counts.get_mut(&v).expect("a cell that is held") += 1;
                 }
-                gone(std::mem::replace(&mut regs[at(dst.reg)], v), counts);
+                put(regs, dst, v);
+            }
+            Ins::MoveOver { dst, src } => {
+                let v = regs[at(src.reg)];
+                if src.moved {
+                    regs[at(src.reg)] = None;
+                } else if let Some((v, true)) = v {
+                    *counts.get_mut(&v).expect("a cell that is held") += 1;
+                }
+                gone(regs[at(dst.0)].take(), counts);
+                put(regs, Dst(dst.0), v);
             }
             Ins::Move2 { dsts, srcs } => {
                 let taken = srcs.map(|s| regs[at(s.0)].take());
                 for (dst, v) in dsts.iter().zip(taken) {
-                    gone(std::mem::replace(&mut regs[at(dst.reg)], v), counts);
+                    put(regs, *dst, v);
                 }
             }
             Ins::Move3 { dsts, srcs } => {
                 let taken = srcs.map(|s| regs[at(s.0)].take());
                 for (dst, v) in dsts.iter().zip(taken) {
-                    gone(std::mem::replace(&mut regs[at(dst.reg)], v), counts);
+                    put(regs, *dst, v);
                 }
             }
             Ins::Drop { reg } => gone(regs[at(reg.0)].take(), counts),
@@ -725,7 +984,7 @@ fn is_moved_right(params: u32, values: u32, args: &[u32], own: bool) {
         .ins
         .iter()
         .map(|ins| match ins {
-            Ins::Move { .. } => 1,
+            Ins::Move { .. } | Ins::MoveOver { .. } => 1,
             Ins::Move2 { .. } => 2,
             Ins::Move3 { .. } => 3,
             _ => 0,
@@ -845,6 +1104,7 @@ fn mix(of: impl IntoIterator<Item = u64>) -> u64 {
 fn gives(ins: &Ins<VReg>, read: &[u64], dst: u64) -> u64 {
     // One whose operands are in a list does the same.
     let kind = ins.op().name().trim_end_matches("Wide");
+    let kind = kind.trim_end_matches("Over");
     let kind = kind.bytes().map(u64::from);
     mix(read.iter().copied().chain(kind).chain([dst]))
 }
@@ -866,22 +1126,23 @@ fn goes(
             let all = to[from..].iter().chain(&to[..from]);
             Some(all.copied().find(fits).unwrap_or(to[from]))
         }
+        // Only what is no cell has a place of its own.
         Ins::SwitchInt { table, .. } => {
             let first = u64::try_from(table.first).expect("a few");
-            let past = (read[0] % 16).checked_sub(first);
+            let past = (read[0] / 4 % 16).checked_sub(first);
             let last = u64::from(table.table.last);
-            let at = past.unwrap_or(last).min(last);
+            let at = past.filter(|_| !in_a_cell(Makes::Any, read[0]));
+            let at = at.unwrap_or(last).min(last);
             Some(to[usize::try_from(at).expect("a few")])
         }
         Ins::SwitchIntFar { places, to, .. } => {
-            let n = i64::try_from(read[0] % 16).expect("a few");
-            let all = places.places(lists).iter();
-            Some(
-                all.clone()
-                    .find(|(k, _)| *k == n)
-                    .map_or(*to, |(_, to)| *to),
-            )
+            let n = i64::try_from(read[0] / 4 % 16).expect("a few");
+            let mut all = places.places(lists).iter();
+            let case = all.find(|(k, _)| *k == n && !in_a_cell(Makes::Any, read[0]));
+            Some(case.map_or(*to, |(_, to)| *to))
         }
+        // Only a small Int is the one that is asked for.
+        Ins::JumpUnlessInt { .. } if in_a_cell(Makes::Int, read[0]) => to.pop(),
         Ins::JumpUnlessTag { tag, .. } if !tag.is_cell() => to.pop().filter(|_| read[0] % 4 != 1),
         Ins::JumpUnlessTag { .. } => {
             let jumps = gives(ins, read, 99).is_multiple_of(3);
@@ -919,6 +1180,7 @@ fn run_values(d: &Draft) -> Trace {
         at += 1;
         let ins = match step {
             Step::Ins(ins) => ins,
+            Step::End(_) => continue,
             Step::TailCall { to, args } => {
                 let args: Vec<u64> = args.iter().map(|a| values[a.0 as usize]).collect();
                 trace.push(('t', args.clone()));
@@ -950,7 +1212,7 @@ fn run_values(d: &Draft) -> Trace {
             return trace;
         }
         if let Ins::Move { dst, src } = ins {
-            values[dst.reg.0 as usize] = values[src.reg.0 as usize];
+            values[dst.0.0 as usize] = values[src.reg.0 as usize];
             continue;
         }
         for (v, i) in writes.into_iter().zip(0..) {
@@ -974,8 +1236,8 @@ impl Regs {
 }
 
 /// Run `body` over registers, as the machine would, and say what is wrong: a
-/// register read that is empty, or at the end of a frame a cell where nothing
-/// will look for it.
+/// register read that is empty or stale, a write over a cell that does not say so, or a cell
+/// that is left behind where a frame ends or starts again.
 fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
     let params = body.params.len();
     let mut trace = Trace::new();
@@ -991,7 +1253,6 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
         let cell = in_a_cell(may(*p).expect("a type"), by).then_some(f.made);
         f.regs[at_reg(*p)] = Some(Made { by, cell });
     }
-    let own = body.own.len();
     let mut at = 0;
     while trace.len() < TURNS {
         let ins = &body.ins[at];
@@ -1001,18 +1262,28 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
         let mut takes = Vec::new();
         let mut writes = Vec::new();
         let mut jumping = Vec::new();
+        // What a frame's end gives up has no number here, but a register.
+        let gone: Vec<Reg> = match ins {
+            Ins::Ret { gone, .. } | Ins::RetClosure { gone, .. } => gone.0.regs().collect(),
+            Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } => {
+                gone.0.highest_first().collect()
+            }
+            _ => Vec::new(),
+        };
         let mut wrong = None;
         ins.operands(&body.lists, &mut |v, role| {
             let r = at_reg(v);
             match role {
-                Role::Write { .. } | Role::WriteOnHit { .. } => writes.push((v, r)),
+                Role::Write { over } | Role::WriteOnHit { over } => writes.push((v, r, over)),
                 Role::Drop => takes.push(r),
                 Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take => {
                     match f.regs[r] {
                         Some(m) => read.push(m),
                         None => wrong = Some(format!("{here}: r{r} is empty")),
                     }
-                    if role.empties() {
+                    let ends = matches!(role, Role::End(_));
+                    let cell = f.regs[r].is_some_and(|m| m.cell.is_some());
+                    if role.gives_away() && (cell || ends) {
                         takes.push(r);
                     }
                     if let Role::End(on) = role
@@ -1031,6 +1302,10 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
         if let Ins::Jump { to } = ins {
             let to = body.labels[to.0 as usize];
             if to < at {
+                let left = f.cells().find(|r| !(2..params + 2).contains(r));
+                if let Some(r) = left {
+                    return Err(format!("{here}: r{r} is left with a cell"));
+                }
                 let passed = (0..params).map(|i| f.regs[i + 2].map_or(0, |m| m.by));
                 trace.push(('t', passed.collect()));
             }
@@ -1057,8 +1332,9 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
             continue;
         }
         if !ins.falls_through() {
-            if let Some(r) = f.cells().find(|r| *r >= own) {
-                return Err(format!("{here}: r{r} has a cell above the frame"));
+            takes.extend(gone.iter().map(|r| usize::from(r.0)));
+            if let Some(r) = f.cells().find(|r| ins.leaves_frame() && !takes.contains(r)) {
+                return Err(format!("{here}: r{r} is left with a cell"));
             }
             trace.push(('r', by));
             return Ok(trace);
@@ -1076,11 +1352,13 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
             }
         };
         let written: Vec<Made> = match ins {
-            Ins::Move { src, .. } => vec![moved(read[0], src.moved, &mut f.made)],
+            Ins::Move { src, .. } | Ins::MoveOver { src, .. } => {
+                vec![moved(read[0], src.moved, &mut f.made)]
+            }
             Ins::Move2 { .. } | Ins::Move3 { .. } => read,
             ins => (0..)
                 .zip(&writes)
-                .map(|(i, (v, _))| {
+                .map(|(i, (v, ..))| {
                     let by = gives(ins, &by, i);
                     f.made += 1;
                     let may = ins.makes().min(may(*v).expect("a type"));
@@ -1092,7 +1370,11 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
         for r in takes {
             f.regs[r] = None;
         }
-        for ((_, r), m) in writes.into_iter().zip(written) {
+        for ((_, r, over), m) in writes.into_iter().zip(written) {
+            let cell = f.regs[r].is_some_and(|m| m.cell.is_some());
+            if cell && !over {
+                return Err(format!("{here}: r{r} is written over a cell"));
+            }
             f.regs[r] = Some(m);
         }
         let mut cells: Vec<u64> = f
@@ -1167,12 +1449,45 @@ fn the_run_over_registers_finds_what_is_wrong() {
             srcs[1] = srcs[0];
         }
     }));
-    let twice = || vec![of::push(2, 0, 1).into(), of::enter(3, &[2, 2])];
-    assert!(wrong(twice(), Op::Move, |ins| {
-        if let Ins::Move { src, .. } = ins {
+    let twice = || {
+        let made = of::push(2, 0, 1).into();
+        vec![made, ended(0), ended(1), of::enter(3, &[2, 2])]
+    };
+    assert!(wrong(twice(), Op::MoveOver, |ins| {
+        if let Ins::MoveOver { src, .. } = ins {
             src.moved = true;
         }
     }));
-    let left = || vec![of::push(2, 0, 1).into(), of::enter(3, &[0])];
-    assert!(wrong(left(), Op::Drop, |ins| *ins = of::mv(0, 0)));
+    let left = || {
+        vec![
+            of::push(2, 0, 1).into(),
+            ended(2),
+            ended(1),
+            of::enter(3, &[0]),
+        ]
+    };
+    assert!(wrong(left(), Op::Drop, |ins| *ins = of::constant(2)));
+    // A write that does not give up what it is over, and a return that leaves one.
+    let gone = || {
+        vec![
+            of::push(2, 0, 1).into(),
+            ended(2),
+            ended(0),
+            of::ret(1).into(),
+        ]
+    };
+    assert!(wrong(gone(), Op::Ret, |ins| {
+        if let Ins::Ret { gone, .. } = ins {
+            *gone = RetGives::default();
+        }
+    }));
+    let write = || {
+        vec![
+            ended(0),
+            of::constant(2).into(),
+            ended(1),
+            of::ret(2).into(),
+        ]
+    };
+    assert!(wrong(write(), Op::ConstOver, |ins| *ins = of::constant(2)));
 }

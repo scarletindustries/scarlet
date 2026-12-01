@@ -5,20 +5,21 @@
 //! value with a reference the frame has to give up, a value that has none, or nothing that may be
 //! read. A function is refused where an instruction reads a register that holds nothing, gives up
 //! one it does not hold, writes over one and does not say so, says so of one that holds nothing,
-//! or ends the frame with something held. So a frame gives up each reference once, and the
-//! interpreter's own looking at what it writes over and leaves finds none that no instruction
-//! speaks of.
+//! or ends the frame with something held. So a frame gives up each reference once, and nothing
+//! else does: the interpreter does not look at what it writes over or leaves.
 //!
-//! An Int that has ended may stay where it was until its register is written over or the frame
-//! ends, and so may any value a short way in front of a return. Where two ways come together and
-//! only one of them has it, the register is [`State::left`]: it may hold something that has to be
-//! given up, and nothing may read it.
+//! A value that is moved out of a register is still there as a word, and where a function starts
+//! its registers hold what earlier frames left. Such a word is stale. It may look like a cell
+//! that has been freed, or that something else holds. Where two ways come together and only one
+//! of them has a reference in a register, the other must have what is no cell there, and the
+//! register is [`State::left`]: what is in it may be given up, and may not be read. When the other
+//! way may have a stale word, it is [`State::torn`], and can be neither given up nor left.
 //!
 //! Every way on but two goes to an instruction that the walk has not been to. A block is gone over
 //! when every way to it has been, so each instruction is gone over once. The two are a jump back
 //! to the function's first instruction, where the registers have to be as they are when it is
-//! called but for those the loader says ([`Body::left`]), and one behind a probe's miss that
-//! [`super::layout`] has put behind the rest, which is no loop and comes in order with the others.
+//! called, and one behind a probe's miss that [`super::layout`] has put behind the rest, which is
+//! no loop and comes in order with the others.
 //!
 //! What is not checked is what the types say a value may be ([`Body::kinds`]) and which
 //! constructors of a type have no fields ([`Body::words`]). An audited run checks the first.
@@ -38,7 +39,16 @@ use crate::stop::{Broken, Stop};
 /// A loaded program whose instructions balance. Only [`check`] makes one, and nothing else runs.
 pub(crate) struct Checked {
     code: Code,
-    held: BTreeMap<u32, RegSet>,
+    maps: BTreeMap<u32, Map>,
+}
+
+/// What the registers of a frame are at an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Map {
+    /// Those that hold a reference, or what is no cell.
+    pub(crate) held: RegSet,
+    /// Those that hold what is no cell. The others are stale.
+    pub(crate) plain: RegSet,
 }
 
 impl std::ops::Deref for Checked {
@@ -50,10 +60,10 @@ impl std::ops::Deref for Checked {
 }
 
 impl Checked {
-    /// The registers that hold a reference at instruction `pc`. At a call they are the ones that
-    /// hold one while its callee runs. Only a load for an audited run knows.
-    pub(crate) fn held_at(&self, pc: usize) -> Option<&RegSet> {
-        self.held.get(&u32::try_from(pc).ok()?)
+    /// What the registers are at instruction `pc`. At a call that is while its callee runs. Only a
+    /// load for an audited run knows.
+    pub(crate) fn map_at(&self, pc: usize) -> Option<&Map> {
+        self.maps.get(&u32::try_from(pc).ok()?)
     }
 }
 
@@ -77,6 +87,7 @@ impl fmt::Display for Unchecked {
             Wrong::NotOver(r) => write!(f, "gives up what it writes over in {r}, where nothing is"),
             Wrong::Twice(r) => write!(f, "writes {r} twice"),
             Wrong::Left(r) => write!(f, "leaves a reference in {r}"),
+            Wrong::Torn(r) => write!(f, "gives up {r}, which may hold what is stale"),
             Wrong::NoPlace(r) => write!(f, "names {r}, which is no place for a value"),
             Wrong::Closure => f.write_str("needs the closure that its frame runs as"),
             Wrong::Callee => f.write_str("calls what cannot be called by name"),
@@ -103,6 +114,9 @@ pub(crate) enum Wrong {
     Twice(Reg),
     /// It ends the frame, or goes back to its start, with a reference in a register.
     Left(Reg),
+    /// It gives up a register that holds a reference only when the run came one way, and may hold
+    /// a stale word when it came another.
+    Torn(Reg),
     /// It names a register that is no place for a value of this frame.
     NoPlace(Reg),
     /// It needs the closure that the frame runs as, and that keeps none, or the other way round.
@@ -128,7 +142,7 @@ pub(super) fn check(made: Made, maps: bool) -> Result<Checked, Stop> {
         toplevels,
         laid,
     } = made;
-    let mut held = BTreeMap::new();
+    let mut all = BTreeMap::new();
     let mut room = Scratch::default();
     let named: Vec<Func<'_>> = (&code.funcs)
         .into_iter()
@@ -144,16 +158,16 @@ pub(super) fn check(made: Made, maps: bool) -> Result<Checked, Stop> {
             laid,
         };
         let entry = made.entry;
-        let maps = maps.then_some(&mut held);
+        let maps = maps.then_some(&mut all);
         function.check(&mut room, maps).map_err(|(at, why)| {
             let func = entry.name.clone();
             Stop::broken(Broken::Unchecked(Box::new(Unchecked { func, at, why })))
         })?;
     }
-    Ok(Checked { code, held })
+    Ok(Checked { code, maps: all })
 }
 
-/// What the registers of a frame hold.
+/// What the registers of a frame hold. One that is in none of these is stale.
 #[derive(Clone, Copy, Default)]
 struct State {
     /// Those that hold something an instruction may read.
@@ -162,16 +176,31 @@ struct State {
     any: RegSet,
     /// Those of them with one if what they hold is a big Int.
     int: RegSet,
-    /// Those that may hold something that has ended and that nothing has given up.
+    /// Those that hold either a reference that has to be given up or what is no cell.
     left: RegSet,
-    /// Those of these that may hold other than an Int.
-    left_any: RegSet,
+    /// Those that hold what is no cell, and that nothing may read.
+    clear: RegSet,
+    /// Those that hold a reference that has to be given up or a stale word.
+    torn: RegSet,
 }
 
 impl State {
     /// Those that hold something to give up, or may.
     fn held(&self) -> RegSet {
         self.any.with(&self.int).with(&self.left)
+    }
+
+    /// Those that hold no cell.
+    fn plain(&self) -> RegSet {
+        let uncounted = self.full.without(&self.any).without(&self.int);
+        self.clear.with(&uncounted)
+    }
+
+    fn map(&self) -> Map {
+        Map {
+            held: self.held(),
+            plain: self.plain(),
+        }
     }
 
     fn kind(&self, r: Reg) -> Makes {
@@ -186,22 +215,32 @@ impl State {
         self.any.has(r) || self.int.has(r) || self.left.has(r)
     }
 
-    /// `r` has nothing to read and nothing to give up.
-    fn empty(&mut self, r: Reg) {
+    /// `r` is stale.
+    fn stale(&mut self, r: Reg) {
         self.full.remove(r);
-        self.let_go(r);
-    }
-
-    /// `r` has nothing to give up.
-    fn let_go(&mut self, r: Reg) {
         self.any.remove(r);
         self.int.remove(r);
         self.left.remove(r);
-        self.left_any.remove(r);
+        self.clear.remove(r);
+        self.torn.remove(r);
+    }
+
+    /// `r` holds no cell, and nothing may read it.
+    fn clear(&mut self, r: Reg) {
+        self.stale(r);
+        self.clear.add(r);
+    }
+
+    /// What `r` holds is no cell.
+    fn no_cell(&mut self, r: Reg) {
+        match self.full.has(r) {
+            true => self.fill(r, Makes::NoCell),
+            false => self.clear(r),
+        }
     }
 
     fn fill(&mut self, r: Reg, kind: Makes) {
-        self.let_go(r);
+        self.stale(r);
         self.full.add(r);
         match kind {
             Makes::NoCell => {}
@@ -215,14 +254,18 @@ impl State {
         let full = self.full.within(&other.full);
         let any = self.any.with(&other.any).within(&full);
         let int = self.int.with(&other.int).within(&full).without(&any);
-        let left = self.held().with(&other.held()).without(&full);
-        let others = |state: &State| state.any.with(&state.left_any);
+        let held = self.held().with(&other.held()).without(&full);
+        // Where one way holds something, whether the other is sure to have no stale word.
+        let sure = |state: &State| state.held().with(&state.plain());
+        let sure = sure(self).within(&sure(other));
+        let torn = held.without(&sure).with(&self.torn).with(&other.torn);
         State {
             full,
             any,
             int,
-            left,
-            left_any: others(self).with(&others(other)).within(&left),
+            left: held.within(&sure),
+            clear: self.plain().within(&other.plain()).without(&full),
+            torn,
         }
     }
 }
@@ -240,7 +283,7 @@ struct Scratch {
     targets: Vec<usize>,
     /// Which labels of the function are places for a value that has no fields.
     words: Vec<bool>,
-    /// Those of `targets` that its instruction goes to only with such a value, in order.
+    /// Those of `targets` that its instruction goes to only with what is no cell, in order.
     plain: Vec<usize>,
     /// Those that it goes to with another.
     other: Vec<usize>,
@@ -316,7 +359,7 @@ impl Function<'_> {
     fn check(
         &self,
         room: &mut Scratch,
-        mut maps: Option<&mut BTreeMap<u32, RegSet>>,
+        mut maps: Option<&mut BTreeMap<u32, Map>>,
     ) -> Result<(), Found> {
         self.count_ways(room)?;
         room.brought.clear();
@@ -326,16 +369,20 @@ impl Function<'_> {
             let ins = *self.ins(at)?;
             if let Some(maps) = maps.as_deref_mut() {
                 let pcs = self.laid.pcs(at);
-                maps.extend(pcs.map(|pc| (pc, state.held())));
+                let map = state.map();
+                maps.extend(pcs.map(|pc| (pc, map)));
             }
             let jumped = self.step(at, &ins, &mut state, room, maps.as_deref_mut())?;
             let targets = std::mem::take(&mut room.targets);
             for target in &targets {
-                let mut there = jumped;
-                if let Ins::JumpUnlessTag { src, .. } | Ins::Switch { src, .. } = ins
+                let mut there = jumped.unwrap_or(state);
+                if let Ins::JumpUnlessTag { src, .. }
+                | Ins::Switch { src, .. }
+                | Ins::SwitchInt { src, .. }
+                | Ins::SwitchIntFar { src, .. } = ins
                     && room.plain.binary_search(target).is_ok()
                 {
-                    there.let_go(src.0);
+                    there.no_cell(src.0);
                 }
                 match target {
                     0 => self.goes_back(at, &there)?,
@@ -408,10 +455,7 @@ impl Function<'_> {
     }
 
     fn at_start(&self) -> State {
-        let mut state = State {
-            left: self.made.body.left,
-            ..State::default()
-        };
+        let mut state = State::default();
         if self.made.entry.closure.keeps() {
             state.fill(CLOSURE, Makes::Any);
         }
@@ -420,14 +464,10 @@ impl Function<'_> {
     }
 
     /// Whether the registers are as they have to be where the function starts again: the
-    /// parameters have what is passed, and beside them is only what it lets be left there, which
-    /// is an Int or nothing.
+    /// parameters have what is passed, and beside them is nothing to give up.
     fn goes_back(&self, at: usize, state: &State) -> Result<(), Found> {
         let mut left = self.passes(at, state, &self.made)?;
         left.remove(CLOSURE);
-        let mut ints = self.made.body.left;
-        ints.remove_all(&state.any.with(&state.left_any));
-        left.remove_all(&ints);
         self.none_left(at, left)
     }
 
@@ -435,7 +475,7 @@ impl Function<'_> {
     /// it. What they may hold by their types is not asked, because the types of two functions
     /// need not say the same of one value.
     fn passes(&self, at: usize, state: &State, to: &Func<'_>) -> Result<RegSet, Found> {
-        let mut left = state.held();
+        let mut left = state.held().with(&state.torn);
         for (r, _) in to.params() {
             if !state.full.has(r) {
                 return Err((at, Wrong::Read(r)));
@@ -461,16 +501,16 @@ impl Function<'_> {
         }
     }
 
-    /// Go on past `ins`, which is at `at`. Gives what the registers hold where it jumps to, and
-    /// leaves where that is in `room`.
+    /// Go on past `ins`, which is at `at`. Gives what the registers hold where it jumps to, if it
+    /// may, and leaves where that is in `room`.
     fn step(
         &self,
         at: usize,
         ins: &Ins<Reg>,
         state: &mut State,
         room: &mut Scratch,
-        maps: Option<&mut BTreeMap<u32, RegSet>>,
-    ) -> Result<State, Found> {
+        maps: Option<&mut BTreeMap<u32, Map>>,
+    ) -> Result<Option<State>, Found> {
         let wrong = |why| Err((at, why));
         self.targets(at, ins, &mut room.targets)?;
         self.plain_targets(at, ins, room);
@@ -484,8 +524,8 @@ impl Function<'_> {
             let read = operands.iter().filter(|(_, role)| !role.writes());
             room.passed.extend(read.map(|(r, _)| (*r, state.kind(*r))));
         }
-        let mut jumped = *state;
-        let (ends, own) = (ins.gives_up_all(), RegSet::first(self.made.entry.own.len()));
+        let mut jumped = (!room.targets.is_empty()).then_some(*state);
+        let (ends, own) = (ins.leaves_frame(), RegSet::first(self.made.entry.own.len()));
         for (r, role) in operands.iter().copied() {
             self.place(at, r, role)?;
             match role {
@@ -493,33 +533,43 @@ impl Function<'_> {
                 // The end of a frame looks no further up than its own registers.
                 Role::Drop if ends && !own.has(r) => return wrong(Wrong::NoPlace(r)),
                 Role::Drop if state.holds(r) => {}
+                Role::Drop if state.torn.has(r) => return wrong(Wrong::Torn(r)),
                 Role::Drop => return wrong(Wrong::NotHeld(r)),
                 Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take => {
-                    if !state.full.has(r) || !jumped.full.has(r) {
+                    let ended = jumped.as_ref().is_some_and(|jumped| !jumped.full.has(r));
+                    if ended || !state.full.has(r) {
                         return wrong(Wrong::Read(r));
                     }
                 }
             }
-            if role.empties() {
-                state.empty(r);
-            }
-            if let Role::End(on) = role
-                && on.jumping()
-            {
-                jumped.empty(r);
+            match role {
+                // An Int that ends leaves no cell behind.
+                Role::End(on) => {
+                    if on.going_on() {
+                        state.clear(r);
+                    }
+                    if on.jumping()
+                        && let Some(jumped) = &mut jumped
+                    {
+                        jumped.clear(r);
+                    }
+                }
+                // What is no cell is still there, and has no reference that could go.
+                Role::Pass { .. } | Role::Take if state.kind(r) == Makes::NoCell => {}
+                Role::Pass { moved: true } | Role::Take | Role::Drop => state.stale(r),
+                Role::Pass { moved: false } | Role::Look | Role::Share => {}
+                Role::Write { .. } | Role::WriteOnHit { .. } => {}
             }
         }
-        // Going on from here, the value is the constructor the test is for.
-        if let Ins::JumpUnlessTag { src, tag, .. } = ins
-            && !tag.is_cell()
-        {
-            state.let_go(src.0);
+        // Going on from here, the value is what the test is for.
+        if let Some(r) = ins.no_cell_next() {
+            state.no_cell(r);
         }
         self.frame(at, ins)?;
         self.calls(at, ins, state, room, maps)?;
         self.writes(at, ins, state, room)?;
-        if ins.gives_up_all() {
-            self.none_left(at, state.held())?;
+        if ins.leaves_frame() {
+            self.none_left(at, state.held().with(&state.torn))?;
         }
         Ok(jumped)
     }
@@ -536,7 +586,7 @@ impl Function<'_> {
     }
 
     /// Put those targets of `ins` in `plain` that it goes to only with a value that has no
-    /// fields.
+    /// fields, or with a small Int.
     fn plain_targets(&self, at: usize, ins: &Ins<Reg>, room: &mut Scratch) {
         let Scratch {
             words,
@@ -546,21 +596,27 @@ impl Function<'_> {
         } = room;
         plain.clear();
         other.clear();
-        if self.made.body.words.is_empty()
-            || !matches!(ins, Ins::JumpUnlessTag { .. } | Ins::Switch { .. })
-        {
-            return;
-        }
         let body = self.made.body;
-        if let Some(ins) = body.ins.get(at) {
-            ins.targets(&body.lists, &mut |Label(l)| {
-                if let Some(target) = body.labels.get(l as usize) {
-                    match words.get(l as usize) {
-                        Some(true) => plain.push(*target),
-                        Some(false) | None => other.push(*target),
-                    }
+        let mut goes = |Label(l): Label, no_cell: bool| {
+            if let Some(target) = body.labels.get(l as usize) {
+                match no_cell {
+                    true => plain.push(*target),
+                    false => other.push(*target),
                 }
-            });
+            }
+        };
+        if matches!(ins, Ins::JumpUnlessTag { .. } | Ins::Switch { .. }) && !body.words.is_empty() {
+            if let Some(ins) = body.ins.get(at) {
+                ins.targets(&body.lists, &mut |l| {
+                    goes(l, words.get(l.0 as usize) == Some(&true));
+                });
+            }
+        } else if matches!(ins, Ins::SwitchInt { .. } | Ins::SwitchIntFar { .. }) {
+            if let Some(ins) = body.ins.get(at) {
+                ins.int_cases(&body.lists, &mut goes);
+            }
+        } else {
+            return;
         }
         // One that it goes to with another value too is none of them.
         other.sort_unstable();
@@ -583,7 +639,7 @@ impl Function<'_> {
             return Err((at, Wrong::Closure));
         }
         if returns {
-            state.empty(CLOSURE);
+            state.stale(CLOSURE);
         }
         Ok(())
     }
@@ -592,7 +648,7 @@ impl Function<'_> {
     fn frame(&self, at: usize, ins: &Ins<Reg>) -> Result<(), Found> {
         let own = self.made.entry.own;
         let is = ins.own().is_none_or(|of| of == own);
-        match is && ins.last().is_none_or(|last| last == own.last()) {
+        match is {
             true => Ok(()),
             false => Err((at, Wrong::Frame)),
         }
@@ -604,23 +660,26 @@ impl Function<'_> {
         &self,
         at: usize,
         ins: &Ins<Reg>,
-        state: &State,
+        state: &mut State,
         room: &Scratch,
-        maps: Option<&mut BTreeMap<u32, RegSet>>,
+        maps: Option<&mut BTreeMap<u32, Map>>,
     ) -> Result<(), Found> {
         if ins.calls() {
             // A callee's frame starts where this one ends.
-            let mut past = state.full.with(&state.left);
-            past.remove_all(&RegSet::first(self.made.entry.own.len()));
+            let own = RegSet::first(self.made.entry.own.len());
+            let mut past = state.full.with(&state.left).with(&state.torn);
+            past.remove_all(&own);
             if let Some(r) = past.take_highest() {
                 return Err((at, Wrong::NoPlace(r)));
             }
+            // What is up there is the callee's to write.
+            state.clear.keep(&own);
         }
         if ins.calls()
             && let (Some(maps), Some(pc)) = (maps, self.laid.real(at))
             && let Ok(pc) = u32::try_from(pc)
         {
-            maps.insert(pc, state.held());
+            maps.insert(pc, state.map());
         }
         let to = match ins.callee() {
             Some(Calls::Own(to)) => {
@@ -670,10 +729,11 @@ impl Function<'_> {
                 return Err((at, Wrong::Twice(r)));
             }
             written.add(r);
-            match (over, state.holds(r)) {
-                (true, true) | (false, false) => {}
-                (true, false) => return Err((at, Wrong::NotOver(r))),
-                (false, true) => return Err((at, Wrong::Over(r))),
+            match (over, state.holds(r), state.torn.has(r)) {
+                (true, true, false) | (false, false, false) => {}
+                (true, _, true) => return Err((at, Wrong::Torn(r))),
+                (true, false, false) => return Err((at, Wrong::NotOver(r))),
+                (false, _, _) => return Err((at, Wrong::Over(r))),
             }
             let makes = match ins.moves() {
                 true => room.passed.get(nth).map_or(Makes::Any, |(_, kind)| *kind),

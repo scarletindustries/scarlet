@@ -1,7 +1,7 @@
 //! The instructions that ask for what may not be there.
 
 use super::*;
-use crate::code::MaybeHit;
+use crate::code::{MaybeAnyHit, MaybeHit};
 
 /// Where the tests put the operands, and a result that has a register of its own.
 const FROM: Reg = Reg(FIRST.0);
@@ -10,11 +10,48 @@ const TO: Reg = Reg(FIRST.0 + 2);
 const WITH: Reg = Reg(FIRST.0 + 3);
 const AWAY: Reg = Reg(FIRST.0 + 4);
 
-/// A function that does `ins` and then stops, where it says whether that jumped.
+/// A function that does `ins` and then stops, where it says whether that jumped. Each of its
+/// registers may hold something, so `ins` gives up what it writes over, where it can.
 pub(super) fn asks(ins: Ins<Reg>) -> &'static Checked {
     let hit = Ins::Bad { why: WhyId(0) };
     let miss = Ins::Bad { why: WhyId(9) };
-    function_that(ReadsClosure::Nothing, 0, 20, vec![ins, hit, miss])
+    function_that(ReadsClosure::Nothing, 20, 20, vec![ins, hit, miss])
+}
+
+/// What the instruction of [`asks`] does with `r`.
+fn roles_of(code: &Checked, r: Reg) -> Vec<String> {
+    let mut roles = Vec::new();
+    code.ins[START as usize].operands(&code.lists, &mut |of, role| {
+        if of == r {
+            roles.push(format!("{role:?}"));
+        }
+    });
+    roles
+}
+
+/// Whether the instruction of [`asks`] gives up what is in `r`, or takes it, when it writes it.
+fn is_over(code: &Checked, r: Reg) -> bool {
+    let gone = |role: &String| {
+        role.contains("over: true") || role.contains("moved: true") || role.starts_with("End")
+    };
+    roles_of(code, r)
+        .iter()
+        .any(|role| gone(role) || role == "Take")
+}
+
+/// Whether the loader would have the instruction of [`asks`] write `dst`, when that holds
+/// something.
+pub(super) fn may_write(code: &Checked, dst: Reg) -> bool {
+    is_over(code, dst)
+}
+
+/// Something for `r` to hold, which is no operand: a cell, when the instruction of [`asks`] gives
+/// it up, and otherwise what nothing may read.
+pub(super) fn old_in(code: &Checked, heap: &mut Heap, r: Reg) -> Value {
+    match roles_of(code, r).is_empty() || is_over(code, r) {
+        true => a_cell(heap, 77),
+        false => Value::POISON,
+    }
 }
 
 const MISS: u32 = 2;
@@ -50,9 +87,11 @@ fn big(heap: &mut Heap, n: &BigInt) -> Value {
     Value::cell(heap.big_int(n).expect("room"))
 }
 
-/// The registers, by what each is to hold. Any other holds Nil.
+/// The registers, by what each is to hold. Any other that a test writes holds Nil, and those past
+/// them what nothing may read.
 pub(super) fn registers(held: &[(Reg, Value)]) -> Vec<Value> {
-    let mut all = vec![Value::NIL; WINDOW];
+    let mut all = vec![Value::POISON; WINDOW];
+    all[..=20].fill(Value::NIL);
     for (reg, v) in held {
         all[usize::from(reg.0)] = *v;
     }
@@ -64,7 +103,8 @@ pub(super) fn counted(m: &Machine<'_, '_>, what: &str) {
     assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{what}");
 }
 
-/// The registers of the frame but `dst` hold `want`, with nothing in `gone`.
+/// The registers of the frame but `dst` hold `want`, and those in `gone` that held a cell hold
+/// what nothing may read.
 pub(super) fn rest_is(
     m: &Machine<'_, '_>,
     want: &[Value],
@@ -77,7 +117,8 @@ pub(super) fn rest_is(
             continue;
         }
         let taken = gone.iter().any(|g| usize::from(g.0) == i);
-        let want = if taken { Value::NIL } else { *v };
+        let taken = taken && v.as_cell().is_some();
+        let want = if taken { Value::POISON } else { *v };
         assert_eq!(m.stack[i].bits(), want.bits(), "{what}: r{i}");
     }
 }
@@ -88,9 +129,7 @@ pub(super) fn in_register(m: &Machine<'_, '_>, r: Reg) -> Value {
 
 /// Give up everything the test holds, after which the heap is empty.
 pub(super) fn all_given_up(m: &mut Machine<'_, '_>, what: &str) {
-    for v in std::mem::take(&mut m.stack) {
-        m.rest.release(v).expect("live");
-    }
+    assert_eq!(emptied(m), Ok(()), "{what}");
     for v in std::mem::take(&mut m.rest.globals) {
         m.rest.release(v).expect("live");
     }
@@ -263,16 +302,16 @@ fn a_read_finds_the_element_or_goes_on_at_its_miss() {
                 for held in [false, true] {
                     let what = format!("{of:?}[{at}] to {dst:?}, held {held}");
                     let code = asks(Ins::ArrayGet {
-                        dst: MaybeHit::new(dst),
+                        dst: MaybeAnyHit::new(dst),
                         src: Src(FROM),
-                        index: Src(AT),
+                        index: Src(AT).into(),
                         miss: miss(),
                     });
                     on_a_machine(|m| {
                         let heap = &mut m.rest.heap;
                         let (xs, items) = array_of_kind(heap, of);
                         let i = number(heap, &at);
-                        let old = a_cell(heap, 77);
+                        let old = old_in(code, heap, AWAY);
                         if held {
                             m.rest.globals.push(heap.own(xs).expect("live"));
                         }
@@ -337,16 +376,19 @@ fn a_slice_of(
     let code = asks(Ins::ArraySlice {
         dst: MaybeHit::new(dst),
         src: Arg { reg: FROM, moved },
-        start: Src(AT),
-        end: Src(TO),
+        start: Src(AT).into(),
+        end: Src(TO).into(),
         miss: miss(),
     });
     let mut in_place = 0;
+    if dst.is_some_and(|dst| dst != AWAY && !may_write(code, dst)) {
+        return 0;
+    }
     on_a_machine(|m| {
         let heap = &mut m.rest.heap;
         let (xs, items) = array_of_kind(heap, of);
         let (a, b) = (number(heap, from), number(heap, to));
-        let old = a_cell(heap, 77);
+        let old = old_in(code, heap, AWAY);
         if held {
             m.rest.globals.push(heap.own(xs).expect("live"));
         }
@@ -359,14 +401,7 @@ fn a_slice_of(
         let wrote = dst.filter(|_| want.is_some());
         let taken = moved && want.is_some();
         let gone = if taken { vec![FROM] } else { Vec::new() };
-        // The empty array has no reference to take, so it may be left where it is.
-        let mut left = regs.clone();
-        let empty = in_register(m, FROM).bits() == Value::EMPTY_ARRAY.bits();
-        if taken && wrote != Some(FROM) && empty {
-            m.stack[usize::from(FROM.0)] = Value::NIL;
-        }
-        left[usize::from(FROM.0)] = if taken { Value::NIL } else { xs };
-        rest_is(m, &left, wrote, &gone, &what);
+        rest_is(m, &regs, wrote, &gone, &what);
         match (wrote, want) {
             (Some(dst), Some((a, b))) => {
                 let got = in_register(m, dst);
@@ -431,23 +466,26 @@ fn a_write_of(
     }
     let with = if itself { FROM } else { WITH };
     let code = asks(Ins::ArraySet {
-        dst: Hit::fresh(dst),
+        dst: Hit(dst),
         src: Arg {
             reg: FROM,
             moved: src,
         },
-        index: Src(AT),
+        index: Src(AT).into(),
         value: Arg {
             reg: with,
             moved: value,
         },
         miss: miss(),
     });
+    if dst != AWAY && !may_write(code, dst) {
+        return;
+    }
     on_a_machine(|m| {
         let heap = &mut m.rest.heap;
         let (xs, mut items) = array_of_kind(heap, of);
         let i = number(heap, at);
-        let (old, new) = (a_cell(heap, 77), a_cell(heap, 78));
+        let (old, new) = (old_in(code, heap, AWAY), a_cell(heap, 78));
         if held {
             m.rest.globals.push(heap.own(xs).expect("live"));
         }
@@ -506,9 +544,9 @@ fn a_lookup_finds_the_value_or_goes_on_at_its_miss() {
             for dst in [None, Some(AWAY), Some(FROM), Some(AT)] {
                 let what = format!("{asked} of {size} to {dst:?}");
                 let code = asks(Ins::MapGet {
-                    dst: MaybeHit::new(dst),
+                    dst: MaybeAnyHit::new(dst),
                     map: Src(FROM),
-                    key: Src(AT),
+                    key: Src(AT).into(),
                     miss: miss(),
                 });
                 on_a_machine(|m| {
@@ -525,7 +563,7 @@ fn a_lookup_finds_the_value_or_goes_on_at_its_miss() {
                         values.push(v);
                     }
                     let k = key(heap, asked);
-                    let old = a_cell(heap, 77);
+                    let old = old_in(code, heap, AWAY);
                     let regs = registers(&[(FROM, Value::cell(map)), (AT, k), (AWAY, old)]);
                     let made = heap.made();
                     let stop = run_with(m, code, &regs);
@@ -552,35 +590,36 @@ fn a_probe_of_the_wrong_kind_stops() {
     let (src, index) = (Src(FROM), Src(AT));
     let taken = |moved| Arg { reg: FROM, moved };
     let some = |dst: bool| MaybeHit::new(dst.then_some(AWAY));
+    let any = |dst: bool| MaybeAnyHit::new(dst.then_some(AWAY));
     for dst in [false, true] {
         let array = [
             Ins::ArrayGet {
-                dst: some(dst),
+                dst: any(dst),
                 src,
-                index,
+                index: index.into(),
                 miss: miss(),
             },
             Ins::ArraySlice {
                 dst: some(dst),
                 src: taken(dst),
-                start: index,
-                end: Src(TO),
+                start: index.into(),
+                end: Src(TO).into(),
                 miss: miss(),
             },
             Ins::ArraySlice {
                 dst: some(dst),
                 src: taken(dst),
-                start: Src(TO),
-                end: index,
+                start: Src(TO).into(),
+                end: index.into(),
                 miss: miss(),
             },
             Ins::ArraySet {
-                dst: Hit::fresh(AWAY),
+                dst: Hit(AWAY),
                 src: Arg {
                     reg: FROM,
                     moved: dst,
                 },
-                index,
+                index: index.into(),
                 value: Arg {
                     reg: WITH,
                     moved: dst,
@@ -589,9 +628,9 @@ fn a_probe_of_the_wrong_kind_stops() {
             },
         ];
         let lookup = Ins::MapGet {
-            dst: some(dst),
+            dst: any(dst),
             map: src,
-            key: index,
+            key: index.into(),
             miss: miss(),
         };
         let kinds = |m: &mut Machine<'_, '_>| one_of_each_kind(&mut m.rest.heap).len();
@@ -654,12 +693,7 @@ fn a_probe_of_the_wrong_kind_stops() {
                             }
                         }
                         counted(m, &what);
-                        for v in &mut m.stack {
-                            let v = std::mem::replace(v, Value::NIL);
-                            if let Some(c) = v.as_cell() {
-                                m.rest.heap.release(c).expect("live");
-                            }
-                        }
+                        assert_eq!(emptied(m), Ok(()), "{what}");
                         assert_eq!(m.rest.heap.live(), 0, "{what}");
                     }
                 }
@@ -673,22 +707,22 @@ fn a_probe_of_the_wrong_kind_stops() {
 #[test]
 fn a_probe_that_finds_a_freed_cell_stops() {
     let code = asks(Ins::ArrayGet {
-        dst: MaybeHit::new(Some(AWAY)),
+        dst: MaybeAnyHit::new(Some(AWAY)),
         src: Src(FROM),
-        index: Src(AT),
+        index: Src(AT).into(),
         miss: miss(),
     });
     let lookup = asks(Ins::MapGet {
-        dst: MaybeHit::new(Some(AWAY)),
+        dst: MaybeAnyHit::new(Some(AWAY)),
         map: Src(FROM),
-        key: Src(AT),
+        key: Src(AT).into(),
         miss: miss(),
     });
     let cut = asks(Ins::ArraySlice {
         dst: MaybeHit::new(Some(AWAY)),
         src: Arg::shared(FROM),
-        start: Src(AT),
-        end: Src(TO),
+        start: Src(AT).into(),
+        end: Src(TO).into(),
         miss: miss(),
     });
     for (code, is_map) in [(code, false), (cut, false), (lookup, true)] {
@@ -729,29 +763,29 @@ fn an_index_below_0_is_in_no_array_however_long() {
                 let (index, miss) = (Src(AT), miss());
                 let all = [
                     Ins::ArrayGet {
-                        dst: MaybeHit::new(Some(AWAY)),
+                        dst: MaybeAnyHit::new(Some(AWAY)),
                         src: Src(FROM),
-                        index,
+                        index: index.into(),
                         miss,
                     },
                     Ins::ArrayGet {
-                        dst: MaybeHit::new(None),
+                        dst: MaybeAnyHit::new(None),
                         src: Src(FROM),
-                        index,
+                        index: index.into(),
                         miss,
                     },
                     Ins::ArraySet {
-                        dst: Hit::fresh(AWAY),
+                        dst: Hit(AWAY),
                         src,
-                        index,
+                        index: index.into(),
                         value,
                         miss,
                     },
                     Ins::ArraySlice {
                         dst: MaybeHit::new(Some(AWAY)),
                         src,
-                        start: index,
-                        end: index,
+                        start: index.into(),
+                        end: index.into(),
                         miss,
                     },
                 ];
@@ -774,7 +808,7 @@ fn an_index_below_0_is_in_no_array_however_long() {
                         let given = [
                             (FROM, whole),
                             (AT, number(heap, &BigInt::from(at))),
-                            (AWAY, a_cell(heap, 77)),
+                            (AWAY, old_in(code, heap, AWAY)),
                             (WITH, a_cell(heap, 78)),
                         ];
                         let regs = registers(&given);

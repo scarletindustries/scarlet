@@ -7,15 +7,14 @@
 //! place in the code. It cannot make the stack longer, so a call that needs
 //! more of it leaves the loop, which starts again at that call.
 //!
-//! Reference counting follows one rule. Every register, global and argument
-//! holds one reference to its value. So copying a value into a register adds
-//! a reference, and overwriting a register, or leaving a frame, gives one up.
-//! Where the compiler says that a value ends at an operand, the copy takes
-//! the register's reference instead of adding one, and where it says that a
-//! value ends with no operand a `Drop` gives one up. A register that the
-//! loader left neither for (a small Int seldom has a cell, so it gets no
-//! `Drop`) is given up when it is written over or its frame is left. This
-//! alone keeps every count right (`docs/vm-design.md`, "Memory").
+//! The compiler states every count, and the interpreter does what it states (`docs/vm-design.md`,
+//! "Memory"). A register, a global, a field and an argument each hold one reference to their
+//! value. Where a value goes on to somewhere new its instruction either adds a reference or takes
+//! the register's, and where it ends an instruction gives that up: a `Drop`, one that writes over
+//! it and says so, or a return that names its register. Nothing else does. A write asks nothing
+//! of what was there, and a frame that ends leaves its registers as they are, so what is in a
+//! register that nothing holds is stale, and nothing reads it (`frame.rs`). That this comes out
+//! even is checked before a program runs (`code::verify`).
 //! If a count is wrong all the same, the instruction that takes or gives up
 //! a reference to a cell already freed stops the run with `Broken::DeadCell`.
 
@@ -25,9 +24,9 @@ use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
 use crate::bigint;
 use crate::binary;
 use crate::code::{
-    Arg, AssignList, BitsOp, Checked, Code, CountedCode, Dead, Dst, Elements, Entry, Fields, Hands,
-    Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeDst, MaybeHit, Near, Op, Reg, ResultReg, Room, Sets,
-    Split, SplitWide, Src, Taken,
+    AnyDst, AnyHit, Arg, AssignList, BitsOp, Checked, Code, CountedCode, Dead, Dst, Elements,
+    Entry, Fields, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeAnyHit, MaybeDst, MaybeHit,
+    Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
@@ -75,7 +74,7 @@ macro_rules! int {
     ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $a:ident, $b:ident, $op:expr) => {{
         let (x, y) = ($win.look_int($a), $win.look_int($b));
         match x.both_small(y).and_then(|(x, y)| int::fast($op, x, y)) {
-            Some(v) => $win.put(&mut $rest.heap, $dst, v)?,
+            Some(v) => $win.put(*$dst, v),
             None => or_stop!(
                 $pc,
                 $base,
@@ -89,7 +88,7 @@ macro_rules! int_k {
     ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $a:ident, $k:ident, $op:expr) => {{
         let x = $win.look_int($a);
         match x.as_small().and_then(|x| int::fast($op, x, $k)) {
-            Some(v) => $win.put(&mut $rest.heap, $dst, v)?,
+            Some(v) => $win.put(*$dst, v),
             None => or_stop!(
                 $pc,
                 $base,
@@ -103,7 +102,7 @@ macro_rules! int_k_first {
     ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $k:ident, $a:ident, $op:expr) => {{
         let y = $win.look_int($a);
         match y.as_small().and_then(|y| int::fast($op, $k, y)) {
-            Some(v) => $win.put(&mut $rest.heap, $dst, v)?,
+            Some(v) => $win.put(*$dst, v),
             None => or_stop!(
                 $pc,
                 $base,
@@ -134,31 +133,31 @@ macro_rules! int_holds_k {
 }
 
 macro_rules! float {
-    ($win:ident, $rest:ident, $dst:ident, $a:ident, $b:ident, $op:expr) => {{
+    ($win:ident, $dst:ident, $a:ident, $b:ident, $op:expr) => {{
         let (x, y) = ($win.look($a), $win.look($b));
         match float::fast($op, x, y) {
-            Some(v) => $win.put(&mut $rest.heap, $dst, v)?,
-            None => float_slow($win.lend(), $rest, $dst, $op, x, y)?,
+            Some(v) => $win.put(*$dst, v),
+            None => float_slow($win.lend(), $dst, $op, x, y)?,
         }
     }};
 }
 
 macro_rules! float_k {
-    ($win:ident, $rest:ident, $dst:ident, $a:ident, $k:ident, $op:expr) => {{
+    ($win:ident, $dst:ident, $a:ident, $k:ident, $op:expr) => {{
         let x = $win.look($a);
         match float::fast($op, x, $k.value()) {
-            Some(v) => $win.put(&mut $rest.heap, $dst, v)?,
-            None => float_slow($win.lend(), $rest, $dst, $op, x, $k.value())?,
+            Some(v) => $win.put(*$dst, v),
+            None => float_slow($win.lend(), $dst, $op, x, $k.value())?,
         }
     }};
 }
 
 macro_rules! float_k_first {
-    ($win:ident, $rest:ident, $dst:ident, $k:ident, $a:ident, $op:expr) => {{
+    ($win:ident, $dst:ident, $k:ident, $a:ident, $op:expr) => {{
         let y = $win.look($a);
         match float::fast($op, $k.value(), y) {
-            Some(v) => $win.put(&mut $rest.heap, $dst, v)?,
-            None => float_slow($win.lend(), $rest, $dst, $op, $k.value(), y)?,
+            Some(v) => $win.put(*$dst, v),
+            None => float_slow($win.lend(), $dst, $op, $k.value(), y)?,
         }
     }};
 }
@@ -186,7 +185,7 @@ macro_rules! float_holds_k {
 macro_rules! store_bool {
     ($win:ident, $rest:ident, $dst:ident, $holds:ident($a:ident, $b:ident), $op:expr) => {{
         let holds = $holds!($win, $rest, $a, $b, $op);
-        $win.put(&mut $rest.heap, $dst, Value::bool(holds))?
+        $win.put(*$dst, Value::bool(holds))
     }};
 }
 
@@ -204,8 +203,6 @@ pub(crate) struct Machine<'c, 'h> {
     /// How many registers the stack may have. It is [`MAX_STACK`], but in
     /// tests.
     stack_limit: usize,
-    /// Whether what a write and a frame's end give up is held to what their instructions say.
-    checks: bool,
     rest: Rest<'c, 'h>,
 }
 
@@ -292,7 +289,6 @@ impl<'c, 'h> Machine<'c, 'h> {
         Machine {
             stack: Vec::new(),
             stack_limit: MAX_STACK,
-            checks: false,
             rest: Rest {
                 code,
                 tables: &code.lists.tables,
@@ -305,15 +301,9 @@ impl<'c, 'h> Machine<'c, 'h> {
         }
     }
 
-    /// The machine, for a run that counts what its instructions give up and do not say.
-    pub(crate) fn checking(mut self) -> Self {
-        self.checks = true;
-        self
-    }
-
     /// A machine for a counted load, which counts each run of each block.
     pub(crate) fn counting(counted: &'c CountedCode, host: &'h mut dyn Host) -> Self {
-        let mut machine = Machine::new(&counted.code, host).checking();
+        let mut machine = Machine::new(&counted.code, host);
         machine.rest.ran = vec![0; counted.blocks.len()];
         machine
     }
@@ -348,9 +338,9 @@ impl<'c, 'h> Machine<'c, 'h> {
         };
         // Nothing called this frame, so it returns to the code's first
         // instruction, the `Halt`, which takes the result from `RESULT`.
-        let link = Link::new(0, Room(0), ResultReg::new(Dst::fresh(RESULT)));
+        let link = Link::new(0, Room(0), Dst(RESULT));
         self.grow(0)?;
-        let win = window::<false>(&mut self.stack, 0);
+        let win = window(&mut self.stack, 0);
         let mut win = win.ok_or_else(|| Stop::from(lost_window()))?;
         win.start(link);
         win.receive(args);
@@ -361,11 +351,7 @@ impl<'c, 'h> Machine<'c, 'h> {
     fn go_on(&mut self, mut at: At) -> Result<Value, Stopped> {
         loop {
             let (stack, rest) = (self.stack.as_mut_slice(), &mut self.rest);
-            let paused = match self.checks {
-                true => steps::<true>(stack, rest, at),
-                false => steps::<false>(stack, rest, at),
-            };
-            match paused.map_err(|halted| self.stopped(halted))? {
+            match steps(stack, rest, at).map_err(|halted| self.stopped(halted))? {
                 Pause::Done(v) => return Ok(v),
                 Pause::NeedStack { after, own } => {
                     let grown = self.grow(after.base.wrapping_add(own.below()));
@@ -405,7 +391,8 @@ impl<'c, 'h> Machine<'c, 'h> {
         let had = self.stack.try_reserve(more);
         had.or_else(|_| self.stack.try_reserve_exact(more))
             .map_err(|_| Stop::StackFull)?;
-        self.stack.resize(to, Value::NIL);
+        // Nothing reads a register before something is written there.
+        self.stack.resize(to, Value::POISON);
         Ok(Grown::Longer)
     }
 
@@ -496,7 +483,6 @@ impl<'c, 'h> Machine<'c, 'h> {
             ops: ops.map(|(op, n)| (op.name(), n)).collect(),
             cells_made: heap.made(),
             cells_live: heap.live_cells()?,
-            cells_caught: heap.caught(),
             heap_words: heap.words_carved(),
         })
     }
@@ -509,14 +495,10 @@ impl<'c, 'h> Machine<'c, 'h> {
         match audit {
             Audit::Never => Ok(()),
             Audit::AtEnd | Audit::EachInstruction => {
-                match self.rest.heap.caught() {
-                    0 => {}
-                    cells => return Err(Stop::broken(Broken::Caught { cells })),
-                }
-                check_ended(&self.stack, &self.rest, ended.last)?;
+                check_ended(&self.rest, ended.last)?;
                 self.let_go(ended)?;
                 self.rest.let_go_of_handles();
-                check_ended(&self.stack, &self.rest, Value::NIL)?;
+                check_ended(&self.rest, Value::NIL)?;
                 match self.rest.heap.live_cells()? {
                     0 => Ok(()),
                     cells => Err(Stop::broken(Broken::CellsLeft { cells })),
@@ -531,16 +513,12 @@ impl<'c, 'h> Machine<'c, 'h> {
 /// The stack cannot grow while this runs, so its length and where it is are
 /// the same throughout, and `win` is the running frame's part of it.
 #[inline(never)]
-fn steps<const C: bool>(
-    stack: &mut [Value],
-    rest: &mut Rest<'_, '_>,
-    at: At,
-) -> Result<Pause, Halted> {
+fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, Halted> {
     let code = rest.code;
     let ins = code.ins.as_slice();
     let len = stack.len();
     let At { mut pc, mut base } = at;
-    let mut win = window::<C>(stack, base).ok_or_else(lost_window)?;
+    let mut win = window(stack, base).ok_or_else(lost_window)?;
 
     // Where the callee's frame starts, for a call from a frame of `$own`
     // registers. Every call asks this first, before it has shared or written
@@ -588,7 +566,10 @@ fn steps<const C: bool>(
                 win = window(stack, base).ok_or_else(lost_window)?;
             }
             Ins::AuditMade { src, may } => check_made(&rest.heap, win.look(src), may)?,
-            Ins::Const { ref dst, value } => win.put(&mut rest.heap, dst, value)?,
+            Ins::Const { ref dst, value } => win.put(*dst, value),
+            Ins::ConstOver { ref dst, value } => {
+                win.put_over(&mut rest.heap, dst.0, value)?;
+            }
             Ins::Bits {
                 ref dst,
                 op,
@@ -603,38 +584,31 @@ fn steps<const C: bool>(
             }
             Ins::BigInt { ref dst, n, id } => {
                 let v = or_stop!(pc, base, rest.big_const(id, n));
-                win.put(&mut rest.heap, dst, v)?;
+                win.put(*dst, v);
             }
-            // Only a cell has a reference to hand over or to add, so
-            // any other value is copied and its register left alone.
             Ins::Move { ref dst, src } => {
-                let v = win.get(src.reg);
-                if let Some(cell) = v.as_cell() {
-                    if src.moved {
-                        win.empty(src.reg);
-                    } else {
-                        rest.heap.share(cell)?;
-                    }
-                }
-                win.put(&mut rest.heap, dst, v)?;
+                let v = win.pass(&mut rest.heap, src)?;
+                win.put(*dst, v);
             }
-            Ins::Move2 { ref dsts, ref srcs } => move_all(win.lend(), rest, dsts, srcs)?,
-            Ins::Move3 { ref dsts, ref srcs } => move_all(win.lend(), rest, dsts, srcs)?,
+            Ins::MoveOver { ref dst, src } => {
+                let v = win.pass(&mut rest.heap, src)?;
+                win.put_over(&mut rest.heap, dst.0, v)?;
+            }
+            Ins::Move2 { ref dsts, ref srcs } => move_all(win.lend(), dsts, srcs),
+            Ins::Move3 { ref dsts, ref srcs } => move_all(win.lend(), dsts, srcs),
             Ins::GetGlobal { ref dst, slot } => {
                 let v = global(slot)
                     .and_then(|i| rest.globals.get(i))
                     .copied()
                     .unwrap_or(Value::NIL);
                 let v = rest.share(v)?;
-                win.put(&mut rest.heap, dst, v)?;
+                win.put(*dst, v);
             }
             Ins::SetGlobal { slot, src } => {
                 let v = win.pass(&mut rest.heap, src)?;
+                // A global is set once.
                 if let Some(g) = global(slot).and_then(|i| rest.globals.get_mut(i)) {
-                    let old = std::mem::replace(g, v);
-                    if let Some(cell) = old.as_cell() {
-                        rest.heap.end(cell, false)?;
-                    }
+                    *g = v;
                 }
             }
             Ins::IntAdd {
@@ -729,24 +703,24 @@ fn steps<const C: bool>(
             Ins::IntNeg { ref dst, ref a } => {
                 let x = win.look_int(a);
                 match x.as_small().and_then(int::fast_neg) {
-                    Some(v) => win.put(&mut rest.heap, dst, v)?,
+                    Some(v) => win.put(*dst, v),
                     None => or_stop!(pc, base, int_neg_slow(win.lend(), rest, dst, a, x)),
                 }
             }
-            Ins::FloatAdd { ref dst, a, b } => float!(win, rest, dst, a, b, Arith::Add),
-            Ins::FloatSub { ref dst, a, b } => float!(win, rest, dst, a, b, Arith::Sub),
-            Ins::FloatMul { ref dst, a, b } => float!(win, rest, dst, a, b, Arith::Mul),
-            Ins::FloatDiv { ref dst, a, b } => float!(win, rest, dst, a, b, Arith::Div),
-            Ins::FloatRem { ref dst, a, b } => float!(win, rest, dst, a, b, Arith::Rem),
-            Ins::FloatAddK { ref dst, a, k } => float_k!(win, rest, dst, a, k, Arith::Add),
-            Ins::FloatSubK { ref dst, a, k } => float_k!(win, rest, dst, a, k, Arith::Sub),
-            Ins::FloatMulK { ref dst, a, k } => float_k!(win, rest, dst, a, k, Arith::Mul),
-            Ins::FloatDivK { ref dst, a, k } => float_k!(win, rest, dst, a, k, Arith::Div),
+            Ins::FloatAdd { ref dst, a, b } => float!(win, dst, a, b, Arith::Add),
+            Ins::FloatSub { ref dst, a, b } => float!(win, dst, a, b, Arith::Sub),
+            Ins::FloatMul { ref dst, a, b } => float!(win, dst, a, b, Arith::Mul),
+            Ins::FloatDiv { ref dst, a, b } => float!(win, dst, a, b, Arith::Div),
+            Ins::FloatRem { ref dst, a, b } => float!(win, dst, a, b, Arith::Rem),
+            Ins::FloatAddK { ref dst, a, k } => float_k!(win, dst, a, k, Arith::Add),
+            Ins::FloatSubK { ref dst, a, k } => float_k!(win, dst, a, k, Arith::Sub),
+            Ins::FloatMulK { ref dst, a, k } => float_k!(win, dst, a, k, Arith::Mul),
+            Ins::FloatDivK { ref dst, a, k } => float_k!(win, dst, a, k, Arith::Div),
             Ins::FloatRSubK { ref dst, k, a } => {
-                float_k_first!(win, rest, dst, k, a, Arith::Sub);
+                float_k_first!(win, dst, k, a, Arith::Sub);
             }
             Ins::FloatRDivK { ref dst, k, a } => {
-                float_k_first!(win, rest, dst, k, a, Arith::Div);
+                float_k_first!(win, dst, k, a, Arith::Div);
             }
             Ins::FloatLt { ref dst, a, b } => {
                 store_bool!(win, rest, dst, float_holds(a, b), Order::Lt);
@@ -769,26 +743,26 @@ fn steps<const C: bool>(
             Ins::FloatNeg { ref dst, a } => {
                 let x = win.look(a);
                 match float::fast_neg(x) {
-                    Some(v) => win.put(&mut rest.heap, dst, v)?,
-                    None => float_neg_slow(win.lend(), rest, dst, x)?,
+                    Some(v) => win.put(*dst, v),
+                    None => float_neg_slow(win.lend(), dst, x)?,
                 }
             }
             Ins::FloatFromInt { ref dst, ref a } => {
                 let x = win.look_int(a);
                 match x.small_int() {
-                    Some(n) => win.put(&mut rest.heap, dst, Value::float(n as f64))?,
+                    Some(n) => win.put(*dst, Value::float(n as f64)),
                     None => float_from_int_slow(win.lend(), rest, dst, a, x)?,
                 }
             }
             Ins::Num { ref dst, op, a, b } => {
                 let (a, b) = (win.look(a), win.look(b));
                 let v = or_stop!(pc, base, rest.num(op, a, b));
-                win.put(&mut rest.heap, dst, v)?;
+                win.put_any(&mut rest.heap, dst, v)?;
             }
             Ins::Neg { ref dst, a } => {
                 let a = win.look(a);
                 let v = or_stop!(pc, base, rest.neg(a));
-                win.put(&mut rest.heap, dst, v)?;
+                win.put_any(&mut rest.heap, dst, v)?;
             }
             Ins::Print {
                 ref dst,
@@ -796,13 +770,13 @@ fn steps<const C: bool>(
                 newline,
             } => {
                 or_stop!(pc, base, rest.print(win.look(a), newline.0));
-                win.put(&mut rest.heap, dst, Value::NIL)?;
+                win.put_any(&mut rest.heap, dst, Value::NIL)?;
             }
             Ins::ToString { ref dst, a } => {
                 let v = win.get(a.0);
                 if rest.is_string(v) {
                     let v = rest.share(v)?;
-                    win.put(&mut rest.heap, dst, v)?;
+                    win.put_any(&mut rest.heap, dst, v)?;
                 } else {
                     or_stop!(pc, base, make_text(win.lend(), rest, dst, v));
                 }
@@ -889,10 +863,14 @@ fn steps<const C: bool>(
                 base,
                 new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
             ),
-            Ins::Ctor { ctor, ref fields } => or_stop!(
+            Ins::Ctor {
+                ref dst,
+                ctor,
+                ref fields,
+            } => or_stop!(
                 pc,
                 base,
-                new_cell(win.lend(), rest, &fields.dst(), Shape::ctor(ctor), fields)
+                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
             ),
             Ins::CtorWide {
                 ref dst,
@@ -1068,6 +1046,7 @@ fn steps<const C: bool>(
                 pc = to.index();
             }
             Ins::Call {
+                dst,
                 own,
                 ref to,
                 ref args,
@@ -1075,7 +1054,7 @@ fn steps<const C: bool>(
                 let up = room!(own);
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
-                open!(up, own, args.result());
+                open!(up, own, dst);
                 win.receive(values);
                 pc = to.index();
             }
@@ -1086,11 +1065,12 @@ fn steps<const C: bool>(
                 args,
             } => {
                 let up = room!(own);
-                pass_all::<C>(stack, rest, base, up, args.args(rest.lists()))?;
+                pass_all(stack, rest, base, up, args.args(rest.lists()))?;
                 open!(up, own, dst);
                 pc = to.index();
             }
             Ins::CallSelf {
+                dst,
                 own,
                 ref to,
                 ref args,
@@ -1099,7 +1079,7 @@ fn steps<const C: bool>(
                 let closure = rest.share(win.closure())?;
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
-                open!(up, own, args.result());
+                open!(up, own, dst);
                 win.run_as(closure);
                 win.receive(values);
                 pc = to.index();
@@ -1112,7 +1092,7 @@ fn steps<const C: bool>(
             } => {
                 let up = room!(own);
                 let closure = rest.share(win.closure())?;
-                pass_all::<C>(stack, rest, base, up, args.args(rest.lists()))?;
+                pass_all(stack, rest, base, up, args.args(rest.lists()))?;
                 open!(up, own, dst);
                 win.run_as(closure);
                 pc = to.index();
@@ -1143,7 +1123,7 @@ fn steps<const C: bool>(
                 let args = args.args(rest.lists());
                 let (entry, closure) =
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
-                pass_all::<C>(stack, rest, base, up, args)?;
+                pass_all(stack, rest, base, up, args)?;
                 open!(up, own, dst);
                 win.run_as(closure);
                 pc = entry.pc.index();
@@ -1154,49 +1134,36 @@ fn steps<const C: bool>(
             // its parameters.
             Ins::Enter { to } => pc = to.index(),
             // The callee's closure gets its own reference before this
-            // frame's registers are released, one of which may be the
-            // only other holder.
+            // frame's is given up, which may be the only other.
             Ins::TailCallValue {
                 callee,
                 ref args,
-                ref gone,
-                own,
+                gone,
             } => {
                 let (entry, closure) =
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
-                let lists = rest.lists();
-                let gone = |r| gone.of(lists).has(r);
-                win.rewrite(&mut rest.heap, own, &gone, values)?;
-                win.run_on_as(&mut rest.heap, &gone, closure)?;
+                let gone = gone.regs(rest.lists());
+                win.rewrite(&mut rest.heap, gone, values, closure)?;
                 pc = entry.pc.index();
             }
-            Ins::TailCallValueWide {
-                callee,
-                args,
-                gone,
-                own,
-            } => {
+            Ins::TailCallValueWide { callee, args, gone } => {
                 let args = args.args(rest.lists());
                 let (entry, closure) =
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
-                let lists = rest.lists();
-                let gone = |r| gone.of(lists).has(r);
-                rewrite_wide(win.lend(), rest, own, &gone, args)?;
-                win.run_on_as(&mut rest.heap, &gone, closure)?;
+                let gone = gone.regs(rest.lists());
+                rewrite_wide(win.lend(), rest, gone, args, closure)?;
                 pc = entry.pc.index();
             }
-            Ins::Closure { func, ref captures } => or_stop!(
+            Ins::Closure {
+                ref dst,
+                func,
+                ref captures,
+            } => or_stop!(
                 pc,
                 base,
-                new_cell_apart(
-                    win.lend(),
-                    rest,
-                    &captures.dst(),
-                    Shape::closure(func),
-                    captures
-                )
+                new_cell_apart(win.lend(), rest, dst, Shape::closure(func), captures)
             ),
             Ins::ClosureWide {
                 ref dst,
@@ -1217,14 +1184,14 @@ fn steps<const C: bool>(
                 let closure = win.closure().as_cell();
                 match closure.and_then(|c| rest.heap.near_capture(c, index)) {
                     Some(v) if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) => {
-                        win.put(&mut rest.heap, dst, v)?;
+                        win.put(*dst, v);
                     }
                     Some(_) | None => far_capture(win.lend(), rest, dst, index, pc)?,
                 }
             }
             Ins::GetSelf { ref dst } => {
                 let v = rest.share(win.closure())?;
-                win.put(&mut rest.heap, dst, v)?;
+                win.put(*dst, v);
             }
             Ins::Jump { to } => pc = to.index(),
             // A test reads where it jumps to only when it jumps. Read before
@@ -1254,8 +1221,12 @@ fn steps<const C: bool>(
                 let found = rest.far_case(places, win.look(src));
                 pc = found.unwrap_or(to).index();
             }
-            Ins::JumpUnlessInt { src, n, ref to } => {
-                if !rest.is_int(win.look(src), n) {
+            Ins::JumpUnlessInt { ref src, n, ref to } => {
+                let holds = match win.look_int(src).small_int() {
+                    Some(m) => m == n,
+                    None => is_big_int(win.lend(), rest, src, n)?,
+                };
+                if !holds {
                     pc = to.index();
                 }
             }
@@ -1278,9 +1249,28 @@ fn steps<const C: bool>(
                 let cell = win.look(src).as_cell();
                 match cell.and_then(|c| rest.heap.near_field(c, usize::from(index))) {
                     Some(v) if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) => {
-                        win.put(&mut rest.heap, dst, v)?;
+                        win.put(*dst, v);
                     }
-                    Some(_) | None => far_field(win.lend(), rest, dst, src, index)?,
+                    Some(_) | None => {
+                        let v = far_field(rest, win.look(src), index)?;
+                        win.put(*dst, v);
+                    }
+                }
+            }
+            Ins::FieldOver {
+                ref dst,
+                src,
+                index,
+            } => {
+                let cell = win.look(src).as_cell();
+                match cell.and_then(|c| rest.heap.near_field(c, usize::from(index))) {
+                    Some(v) if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) => {
+                        win.put_over(&mut rest.heap, dst.0, v)?;
+                    }
+                    Some(_) | None => {
+                        let v = far_field(rest, win.look(src), index)?;
+                        win.put_over(&mut rest.heap, dst.0, v)?;
+                    }
                 }
             }
             Ins::Tuple2 {
@@ -1343,34 +1333,34 @@ fn steps<const C: bool>(
                 ref args,
             } => {
                 let v = or_stop!(pc, base, rest.builtin(intrinsic, win.regs(), args.regs()));
-                win.put(&mut rest.heap, dst, v)?;
+                win.put_any(&mut rest.heap, dst, v)?;
             }
             Ins::ByteAt {
                 ref dst,
                 bin,
-                index,
+                ref index,
             } => {
-                let at = win.look(index).small_int();
+                let at = win.look_int(index).small_int();
                 let byte = at.and_then(|at| binary::near_byte(&rest.heap, win.look(bin), at));
                 match byte {
-                    Some(byte) => win.put(&mut rest.heap, dst, Value::byte(byte))?,
+                    Some(byte) => win.put_any(&mut rest.heap, dst, Value::byte(byte))?,
                     None => or_stop!(pc, base, byte_at(win.lend(), rest, dst, bin, index)),
                 }
             }
             Ins::StackDepth { ref dst } => {
                 let v = or_stop!(pc, base, stack_depth(stack, rest, base));
                 win = window(stack, base).ok_or_else(lost_window)?;
-                win.put(&mut rest.heap, dst, v)?;
+                win.put(*dst, v);
             }
             Ins::Equal { ref dst, a, b } => {
                 let (a, b) = (win.look(a), win.look(b));
                 let same = eq::equal(&rest.heap, a, b);
-                win.put(&mut rest.heap, dst, Value::bool(same))?;
+                win.put_any(&mut rest.heap, dst, Value::bool(same))?;
             }
             Ins::NotEqual { ref dst, a, b } => {
                 let (a, b) = (win.look(a), win.look(b));
                 let same = eq::equal(&rest.heap, a, b);
-                win.put(&mut rest.heap, dst, Value::bool(!same))?;
+                win.put_any(&mut rest.heap, dst, Value::bool(!same))?;
             }
             Ins::Not { ref dst, a } => {
                 let b = match win.look(a).view() {
@@ -1386,15 +1376,16 @@ fn steps<const C: bool>(
                         return Err(BadProgram::from(Broken::NotOnNonBool(v)).into());
                     }
                 };
-                win.put(&mut rest.heap, dst, Value::bool(!b))?;
+                win.put(*dst, Value::bool(!b));
             }
             Ins::Range {
                 ref dst,
-                start,
-                end,
+                ref start,
+                ref end,
             } => {
-                let v = or_stop!(pc, base, rest.range(win.look(start), win.look(end)));
-                win.put(&mut rest.heap, dst, v)?;
+                let v = or_stop!(pc, base, rest.range(win.look_int(start), win.look_int(end)));
+                win.end_rare(&mut rest.heap, &[start, end], true)?;
+                win.put(*dst, v);
             }
             Ins::ArrayLen { ref dst, src } => {
                 let of = win.look(src);
@@ -1404,7 +1395,7 @@ fn steps<const C: bool>(
                     Some(len) => len,
                     None => or_stop!(pc, base, rest.array_len(of)),
                 };
-                win.put(&mut rest.heap, dst, len)?;
+                win.put_any(&mut rest.heap, dst, len)?;
             }
             Ins::ArrayPush {
                 ref dst,
@@ -1477,8 +1468,8 @@ fn steps<const C: bool>(
             Ins::ArraySlice {
                 ref dst,
                 src,
-                start,
-                end,
+                ref start,
+                ref end,
                 miss,
             } => {
                 if !or_stop!(
@@ -1492,7 +1483,7 @@ fn steps<const C: bool>(
             Ins::ArraySet {
                 ref dst,
                 src,
-                index,
+                ref index,
                 value,
                 miss,
             } => {
@@ -1507,16 +1498,16 @@ fn steps<const C: bool>(
             Ins::ArrayGet {
                 ref dst,
                 src,
-                index,
+                ref index,
                 miss,
             } => {
-                let (of, index) = (win.look(src), win.look(index));
+                let (of, i) = (win.look(src), win.look_int(index));
                 match dst.hit() {
-                    Some(to) => match flat::near(&rest.heap, of, index) {
+                    Some(to) => match flat::near(&rest.heap, of, i) {
                         array::Near::Found(v)
                             if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) =>
                         {
-                            win.hit(&mut rest.heap, to, v)?;
+                            win.hit_any(&mut rest.heap, to, v)?;
                         }
                         array::Near::Past => pc = miss.index(),
                         array::Near::Found(_) | array::Near::Other => {
@@ -1526,7 +1517,9 @@ fn steps<const C: bool>(
                         }
                     },
                     None => {
-                        if !rest.has_index(of, index)? {
+                        let has = rest.has_index(of, i)?;
+                        win.end_rare(&mut rest.heap, &[index], has)?;
+                        if !has {
                             pc = miss.index();
                         }
                     }
@@ -1559,20 +1552,32 @@ fn steps<const C: bool>(
             Ins::MapGet {
                 ref dst,
                 map,
-                key,
+                ref key,
                 miss,
             } => {
                 let m = rest.map(win.look(map))?;
-                match (map::get(&rest.heap, m, win.look(key)), dst.hit()) {
-                    (Some(v), Some(to)) => {
-                        let v = rest.share(v)?;
-                        win.hit(&mut rest.heap, to, v)?;
+                let k = win.look_int(key);
+                if key.ends.is_some() && k.as_cell().is_some() {
+                    if !get_ending(win.lend(), rest, dst, m, key)? {
+                        pc = miss.index();
                     }
-                    (Some(_), None) => {}
-                    (None, _) => pc = miss.index(),
+                } else {
+                    match map::get(&rest.heap, m, k) {
+                        Some(v) => {
+                            if let Some(to) = dst.hit() {
+                                let v = rest.share(v)?;
+                                win.hit_any(&mut rest.heap, to, v)?;
+                            }
+                        }
+                        None => pc = miss.index(),
+                    }
                 }
             }
-            Ins::MapDelete { ref dst, map, key } => {
+            Ins::MapDelete {
+                ref dst,
+                map,
+                ref key,
+            } => {
                 or_stop!(pc, base, map_delete(win.lend(), rest, dst, map, key))
             }
             Ins::JumpUnlessIntEq {
@@ -1641,31 +1646,27 @@ fn steps<const C: bool>(
             }
             // The frame is ending, so the result's register gives its
             // reference up instead of sharing it.
-            Ins::RetClosure {
-                src,
-                ref gone,
-                last,
-            } => {
+            Ins::RetClosure { src, ref gone } => {
                 let v = win.take(src);
-                win.leave(&mut rest.heap, gone, last)?;
+                if !gone.none() {
+                    win.leave(&mut rest.heap, *gone)?;
+                }
                 win.drop(&mut rest.heap, Dead(CLOSURE))?;
                 let link = win.link();
                 base = base.wrapping_sub(link.below());
                 win = window(stack, base).ok_or_else(lost_window)?;
-                win.put(&mut rest.heap, &link.dst(), v)?;
+                win.put(link.dst(), v);
                 pc = link.pc();
             }
-            Ins::Ret {
-                src,
-                ref gone,
-                last,
-            } => {
+            Ins::Ret { src, ref gone } => {
                 let v = win.take(src);
-                win.leave(&mut rest.heap, gone, last)?;
+                if !gone.none() {
+                    win.leave(&mut rest.heap, *gone)?;
+                }
                 let link = win.link();
                 base = base.wrapping_sub(link.below());
                 win = window(stack, base).ok_or_else(lost_window)?;
-                win.put(&mut rest.heap, &link.dst(), v)?;
+                win.put(link.dst(), v);
                 pc = link.pc();
             }
         }
@@ -1674,23 +1675,17 @@ fn steps<const C: bool>(
 
 /// Give each of `dsts` what its one of `srcs` held.
 #[inline(always)]
-fn move_all<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
-    dsts: &[Dst<Reg>; N],
-    srcs: &[Taken<Reg>; N],
-) -> Result<(), DeadCell> {
+fn move_all<const N: usize>(mut win: Window<'_>, dsts: &[Dst<Reg>; N], srcs: &[Taken<Reg>; N]) {
     let values = srcs.map(|src| win.take(src));
     for (dst, v) in dsts.iter().zip(values) {
-        win.put(&mut rest.heap, dst, v)?;
+        win.put(*dst, v);
     }
-    Ok(())
 }
 
 /// Put what `args` pass at the start of `values`, and give that much of it.
 #[inline(always)]
-fn pass_few<'v, const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn pass_few<'v, const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     args: impl ExactSizeIterator<Item = Arg<Reg>>,
     values: &'v mut [Value; N],
@@ -1705,7 +1700,7 @@ fn pass_few<'v, const N: usize, const C: bool>(
 /// Put what `args` pass from the frame at `base` in the parameters of the one
 /// at `up`, which is starting and is above it.
 #[inline(never)]
-fn pass_all<const C: bool>(
+fn pass_all(
     stack: &mut [Value],
     rest: &mut Rest<'_, '_>,
     base: u32,
@@ -1713,46 +1708,46 @@ fn pass_all<const C: bool>(
     args: &[Arg<Reg>],
 ) -> Result<(), BadProgram> {
     for (a, param) in args.iter().zip(FIRST.0..) {
-        let mut from = window::<C>(stack, base).ok_or_else(lost_window)?;
+        let mut from = window(stack, base).ok_or_else(lost_window)?;
         let v = from.pass(&mut rest.heap, *a)?;
-        let mut to = window::<C>(stack, up).ok_or_else(lost_window)?;
-        to.receive_one(Reg(param), v);
+        let mut to = window(stack, up).ok_or_else(lost_window)?;
+        to.put(Dst(Reg(param)), v);
     }
     Ok(())
 }
 
 /// [`Window::rewrite`], with what `args` pass.
 #[inline(never)]
-fn rewrite_wide<const C: bool>(
-    win: Window<'_, C>,
+fn rewrite_wide(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    own: Room,
-    gone: &impl Fn(Reg) -> bool,
+    gone: &[Reg],
     args: &[Arg<Reg>],
+    closure: Value,
 ) -> Result<(), BadProgram> {
     // Room that is not used costs a store for each value all the same.
     if args.len() <= 12 {
-        rewrite_up_to::<12, C>(win, rest, own, gone, args)
+        rewrite_up_to::<12>(win, rest, gone, args, closure)
     } else {
-        rewrite_up_to::<MAX_PARAMS, C>(win, rest, own, gone, args)
+        rewrite_up_to::<MAX_PARAMS>(win, rest, gone, args, closure)
     }
 }
 
 /// [`rewrite_wide`], of `N` arguments at most. No call has more than
 /// [`MAX_PARAMS`].
-fn rewrite_up_to<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn rewrite_up_to<const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    own: Room,
-    gone: &impl Fn(Reg) -> bool,
+    gone: &[Reg],
     args: &[Arg<Reg>],
+    closure: Value,
 ) -> Result<(), BadProgram> {
     if args.len() > N {
         return Err(Broken::NoPlace.into());
     }
     let mut values = [Value::UNSET; N];
     let values = pass_few(win.lend(), rest, args.iter().copied(), &mut values)?;
-    Ok(win.rewrite(&mut rest.heap, own, gone, values)?)
+    Ok(win.rewrite(&mut rest.heap, gone, values, closure)?)
 }
 
 /// How many frames there are, the one at `base` the last. Only a built-in for
@@ -1786,8 +1781,8 @@ fn lost_window() -> BadProgram {
 /// reference. Then the values go from the registers to the cell, once there is
 /// one, so a cell that is refused has taken nothing.
 #[inline(always)]
-fn new_cell<const N: usize, G: Hands + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn new_cell<const N: usize, G: Hands + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     shape: Shape<N>,
@@ -1799,15 +1794,18 @@ fn new_cell<const N: usize, G: Hands + ?Sized, const C: bool>(
     // The two ways do not join, so taking a freed cell is one straight line.
     let values = given.hands().map(|a| win.hand(a));
     match rest.heap.in_freed(shape, values) {
-        Some(cell) => Ok(win.put(&mut rest.heap, dst, Value::cell(cell))?),
+        Some(cell) => {
+            win.put(*dst, Value::cell(cell));
+            Ok(())
+        }
         None => new_cell_at_end(win, rest, dst, shape, given),
     }
 }
 
 /// [`new_cell`], for an instruction that is a call out of the loop.
 #[inline(never)]
-fn new_cell_apart<const N: usize, G: Hands + ?Sized, const C: bool>(
-    win: Window<'_, C>,
+fn new_cell_apart<const N: usize, G: Hands + ?Sized>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     shape: Shape<N>,
@@ -1818,8 +1816,8 @@ fn new_cell_apart<const N: usize, G: Hands + ?Sized, const C: bool>(
 
 /// The rest of [`new_cell`] when no freed cell has the size.
 #[inline(never)]
-fn new_cell_at_end<const N: usize, G: Hands + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn new_cell_at_end<const N: usize, G: Hands + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     shape: Shape<N>,
@@ -1830,7 +1828,10 @@ fn new_cell_at_end<const N: usize, G: Hands + ?Sized, const C: bool>(
     let mut from = win.lend();
     let values = given.hands().map(move |a| from.hand(a));
     match rest.heap.at_end(shape, values) {
-        Ok(cell) => Ok(win.put(&mut rest.heap, dst, Value::cell(cell))?),
+        Ok(cell) => {
+            win.put(*dst, Value::cell(cell));
+            Ok(())
+        }
         Err(refused) => {
             for a in given.hands() {
                 win.take_back(&mut rest.heap, a)?;
@@ -1846,8 +1847,8 @@ fn new_cell_at_end<const N: usize, G: Hands + ?Sized, const C: bool>(
 /// taken. The old values are given up once all of it is done, so a stop at one
 /// that is freed leaves nothing half done. The rest is [`update_held`]'s.
 #[inline(always)]
-fn update<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn update<const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     sets: &Sets<Reg, N>,
@@ -1863,26 +1864,23 @@ fn update<const N: usize, const C: bool>(
         return update_held(win, rest, dst, sets);
     };
     for r in values {
-        win.take(r);
+        win.taken(r);
     }
+    win.taken(base);
     let mut dead = false;
     for old in old {
         if let Some(old) = old.as_cell() {
             dead |= heap.release_apart(old).is_err();
         }
     }
-    // It is nearly always the same register, which then holds its own word.
-    if dst.reg != base.0 {
-        win.take(base);
-        win.put(heap, dst, v)?;
-    }
+    win.put(*dst, v);
     Ok(unless(dead)?)
 }
 
 /// [`update`], out of the loop.
 #[inline(never)]
-fn update_out<const N: usize, const C: bool>(
-    win: Window<'_, C>,
+fn update_out<const N: usize>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     sets: &Sets<Reg, N>,
@@ -1896,8 +1894,8 @@ fn update_out<const N: usize, const C: bool>(
 /// The values get their references first. So a cell that is to hold itself has
 /// two holders, and is copied. A copy that is refused has taken nothing.
 #[inline(never)]
-fn update_held<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn update_held<const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     sets: &Sets<Reg, N>,
@@ -1910,7 +1908,10 @@ fn update_held<const N: usize, const C: bool>(
     if base.moved && sets.taken().is_none() {
         let alone = |cell| heap.set_alone(cell, sets.layout, sets.at, new);
         if let Some(old) = v.as_cell().and_then(alone) {
-            return update_alone(win, rest, dst, sets, v, old);
+            for (_, a) in sets.each() {
+                win.handed(a);
+            }
+            return update_alone(win, rest, dst, base.reg, v, old);
         }
     }
     let copied = match v.as_cell() {
@@ -1926,45 +1927,42 @@ fn update_held<const N: usize, const C: bool>(
         }
     };
     for (_, a) in sets.each() {
-        win.hand(a);
+        win.handed(a);
     }
     let mut dead = false;
     if base.moved {
         dead = win.drop(heap, Dead(base.reg)).is_err();
     }
-    win.put(heap, dst, Value::cell(copy))?;
+    win.put(*dst, Value::cell(copy));
     Ok(unless(dead)?)
 }
 
 /// The end of an update that wrote to `v`, whose cell nothing else holds, and had
 /// `old` there.
 #[inline(never)]
-fn update_alone<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn update_alone<const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
-    sets: &Sets<Reg, N>,
+    base: Reg,
     v: Value,
     old: [Value; N],
 ) -> Result<(), Stop> {
-    for (_, a) in sets.each() {
-        win.hand(a);
-    }
-    win.empty(sets.base().reg);
+    win.taken(Taken(base));
     let mut dead = false;
     for old in old {
         if let Some(old) = old.as_cell() {
             dead |= rest.heap.release(old).is_err();
         }
     }
-    dead |= win.put(&mut rest.heap, dst, v).is_err();
+    win.put(*dst, v);
     Ok(unless(dead)?)
 }
 
 /// [`Window::add`] each of `args`, or at a freed cell none of them.
 #[inline(always)]
-fn add_each<const C: bool>(
-    win: &Window<'_, C>,
+fn add_each(
+    win: &Window<'_>,
     heap: &mut Heap,
     args: impl Iterator<Item = Arg<Reg>> + Clone,
 ) -> Result<(), DeadCell> {
@@ -1980,8 +1978,8 @@ fn add_each<const C: bool>(
 /// [`Window::take_back`] each of `args`.
 #[cold]
 #[inline(never)]
-fn take_back_each<const C: bool>(
-    win: &Window<'_, C>,
+fn take_back_each(
+    win: &Window<'_>,
     heap: &mut Heap,
     args: impl Iterator<Item = Arg<Reg>>,
 ) -> Result<(), DeadCell> {
@@ -1993,8 +1991,8 @@ fn take_back_each<const C: bool>(
 
 /// [`update`] of more fields, or of a long constructor.
 #[inline(never)]
-fn update_apart<const C: bool>(
-    mut win: Window<'_, C>,
+fn update_apart(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     base: Arg<Reg>,
@@ -2018,7 +2016,7 @@ fn update_apart<const C: bool>(
                     dead |= heap.release(old).is_err();
                 }
             }
-            win.empty(base.reg);
+            win.taken(Taken(base.reg));
             cell
         }
         None => {
@@ -2037,7 +2035,7 @@ fn update_apart<const C: bool>(
                 }
             };
             for set in sets {
-                win.hand(set.value);
+                win.handed(set.value);
             }
             if base.moved {
                 dead = win.drop(heap, Dead(base.reg)).is_err();
@@ -2045,7 +2043,7 @@ fn update_apart<const C: bool>(
             copy
         }
     };
-    win.put(heap, dst, Value::cell(made))?;
+    win.put(*dst, Value::cell(made));
     Ok(unless(dead)?)
 }
 
@@ -2066,9 +2064,7 @@ fn not_copied(heap: &Heap, v: Value, why: NotCopied) -> Stop {
 ///
 /// First the fields have their references: the cell's own when nothing else held
 /// it, and then it is freed, and one more for each that goes to a register when
-/// something did. Then `src` is emptied, and only then is a register written,
-/// and what it held given up. So one of the registers may be `src`, and one may
-/// hold what else held the cell.
+/// something did. Only then is a register written. So one of them may be `src`.
 ///
 /// What stops this is a freed cell. When it is a field that another reference was
 /// to be added to, nothing has changed, and when it is something to give up,
@@ -2077,8 +2073,8 @@ fn not_copied(heap: &Heap, v: Value, why: NotCopied) -> Stop {
 /// A cell that `Heap::open` does not take goes to [`open_apart`], which keeps
 /// another order.
 #[inline(always)]
-fn open<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn open<const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dsts: &Fields<Reg, N>,
     src: Taken<Reg>,
@@ -2088,18 +2084,14 @@ fn open<const N: usize, const C: bool>(
     let cell = win.get(src.0).as_cell();
     match cell.and_then(|cell| heap.open::<N>(cell, ctor)) {
         Some(Opened::Alone(fields)) => {
-            win.take(src);
+            win.taken(src);
             let mut dead = false;
-            let mut bit = 1u8;
-            for (reg, v) in dsts.regs().iter().zip(fields) {
-                let old = match reg.reg() {
-                    Some(reg) => win.swap(reg, v),
-                    None => v,
-                };
-                if let Some(old) = old.as_cell() {
-                    dead |= win.ends_dead(heap, old, || dsts.is_over(bit));
+            for (dst, v) in dsts.dsts().iter().zip(fields) {
+                match (dst.dst(), v.as_cell()) {
+                    (Some(dst), _) => win.put(*dst, v),
+                    (None, Some(cell)) => dead |= heap.release_apart(cell).is_err(),
+                    (None, None) => {}
                 }
-                bit = bit.wrapping_shl(1);
             }
             Ok(unless(dead)?)
         }
@@ -2114,8 +2106,8 @@ fn open<const N: usize, const C: bool>(
 /// The rest of [`open`] for `cell`, which something else holds and which has
 /// lost a holder.
 #[inline(always)]
-fn open_held<const N: usize, const C: bool>(
-    mut win: Window<'_, C>,
+fn open_held<const N: usize>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dsts: &Fields<Reg, N>,
     src: Taken<Reg>,
@@ -2123,29 +2115,24 @@ fn open_held<const N: usize, const C: bool>(
     fields: [Value; N],
 ) -> Result<(), BadProgram> {
     let heap = &mut rest.heap;
-    for (n, (reg, v)) in dsts.regs().iter().zip(fields).enumerate() {
-        if reg.reg().is_some() && heap.own(v).is_err() {
+    for (n, (dst, v)) in dsts.dsts().iter().zip(fields).enumerate() {
+        if dst.dst().is_some() && heap.own(v).is_err() {
             return Err(unshare(heap, dsts, cell, n));
         }
     }
-    win.take(src);
-    let mut dead = false;
-    let mut bit = 1u8;
-    for (reg, v) in dsts.regs().iter().zip(fields) {
-        if let Some(reg) = reg.reg()
-            && let Some(old) = win.swap(reg, v).as_cell()
-        {
-            dead |= win.ends_dead(heap, old, || dsts.is_over(bit));
+    win.taken(src);
+    for (dst, v) in dsts.dsts().iter().zip(fields) {
+        if let Some(dst) = dst.dst() {
+            win.put(*dst, v);
         }
-        bit = bit.wrapping_shl(1);
     }
-    Ok(unless(dead)?)
+    Ok(())
 }
 
 /// [`open_held`], out of the loop.
 #[inline(never)]
-fn open_held_apart<const N: usize, const C: bool>(
-    win: Window<'_, C>,
+fn open_held_apart<const N: usize>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dsts: &Fields<Reg, N>,
     src: Taken<Reg>,
@@ -2166,8 +2153,8 @@ fn unshare<const N: usize>(
     n: usize,
 ) -> BadProgram {
     let mut undone = heap.share(cell);
-    for (i, reg) in dsts.regs().iter().enumerate().take(n) {
-        if reg.reg().is_some()
+    for (i, dst) in dsts.dsts().iter().enumerate().take(n) {
+        if dst.dst().is_some()
             && let Some(field) = heap.field(cell, i).and_then(Value::as_cell)
         {
             undone = undone.and(heap.release(field));
@@ -2179,28 +2166,27 @@ fn unshare<const N: usize>(
 /// [`open_apart`], with the registers in a list.
 #[cold]
 #[inline(never)]
-fn open_listed<const N: usize, const C: bool>(
-    win: Window<'_, C>,
+fn open_listed<const N: usize>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     src: Taken<Reg>,
     ctor: Ctor,
     dsts: &Fields<Reg, N>,
 ) -> Result<(), BadProgram> {
-    open_apart(win, rest, &dsts.each(), src, ctor)
+    open_apart(win, rest, dsts.dsts(), src, ctor)
 }
 
 /// [`open`] of any cell: one whose fields are in a list, a long one, one that is
 /// never counted, and one that cannot be taken apart.
 ///
-/// It goes field by field: each has its reference, then its register is written,
-/// and then what that held is given up. The cell is given up last, so until then
-/// its fields are there, whatever held it besides. At a freed field that another
-/// reference was to be added to, the fields before it are in their registers and
-/// `src` has the cell back.
+/// It goes field by field: each has its reference and then its register is written.
+/// The cell is given up last, so until then its fields are there, whatever held it besides.
+/// At a freed field that another reference was to be added to, the fields before it are in
+/// their registers.
 #[cold]
 #[inline(never)]
-fn open_apart<const C: bool>(
-    mut win: Window<'_, C>,
+fn open_apart(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dsts: &[MaybeDst<Reg>],
     src: Taken<Reg>,
@@ -2213,24 +2199,20 @@ fn open_apart<const C: bool>(
     if !heap.is_ctor(cell, ctor, dsts.len()) {
         return Err(opened_other(v));
     }
-    win.take(src);
+    win.taken(src);
     let mut dead = false;
     for (run, dsts) in dsts.chunks(STRIDE).enumerate() {
         let fields = heap.run_of_values(cell, run);
         for (dst, v) in dsts.iter().zip(fields) {
-            let (old, ends) = match dst.dst() {
-                Some(dst) => {
-                    if !alone && heap.own(v).is_err() {
-                        win.set(heap, src.0, Value::cell(cell))?;
-                        return Err(DeadCell.into());
+            match (dst.dst(), v.as_cell()) {
+                (Some(dst), _) => {
+                    if !alone {
+                        heap.own(v)?;
                     }
-                    (win.swap(dst.reg, v), dst.over)
+                    win.put(*dst, v);
                 }
-                None if alone => (v, true),
-                None => (Value::NIL, true),
-            };
-            if let Some(old) = old.as_cell() {
-                dead |= win.ends_dead(heap, old, || ends);
+                (None, Some(cell)) if alone => dead |= heap.release_apart(cell).is_err(),
+                (None, _) => {}
             }
         }
     }
@@ -2256,10 +2238,10 @@ fn opened_other(v: Value) -> BadProgram {
 }
 
 #[inline(never)]
-fn bits<const C: bool>(
-    mut win: Window<'_, C>,
+fn bits(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     op: BitsOp,
     args: &Joins<Reg, 8>,
 ) -> Result<(), Stop> {
@@ -2267,38 +2249,35 @@ fn bits<const C: bool>(
         return append_bits(win, rest, dst, args.taken(), *a, *b);
     }
     let v = rest.bits_op(op, win.regs(), args.regs())?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 #[inline(never)]
-fn bits_wide<const C: bool>(
-    mut win: Window<'_, C>,
+fn bits_wide(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     op: BitsOp,
     regs: &[Reg],
 ) -> Result<(), Stop> {
     let v = rest.bits_op(op, win.regs(), regs)?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 /// The binaries in `a` and `b` joined. When `a` is taken and nothing else holds it, `b` goes
 /// behind it in its cell if it has room there.
 #[inline(never)]
-fn append_bits<const C: bool>(
-    mut win: Window<'_, C>,
+fn append_bits(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     taken: Option<Taken<Reg>>,
     a: Reg,
     b: Reg,
 ) -> Result<(), Stop> {
     let left = match taken.map(|first| win.given(first)) {
         Some(given) if put_bits(&mut rest.heap, &given, win.get(b)) => {
-            return match given.is_in(dst) {
-                true => Ok(()),
-                false => put_given(win, rest, dst, given),
-            };
+            return put_given(win, rest, dst, given);
         }
         given => given,
     };
@@ -2306,7 +2285,7 @@ fn append_bits<const C: bool>(
     if let Some(given) = left {
         win.drop_given(&mut rest.heap, given)?;
     }
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 /// Put the bits `more` behind `given` in its cell, when nothing else holds it and there is room,
@@ -2325,50 +2304,50 @@ fn put_bits(heap: &mut Heap, given: &Given, more: Value) -> bool {
 
 /// [`Ins::ByteAt`] of a slice or a literal, and of a place where there is no byte.
 #[inline(never)]
-fn byte_at<const C: bool>(
-    mut win: Window<'_, C>,
+fn byte_at(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     bin: Src<Reg>,
-    index: Src<Reg>,
+    index: &IntSrc<Reg>,
 ) -> Result<(), Stop> {
-    let v = rest.byte_at(win.look(bin), win.look(index))?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    let v = rest.byte_at(win.look(bin), win.look_int(index))?;
+    win.end_rare(&mut rest.heap, &[index], true)?;
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 /// A new string of what `${v}` shows, for a `v` that is none.
 #[inline(never)]
-fn make_text<const C: bool>(
-    mut win: Window<'_, C>,
+fn make_text(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     v: Value,
 ) -> Result<(), Stop> {
     let v = rest.text_shown(v)?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 /// Join `parts`. When there are two, the first is taken and nothing else holds it, the other
 /// goes behind it in its cell if it has room there. One of no more than a word does so here,
 /// in no more than a call from the loop.
 #[inline(never)]
-fn concat<const C: bool>(
-    win: Window<'_, C>,
+fn concat(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     parts: &Joins<Reg, 8>,
 ) -> Result<(), Stop> {
     let regs = parts.regs();
-    let Some(given) = parts.taken().map(|first| win.given(first)) else {
+    let Some(first) = parts.taken() else {
         return new_string(win, rest, dst, regs);
     };
+    let given = win.given(first);
     let behind = match (text::sole(&rest.heap, &given), regs) {
         (Some(sole), [_, more]) => sole.push(&mut rest.heap, win.get(*more)),
         (Some(_) | None, _) => Behind::Not,
     };
     match behind {
-        // Most often the string grows where it is, and then there is nothing left to do.
-        Behind::Put if given.is_in(dst) => Ok(()),
         Behind::Put => put_given(win, rest, dst, given),
         Behind::Not => new_string_taken(win, rest, dst, given, regs),
         Behind::More(sole) => append(win, rest, dst, given, sole, parts),
@@ -2377,36 +2356,36 @@ fn concat<const C: bool>(
 
 /// A new string of `parts` in `dst`.
 #[inline(never)]
-fn new_string<const C: bool>(
-    mut win: Window<'_, C>,
+fn new_string(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     parts: &[Reg],
 ) -> Result<(), Stop> {
     let v = rest.concat(win.regs(), parts)?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 /// [`new_string`], when the first of `parts` is taken.
 #[inline(never)]
-fn new_string_taken<const C: bool>(
-    mut win: Window<'_, C>,
+fn new_string_taken(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     first: Given,
     parts: &[Reg],
 ) -> Result<(), Stop> {
     let v = rest.concat(win.regs(), parts)?;
     win.drop_given(&mut rest.heap, first)?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
 /// The string or binary `given`, with the other part of the join behind it now, in `dst`.
 #[inline(never)]
-fn put_given<const C: bool>(
-    mut win: Window<'_, C>,
+fn put_given(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     given: Given,
 ) -> Result<(), Stop> {
     Ok(win.put_given(&mut rest.heap, dst, given)?)
@@ -2414,10 +2393,10 @@ fn put_given<const C: bool>(
 
 /// [`concat`] of what is more than a word behind `sole`, which is `given`.
 #[inline(never)]
-fn append<const C: bool>(
-    win: Window<'_, C>,
+fn append(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
+    dst: &AnyDst<Reg>,
     given: Given,
     sole: Sole,
     parts: &Joins<Reg, 8>,
@@ -2435,8 +2414,8 @@ fn append<const C: bool>(
 /// A new array of what `given` hands on in `dst`. As in [`new_cell`], the operands are gone
 /// over twice, and an array that is refused has taken nothing.
 #[inline(always)]
-fn array<G: Hands + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn array<G: Hands + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     given: &G,
@@ -2450,15 +2429,18 @@ fn array<G: Hands + ?Sized, const C: bool>(
     }
     let values = given.hands().map(|a| win.hand(a));
     match flat::in_freed(&mut rest.heap, values) {
-        Some(made) => Ok(win.put(&mut rest.heap, dst, made)?),
+        Some(made) => {
+            win.put(*dst, made);
+            Ok(())
+        }
         None => array_at_end(win, rest, dst, given),
     }
 }
 
 /// [`array`], for an instruction that is a call out of the loop.
 #[inline(never)]
-fn array_apart<G: Hands + ?Sized, const C: bool>(
-    win: Window<'_, C>,
+fn array_apart<G: Hands + ?Sized>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     given: &G,
@@ -2468,8 +2450,8 @@ fn array_apart<G: Hands + ?Sized, const C: bool>(
 
 /// The rest of [`array`] when no freed cell has the size.
 #[inline(never)]
-fn array_at_end<G: Hands + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn array_at_end<G: Hands + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     given: &G,
@@ -2477,7 +2459,10 @@ fn array_at_end<G: Hands + ?Sized, const C: bool>(
     let mut from = win.lend();
     let values = given.hands().map(move |a| from.hand(a));
     match flat::at_end(&mut rest.heap, values) {
-        Ok(made) => Ok(win.put(&mut rest.heap, dst, made)?),
+        Ok(made) => {
+            win.put(*dst, made);
+            Ok(())
+        }
         Err(refused) => {
             for a in given.hands() {
                 win.take_back(&mut rest.heap, a)?;
@@ -2489,8 +2474,8 @@ fn array_at_end<G: Hands + ?Sized, const C: bool>(
 
 /// [`array`] of more elements than one cell has, or of none.
 #[inline(never)]
-fn long_array<G: Hands + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn long_array<G: Hands + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     given: &G,
@@ -2500,7 +2485,8 @@ fn long_array<G: Hands + ?Sized, const C: bool>(
         values.push(win.pass(&mut rest.heap, a)?);
     }
     let made = array::from_values(&mut rest.heap, &values).map_err(fault)?;
-    Ok(win.put(&mut rest.heap, dst, made)?)
+    win.put(*dst, made);
+    Ok(())
 }
 
 /// The array in `src`, which is `s`, as one that stores its elements, with one
@@ -2508,8 +2494,8 @@ fn long_array<G: Hands + ?Sized, const C: bool>(
 /// an array that nothing else holds has a count of 1. A range stores none, so the array of
 /// its elements is built.
 #[inline(always)]
-fn to_change<const C: bool>(
-    win: &mut Window<'_, C>,
+fn to_change(
+    win: &mut Window<'_>,
     rest: &mut Rest<'_, '_>,
     src: Arg<Reg>,
     s: Seq,
@@ -2535,16 +2521,9 @@ fn to_change<const C: bool>(
 
 /// Give up what the register of `src` holds, when `src` does.
 #[inline(always)]
-fn let_go<const C: bool>(
-    win: &mut Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
-    src: Arg<Reg>,
-) -> Result<(), DeadCell> {
+fn let_go(win: &mut Window<'_>, rest: &mut Rest<'_, '_>, src: Arg<Reg>) -> Result<(), DeadCell> {
     match src.moved {
-        true => {
-            let held = win.empty(src.reg);
-            rest.release(held)
-        }
+        true => win.drop(&mut rest.heap, Dead(src.reg)),
         false => Ok(()),
     }
 }
@@ -2552,24 +2531,23 @@ fn let_go<const C: bool>(
 /// A reference to `cell`, which the register of `src` holds. It is the register's own when
 /// `src` gives it up.
 #[inline(always)]
-fn take_or_share<const C: bool>(
-    win: &mut Window<'_, C>,
+fn take_or_share(
+    win: &mut Window<'_>,
     rest: &mut Rest<'_, '_>,
     src: Arg<Reg>,
     cell: Cell,
 ) -> Result<(), DeadCell> {
-    if src.moved {
-        win.empty(src.reg);
-        Ok(())
-    } else {
-        rest.heap.share(cell)
+    win.handed(src);
+    match src.moved {
+        true => Ok(()),
+        false => rest.heap.share(cell),
     }
 }
 
 /// The array in `src` with the value in `item` at `end` of it.
 #[inline(never)]
-fn array_push<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_push(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     src: Arg<Reg>,
@@ -2587,12 +2565,9 @@ fn array_push<const C: bool>(
             false => array::push_alone(&mut rest.heap, cell, x, end),
         };
         if let Ok(true) = pushed {
-            win.hand(item);
-            // It is nearly always the same register, which then holds its own word.
-            if dst.reg != src.reg {
-                win.empty(src.reg);
-                win.put(&mut rest.heap, dst, v)?;
-            }
+            win.handed(item);
+            win.handed(src);
+            win.put(*dst, v);
             return Ok(());
         }
         win.take_back(&mut rest.heap, item)?;
@@ -2603,8 +2578,8 @@ fn array_push<const C: bool>(
 
 /// [`array_push`] of any array.
 #[inline(never)]
-fn push_apart<const C: bool>(
-    mut win: Window<'_, C>,
+fn push_apart(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     src: Arg<Reg>,
@@ -2618,13 +2593,14 @@ fn push_apart<const C: bool>(
         Err(stop) => return Err(rest.give_back([x], stop)),
     };
     let pushed = array::push(&mut rest.heap, a, x, end).map_err(fault)?;
-    Ok(win.put(&mut rest.heap, dst, pushed)?)
+    win.put(*dst, pushed);
+    Ok(())
 }
 
 /// The array in `src` with the values in `items` at `end` of it.
 #[inline(never)]
-fn array_extend<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_extend(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     src: Arg<Reg>,
@@ -2641,7 +2617,8 @@ fn array_extend<const C: bool>(
         Err(stop) => return Err(rest.give_back(values, stop)),
     };
     let longer = array::extend(&mut rest.heap, a, &values, end).map_err(fault)?;
-    Ok(win.put(&mut rest.heap, dst, longer)?)
+    win.put(*dst, longer);
+    Ok(())
 }
 
 /// The arrays in `a` and `b`, one after the other, into `dst`. Gives where the run goes on,
@@ -2650,8 +2627,8 @@ fn array_extend<const C: bool>(
 // The loop would keep the place it came from in a register of its own if it could see that
 // this one goes back to it, and every instruction would pay for that.
 #[inline(never)]
-fn array_join<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_join(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     [a, b]: [Taken<Reg>; 2],
@@ -2667,12 +2644,12 @@ fn array_join<const C: bool>(
     // would be built again by each push on it and each write to it.
     match array::join(&mut rest.heap, l, r).map_err(fault)? {
         Joined::All(joined) => {
-            win.put(&mut rest.heap, dst, joined)?;
+            win.put(*dst, joined);
             Ok(next)
         }
         Joined::Some(l, r) => {
-            win.set(&mut rest.heap, a.0, l)?;
-            win.set(&mut rest.heap, b.0, r)?;
+            win.set(a.0, l);
+            win.set(b.0, r);
             Ok(next.wrapping_sub(1))
         }
     }
@@ -2681,8 +2658,8 @@ fn array_join<const C: bool>(
 /// The first element of the array in `src`, which this takes, into `head` and the array of
 /// the others into `tail`. Whether it has one.
 #[inline(never)]
-fn array_uncons<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_uncons(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     head: &MaybeHit<Reg>,
     tail: &Hit<Reg>,
@@ -2708,19 +2685,19 @@ fn array_uncons<const C: bool>(
         },
         None => return uncons_apart(win, rest, head, tail, src),
     };
-    win.empty(src.reg);
+    win.handed(src);
     match head.hit() {
-        Some(head) => win.hit(&mut rest.heap, head, first)?,
+        Some(head) => win.hit(*head, first),
         None => rest.release(first)?,
     }
-    win.hit(&mut rest.heap, tail, left)?;
+    win.hit(*tail, left);
     Ok(true)
 }
 
 /// [`array_uncons`] of any array, taken or not.
 #[inline(never)]
-fn uncons_apart<const C: bool>(
-    mut win: Window<'_, C>,
+fn uncons_apart(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     head: &MaybeHit<Reg>,
     tail: &Hit<Reg>,
@@ -2739,16 +2716,16 @@ fn uncons_apart<const C: bool>(
     let (first, left) = found.ok_or_else(empty_cell)?;
     let_go(&mut win, rest, src)?;
     if let Some(head) = head {
-        win.hit(&mut rest.heap, head, first)?;
+        win.hit(*head, first);
     }
-    win.hit(&mut rest.heap, tail, left)?;
+    win.hit(*tail, left);
     Ok(true)
 }
 
 /// [`uncons_apart`] of the tree `cell`. One that something holds afterwards has the rest of its
 /// head shared with what is left, and one that nothing does gives up its parts.
-fn uncons_tree<const C: bool>(
-    mut win: Window<'_, C>,
+fn uncons_tree(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     head: Option<&Hit<Reg>>,
     tail: &Hit<Reg>,
@@ -2760,22 +2737,22 @@ fn uncons_tree<const C: bool>(
         let (first, left) = found.map_err(fault)?.ok_or_else(empty_cell)?;
         let_go(&mut win, rest, src)?;
         if let Some(head) = head {
-            win.hit(&mut rest.heap, head, first)?;
+            win.hit(*head, first);
         }
-        win.hit(&mut rest.heap, tail, left)?;
+        win.hit(*tail, left);
         return Ok(true);
     }
     let first = array::get(&rest.heap, cell, 0).ok_or_else(empty_cell)?;
     if head.is_some() {
         rest.heap.own(first)?;
     }
-    win.empty(src.reg);
+    win.handed(src);
     match array::skip(&mut rest.heap, Stored::Tree(cell), 1) {
         Ok(left) => {
             if let Some(head) = head {
-                win.hit(&mut rest.heap, head, first)?;
+                win.hit(*head, first);
             }
-            win.hit(&mut rest.heap, tail, left)?;
+            win.hit(*tail, left);
             Ok(true)
         }
         Err(why) => Err(rest.give_back(head.map(|_| first), fault(why))),
@@ -2785,32 +2762,32 @@ fn uncons_tree<const C: bool>(
 /// Some elements of the array in `src` into `elements`, and what it has behind those
 /// that `split` counts into `tail`. Whether it has the length that `split` says.
 #[inline(never)]
-fn array_split<const C: bool>(
-    win: Window<'_, C>,
+fn array_split(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     to: &Hits<Reg, 4>,
     src: Arg<Reg>,
     split: Near,
 ) -> Result<bool, Stop> {
-    split_in::<4, _, C>(win, rest, to, &to.tail(), src, split.split())
+    split_in::<4, _>(win, rest, to, &to.tail(), src, split.split())
 }
 
 /// [`array_split`] of any number of elements.
 #[inline(never)]
-fn split_wide<const C: bool>(
-    win: Window<'_, C>,
+fn split_wide(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     wide: &SplitWide<Reg>,
     tail: &MaybeHit<Reg>,
     src: Arg<Reg>,
 ) -> Result<bool, Stop> {
-    split_in::<16, _, C>(win, rest, &*wide.elements, tail, src, wide.split)
+    split_in::<16, _>(win, rest, &*wide.elements, tail, src, wide.split)
 }
 
 /// [`array_split`] with room for `N` elements, and for more where there are more.
 #[inline(always)]
-fn split_in<const N: usize, E: Elements + ?Sized, const C: bool>(
-    win: Window<'_, C>,
+fn split_in<const N: usize, E: Elements + ?Sized>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     elements: &E,
     tail: &MaybeHit<Reg>,
@@ -2822,7 +2799,7 @@ fn split_in<const N: usize, E: Elements + ?Sized, const C: bool>(
         return split_empty(win, rest, (elements, tail), v, split);
     };
     if let Some(flat) = Flat::of(&rest.heap, cell) {
-        return split_flat::<N, E, C>(win, rest, elements, tail, src, (split, flat));
+        return split_flat::<N, E>(win, rest, elements, tail, src, (split, flat));
     }
     let len = elements.each().len();
     // All zeros, which costs the least to write.
@@ -2877,8 +2854,8 @@ fn split_in<const N: usize, E: Elements + ?Sized, const C: bool>(
 
 /// [`split_in`] of what is no cell, which is the empty array and nothing else.
 #[inline(never)]
-fn split_empty<E: Elements + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn split_empty<E: Elements + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     (elements, tail): (&E, &MaybeHit<Reg>),
     v: Value,
@@ -2893,15 +2870,15 @@ fn split_empty<E: Elements + ?Sized, const C: bool>(
         return Err(Stop::broken(Broken::NoArrayElement { index }));
     }
     if let Some(tail) = tail.hit() {
-        win.hit(&mut rest.heap, tail, v)?;
+        win.hit(*tail, v);
     }
     Ok(true)
 }
 
 /// [`split_in`] of a range. Its elements are made, in `found`.
 #[inline(always)]
-fn split_range<E: Elements + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn split_range<E: Elements + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     (elements, tail): (&E, &MaybeHit<Reg>),
     src: Arg<Reg>,
@@ -2928,15 +2905,15 @@ fn split_range<E: Elements + ?Sized, const C: bool>(
         None => None,
     };
     let_go(&mut win, rest, src)?;
-    put_split(win, rest, elements, found, left)?;
+    put_split(win, elements, found, left);
     Ok(true)
 }
 
 /// [`split_in`] of a short array. One that this takes and nothing else holds hands its
 /// elements over.
 #[inline(always)]
-fn split_flat<const N: usize, E: Elements + ?Sized, const C: bool>(
-    win: Window<'_, C>,
+fn split_flat<const N: usize, E: Elements + ?Sized>(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     elements: &E,
     tail: &MaybeHit<Reg>,
@@ -2983,8 +2960,8 @@ fn split_flat<const N: usize, E: Elements + ?Sized, const C: bool>(
 /// Put what a split has `found`, with a reference to each, and what is left behind it of the
 /// `array` that `cell` is, in their registers.
 #[inline(always)]
-fn put_found<E: Elements + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
+fn put_found<E: Elements + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     (elements, tail): (&E, &MaybeHit<Reg>),
     src: Arg<Reg>,
@@ -3000,13 +2977,11 @@ fn put_found<E: Elements + ?Sized, const C: bool>(
             }
         }
         None => {
-            if src.moved {
-                win.empty(src.reg);
-            }
+            win.handed(src);
             None
         }
     };
-    put_split(win, rest, elements, found, left)?;
+    put_split(win, elements, found, left);
     if left.is_none() && src.moved {
         rest.heap.release(cell)?;
     }
@@ -3015,21 +2990,19 @@ fn put_found<E: Elements + ?Sized, const C: bool>(
 
 /// Put what a split found, and what is left behind it, in their registers.
 #[inline(always)]
-fn put_split<E: Elements + ?Sized, const C: bool>(
-    mut win: Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
+fn put_split<E: Elements + ?Sized>(
+    mut win: Window<'_>,
     elements: &E,
     found: &[Value],
     left: Option<(&Hit<Reg>, Value)>,
-) -> Result<(), DeadCell> {
+) {
     for (hit, v) in elements.each().zip(found) {
         if let Some(to) = hit.hit() {
-            win.hit(&mut rest.heap, to, *v)?;
+            win.hit(*to, *v);
         }
     }
-    match left {
-        Some((tail, left)) => win.hit(&mut rest.heap, tail, left),
-        None => Ok(()),
+    if let Some((tail, left)) = left {
+        win.hit(*tail, left);
     }
 }
 
@@ -3057,15 +3030,17 @@ fn no_split() -> BadProgram {
 /// The elements of the array in `src` from the first of `ends` up to the second,
 /// into `dst`. Whether the array has them.
 #[inline(never)]
-fn array_slice<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_slice(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &MaybeHit<Reg>,
     src: Arg<Reg>,
-    ends: [Src<Reg>; 2],
+    ends: [&IntSrc<Reg>; 2],
 ) -> Result<bool, Stop> {
-    let [start, end] = ends.map(|r| win.look(r));
-    let Some(span) = rest.span(win.get(src.reg), start, end)? else {
+    let [start, end] = ends.map(|r| win.look_int(r));
+    let span = rest.span(win.get(src.reg), start, end)?;
+    win.end_rare(&mut rest.heap, &ends, span.is_some())?;
+    let Some(span) = span else {
         return Ok(false);
     };
     let Some(to) = dst.hit() else {
@@ -3094,28 +3069,28 @@ fn array_slice<const C: bool>(
             cut
         }
     };
-    win.hit(&mut rest.heap, to, cut)?;
+    win.hit(*to, cut);
     Ok(true)
 }
 
 /// Element `index` of the array `of` into `to`, for any array. Whether it has one.
 #[inline(never)]
-fn array_get<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_get(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    to: &Hit<Reg>,
+    to: &AnyHit<Reg>,
     of: Value,
-    index: Value,
+    index: &IntSrc<Reg>,
 ) -> Result<bool, Stop> {
     // A tree is asked next, as a short array is asked first.
-    let found = match (of.as_cell(), index.small_int()) {
+    let found = match (of.as_cell(), win.look_int(index).small_int()) {
         (Some(array), Some(i)) => array::near(&rest.heap, array, i),
         (Some(_) | None, _) => array::Near::Other,
     };
     match found {
         array::Near::Found(v) => {
             let v = rest.share(v)?;
-            win.hit(&mut rest.heap, to, v)?;
+            win.hit_any(&mut rest.heap, to, v)?;
             Ok(true)
         }
         array::Near::Past => Ok(false),
@@ -3125,16 +3100,18 @@ fn array_get<const C: bool>(
 
 /// [`array_get`] of what is no tree, or where the index is no small Int.
 #[inline(never)]
-fn array_get_apart<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_get_apart(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    to: &Hit<Reg>,
+    to: &AnyHit<Reg>,
     of: Value,
-    index: Value,
+    index: &IntSrc<Reg>,
 ) -> Result<bool, Stop> {
-    match rest.index(of, index)? {
+    let found = rest.index(of, win.look_int(index))?;
+    win.end_rare(&mut rest.heap, &[index], found.is_some())?;
+    match found {
         Some(v) => {
-            win.hit(&mut rest.heap, to, v)?;
+            win.hit_any(&mut rest.heap, to, v)?;
             Ok(true)
         }
         None => Ok(false),
@@ -3146,32 +3123,29 @@ fn array_get_apart<const C: bool>(
 /// nothing. A write to an array that `src` gives up and nothing else holds is made in
 /// place.
 #[inline(never)]
-fn array_set<const C: bool>(
-    mut win: Window<'_, C>,
+fn array_set(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Hit<Reg>,
     src: Arg<Reg>,
-    index: Src<Reg>,
+    index: &IntSrc<Reg>,
     value: Arg<Reg>,
 ) -> Result<bool, Stop> {
     let v = win.get(src.reg);
     if src.moved
-        && let (Some(cell), Some(i)) = (v.as_cell(), win.look(index).small_int())
+        && let (Some(cell), Some(i)) = (v.as_cell(), win.look_int(index).small_int())
     {
         win.add(&mut rest.heap, value)?;
         let x = win.get(value.reg);
         // One below 0 is past the end of a short array this way.
         let found = flat::set_alone(&mut rest.heap, cell, to_usize(i.cast_unsigned()), x);
         if let array::Near::Found(old) = found {
-            win.hand(value);
+            win.handed(value);
+            win.handed(src);
             if let Some(old) = old.as_cell() {
                 rest.heap.release(old)?;
             }
-            // It is nearly always the same register, which then holds its own word.
-            if dst.reg != src.reg {
-                win.empty(src.reg);
-                win.hit(&mut rest.heap, dst, v)?;
-            }
+            win.hit(*dst, v);
             return Ok(true);
         }
         if let array::Near::Past = found {
@@ -3180,11 +3154,9 @@ fn array_set<const C: bool>(
         }
         let wrote = array::set_alone(&mut rest.heap, cell, i, x);
         if let Ok(Wrote::Done) = wrote {
-            win.hand(value);
-            if dst.reg != src.reg {
-                win.empty(src.reg);
-                win.hit(&mut rest.heap, dst, v)?;
-            }
+            win.handed(value);
+            win.handed(src);
+            win.hit(*dst, v);
             return Ok(true);
         }
         win.take_back(&mut rest.heap, value)?;
@@ -3197,17 +3169,19 @@ fn array_set<const C: bool>(
 
 /// [`array_set`] of any array.
 #[inline(never)]
-fn set_apart<const C: bool>(
-    mut win: Window<'_, C>,
+fn set_apart(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Hit<Reg>,
     src: Arg<Reg>,
-    index: Src<Reg>,
+    index: &IntSrc<Reg>,
     value: Arg<Reg>,
 ) -> Result<bool, Stop> {
     let s = rest.seq(win.get(src.reg))?;
-    let i = rest.position_in(win.look(index))?;
-    let Some(i) = i.filter(|i| (*i as u64) < s.len(&rest.heap)) else {
+    let i = rest.position_in(win.look_int(index))?;
+    let i = i.filter(|i| (*i as u64) < s.len(&rest.heap));
+    win.end_rare(&mut rest.heap, &[index], i.is_some())?;
+    let Some(i) = i else {
         return Ok(false);
     };
     let x = win.pass(&mut rest.heap, value)?;
@@ -3216,15 +3190,15 @@ fn set_apart<const C: bool>(
         Err(stop) => return Err(rest.give_back([x], stop)),
     };
     let written = array::set(&mut rest.heap, array, i, x).map_err(fault)?;
-    win.hit(&mut rest.heap, dst, written)?;
+    win.hit(*dst, written);
     Ok(true)
 }
 
 /// The map in `map` with the key in `key` bound to the value in `value`. When the map is
 /// taken and nothing else holds it, it is changed in place.
 #[inline(never)]
-fn map_set<const C: bool>(
-    mut win: Window<'_, C>,
+fn map_set(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     map: Arg<Reg>,
@@ -3237,20 +3211,26 @@ fn map_set<const C: bool>(
         Some(given) => match map::sole(&rest.heap, &given) {
             Some(sole) => {
                 let next = sole.set(&mut rest.heap, k, v).map_err(fault)?;
-                return Ok(win.put_for(&mut rest.heap, dst, given, Value::cell(next))?);
+                win.handed(map);
+                win.put(*dst, Value::cell(next));
+                return Ok(());
             }
             None => Some(given),
         },
         None => None,
     };
     let next = map::set(&mut rest.heap, m, k, v).map_err(fault)?;
-    put_new_map(win, rest, dst, held, next)
+    if let Some(given) = held {
+        win.drop_given(&mut rest.heap, given)?;
+    }
+    win.put(*dst, Value::cell(next));
+    Ok(())
 }
 
 /// The key and the value that a set puts in a map, with a reference of each.
 #[inline(always)]
-fn entry<const C: bool>(
-    win: &mut Window<'_, C>,
+fn entry(
+    win: &mut Window<'_>,
     rest: &mut Rest<'_, '_>,
     key: Arg<Reg>,
     value: Arg<Reg>,
@@ -3262,50 +3242,71 @@ fn entry<const C: bool>(
     }
 }
 
+/// Put what the map `m` has for `key`, a big Int that ends on some way on from here, in the
+/// register of `dst`. Whether it has anything.
+#[cold]
+#[inline(never)]
+fn get_ending(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: &MaybeAnyHit<Reg>,
+    m: Cell,
+    key: &IntSrc<Reg>,
+) -> Result<bool, DeadCell> {
+    let found = map::get(&rest.heap, m, win.look_int(key));
+    let hit = match (found, dst.hit()) {
+        (Some(v), Some(to)) => Some((to, rest.share(v)?)),
+        (Some(_), None) | (None, _) => None,
+    };
+    // Its register may be the one that is written.
+    win.end_ints(&mut rest.heap, &[key], found.is_some())?;
+    if let Some((to, v)) = hit {
+        win.hit_any(&mut rest.heap, to, v)?;
+    }
+    Ok(found.is_some())
+}
+
 /// The map in `map` without the key in `key`, as [`map_set`] is with one.
 #[inline(never)]
-fn map_delete<const C: bool>(
-    mut win: Window<'_, C>,
+fn map_delete(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     map: Arg<Reg>,
-    key: Src<Reg>,
+    key: &IntSrc<Reg>,
 ) -> Result<(), Stop> {
-    let k = win.look(key);
+    let k = win.look_int(key);
     let held = match map.moved.then(|| win.given(Taken(map.reg))) {
         Some(given) => match map::sole(&rest.heap, &given) {
             Some(sole) => {
                 let next = sole.delete(&mut rest.heap, k).map_err(fault)?;
-                return Ok(win.put_for(&mut rest.heap, dst, given, Value::cell(next))?);
+                win.end_ints(&mut rest.heap, &[key], true)?;
+                win.handed(map);
+                win.put(*dst, Value::cell(next));
+                return Ok(());
             }
             None => Some(given),
         },
         None => None,
     };
     let m = rest.map(win.get(map.reg))?;
-    match (map::delete(&mut rest.heap, m, k).map_err(fault)?, held) {
-        (Some(next), held) => put_new_map(win, rest, dst, held, next),
-        (None, Some(given)) => Ok(win.put_for(&mut rest.heap, dst, given, Value::cell(m))?),
+    let next = match (map::delete(&mut rest.heap, m, k).map_err(fault)?, held) {
+        (Some(next), held) => {
+            if let Some(given) = held {
+                win.drop_given(&mut rest.heap, given)?;
+            }
+            next
+        }
+        (None, Some(_)) => m,
         (None, None) => {
             rest.heap.share(m)?;
-            Ok(win.put(&mut rest.heap, dst, Value::cell(m))?)
+            m
         }
-    }
-}
-
-/// The map `next` in `dst`, for one made of `old`, which is given up when it was taken.
-#[inline(always)]
-fn put_new_map<const C: bool>(
-    mut win: Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    old: Option<Given>,
-    next: Cell,
-) -> Result<(), Stop> {
-    if let Some(given) = old {
-        win.drop_given(&mut rest.heap, given)?;
-    }
-    Ok(win.put(&mut rest.heap, dst, Value::cell(next))?)
+    };
+    win.end_ints(&mut rest.heap, &[key], true)?;
+    win.handed(map);
+    win.put(*dst, Value::cell(next));
+    Ok(())
 }
 
 // What an operator instruction does when it cannot answer in place. Each
@@ -3317,8 +3318,8 @@ fn put_new_map<const C: bool>(
 /// that is none.
 #[cold]
 #[inline(never)]
-fn int_slow<const C: bool>(
-    win: Window<'_, C>,
+fn int_slow(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     op: Arith,
@@ -3332,8 +3333,8 @@ fn int_slow<const C: bool>(
 /// `-x` into `dst`, for an `x` that is no small Int or is the lowest one.
 #[cold]
 #[inline(never)]
-fn int_neg_slow<const C: bool>(
-    win: Window<'_, C>,
+fn int_neg_slow(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     a: &IntSrc<Reg>,
@@ -3346,88 +3347,91 @@ fn int_neg_slow<const C: bool>(
 /// Whether `x op y`, for an Int instruction with an operand that is no small Int.
 #[cold]
 #[inline(never)]
-fn int_compare_slow<const C: bool>(
-    mut win: Window<'_, C>,
+fn int_compare_slow(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     op: Compare,
     (x, y): (Value, Value),
     ints: Ints<'_>,
 ) -> Result<bool, BadProgram> {
     let holds = int::compare(&rest.heap, op, x, y)?;
-    let mut end = |int: &IntSrc<Reg>| match int.ends {
-        Some(on) if (holds && on.going_on()) || (!holds && on.jumping()) => {
-            win.drop(&mut rest.heap, Dead(int.reg))
-        }
-        Some(_) | None => Ok(()),
-    };
-    end(ints.0)?;
-    ints.1.map_or(Ok(()), end)?;
+    end_ints(&mut win, rest, ints, holds)?;
+    Ok(holds)
+}
+
+/// Whether what is in `src`, which is no small Int, is `n`.
+#[cold]
+#[inline(never)]
+fn is_big_int(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    src: &IntSrc<Reg>,
+    n: i64,
+) -> Result<bool, DeadCell> {
+    let holds = rest.is_big_int(win.look_int(src), n);
+    win.end_ints(&mut rest.heap, &[src], holds)?;
     Ok(holds)
 }
 
 /// The Ints that an instruction looks at.
 type Ints<'i> = (&'i IntSrc<Reg>, Option<&'i IntSrc<Reg>>);
 
-/// Put `v` in `dst`, once those of `ints` that end there are given up. One of them in the register
-/// of the answer is given up as that is put over it.
+/// [`Window::end_ints`] of `ints`.
 #[inline(always)]
-fn answer<const C: bool>(
-    mut win: Window<'_, C>,
+fn end_ints(
+    win: &mut Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    (a, b): Ints<'_>,
+    next: bool,
+) -> Result<(), DeadCell> {
+    win.end_ints(&mut rest.heap, &[a], next)?;
+    b.map_or(Ok(()), |b| win.end_ints(&mut rest.heap, &[b], next))
+}
+
+/// Put `v` in `dst`, once those of `ints` that end there are given up.
+#[inline(always)]
+fn answer(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
-    (a, b): Ints<'_>,
+    ints: Ints<'_>,
     v: Value,
 ) -> Result<(), DeadCell> {
-    let mut dst = *dst;
-    let mut end = |int: &IntSrc<Reg>| match int.ends {
-        Some(on) if on.going_on() => {
-            if int.reg == dst.reg {
-                dst.over = true;
-                return Ok(());
-            }
-            win.drop(&mut rest.heap, Dead(int.reg))
-        }
-        Some(_) | None => Ok(()),
-    };
-    end(a)?;
-    b.map_or(Ok(()), end)?;
-    win.put(&mut rest.heap, &dst, v)
+    end_ints(&mut win, rest, ints, true)?;
+    win.put(*dst, v);
+    Ok(())
 }
 
 /// `x op y` into `dst`, for a Float instruction whose plain answer is no
 /// Float: an operand is none, or the answer is none or too large.
 #[cold]
 #[inline(never)]
-fn float_slow<const C: bool>(
-    mut win: Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
+fn float_slow(
+    mut win: Window<'_>,
     dst: &Dst<Reg>,
     op: Arith,
     x: Value,
     y: Value,
 ) -> Result<(), BadProgram> {
     let v = float::op(op, float::read(x)?, float::read(y)?);
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    win.put(*dst, v);
+    Ok(())
 }
 
 /// `-x` into `dst`. Minus a Float is always one, so `x` is not.
 #[cold]
 #[inline(never)]
-fn float_neg_slow<const C: bool>(
-    mut win: Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    x: Value,
-) -> Result<(), BadProgram> {
+fn float_neg_slow(mut win: Window<'_>, dst: &Dst<Reg>, x: Value) -> Result<(), BadProgram> {
     let v = Value::float(-float::read(x)?);
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    win.put(*dst, v);
+    Ok(())
 }
 
 /// The Float nearest `x`, which is no small Int, into `dst`.
 #[cold]
 #[inline(never)]
-fn float_from_int_slow<const C: bool>(
-    win: Window<'_, C>,
+fn float_from_int_slow(
+    win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     a: &IntSrc<Reg>,
@@ -3452,29 +3456,22 @@ fn no_case() -> BadProgram {
     Broken::NoArm.into()
 }
 
-/// Field `index` of the value in `src` into `dst`, for a cell too long for the
+/// Field `index` of `of`, for a cell too long for the
 /// arena and for a field that is a cell and is not counted. Any other that comes
 /// here has no such field.
 #[inline(never)]
-fn far_field<const C: bool>(
-    mut win: Window<'_, C>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    src: Src<Reg>,
-    index: u16,
-) -> Result<(), BadProgram> {
-    let cell = win.look(src).as_cell();
-    let field = cell.and_then(|c| rest.heap.field(c, usize::from(index)));
+fn far_field(rest: &mut Rest<'_, '_>, of: Value, index: u16) -> Result<Value, BadProgram> {
+    let field = of.as_cell();
+    let field = field.and_then(|c| rest.heap.field(c, usize::from(index)));
     let v = field.ok_or_else(|| BadProgram::from(Broken::NoField { index }))?;
-    let v = rest.share(v)?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    Ok(rest.share(v)?)
 }
 
 /// [`far_field`], of a capture of the closure the frame runs as, for the
 /// instruction before `pc`.
 #[inline(never)]
-fn far_capture<const C: bool>(
-    mut win: Window<'_, C>,
+fn far_capture(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     index: u32,
@@ -3484,7 +3481,8 @@ fn far_capture<const C: bool>(
     let capture = cell.and_then(|c| rest.heap.capture(c, index));
     let v = capture.ok_or_else(|| no_capture(rest.code, pc, index))?;
     let v = rest.share(v)?;
-    Ok(win.put(&mut rest.heap, dst, v)?)
+    win.put(*dst, v);
+    Ok(())
 }
 
 /// The stop for a read of capture `index`, by the instruction before `pc`.
@@ -3502,28 +3500,33 @@ fn name_before(code: &Code, pc: usize) -> String {
 }
 
 /// Check the heap against every reference the run holds in front of the instruction that `after`
-/// is behind: in the registers that the loader says hold one, in the globals and in `os.env`'s map. No other
-/// register holds a cell.
+/// is behind: in the registers that the loader says hold one, in the globals and in `os.env`'s map. In
+/// the running frame, those that it says are stale are made something that nothing can read.
 #[cold]
 #[inline(never)]
-fn check_running(stack: &[Value], rest: &Rest<'_, '_>, after: At) -> Result<(), Stop> {
+fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<(), Stop> {
     // The loop would keep the place in a register of its own if it took the one off.
     let (mut pc, mut base) = (after.pc.wrapping_sub(1), after.base);
     // A tail call puts arguments past the end of the frame that it takes over.
     let mut own = Room::WHOLE;
-    let above = (base as usize).saturating_add(own.len());
-    none_held(stack.get(above..).unwrap_or_default())?;
     let mut roots = Vec::new();
+    let map_at = |pc: usize| {
+        let map = rest.code.map_at(pc).copied();
+        map.ok_or_else(|| Stop::broken(Broken::NoMap { at: pc }))
+    };
+    let map = map_at(pc)?;
+    let mut win = window(stack, base).ok_or_else(lost_window)?;
+    win.poison(&map.held.with(&map.plain));
     loop {
         let start = base as usize;
         let frame = stack.get(start..start.saturating_add(own.len()));
         let frame = frame.ok_or_else(lost_window)?;
-        let held = rest.code.held_at(pc);
-        let held = held.ok_or_else(|| Stop::broken(Broken::NoMap { at: pc }))?;
+        let map = map_at(pc)?;
         for (v, r) in frame.iter().zip(0..=u8::MAX) {
-            match held.has(Reg(r)) {
-                true => roots.push(*v),
-                false => none_held(std::slice::from_ref(v))?,
+            if map.held.has(Reg(r)) {
+                roots.push(*v);
+            } else if map.plain.has(Reg(r)) && v.as_cell().is_some() {
+                return Err(Stop::broken(Broken::HeldApart(v.view())));
             }
         }
         if base == 0 {
@@ -3538,9 +3541,8 @@ fn check_running(stack: &[Value], rest: &Rest<'_, '_>, after: At) -> Result<(), 
 }
 
 /// Check the heap against every reference that a run which has ended holds: in the globals, in
-/// `os.env`'s map and in `last`, its result. No register holds a cell.
-fn check_ended(stack: &[Value], rest: &Rest<'_, '_>, last: Value) -> Result<(), Stop> {
-    none_held(stack)?;
+/// `os.env`'s map and in `last`, its result. No register holds one.
+fn check_ended(rest: &Rest<'_, '_>, last: Value) -> Result<(), Stop> {
     let roots = std::iter::once(last).chain(held_outside(rest));
     Ok(rest.heap.audit(roots)?)
 }
@@ -3549,14 +3551,6 @@ fn check_ended(stack: &[Value], rest: &Rest<'_, '_>, last: Value) -> Result<(), 
 fn held_outside<'r>(rest: &'r Rest<'_, '_>) -> impl Iterator<Item = Value> + 'r {
     let globals = rest.globals.iter().copied();
     globals.chain(rest.env.map(Value::cell))
-}
-
-/// Check that none of `regs`, which the loader says hold no reference, holds a cell.
-fn none_held(regs: &[Value]) -> Result<(), Stop> {
-    match regs.iter().find(|v| v.as_cell().is_some()) {
-        Some(v) => Err(Stop::broken(Broken::HeldApart(v.view()))),
-        None => Ok(()),
-    }
 }
 
 /// Check that `v` is what `may` says.

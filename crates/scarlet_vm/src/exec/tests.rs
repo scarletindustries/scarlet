@@ -1,12 +1,11 @@
 use super::*;
 use crate::OsHost;
 use crate::bigint;
-use crate::code::Fill;
 use crate::code::{
-    Args, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeHit, Pc, PlaceList,
-    ReadsClosure, Shared, Split, SplitWide, Table, Why, WhyId,
+    Args, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeAnyHit, MaybeHit, Pc,
+    PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Table, Why, WhyId,
 };
-use crate::frame::FIRST;
+use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
 use crate::heap::{AuditFault, Cell, Ctors, Fault, Kind, Numbering};
 use crate::value::{Float, SmallInt, Tag};
@@ -40,7 +39,19 @@ fn the_heap_is_behind_the_fields_the_loop_reads() {
 
 /// Whether none of `stack` is a cell, as when every frame on it has ended.
 fn no_cell_on(stack: &[Value]) -> bool {
-    stack.iter().all(|v| v.as_cell().is_none())
+    stack.iter().copied().all(|v| held_cell(v).is_none())
+}
+
+/// [`no_cell_on`], where every frame has ended. Only a debug build can tell: in another a register
+/// that a cell was taken from has the word.
+fn ended_on(stack: &[Value]) -> bool {
+    !POISONS || no_cell_on(stack)
+}
+
+/// The cell that `v` is, when it is one that a register holds and not what a debug build leaves
+/// where it held one.
+fn held_cell(v: Value) -> Option<Cell> {
+    v.as_cell().filter(|_| v.bits() != Value::POISON.bits())
 }
 
 /// Run `src`, then release everything a finished run still holds, which
@@ -67,7 +78,7 @@ fn cells_left_after_in(
     let mut m = Machine::new(&code, &mut host);
     let ended = m.run().expect("the program runs");
     m.let_go(ended).expect("every count is right");
-    assert!(no_cell_on(&m.stack), "a frame's registers outlived it");
+    assert!(ended_on(&m.stack), "a frame's registers outlived it");
     let left = m.rest.heap.live();
     drop(m);
     let out = std::mem::take(host.out());
@@ -748,19 +759,20 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
     let shares = [
         mv(1, 0, false),
         Ins::Tuple {
-            dst: Dst::fresh(r(1)),
+            dst: Dst(r(1)),
             elements: held(),
         },
         Ins::TupleWide {
-            dst: Dst::fresh(r(1)),
+            dst: Dst(r(1)),
             elements: crate::code::ArgList(2),
         },
         Ins::Closure {
             func: FuncIdx(0),
-            captures: Fill::new(Dst::fresh(r(1)), held()),
+            dst: Dst(r(1)),
+            captures: held(),
         },
         Ins::CtorWide {
-            dst: Dst::fresh(r(1)),
+            dst: Dst(r(1)),
             ctor: ctors().1[0],
             fields: crate::code::ArgList(2),
         },
@@ -771,21 +783,23 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
         },
         Ins::Ctor {
             ctor: ctors().1[0],
-            fields: Fill::new(Dst::fresh(r(1)), held()),
+            dst: Dst(r(1)),
+            fields: held(),
         },
         Ins::Call {
             own: Room(4),
             to: EntryPc(START),
-            args: Fill::new(Dst::fresh(r(1)), one()),
+            dst: Dst(r(1)),
+            args: one(),
         },
         Ins::Call1Share {
-            dst: Dst::fresh(r(1)).into(),
+            dst: Dst(r(1)),
             own: Room(4),
             to: EntryPc(START),
             a: Arg::shared(r(0)),
         },
         Ins::CallWide {
-            dst: Dst::fresh(r(1)).into(),
+            dst: Dst(r(1)),
             own: Room(4),
             to: EntryPc(START),
             args: crate::code::ArgList(2),
@@ -813,7 +827,7 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
 #[test]
 fn a_big_int_constant_is_made_once() {
     let big = |dst| Ins::BigInt {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)),
         n: i64::MAX,
         id: scarlet_ir::core_ir::ConstId(3),
     };
@@ -831,32 +845,38 @@ fn a_big_int_constant_is_made_once() {
     });
 }
 
-/// A register that still names a cell after the cell was freed is found
-/// when the register is written over, and when its frame ends.
+/// A register that names a cell that was freed is found by whatever gives it up: a write that says
+/// it is over it, a drop, a return and a tail call. Nothing else finds it, because nothing else
+/// looks there.
 #[test]
 fn a_register_holding_a_freed_cell_stops_the_instruction_that_gives_it_up() {
     after_running(HOLDS_A_CELL, |m, _| {
         let cell = held_by_a_global(m);
         m.rest.heap.release(cell).expect("the global's reference");
         let stale = Value::cell(cell);
-        let mut win = window::<true>(&mut m.stack, 0).expect("a window");
+        let mut win = window(&mut m.stack, 0).expect("a window");
         let heap = &mut m.rest.heap;
+        let mut gone = crate::code::RegSet::default();
+        gone.add(r(0));
+        win.receive(&[stale]);
+        assert_eq!(win.put_over(heap, r(0), Value::NIL), Err(DeadCell));
+        win.receive(&[stale]);
+        assert_eq!(win.drop(heap, Dead(r(0))), Err(DeadCell));
+        win.receive(&[stale]);
+        let of = crate::code::Gone::of(&mut gone.clone());
+        assert_eq!(win.leave(heap, of), Err(DeadCell));
+        win.receive(&[stale]);
+        let rewritten = win.rewrite(heap, &[r(0)], &[], Value::NIL);
+        assert_eq!(rewritten, Err(DeadCell));
         win.run_as(stale);
-        assert_eq!(win.set(heap, CLOSURE, Value::NIL), Err(DeadCell));
-        win.receive(&[stale]);
-        assert_eq!(win.set(heap, r(0), Value::NIL), Err(DeadCell));
-        win.receive(&[stale]);
-        assert_eq!(
-            win.leave(heap, &crate::code::Gone::default(), Room(3).last()),
-            Err(DeadCell)
-        );
-        win.receive(&[stale]);
-        assert_eq!(win.rewrite(heap, Room(3), &|_| false, &[]), Err(DeadCell));
-        win.receive(&[stale]);
-        assert_eq!(
-            win.rewrite(heap, Room(3), &|_| false, &[Value::NIL]),
-            Err(DeadCell)
-        );
+        let rewritten = win.rewrite(heap, &[CLOSURE], &[], Value::NIL);
+        assert_eq!(rewritten, Err(DeadCell));
+        win.run_as(stale);
+        win.receive(&[stale, stale]);
+        win.put(Dst(r(0)), Value::NIL);
+        win.hit(Hit(r(1)), Value::NIL);
+        assert_eq!(win.leave(heap, crate::code::Gone::default()), Ok(()));
+        assert_eq!(win.rewrite(heap, &[], &[stale], Value::NIL), Ok(()));
         assert_eq!(Stop::from(DeadCell), Stop::broken(Broken::DeadCell));
     });
 }
@@ -941,6 +961,19 @@ fn function_of(
     lists: Lists<Reg>,
     ctors: Ctors,
 ) -> &'static Checked {
+    let code = code_of(reads, params, values, body, lists, ctors);
+    Box::leak(Box::new(Checked::finished(code)))
+}
+
+/// What [`function_of`] makes it of.
+fn code_of(
+    reads: ReadsClosure,
+    params: usize,
+    values: u16,
+    body: Vec<Ins<Reg>>,
+    lists: Lists<Reg>,
+    ctors: Ctors,
+) -> Code {
     // The same for every function, and slow to make.
     static EMPTY: std::sync::OnceLock<&'static Checked> = std::sync::OnceLock::new();
     let empty = EMPTY.get_or_init(|| loaded("pub fn main() {\n\tNil\n}\n", Audit::Never));
@@ -957,7 +990,7 @@ fn function_of(
     let funcs = std::iter::once(entry()).collect();
     let toplevels = vec![entry()];
     let (frozen, _, of_nothing) = frozen();
-    Box::leak(Box::new(Checked::trust(Code {
+    Code {
         ins,
         lists,
         frozen,
@@ -971,7 +1004,7 @@ fn function_of(
         names: TiVec::new(),
         abi: empty.abi,
         empty: of_nothing,
-    })))
+    }
 }
 
 /// The literals of every program that [`function_of`] makes: the string `new`, the
@@ -1020,7 +1053,7 @@ fn after_given(
 
 fn constant(dst: u8, value: Value) -> Ins<Reg> {
     Ins::Const {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)),
         value,
     }
 }
@@ -1033,7 +1066,6 @@ fn ret(src: u8) -> Ins<Reg> {
     Ins::Ret {
         src: Taken(r(src)),
         gone: Default::default(),
-        last: Room(7).last(),
     }
 }
 
@@ -1043,7 +1075,7 @@ fn drop_of(n: u8) -> Ins<Reg> {
 
 fn mv(dst: u8, src: u8, moved: bool) -> Ins<Reg> {
     Ins::Move {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)),
         src: Arg { reg: r(src), moved },
     }
 }
@@ -1051,14 +1083,14 @@ fn mv(dst: u8, src: u8, moved: bool) -> Ins<Reg> {
 fn array_of(dst: u8, elements: &[u8]) -> Ins<Reg> {
     let elements: Vec<Reg> = elements.iter().copied().map(r).collect();
     Ins::Array {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)),
         elements: Args::new(&shared(&elements)).expect("a few elements"),
     }
 }
 
 fn len_of(dst: u8, src: u8) -> Ins<Reg> {
     Ins::ArrayLen {
-        dst: Dst::fresh(r(dst)),
+        dst: Dst(r(dst)).into(),
         src: Src(r(src)),
     }
 }
@@ -1074,7 +1106,7 @@ fn the_only_cell_left(m: &mut Machine<'_, '_>, got: Result<Value, Stop>) {
     let v = got.expect("the function returns");
     let cell = v.as_cell().expect("an array");
     assert_eq!(m.rest.heap.unique(cell), Ok(true));
-    assert!(no_cell_on(&m.stack));
+    assert!(ended_on(&m.stack));
     assert_eq!(m.rest.release(v), Ok(()));
     assert_eq!(m.rest.heap.live(), 0);
 }
@@ -1128,7 +1160,7 @@ fn a_cell_of_each_kind(heap: &mut Heap) -> Vec<(Cell, usize)> {
 fn a_field_that_is_not_there_stops_the_run() {
     let read = |index| {
         let field = Ins::Field {
-            dst: Dst::fresh(r(1)),
+            dst: Dst(r(1)),
             src: Src(r(0)),
             index,
         };
@@ -1168,7 +1200,7 @@ fn a_field_that_is_not_there_stops_the_run() {
 fn a_capture_that_is_not_there_stops_the_run() {
     for index in [0, 3, 4, 5, 251, 252, 253, 298, 299, 300, 70_000, u32::MAX] {
         let read = Ins::GetCapture {
-            dst: Dst::fresh(r(0)),
+            dst: Dst(r(0)),
             index,
         };
         let code = stores(read, 0);
@@ -1519,7 +1551,7 @@ fn a_move_that_takes_leaves_one_holder_and_one_that_shares_leaves_two() {
         ins.extend([
             mv(2, 1, moved),
             Ins::ArrayPush {
-                dst: Dst::fresh(r(3)),
+                dst: Dst(r(3)),
                 src: Arg::moved(r(2)),
                 item: Arg::shared(r(0)),
                 end: End::Back,
@@ -1536,19 +1568,24 @@ fn a_move_that_takes_leaves_one_holder_and_one_that_shares_leaves_two() {
     assert!(made(true) < made(false), "{} {}", made(true), made(false));
 }
 
-/// The register a `Move` took from is empty: a `Drop` of it gives up
-/// nothing, and a read of it finds `Nil` and not the value.
+/// The register a `Move` took from has nothing to give up and nothing to read. No program that is
+/// checked has an instruction that does either, and one that did would stop in a debug build.
+#[cfg(debug_assertions)]
 #[test]
-fn a_register_a_move_took_from_is_empty() {
+fn a_register_a_move_took_from_is_stale() {
     let mut dropped = an_array_in_r1().to_vec();
     dropped.extend([mv(2, 1, true), drop_of(1), ret(2)]);
-    after(5, dropped, the_only_cell_left);
+    after(5, dropped, |_, got| {
+        let stopped = got.map(|v| v.bits());
+        assert_eq!(stopped, Err(Stop::broken(Broken::DeadCell)));
+    });
 
     let mut read = an_array_in_r1().to_vec();
     read.extend([mv(2, 1, true), len_of(0, 1), ret(0)]);
     after(5, read, |_, got| {
         let stopped = got.map(|v| v.bits());
-        assert_eq!(stopped, Err(Stop::broken(Broken::NotAnArray(View::Nil))));
+        let stale = Broken::NotAnArray(Value::POISON.view());
+        assert_eq!(stopped, Err(Stop::broken(stale)));
     });
 }
 
@@ -1579,16 +1616,15 @@ fn a_move_of_a_value_that_is_not_a_cell_copies_it() {
 /// all the same leaves the value where it is, whichever way it is marked.
 #[test]
 fn a_move_onto_its_own_register_keeps_the_value() {
-    for moved in [true, false] {
-        let mut ins = an_array_in_r1().to_vec();
-        ins.extend([mv(1, 1, moved), ret(1)]);
-        after(5, ins, the_only_cell_left);
-    }
+    // One that shares would leave a reference that nothing gives up.
+    let mut ins = an_array_in_r1().to_vec();
+    ins.extend([mv(1, 1, true), ret(1)]);
+    after(5, ins, the_only_cell_left);
 }
 
 /// The moves of `srcs` to `dsts`, which are two or three, as one instruction.
 fn move_all_of(dsts: &[u8], srcs: &[u8]) -> Ins<Reg> {
-    let pair = |n: usize| (Dst::fresh(r(dsts[n])), Taken(r(srcs[n])));
+    let pair = |n: usize| (Dst(r(dsts[n])), Taken(r(srcs[n])));
     let [(d0, s0), (d1, s1)] = [0, 1].map(pair);
     match dsts.len() {
         2 => Ins::Move2 {
@@ -1646,21 +1682,29 @@ fn several_moves(dsts: &[u8], srcs: &[u8], cells: bool) {
             false => Value::int(n).expect("small"),
         })
         .collect();
-    let at = started(&mut m, Link::new(0, Room(0), Dst::fresh(RESULT).into()));
-    let mut win = window::<true>(&mut m.stack, 0).expect("a window");
+    let at = started(&mut m, Link::new(0, Room(0), Dst(RESULT)));
+    let mut win = window(&mut m.stack, 0).expect("a window");
     win.receive(&values);
     move_all_in(&mut m, code, at);
+    forget_taken(&mut m.stack, at, code, true);
     let what = format!("{dsts:?} {srcs:?} {cells}");
     let mut kept = 0;
     for n in 0..6u8 {
         let want = match dsts.iter().position(|d| *d == n) {
             Some(i) => values[usize::from(srcs[i])],
-            None if srcs.contains(&n) => Value::NIL,
+            // A debug build leaves nothing to read where a cell was taken from.
+            None if srcs.contains(&n) && cells => Value::POISON,
             None => values[usize::from(n)],
         };
-        kept += usize::from(want.as_cell().is_some());
-        let win = window::<true>(&mut m.stack, 0).expect("a window");
+        kept += usize::from(held_cell(want).is_some());
+        let win = window(&mut m.stack, 0).expect("a window");
         assert_eq!(win.get(r(n)).bits(), want.bits(), "r{n}: {what}");
+    }
+    // Nothing is looked at that is written over, so this gives it up.
+    for (n, v) in (0..).zip(&values) {
+        if dsts.contains(&n) && !srcs.contains(&n) {
+            assert_eq!(m.rest.release(*v), Ok(()), "{what}");
+        }
     }
     assert_eq!(m.rest.heap.live(), kept, "{what}");
     assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{what}");
@@ -1669,18 +1713,17 @@ fn several_moves(dsts: &[u8], srcs: &[u8], cells: bool) {
 /// Run the one instruction at `at` in front of a `Ret`, and leave its frame as
 /// it was then.
 fn move_all_in(m: &mut Machine<'_, '_>, code: &Code, at: At) {
-    let mut win = window::<true>(&mut m.stack, at.base).expect("a window");
-    let moved = match &code.ins[at.pc] {
-        Ins::Move2 { dsts, srcs } => move_all(win.lend(), &mut m.rest, dsts, srcs),
-        Ins::Move3 { dsts, srcs } => move_all(win.lend(), &mut m.rest, dsts, srcs),
+    let mut win = window(&mut m.stack, at.base).expect("a window");
+    match &code.ins[at.pc] {
+        Ins::Move2 { dsts, srcs } => move_all(win.lend(), dsts, srcs),
+        Ins::Move3 { dsts, srcs } => move_all(win.lend(), dsts, srcs),
         ins => panic!("{ins:?}"),
-    };
-    assert_eq!(moved, Ok(()));
+    }
 }
 
-/// A freed cell that several moves write over stops the run, as it does one.
+/// Several moves look at nothing that they write over, so a freed cell there stops none.
 #[test]
-fn a_move_over_a_freed_cell_stops() {
+fn a_move_over_a_freed_cell_goes_on() {
     for moves in [
         move_all_of(&[0, 1], &[1, 2]),
         move_all_of(&[2, 0], &[1, 3]),
@@ -1692,7 +1735,7 @@ fn a_move_over_a_freed_cell_stops() {
             |heap| Some(Value::cell(a_freed_cell(heap, 2))),
             |_, got| {
                 let got = got.map(Value::bits);
-                assert_eq!(got, Err(Stop::broken(Broken::DeadCell)), "{moves:?}");
+                assert_eq!(got, Ok(Value::NIL.bits()), "{moves:?}");
             },
         );
     }
@@ -1702,20 +1745,16 @@ fn a_move_over_a_freed_cell_stops() {
 /// is, the closure and the link among them, and in the same frame.
 #[test]
 fn entering_a_function_changes_no_register() {
-    let depth = Ins::StackDepth {
-        dst: Dst::fresh(r(250)),
-    };
+    let depth = Ins::StackDepth { dst: Dst(r(250)) };
     let stop = Ins::Bad { why: WhyId(0) };
     let to = EntryPc(START + 2);
     let code = function(0, 254, vec![Ins::Enter { to }, stop, depth, stop]);
     on_a_machine(|m| {
         let regs: Vec<Reg> = (0..250).map(r).collect();
-        let mut registers = hold(m, &regs, r(251), true);
+        let mut registers = hold(m, &regs, true);
         registers[usize::from(CLOSURE.0)] = closure_over(&mut m.rest.heap, &[Value::NIL]);
         let closure = registers[usize::from(CLOSURE.0)];
-        window::<true>(&mut m.stack, 0)
-            .expect("a window")
-            .run_as(closure);
+        window(&mut m.stack, 0).expect("a window").run_as(closure);
         assert_eq!(
             run_with(m, code, &registers),
             Stop::broken(Broken::NoArm),
@@ -1749,7 +1788,7 @@ fn a_list_of_registers_is_given_up() {
     on_a_machine(|m| {
         let all: Vec<Reg> = (0..12).map(r).collect();
         for number in [false, true] {
-            let mut registers = hold(m, &[], r(20), false);
+            let mut registers = hold(m, &[], false);
             for reg in &all {
                 let cell = m.rest.heap.tuple(&[Value::NIL]).expect("room");
                 registers[usize::from(reg.0)] = Value::cell(cell);
@@ -1763,14 +1802,14 @@ fn a_list_of_registers_is_given_up() {
             assert_eq!(run_with(m, code, &registers), Stop::broken(Broken::NoArm));
             for reg in &all {
                 let left = m.stack[usize::from(reg.0)];
-                assert_eq!(left.as_cell().is_none(), regs.contains(reg), "{reg:?}");
+                assert_eq!(held_cell(left).is_none(), regs.contains(reg), "{reg:?}");
             }
             assert_eq!(m.rest.heap.live(), 8);
             assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()));
             all_given_up(m);
         }
         // A freed cell in one of them stops the run.
-        let mut registers = hold(m, &[], r(20), false);
+        let mut registers = hold(m, &[], false);
         registers[usize::from(r(4).0)] = Value::cell(a_freed_cell(&mut m.rest.heap, 2));
         assert_eq!(
             run_with(m, code, &registers),
@@ -1784,7 +1823,7 @@ fn a_list_of_registers_is_given_up() {
 /// instruction that may jump does, it has taken nothing.
 #[test]
 fn what_an_instruction_takes_leaves_its_register() {
-    let (dst, own, to) = (Dst::fresh(r(5)), Room(40), EntryPc(START));
+    let (dst, own, to) = (Dst(r(5)), Room(40), EntryPc(START));
     let (whole, value, n) = (Arg::moved(r(0)), Arg::moved(r(2)), Src(r(1)));
     let (some, args) = (crate::code::ArgList(1), crate::code::ArgList(0));
     let (a, b, c) = (Taken(r(0)), Taken(r(2)), Taken(r(3)));
@@ -1820,17 +1859,17 @@ fn what_an_instruction_takes_leaves_its_register() {
             end: End::Back,
         },
         Ins::ArraySlice {
-            dst: MaybeHit::new(Some(dst.reg)),
+            dst: MaybeHit::new(Some(dst.0)),
             src: whole,
-            start: n,
-            end: Src(r(4)),
+            start: n.into(),
+            end: Src(r(4)).into(),
             miss: pc(3),
         },
         Ins::ArraySlice {
             dst: MaybeHit::new(None),
             src: whole,
-            start: n,
-            end: n,
+            start: n.into(),
+            end: n.into(),
             miss: pc(3),
         },
         Ins::ArrayWide {
@@ -1839,13 +1878,13 @@ fn what_an_instruction_takes_leaves_its_register() {
         },
         Ins::ArrayUncons {
             head: MaybeHit::new(Some(r(7))),
-            tail: Hit::fresh(dst.reg),
+            tail: Hit(dst.0),
             src: whole,
             miss: pc(3),
         },
         Ins::ArrayUncons {
             head: MaybeHit::new(None),
-            tail: Hit::fresh(dst.reg),
+            tail: Hit(dst.0),
             src: whole,
             miss: pc(3),
         },
@@ -1856,23 +1895,23 @@ fn what_an_instruction_takes_leaves_its_register() {
             miss: pc(3),
         },
         Ins::ArraySet {
-            dst: Hit::fresh(dst.reg),
+            dst: Hit(dst.0),
             src: whole,
-            index: n,
+            index: n.into(),
             value,
             miss: pc(3),
         },
         Ins::ArraySet {
-            dst: Hit::fresh(dst.reg),
+            dst: Hit(dst.0),
             src: whole,
-            index: n,
+            index: n.into(),
             value: Arg::shared(r(2)),
             miss: pc(3),
         },
         Ins::ArraySet {
-            dst: Hit::fresh(dst.reg),
+            dst: Hit(dst.0),
             src: Arg::shared(r(0)),
-            index: n,
+            index: n.into(),
             value,
             miss: pc(3),
         },
@@ -1897,28 +1936,17 @@ fn what_an_instruction_takes_leaves_its_register() {
         Ins::MapDelete {
             dst,
             map: whole,
-            key: n,
+            key: n.into(),
         },
         Ins::MapDelete {
             dst,
             map: Arg::shared(r(0)),
-            key: n,
+            key: n.into(),
         },
-        Ins::Call1 {
-            dst: dst.into(),
-            own,
-            to,
-            a,
-        },
-        Ins::Call2 {
-            dst: dst.into(),
-            own,
-            to,
-            a,
-            b,
-        },
+        Ins::Call1 { dst, own, to, a },
+        Ins::Call2 { dst, own, to, a, b },
         Ins::Call3 {
-            dst: dst.into(),
+            dst,
             own,
             to,
             a,
@@ -1926,25 +1954,15 @@ fn what_an_instruction_takes_leaves_its_register() {
             c,
         },
         Ins::Call1Share {
-            dst: dst.into(),
+            dst,
             own,
             to,
             a: whole,
         },
-        Ins::CallWide {
-            dst: dst.into(),
-            own,
-            to,
-            args,
-        },
-        Ins::CallSelfWide {
-            dst: dst.into(),
-            own,
-            to,
-            args,
-        },
+        Ins::CallWide { dst, own, to, args },
+        Ins::CallSelfWide { dst, own, to, args },
         Ins::CallValueWide {
-            dst: dst.into(),
+            dst,
             callee,
             own,
             args,
@@ -1958,33 +1976,19 @@ fn what_an_instruction_takes_leaves_its_register() {
         });
         let args = three;
         let mut calls = [
-            Ins::Call2Share {
-                dst: dst.into(),
-                own,
-                to,
-                a,
-                b,
-            },
+            Ins::Call2Share { dst, own, to, a, b },
             Ins::Call3Share {
-                dst: dst.into(),
+                dst,
                 own,
                 to,
                 a,
                 b,
                 c,
             },
-            Ins::Call {
-                own,
-                to,
-                args: Fill::new(dst, args),
-            },
-            Ins::CallSelf {
-                own,
-                to,
-                args: Fill::new(dst, args),
-            },
+            Ins::Call { own, to, dst, args },
+            Ins::CallSelf { own, to, dst, args },
             Ins::CallValue {
-                dst: dst.into(),
+                dst,
                 callee,
                 own,
                 args,
@@ -2014,7 +2018,7 @@ fn what_an_instruction_takes_leaves_its_register() {
             // The caller goes on to the instruction, and a callee stops.
             let body = vec![
                 Ins::JumpUnlessInt {
-                    src: Src(r(4)),
+                    src: Src(r(4)).into(),
                     n: 1,
                     to: pc(2),
                 },
@@ -2069,17 +2073,13 @@ fn what_an_instruction_takes_leaves_its_register() {
                     if role == "Take" || role == "Pass { moved: true }" {
                         took += 1;
                         let still = missed && was.as_cell().is_some();
-                        assert_eq!(left.as_cell().is_some(), still, "{what}: {reg:?}");
+                        assert_eq!(held_cell(left).is_some(), still, "{what}: {reg:?}");
                     }
                 });
                 ran += 1;
                 jumped += usize::from(missed);
                 assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{what}");
-                let frames = m.stack.len().min(WINDOW);
-                for v in &mut m.stack[2..frames] {
-                    let v = std::mem::replace(v, Value::NIL);
-                    m.rest.release(v).expect("every count is right");
-                }
+                assert_eq!(emptied(m), Ok(()), "{what}");
                 for v in std::mem::take(&mut m.rest.globals) {
                     m.rest.release(v).expect("every count is right");
                 }
@@ -2095,12 +2095,11 @@ fn what_an_instruction_takes_leaves_its_register() {
 /// enter the callee with fewer, or with none.
 #[test]
 fn a_tail_call_with_too_many_arguments_stops() {
-    let (callee, own) = (Arg::shared(r(1)), Room(7));
+    let callee = Arg::shared(r(1));
     let call = Ins::TailCallValueWide {
         callee,
         args: crate::code::ArgList(0),
         gone: Default::default(),
-        own,
     };
     for (n, stops) in [(MAX_PARAMS, false), (MAX_PARAMS + 1, true)] {
         let lists = Lists {
@@ -2113,7 +2112,7 @@ fn a_tail_call_with_too_many_arguments_stops() {
         // The callee finds its second argument to be a number and returns.
         let body = vec![
             Ins::JumpUnlessInt {
-                src: Src(r(1)),
+                src: Src(r(1)).into(),
                 n: 8,
                 to: pc(2),
             },
@@ -2126,7 +2125,7 @@ fn a_tail_call_with_too_many_arguments_stops() {
             registers[usize::from(r(0).0)] = Value::int(8).expect("small");
             registers[usize::from(r(1).0)] = Value::func(FuncIdx(0));
             m.rest.runs(code);
-            let at = started(m, Link::new(0, Room(0), Dst::fresh(RESULT).into()));
+            let at = started(m, Link::new(0, Room(0), Dst(RESULT)));
             m.stack[2..WINDOW].copy_from_slice(&registers[2..]);
             let got = m.goes_on(at).map(Value::bits);
             let want = if stops {
@@ -2148,23 +2147,25 @@ fn a_range_that_is_taken_leaves_its_register() {
             int(0, 1),
             int(1, 9),
             Ins::Range {
-                dst: Dst::fresh(r(2)),
-                start: Src(r(0)),
-                end: Src(r(1)),
+                dst: Dst(r(2)),
+                start: Src(r(0)).into(),
+                end: Src(r(1)).into(),
             },
             Ins::ArrayUncons {
                 head: MaybeHit::new(None),
-                tail: Hit::fresh(r(3)),
+                tail: Hit(r(3)),
                 src: Arg { reg: r(2), moved },
-                miss: pc(5),
+                miss: pc(6),
             },
             Ins::Audit,
-            ret(2),
+            ret(if moved { 3 } else { 2 }),
+            Ins::Bad { why: WhyId(0) },
         ];
         after(5, body, |m, got| {
             let left = got.expect("it returns");
             let range = range_ends(m, left);
-            assert_eq!(range, (!moved).then_some((1, 9)));
+            assert_eq!(range, Some(if moved { (2, 9) } else { (1, 9) }));
+            assert_eq!(held_cell(m.stack[usize::from(r(2).0)]), None);
             assert_eq!(m.rest.release(left), Ok(()));
             assert_eq!(m.rest.heap.live(), 0);
         });
@@ -2389,11 +2390,11 @@ fn a_constant_that_is_not_there_stops_the_run() {
             assert_eq!(got.err(), Some(Stop::broken(Broken::NoPlace)), "{ins:?}");
         });
     }
-    let (dst, a) = (Dst::fresh(r(0)), Src(r(0)));
+    let (dst, a) = (Dst(r(0)), Src(r(0)));
     for lit in [1000, 1 << 32 | 1000].map(Lit::from_bits) {
         let v = Value::frozen(lit);
         let size = Ins::Bits {
-            dst,
+            dst: dst.into(),
             op: BitsOp::BitSize,
             args: Joins::looking(&[r(0)]).expect("one"),
         };
@@ -2402,7 +2403,7 @@ fn a_constant_that_is_not_there_stops_the_run() {
             assert_eq!(got.err(), Some(stop), "{v:?}");
         });
         let print = Ins::Print {
-            dst,
+            dst: dst.into(),
             a,
             newline: crate::code::Newline(false),
         };
@@ -2420,7 +2421,7 @@ fn a_constant_that_is_not_there_stops_the_run() {
 /// value of some kind stops at one, and says so.
 #[test]
 fn a_literal_is_taken_for_nothing_else() {
-    let (dst, src, a) = (Dst::fresh(r(1)), Src(r(0)), Src(r(0)));
+    let (dst, src, a) = (Dst(r(1)), Src(r(0)), Src(r(0)));
     let (_, lits) = literals();
     for lit in lits {
         let v = Value::frozen(lit);
@@ -2439,7 +2440,7 @@ fn a_literal_is_taken_for_nothing_else() {
                 no_int(),
             ),
             (Ins::IntNeg { dst, a: a.into() }, no_int()),
-            (Ins::Neg { dst, a }, no_int()),
+            (Ins::Neg { dst: dst.into(), a }, no_int()),
             (Ins::FloatAdd { dst, a, b: a }, no_float()),
             (Ins::FloatNeg { dst, a }, no_float()),
             (
@@ -2453,8 +2454,8 @@ fn a_literal_is_taken_for_nothing_else() {
             (
                 Ins::Range {
                     dst,
-                    start: a,
-                    end: a,
+                    start: a.into(),
+                    end: a.into(),
                 },
                 Stop::broken(Broken::RangeEnd(view)),
             ),
@@ -2463,21 +2464,24 @@ fn a_literal_is_taken_for_nothing_else() {
                 Stop::broken(Broken::NoField { index: 0 }),
             ),
             (
-                Ins::ArrayLen { dst, src },
+                Ins::ArrayLen {
+                    dst: dst.into(),
+                    src,
+                },
                 Stop::broken(Broken::NotAnArray(view)),
             ),
             (
                 Ins::MapGet {
-                    dst: MaybeHit::new(Some(r(1))),
+                    dst: MaybeAnyHit::new(Some(r(1))),
                     map: src,
-                    key: src,
+                    key: src.into(),
                     miss: pc(3),
                 },
                 Stop::broken(Broken::NotAMap(view)),
             ),
             (
                 Ins::CallValue {
-                    dst: dst.into(),
+                    dst,
                     callee: Arg::shared(r(0)),
                     own: Room(7),
                     args,
@@ -2528,8 +2532,8 @@ fn a_shown_number_is_its_text() {
     ];
     let shown = |moved| {
         let a = Shared(r(0));
-        let dst = Dst::fresh(r(1));
-        vec![Ins::ToString { dst, a }, moved, ret(1)]
+        let dst = Dst(r(1));
+        vec![Ins::ToString { dst: dst.into(), a }, moved, ret(1)]
     };
     for (v, text) in cases {
         let mut body = shown(Ins::Audit);
@@ -2565,7 +2569,7 @@ fn a_join_makes_one_cell_and_takes_nothing() {
     let joined = |dst: u8, regs: &[u8]| {
         let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
         Ins::Concat {
-            dst: Dst::fresh(r(dst)),
+            dst: Dst(r(dst)).into(),
             parts: Joins::looking(&regs).expect("a few"),
         }
     };
@@ -2628,8 +2632,17 @@ fn a_plus_of_any_type_joins_two_strings_alone() {
     let sum = |a: u8, b: u8| {
         let op = crate::ops::NumOp::Arith(Arith::Add);
         let (a, b) = (Src(r(a)), Src(r(b)));
-        let dst = Dst::fresh(r(1));
-        vec![int(2, 7), Ins::Num { dst, op, a, b }, ret(1)]
+        let dst = Dst(r(1));
+        vec![
+            int(2, 7),
+            Ins::Num {
+                dst: dst.into(),
+                op,
+                a,
+                b,
+            },
+            ret(1),
+        ]
     };
     let a_string = |heap: &mut Heap| Some(Value::cell(heap.string(b"ab").expect("room")));
     after_given(5, sum(0, 0), a_string, |m, got| {
@@ -2652,11 +2665,11 @@ fn a_literal_string_is_a_string() {
     let (_, [string, binary, _]) = literals();
     let [new, bits] = [string, binary].map(Value::frozen);
     let joined = |regs: &[Reg]| Ins::Concat {
-        dst: Dst::fresh(r(1)),
+        dst: Dst(r(1)).into(),
         parts: Joins::looking(regs).expect("a few"),
     };
     let shown = |n: u8| Ins::ToString {
-        dst: Dst::fresh(r(1)),
+        dst: Dst(r(1)).into(),
         a: Shared(r(n)),
     };
     // A literal joined with itself and with what it was joined to.
@@ -2691,7 +2704,7 @@ fn a_literal_string_is_a_string() {
     });
     // From register to global and back, over itself and dropped.
     let moved = |n, to, moved| Ins::Move {
-        dst: Dst::fresh(r(to)),
+        dst: Dst(r(to)),
         src: Arg { reg: r(n), moved },
     };
     let slot = GlobalSlot(0);
@@ -2713,7 +2726,7 @@ fn a_literal_string_is_a_string() {
         drop_of(2),
         Ins::Audit,
         Ins::GetGlobal {
-            dst: Dst::fresh(r(3)),
+            dst: Dst(r(3)),
             slot,
         },
         Ins::Audit,
@@ -2789,11 +2802,11 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
     // global it finds set.
     let first = [
         Ins::GetGlobal {
-            dst: Dst::fresh(r(1)),
+            dst: Dst(r(1)),
             slot: GlobalSlot(0),
         },
         Ins::JumpUnlessInt {
-            src: Src(r(1)),
+            src: Src(r(1)).into(),
             n: 1,
             to: pc(3),
         },
@@ -2806,13 +2819,13 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
     ];
     let calls = [
         Ins::CallWide {
-            dst: Dst::fresh(r(2)).into(),
+            dst: Dst(r(2)),
             to,
             args: list,
             own,
         },
         Ins::CallSelfWide {
-            dst: Dst::fresh(r(2)).into(),
+            dst: Dst(r(2)),
             to,
             args: list,
             own,
@@ -2833,12 +2846,12 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
 /// or takes another number of arguments stops and says so.
 #[test]
 fn a_call_of_a_value_that_cannot_be_called_so_stops() {
-    let (dst, callee, own) = (Dst::fresh(r(2)), Arg::shared(r(1)), Room(7));
+    let (dst, callee, own) = (Dst(r(2)), Arg::shared(r(1)), Room(7));
     let args = |n: u8| Args::new(&shared(&vec![r(0); usize::from(n)])).expect("a few");
     let call = |f: Value, n: u8| {
         let calls = [
             Ins::CallValue {
-                dst: dst.into(),
+                dst,
                 callee,
                 args: args(n),
                 own,
@@ -2847,7 +2860,6 @@ fn a_call_of_a_value_that_cannot_be_called_so_stops() {
                 callee,
                 args: args(n),
                 gone: Default::default(),
-                own,
             },
         ];
         let stops = calls.map(|call| {
@@ -2888,7 +2900,7 @@ fn a_write(index: i64, moved: bool, value_moved: bool, after_miss: u8) -> Vec<In
         int(2, 7),
         int(3, index),
         Ins::ToString {
-            dst: Dst::fresh(r(4)),
+            dst: Dst(r(4)).into(),
             a: Shared(r(2)),
         },
         write(3, 4, moved, value_moved, 7),
@@ -2902,9 +2914,9 @@ fn a_write(index: i64, moved: bool, value_moved: bool, after_miss: u8) -> Vec<In
 /// `index`, or the run continues at `miss`.
 fn write(index: u8, value: u8, moved: bool, value_moved: bool, miss: u32) -> Ins<Reg> {
     Ins::ArraySet {
-        dst: Hit::fresh(r(2)),
+        dst: Hit(r(2)),
         src: Arg { reg: r(1), moved },
-        index: Src(r(index)),
+        index: Src(r(index)).into(),
         value: Arg {
             reg: r(value),
             moved: value_moved,
@@ -3027,9 +3039,9 @@ fn a_write_to_a_range(index: i64, moved: bool, from: u8) -> Vec<Ins<Reg>> {
         int(0, 2),
         int(4, 6),
         Ins::Range {
-            dst: Dst::fresh(r(1)),
-            start: Src(r(0)),
-            end: Src(r(4)),
+            dst: Dst(r(1)),
+            start: Src(r(0)).into(),
+            end: Src(r(4)).into(),
         },
         int(3, index),
         int(4, -1),
@@ -3161,13 +3173,11 @@ fn a_run_that_leaves_the_code_stops() {
         assert_eq!(stopped, Err(Stop::broken(Broken::RanPastEnd { func })));
     });
     on_a_machine(|m| {
-        let at = started(m, Link::new(0, Room(9), Dst::fresh(RESULT).into()));
+        let at = started(m, Link::new(0, Room(9), Dst(RESULT)));
         let got = m.goes_on(at).map(|v| v.bits());
         assert_eq!(got, Err(Stop::broken(Broken::NoWindow)));
     });
-    let depth = Ins::StackDepth {
-        dst: Dst::fresh(r(1)),
-    };
+    let depth = Ins::StackDepth { dst: Dst(r(1)) };
     let halt = Ins::Halt { src: Taken(r(1)) };
     let code = function(0, 5, vec![depth, halt]);
     for (below, want) in [
@@ -3176,7 +3186,7 @@ fn a_run_that_leaves_the_code_stops() {
     ] {
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
         let mut m = Machine::new(code, &mut host);
-        let at = started(&mut m, Link::new(0, Room(below), Dst::fresh(RESULT).into()));
+        let at = started(&mut m, Link::new(0, Room(below), Dst(RESULT)));
         assert_eq!(m.goes_on(at).map(|v| v.bits()), want, "{below}");
     }
 }
@@ -3184,10 +3194,9 @@ fn a_run_that_leaves_the_code_stops() {
 /// Start a frame at the bottom of `m`'s stack, which returns where `link`
 /// says, and give where to run it from.
 fn started(m: &mut Machine<'_, '_>, link: Link) -> At {
+    m.start_with_nils();
     m.grow(0).expect("room");
-    window::<true>(&mut m.stack, 0)
-        .expect("a window")
-        .start(link);
+    window(&mut m.stack, 0).expect("a window").start(link);
     At {
         pc: START as usize,
         base: 0,
@@ -3224,14 +3233,13 @@ fn call(m: &mut Machine<'_, '_>, code: &'static Checked, args: &[Value]) -> Resu
     got
 }
 
-/// Give up what the frame at the bottom of the stack holds.
+/// Give up what the stack holds.
 fn emptied(m: &mut Machine<'_, '_>) -> Result<(), DeadCell> {
-    let mut win = window::<true>(&mut m.stack, 0).expect("a window");
-    win.leave(
-        &mut m.rest.heap,
-        &crate::code::Gone::default(),
-        Room(7).last(),
-    )
+    for slot in &mut m.stack {
+        let held = held_cell(std::mem::replace(slot, Value::NIL));
+        held.map_or(Ok(()), |cell| m.rest.heap.release(cell))?;
+    }
+    Ok(())
 }
 
 /// What an instruction's answer should be, when the operands are numbers.
@@ -3262,7 +3270,7 @@ fn is(m: &mut Machine<'_, '_>, got: Result<Value, Stop>, want: &Answer, what: &d
 macro_rules! of_pairs {
     ([] $($name:ident $op:path),*) => {
         |dst: u8| vec![$((
-            Ins::$name { dst: Dst::fresh(r(dst)), a: Src(r(0)).into(), b: Src(r(1)).into() },
+            Ins::$name { dst: Dst(r(dst)), a: Src(r(0)).into(), b: Src(r(1)).into() },
             $op,
         )),*]
     };
@@ -3270,7 +3278,7 @@ macro_rules! of_pairs {
 macro_rules! with_constant {
     ([] $($name:ident $op:path),*) => {
         |k, dst: u8| vec![$((
-            Ins::$name { dst: Dst::fresh(r(dst)), a: Src(r(0)).into(), k },
+            Ins::$name { dst: Dst(r(dst)), a: Src(r(0)).into(), k },
             $op,
         )),*]
     };
@@ -3278,7 +3286,7 @@ macro_rules! with_constant {
 macro_rules! compare_pairs {
     ([] $($name:ident $jump:ident $op:path),*) => {
         |dst: u8| vec![$((
-            Ins::$name { dst: Dst::fresh(r(dst)), a: Src(r(0)).into(), b: Src(r(1)).into() },
+            Ins::$name { dst: Dst(r(dst)), a: Src(r(0)).into(), b: Src(r(1)).into() },
             Ins::$jump { a: Src(r(0)).into(), b: Src(r(1)).into(), to: pc(3) },
             $op,
         )),*]
@@ -3287,7 +3295,7 @@ macro_rules! compare_pairs {
 macro_rules! compare_with_constant {
     ([] $($name:ident $jump:ident $op:path),*) => {
         |k, dst: u8| vec![$((
-            Ins::$name { dst: Dst::fresh(r(dst)), a: Src(r(0)).into(), k },
+            Ins::$name { dst: Dst(r(dst)), a: Src(r(0)).into(), k },
             Ins::$jump { a: Src(r(0)).into(), k, to: pc(3) },
             $op,
         )),*]
@@ -3431,7 +3439,7 @@ fn int_instructions_agree(xs: &[BigInt], pairs: &[(BigInt, BigInt)]) {
         }
         for dst in OVER_ONE {
             let neg = Ins::IntNeg {
-                dst: Dst::fresh(r(dst)),
+                dst: Dst(r(dst)),
                 a: Src(r(0)).into(),
             };
             let body = stores(neg, dst);
@@ -3569,7 +3577,7 @@ fn float_instructions_are_right_at_every_edge() {
         }
         for dst in OVER_ONE {
             let neg = Ins::FloatNeg {
-                dst: Dst::fresh(r(dst)),
+                dst: Dst(r(dst)),
                 a: Src(r(0)),
             };
             let body = stores(neg, dst);
@@ -3588,7 +3596,7 @@ fn an_int_of_any_size_becomes_a_float() {
     on_a_machine(|m| {
         let into = |dst: u8| {
             let from_int = Ins::FloatFromInt {
-                dst: Dst::fresh(r(dst)),
+                dst: Dst(r(dst)),
                 a: Src(r(0)).into(),
             };
             stores(from_int, dst)
@@ -3711,7 +3719,7 @@ fn every_operator_instruction_stops_on_an_operand_of_the_wrong_kind() {
         for (stored, jump, _) in int_compare_k!(compare_with_constant)(small, 2) {
             ints.extend([(stores(stored, 2), 1), (falls_through(jump), 1)]);
         }
-        let (dst, a) = (Dst::fresh(r(2)), Src(r(0)));
+        let (dst, a) = (Dst(r(2)), Src(r(0)));
         ints.push((stores(Ins::IntNeg { dst, a: a.into() }, 2), 1));
         ints.push((stores(Ins::FloatFromInt { dst, a: a.into() }, 2), 1));
         assert_eq!(ints.len(), 5 + 5 + 1 + 8 + 12 + 2);
@@ -3780,7 +3788,7 @@ fn an_int_answer_with_no_room_stops_and_keeps_its_operands() {
         let (one, big) = (BigInt::from(1), BigInt::from(3) << 200);
         let k = SmallInt::new(1).expect("small");
         for over in OVER_TWO {
-            let (dst, a, b) = (Dst::fresh(r(over)), Src(r(0)), Src(r(1)));
+            let (dst, a, b) = (Dst(r(over)), Src(r(0)), Src(r(1)));
             finds_the_heap_full(
                 m,
                 Ins::IntAdd {
@@ -3813,7 +3821,7 @@ fn an_int_answer_with_no_room_stops_and_keeps_its_operands() {
             );
         }
         for over in OVER_ONE {
-            let (dst, a) = (Dst::fresh(r(over)), Src(r(0)));
+            let (dst, a) = (Dst(r(over)), Src(r(0)));
             for n in [&top, &big] {
                 finds_the_heap_full(
                     m,
@@ -3963,11 +3971,14 @@ fn on_a_stack_of(code: &'static Checked, limit: usize) -> (Result<(), Stop>, usi
     let len = m.stack.len();
     let ended = match ended {
         Ok(ended) => {
-            assert!(no_cell_on(&m.stack), "a frame's registers outlived it");
+            assert!(ended_on(&m.stack), "a frame's registers outlived it");
             m.finish(ended, Audit::AtEnd)
         }
         Err(stop) => {
-            assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{stop:?}");
+            // Only a debug build tells what a call took that then had no room.
+            if POISONS {
+                assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{stop:?}");
+            }
             Err(stop.into())
         }
     };
@@ -4074,7 +4085,7 @@ fn a_stack_past_its_limit_is_full() {
             assert_eq!(m.grow(base), Ok(Grown::HadRoom), "{base}");
         }
         assert_eq!(m.stack.len(), 1000);
-        assert!(no_cell_on(&m.stack));
+        assert!(ended_on(&m.stack));
     });
 }
 
@@ -4227,11 +4238,11 @@ fn runs_twice(reads: ReadsClosure, first: &[Ins<Reg>], second: &[Ins<Reg>]) -> &
     let until = u32::try_from(second.len()).expect("a short function");
     let told_apart = [
         Ins::GetGlobal {
-            dst: Dst::fresh(r(1)),
+            dst: Dst(r(1)),
             slot: GlobalSlot(0),
         },
         Ins::JumpUnlessInt {
-            src: Src(r(1)),
+            src: Src(r(1)).into(),
             n: 1,
             to: pc(2 + until),
         },
@@ -4250,20 +4261,20 @@ fn runs_twice(reads: ReadsClosure, first: &[Ins<Reg>], second: &[Ins<Reg>]) -> &
 /// The calls of the value in `r0`, each of which passes it to itself and leaves
 /// its result in `r2`, when it is one that comes back.
 fn calls_of_a_value() -> [Ins<Reg>; 4] {
-    let (dst, callee, own) = (Dst::fresh(r(2)), Arg::shared(r(0)), Room(7));
+    let (dst, callee, own) = (Dst(r(2)), Arg::shared(r(0)), Room(7));
     let (args, list) = (
         Args::new(&shared(&[r(0)])).expect("one"),
         crate::code::ArgList(2),
     );
     [
         Ins::CallValue {
-            dst: dst.into(),
+            dst,
             callee,
             own,
             args,
         },
         Ins::CallValueWide {
-            dst: dst.into(),
+            dst,
             callee,
             own,
             args: list,
@@ -4272,31 +4283,27 @@ fn calls_of_a_value() -> [Ins<Reg>; 4] {
             callee,
             args,
             gone: Default::default(),
-            own,
         },
         Ins::TailCallValueWide {
             callee,
             args: list,
             gone: Default::default(),
-            own,
         },
     ]
 }
 
 /// The return of a function that reads `reads` of its closure.
 fn back(reads: ReadsClosure, src: u8) -> Ins<Reg> {
-    let (src, last) = (Taken(r(src)), Room(7).last());
+    let src = Taken(r(src));
     if reads.keeps() {
         Ins::RetClosure {
             src,
             gone: Default::default(),
-            last,
         }
     } else {
         Ins::Ret {
             src,
             gone: Default::default(),
-            last,
         }
     }
 }
@@ -4328,7 +4335,7 @@ fn a_frame_holds_its_closure_when_its_function_keeps_it() {
     let all = [ReadsClosure::Nothing, ReadsClosure::Captures];
     for reads in all {
         for call in calls_of_a_value() {
-            let dst = Dst::fresh(r(3));
+            let dst = Dst(r(3));
             let itself = match reads {
                 ReadsClosure::Captures => Ins::GetSelf { dst },
                 ReadsClosure::Nothing => Ins::Const {
@@ -4348,7 +4355,7 @@ fn a_frame_holds_its_closure_when_its_function_keeps_it() {
                     Value::func(FuncIdx(0))
                 };
                 assert_eq!(v.bits(), want.bits(), "{call:?} {reads:?}");
-                assert!(no_cell_on(&m.stack));
+                assert!(ended_on(&m.stack));
                 assert_eq!(m.rest.release(v), Ok(()));
                 assert_eq!(m.rest.heap.live(), 0, "{call:?} {reads:?}");
             });
@@ -4367,15 +4374,17 @@ fn a_call_takes_the_value_that_it_calls() {
             let mut m = Machine::new(code, &mut host);
             m.grow(0).expect("room");
             let closure = closure_over(&mut m.rest.heap, &[Value::NIL]);
-            let mut win = window::<true>(&mut m.stack, 0).expect("a window");
+            let mut win = window(&mut m.stack, 0).expect("a window");
             win.run_as(closure);
             let callee = Arg {
                 reg: CLOSURE,
                 moved,
             };
             let (_, runs_as) = m.rest.callee(win.lend(), callee, 1).expect("it is called");
-            let left = win.get(CLOSURE).as_cell().is_some();
-            assert_eq!(left, !moved, "{reads:?}");
+            let left = !moved;
+            if POISONS {
+                assert_eq!(held_cell(win.get(CLOSURE)).is_some(), left, "{reads:?}");
+            }
             let kept = runs_as.as_cell().is_some();
             assert_eq!(kept, reads.keeps(), "{moved}");
             let holders = usize::from(left) + usize::from(kept);
@@ -4407,7 +4416,7 @@ fn a_read_of_a_capture_that_is_not_there_stops() {
         };
         for call in calls_of_a_value() {
             let read = Ins::GetCapture {
-                dst: Dst::fresh(r(3)),
+                dst: Dst(r(3)),
                 index,
             };
             let code = runs_twice(reads, &[call, back(reads, 2)], &[read, back(reads, 3)]);
@@ -4466,6 +4475,12 @@ impl Maker {
     fn regs(&self) -> Vec<Reg> {
         self.given.iter().map(|a| a.reg).collect()
     }
+
+    /// Whether the loader would have it write `dst`: no operand is there, or one that it takes.
+    fn may_be(&self, dst: Reg) -> bool {
+        let mut there = self.given.iter().filter(|a| a.reg == dst).peekable();
+        there.peek().is_none() || there.any(|a| a.moved)
+    }
 }
 
 /// A program's constructors, where the one of each number of fields is at that
@@ -4488,7 +4503,7 @@ fn as_wide_as_you_like() -> (Ctors, Vec<Ctor>) {
 /// it.
 fn makers(dst: Reg, regs: &[Reg]) -> Vec<Maker> {
     let n = regs.len();
-    let dst = Dst::fresh(dst);
+    let dst = Dst(dst);
     let func = FuncIdx(0);
     let mut made = Vec::new();
     let mut add = |ins: Ins<Reg>, kind, given: &[Arg<Reg>]| {
@@ -4542,14 +4557,12 @@ fn makers(dst: Reg, regs: &[Reg]) -> Vec<Maker> {
             captures,
         };
         add(closure, Kind::Closure, &given);
-        let few = Args::new(&given).map(|fields| Ins::Ctor {
-            ctor,
-            fields: Fill::new(dst, fields),
-        });
+        let few = Args::new(&given).map(|fields| Ins::Ctor { ctor, dst, fields });
         let tuple = Args::new(&given).map(|elements| Ins::Tuple { dst, elements });
         let closure = Args::new(&given).map(|captures| Ins::Closure {
             func,
-            captures: Fill::new(dst, captures),
+            dst,
+            captures,
         });
         let elements = crate::code::ArgList(0);
         let array = Args::new(&given).map(|elements| Ins::Array { dst, elements });
@@ -4602,24 +4615,20 @@ fn operand_registers(n: usize) -> Vec<Vec<Reg>> {
 }
 
 /// Give registers `regs` a value each, every other one a new cell and the rest
-/// numbers, and `dst` a cell of its own when it is none of them. Gives what
-/// each register of the frame then holds.
-fn hold(m: &mut Machine<'_, '_>, regs: &[Reg], dst: Reg, cells: bool) -> Vec<Value> {
+/// numbers. Gives what each register of the frame then holds, where the others hold what
+/// nothing may read.
+fn hold(m: &mut Machine<'_, '_>, regs: &[Reg], cells: bool) -> Vec<Value> {
     let heap = &mut m.rest.heap;
-    let mut registers = vec![Value::NIL; WINDOW];
+    let mut registers = vec![Value::POISON; WINDOW];
     for (i, reg) in (0..).zip(regs) {
         let held = &mut registers[usize::from(reg.0)];
-        if held.bits() == Value::NIL.bits() {
+        if held.bits() == Value::POISON.bits() {
             *held = if cells && i % 2 == 0 {
                 Value::cell(heap.owner(12, i))
             } else {
                 Value::int(1000 + i64::from(reg.0)).expect("small")
             };
         }
-    }
-    if cells && !regs.contains(&dst) {
-        let old = heap.owner(12, 77);
-        registers[usize::from(dst.0)] = Value::cell(old);
     }
     registers
 }
@@ -4628,22 +4637,80 @@ fn hold(m: &mut Machine<'_, '_>, regs: &[Reg], dst: Reg, cells: bool) -> Vec<Val
 /// it stopped with.
 fn run_with(m: &mut Machine<'_, '_>, code: &'static Checked, registers: &[Value]) -> Stop {
     m.rest.runs(code);
-    let at = started(m, Link::new(0, Room(0), Dst::fresh(RESULT).into()));
+    let at = started(m, Link::new(0, Room(0), Dst(RESULT)));
     let held = usize::from(FIRST.0)..WINDOW;
     m.stack[held.clone()].copy_from_slice(&registers[held]);
-    match m.goes_on(at) {
+    let stop = match m.go_on(at) {
         Ok(v) => panic!("it returned {v:?}"),
-        Err(stop) => stop,
+        Err(stopped) => stopped.stop,
+    };
+    // Where the instruction in front did all it does, and did not jump.
+    if stop == Stop::broken(Broken::NoArm)
+        && let Some(end) = code.ins.iter().skip(at.pc).position(stops)
+    {
+        let pc = at.pc + end - 1;
+        forget_taken(&mut m.stack, At { pc, ..at }, code, true);
+    }
+    stop
+}
+
+fn stops(ins: &Ins<Reg>) -> bool {
+    matches!(ins, Ins::Bad { .. })
+}
+
+/// [`forget_taken`], for the one instruction of `code`, which stopped when it had done all else.
+fn forget_all_but_its_end(m: &mut Machine<'_, '_>, code: &Code) {
+    let at = At {
+        pc: START as usize,
+        base: 0,
+    };
+    forget_taken(&mut m.stack, at, code, true);
+}
+
+/// The same of each of `regs`, which an instruction that stopped had taken from.
+fn forget(m: &mut Machine<'_, '_>, regs: &[Reg]) {
+    for r in regs {
+        let slot = &mut m.stack[usize::from(r.0)];
+        if !POISONS && slot.as_cell().is_some() {
+            *slot = Value::POISON;
+        }
+    }
+}
+
+/// Have the registers that the instruction at `at` took from, or gave up, hold what a debug build
+/// has there already, so that a test can tell them from those that hold something. It has written
+/// what it writes when it `wrote`.
+fn forget_taken(stack: &mut [Value], at: At, code: &Code, wrote: bool) {
+    if POISONS {
+        return;
+    }
+    let (mut taken, mut written) = (RegSet::default(), RegSet::default());
+    code.ins[at.pc].operands(&code.lists, &mut |r, role| {
+        if role.gives_away() {
+            taken.add(r);
+        } else if role.writes() && wrote {
+            written.add(r);
+        }
+    });
+    let mut taken = taken.without(&written);
+    let mut win = window(stack, at.base).expect("a window");
+    while let Some(r) = taken.take_highest() {
+        if win.get(r).as_cell().is_some() {
+            win.set(r, Value::POISON);
+        }
     }
 }
 
 /// What a run of `maker` is to leave in the registers but `dst`, which held
-/// `registers`: those that were handed on with their reference hold nothing.
+/// `registers`: those that a cell was taken from hold what nothing may read.
 fn left_in(maker: &Maker, registers: &[Value]) -> Vec<u64> {
     let mut left: Vec<u64> = registers.iter().map(|v| v.bits()).collect();
     let taken = maker.given.iter().filter(|a| a.moved).map(|a| a.reg);
     for reg in taken {
-        left[usize::from(reg.0)] = Value::NIL.bits();
+        let reg = usize::from(reg.0);
+        if registers[reg].as_cell().is_some() {
+            left[reg] = Value::POISON.bits();
+        }
     }
     left
 }
@@ -4665,7 +4732,7 @@ fn makes(
         m.rest.globals = (0..beside)
             .map(|_| Value::cell(m.rest.heap.tuple(&[]).expect("room")))
             .collect();
-        let registers = hold(m, &maker.regs(), dst, cells);
+        let registers = hold(m, &maker.regs(), cells);
         let space = freed.then(|| a_freed_cell(&mut m.rest.heap, maker.holds()));
         let made = m.rest.heap.made();
         let stop = run_with(m, code, &registers);
@@ -4725,13 +4792,7 @@ fn is_made(m: &Machine<'_, '_>, maker: &Maker, dst: Reg, registers: &[Value], wh
 /// Give up everything the registers and the globals hold, which is everything
 /// there is.
 fn all_given_up(m: &mut Machine<'_, '_>) {
-    let mut win = window::<true>(&mut m.stack, 0).expect("a window");
-    win.leave(
-        &mut m.rest.heap,
-        &crate::code::Gone::default(),
-        Room(256).last(),
-    )
-    .expect("every count is right");
+    assert_eq!(emptied(m), Ok(()));
     for v in std::mem::take(&mut m.rest.globals) {
         m.rest.release(v).expect("every count is right");
     }
@@ -4773,7 +4834,7 @@ fn every_instruction_that_makes_a_cell_makes_it_of_its_operands() {
                 let ends = [regs.first(), regs.last()];
                 let dsts = ends.into_iter().flatten().copied().chain([r(250)]);
                 for dst in dsts {
-                    for maker in makers(dst, &regs) {
+                    for maker in makers(dst, &regs).into_iter().filter(|m| m.may_be(dst)) {
                         ran.push(maker.ins.op().name());
                         let code = maker.code();
                         for cells in [false, true] {
@@ -4807,8 +4868,8 @@ fn a_cell_with_no_room_leaves_every_operand_as_it_was() {
                 let ends = [regs.first(), regs.last()];
                 let dsts = ends.into_iter().flatten().copied().chain([r(250)]);
                 for dst in dsts {
-                    for maker in makers(dst, &regs) {
-                        refuses(m, &maker, dst);
+                    for maker in makers(dst, &regs).into_iter().filter(|m| m.may_be(dst)) {
+                        refuses(m, &maker);
                     }
                 }
             }
@@ -4819,18 +4880,18 @@ fn a_cell_with_no_room_leaves_every_operand_as_it_was() {
 /// Run `maker` on a heap with less room than its cell needs, every amount of it
 /// for a short cell, and for a long one the amounts at each end, and check that
 /// it changed nothing.
-fn refuses(m: &mut Machine<'_, '_>, maker: &Maker, dst: Reg) {
+fn refuses(m: &mut Machine<'_, '_>, maker: &Maker) {
     let regs = maker.regs();
     let code = maker.code();
     let needs = words_of(maker.holds());
     m.rest.heap = Heap::default();
-    hold(m, &regs, dst, true);
+    hold(m, &regs, true);
     let held = m.rest.heap.words_used().max(1);
     let ends = |room: &usize| needs < 12 || *room < 4 || *room > needs - 5;
     for room in (0..needs).filter(ends) {
         let what = format!("{:?} in {room}", maker.ins);
         m.rest.heap = Heap::limited(held + room);
-        let registers = hold(m, &regs, dst, true);
+        let registers = hold(m, &regs, true);
         let before = (
             m.rest.heap.made(),
             m.rest.heap.live(),
@@ -5008,8 +5069,14 @@ fn openers(dsts: &[Option<Reg>]) -> Vec<Opener> {
 /// as far as there are registers, with the cell's own register first, last or
 /// not among them, all to one register, to two by turns, and with some of them
 /// going nowhere.
+/// `n` fields in as many registers, as far as there are any.
+fn in_registers(n: usize) -> Vec<Option<Reg>> {
+    let reg = |i: usize| u8::try_from(i).ok().filter(|i| *i < 240).map(r);
+    (0..n).map(reg).collect()
+}
+
 fn field_registers(n: usize) -> Vec<Vec<Option<Reg>>> {
-    let apart: Vec<_> = (0..n).map(|i| Some(r((i % 240) as u8))).collect();
+    let apart = in_registers(n);
     let with = |i: usize, dst: Option<Reg>| {
         let mut dsts = apart.clone();
         dsts[i] = dst;
@@ -5036,6 +5103,14 @@ fn field_registers(n: usize) -> Vec<Vec<Option<Reg>>> {
     both[n - 1] = Some(OPENED);
     all.push(both);
     all.push(apart);
+    // No instruction writes a register twice.
+    all.retain(|dsts| {
+        let mut regs: Vec<u8> = dsts.iter().flatten().map(|dst| dst.0).collect();
+        let len = regs.len();
+        regs.sort_unstable();
+        regs.dedup();
+        regs.len() == len
+    });
     all
 }
 
@@ -5045,7 +5120,8 @@ enum Else {
     Nothing,
     /// A global.
     Global,
-    /// The register that the first field with one goes to, and the last.
+    /// Nothing, but there is a stale word of it in the register that the first field with one
+    /// goes to, or the last.
     FirstDst,
     LastDst,
     /// So many that it is never counted again.
@@ -5056,7 +5132,7 @@ enum Else {
 
 /// A frame with a constructor in [`OPENED`] whose fields are cells and numbers by
 /// turns, every other cell held by a global too. Every register a field goes to
-/// holds a cell or a number. `beside` is who else holds the constructor. Gives
+/// holds what nothing may read. `beside` is who else holds the constructor. Gives
 /// the cell, its fields and what each register of the frame holds.
 fn to_open(
     m: &mut Machine<'_, '_>,
@@ -5081,19 +5157,7 @@ fn to_open(
     }
     let ctor = as_wide_as_you_like().1[n];
     let cell = heap.ctor(ctor, &fields).expect("room");
-    let mut registers = vec![Value::NIL; WINDOW];
-    for (i, dst) in opener.dsts.iter().enumerate() {
-        if let Some(dst) = dst {
-            let held = &mut registers[usize::from(dst.0)];
-            if held.bits() == Value::NIL.bits() && *dst != OPENED {
-                *held = if i % 2 == 0 {
-                    Value::cell(heap.owner(12, 77))
-                } else {
-                    Value::int(9).expect("small")
-                };
-            }
-        }
-    }
+    let mut registers = vec![Value::POISON; WINDOW];
     let held = Value::cell(cell);
     match beside {
         Else::Nothing => {}
@@ -5105,9 +5169,7 @@ fn to_open(
                 _ => dsts.next_back(),
             };
             if let Some(dst) = dst {
-                heap.share(cell).expect("a live cell");
-                let old = std::mem::replace(&mut registers[usize::from(dst.0)], held);
-                m.rest.release(old).expect("a live cell");
+                registers[usize::from(dst.0)] = held;
             }
         }
         Else::Everyone => heap.say_held(cell, i32::MIN),
@@ -5118,10 +5180,10 @@ fn to_open(
 }
 
 /// What taking the cell apart is to leave in the registers: each field in its
-/// own, where the last that goes to one stays, and nothing in the cell's.
+/// own, and nothing to read in the cell's.
 fn opened(opener: &Opener, fields: &[Value], registers: &[Value]) -> Vec<u64> {
     let mut left: Vec<u64> = registers.iter().map(|v| v.bits()).collect();
-    left[usize::from(OPENED.0)] = Value::NIL.bits();
+    left[usize::from(OPENED.0)] = Value::POISON.bits();
     for (dst, v) in opener.dsts.iter().zip(fields) {
         if let Some(dst) = dst {
             left[usize::from(dst.0)] = v.bits();
@@ -5147,8 +5209,8 @@ fn each_opener(widths: impl Iterator<Item = usize>, mut check: impl FnMut(&Opene
 }
 
 /// Every instruction that takes a cell apart puts each field in its register and
-/// empties the cell's, whichever registers those are. What a register held is
-/// given up, and so is the cell's one reference. A cell that had no other is
+/// takes from the cell's, whichever registers those are. What a register held is
+/// not looked at, and the cell's one reference is given up. A cell that had no other is
 /// freed, and a field that goes nowhere goes with it. Any other keeps its fields
 /// and each register has a reference of its own. The space of one that was freed
 /// is the next cell's of its size.
@@ -5182,7 +5244,6 @@ fn every_instruction_that_takes_a_cell_apart_gives_each_field_its_register() {
                 assert_eq!(stop, Stop::broken(Broken::NoArm), "{what}");
                 assert_eq!(m.rest.heap.made(), made, "{what}");
                 holds(m, &opened(opener, &fields, &registers), &what);
-                // What a register held besides is given up as it is written.
                 let in_dst = matches!(beside, Else::FirstDst | Else::LastDst);
                 let gone = beside == Else::Nothing || in_dst;
                 if gone {
@@ -5310,6 +5371,11 @@ fn a_freed_field_of_a_held_cell_stops_the_instruction() {
                 let stop = run_with(m, opener.code, &registers);
                 let left = if opener.dsts[at].is_some() {
                     assert_eq!(stop, Stop::broken(Broken::DeadCell), "{what}");
+                    let lost = &mut m.stack[usize::from(OPENED.0)];
+                    let lost = held_cell(std::mem::replace(lost, Value::cell(cell)));
+                    if let Some(field) = lost.filter(|field| *field != cell) {
+                        m.rest.heap.release(field).expect("a live cell");
+                    }
                     assert_eq!(m.rest.heap.held_by(cell), holders, "{what}");
                     let in_a_list = matches!(opener.ins, Ins::OpenWide { .. });
                     let written = if in_a_list || holders.is_none() {
@@ -5379,8 +5445,8 @@ fn a_freed_field_that_only_moves_is_not_looked_at() {
     });
 }
 
-/// A freed cell that the instruction has only to give up, as what a register held
-/// or as a field that goes nowhere, stops it once everything is in its place.
+/// A freed cell that the instruction has only to give up, as a field that goes nowhere, stops it
+/// once everything is in its place.
 #[test]
 fn a_freed_cell_that_is_given_up_stops_the_instruction_at_its_end() {
     let stop_at = Stop::broken(Broken::DeadCell);
@@ -5390,15 +5456,9 @@ fn a_freed_cell_that_is_given_up_stops_the_instruction_at_its_end() {
             for at in (0..n).filter(|i| n < 10 || *i < 2 || *i > n - 3) {
                 for beside in [Else::Nothing, Else::Global] {
                     let what = format!("{:?} {:?} {at} {beside:?}", opener.ins, opener.dsts);
-                    let (cell, mut fields, mut registers) = to_open(m, opener, beside);
+                    let (cell, mut fields, registers) = to_open(m, opener, beside);
                     let dead = Value::cell(a_freed_cell(&mut m.rest.heap, 1));
                     match opener.dsts[at] {
-                        // The first field to go to it finds it there.
-                        Some(dst) if dst != OPENED => {
-                            let held = &mut registers[usize::from(dst.0)];
-                            let old = std::mem::replace(held, dead);
-                            m.rest.release(old).expect("a live cell");
-                        }
                         None if beside == Else::Nothing => {
                             m.rest.heap.data_mut(cell)[at] = dead.bits();
                             let old = std::mem::replace(&mut fields[at], dead);
@@ -5411,6 +5471,7 @@ fn a_freed_cell_that_is_given_up_stops_the_instruction_at_its_end() {
                     }
                     let stop = run_with(m, opener.code, &registers);
                     assert_eq!(stop, stop_at, "{what}");
+                    forget_all_but_its_end(m, opener.code);
                     holds(m, &opened(opener, &fields, &registers), &what);
                     assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{what}");
                     all_given_up(m);
@@ -5422,7 +5483,7 @@ fn a_freed_cell_that_is_given_up_stops_the_instruction_at_its_end() {
 
 /// [`all_given_up`], of what `registers` hold, when nothing ran.
 fn all_given_up_of(m: &mut Machine<'_, '_>, registers: &[Value]) {
-    started(m, Link::new(0, Room(0), Dst::fresh(RESULT).into()));
+    started(m, Link::new(0, Room(0), Dst(RESULT)));
     let held = usize::from(FIRST.0)..WINDOW;
     m.stack[held.clone()].copy_from_slice(&registers[held]);
     all_given_up(m);
@@ -5443,12 +5504,13 @@ fn a_handle_in_a_field_that_goes_nowhere_is_let_go_of() {
             (254, 100),
             (300, 299),
         ] {
+            let wide = at >= 240;
             for (beside, wanted, want) in [
                 (Else::Nothing, false, vec![41]),
-                (Else::Nothing, true, vec![]),
+                (Else::Nothing, !wide, if wide { vec![41] } else { vec![] }),
                 (Else::Global, false, vec![]),
             ] {
-                let mut dsts: Vec<_> = (0..n).map(|i| Some(r((i % 240) as u8))).collect();
+                let mut dsts = in_registers(n);
                 if !wanted {
                     dsts[at] = None;
                 }
@@ -5470,66 +5532,76 @@ fn a_handle_in_a_field_that_goes_nowhere_is_let_go_of() {
     });
 }
 
-/// Check the heap against every register, the globals, `os.env`'s map and `last`.
+/// Check the heap against every register that holds something, the globals, `os.env`'s map and
+/// `last`.
 fn check(stack: &[Value], rest: &Rest<'_, '_>, last: Value) -> Result<(), Stop> {
-    let roots = stack.iter().copied().chain(std::iter::once(last));
+    let held = stack.iter().copied();
+    let held = held.filter(|v| v.bits() != Value::POISON.bits());
+    let roots = held.chain(std::iter::once(last));
     Ok(rest.heap.audit(roots.chain(held_outside(rest)))?)
 }
 
-/// A run that is audited fails when it gives up a reference that no instruction says ends: one
-/// that is written over, and one that is left in its frame. One that is not looks for none.
+/// A frame that ends with a reference which nothing says ends leaves a cell that nothing holds,
+/// and a write over one does too. An audited run fails where it has ended. What is given up twice
+/// stops the instruction that does it.
 #[test]
-fn what_is_given_up_with_no_word_of_it_fails_an_audit() {
-    let last = Room(7).last();
+fn an_audit_finds_what_nothing_gave_up() {
     let back = |gone: &[u8]| {
         let mut regs = crate::code::RegSet::default();
         gone.iter().for_each(|n| regs.add(r(*n)));
         Ins::Ret {
             src: Taken(r(1)),
             gone: crate::code::Gone::of(&mut regs),
-            last,
         }
     };
-    let nil = |reg, over| Ins::Const {
-        dst: Dst { reg, over },
+    let nil = |reg| Ins::Const {
+        dst: Dst(reg),
         value: Value::NIL,
     };
-    for (first, gone, caught) in [
-        (nil(r(0), false), &[][..], 1),
-        (nil(r(0), true), &[], 0),
-        (nil(r(2), false), &[], 1),
-        (nil(r(2), false), &[0], 0),
+    let over = |reg| Ins::ConstOver {
+        dst: crate::code::Over(reg),
+        value: Value::NIL,
+    };
+    let dropped = Ins::Drop { reg: Dead(r(0)) };
+    let dead = Err(Stop::broken(Broken::DeadCell));
+    for (first, gone, ends) in [
+        (nil(r(2)), &[0][..], Some(true)),
+        (over(r(0)), &[], Some(true)),
+        (dropped, &[], Some(true)),
+        (nil(r(2)), &[], Some(false)),
+        (nil(r(0)), &[], Some(false)),
+        (dropped, &[0], None),
     ] {
-        for checks in [false, true] {
-            let body = vec![first, nil(r(1), false), back(gone)];
-            let code = function_that(ReadsClosure::Nothing, 1, 5, body);
-            let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-            let m = Machine::new(code, &mut host);
-            let mut m = if checks { m.checking() } else { m };
-            let cell = m.rest.heap.tuple(&[Value::NIL]).expect("room");
-            let last = m.calls(&code.toplevels[0], &[Value::cell(cell)]);
-            let ended = Ended {
-                last: last.expect("it returns"),
-            };
-            assert_eq!(m.rest.heap.live(), 0);
-            let cells = if checks { caught } else { 0 };
-            let want = match cells {
-                0 => Ok(()),
-                cells => Err(Stop::broken(Broken::Caught { cells })),
-            };
-            assert_eq!(m.finish(ended, Audit::AtEnd), want, "{first:?} {gone:?}");
-        }
+        let body = vec![first, nil(r(1)), back(gone)];
+        let lists = Lists::default();
+        let code = code_of(ReadsClosure::Nothing, 1, 5, body, lists, ctors().0);
+        let code = &Checked::trust(code);
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let mut m = Machine::new(code, &mut host);
+        let cell = m.rest.heap.tuple(&[Value::NIL]).expect("room");
+        let last = m.calls(&code.toplevels[0], &[Value::cell(cell)]);
+        let Some(balances) = ends else {
+            assert_eq!(last.map(Value::bits), dead, "{first:?} {gone:?}");
+            continue;
+        };
+        let ended = Ended {
+            last: last.expect("it returns"),
+        };
+        let found = m.finish(ended, Audit::AtEnd);
+        assert_eq!(found.is_ok(), balances, "{first:?} {gone:?} {found:?}");
+        let fault = matches!(found, Err(Stop::BadProgram(_)));
+        assert_eq!(fault, !balances);
     }
 }
 
-/// An audit finds a cell in a register that the loader says holds no reference, in the frame that
-/// is running, in one that called it, and past them all. One in a register that holds a reference
-/// is a holder.
+/// An audit takes the registers that the loader says hold a reference for holders, in the frame
+/// that is running and in those that called it. It finds a cell where the loader says that there
+/// is none, and makes what is stale in the running frame something that nothing can read.
 #[test]
-fn an_audit_finds_a_cell_where_none_is_to_be() {
-    let source = "fn g(s String) String { if s == \"\" { s } else { f(s) + \"c\" } }\n\
-                  fn f(s String) String { s + g(\"\") }\n\
-                  pub fn main() {\n\tprintln(f(\"x\"))\n}\n";
+fn an_audit_goes_by_the_maps() {
+    let source = "fn g(s String, n Int) String { if n > 3 { s } else { f(s, n + 1) + \"c\" } }\n\
+                  fn f(s String, n Int) String { t = n < 2\n\tu = g(\"\", n)\n\tif t { s + u } else { u } }\n\
+                  pub fn main() {\n\tprintln(f(\"x\", 0))\n}\n";
     let code = loaded(source, Audit::EachInstruction);
     let func = |name: &str| {
         let mut all = (&code.funcs).into_iter();
@@ -5537,62 +5609,80 @@ fn an_audit_finds_a_cell_where_none_is_to_be() {
     };
     let (f, g) = (func("main.f"), func("main.g"));
     let is_call = |pc: &usize| match code.ins[*pc] {
-        Ins::Call1 { to, .. } | Ins::Call1Share { to, .. } => to.index() == g.pc.index(),
+        Ins::Call2 { to, .. } | Ins::Call2Share { to, .. } => to.index() == g.pc.index(),
         _ => false,
     };
     let call = (f.pc.index()..f.end.index()).find(is_call).expect("a call");
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let mut m = Machine::new(code, &mut host);
     m.grow(1000).expect("room");
-    let bottom = Link::new(0, Room(0), ResultReg::new(Dst::fresh(RESULT)));
-    window::<true>(&mut m.stack, 0)
-        .expect("a window")
-        .start(bottom);
+    let start = |m: &mut Machine<'_, '_>, base: u32, link| {
+        window(&mut m.stack, base).expect("a window").start(link);
+    };
+    start(&mut m, 0, Link::new(0, Room(0), Dst(RESULT)));
     let up = f.own.below();
-    let link = Link::new(call + 1, f.own, ResultReg::new(Dst::fresh(RESULT)));
-    window::<true>(&mut m.stack, up)
-        .expect("a window")
-        .start(link);
+    start(&mut m, up, Link::new(call + 1, f.own, Dst(RESULT)));
     let here = At {
         pc: g.pc.index() + 1,
         base: up,
     };
-    let held = |pc: usize| code.held_at(pc).expect("a map");
-    let is_held = |at: usize| match at.checked_sub(up as usize) {
-        Some(r) => r < 256 && held(g.pc.index()).has(Reg(r as u8)),
-        None => held(call).has(Reg(at as u8)),
+    let map = |pc: usize| code.map_at(pc).expect("a map");
+    let fill = |m: &mut Machine<'_, '_>| {
+        let links = [0, up as usize];
+        for at in (0..m.stack.len()).filter(|at| !links.contains(at)) {
+            m.stack[at] = Value::int(7).expect("small");
+        }
     };
-    assert_eq!(check_running(&m.stack, &m.rest, here), Ok(()));
+    // Of a register of the two frames: its place in its own, and the map of that.
+    let of = |at: usize| match at.checked_sub(up as usize) {
+        Some(r) if r < 256 => Some((Reg(r as u8), map(g.pc.index()))),
+        Some(_) => None,
+        None => Some((Reg(at as u8), map(call))),
+    };
+    fill(&mut m);
+    assert_eq!(check_running(&mut m.stack, &m.rest, here), Ok(()));
     let cell = Value::cell(m.rest.heap.tuple(&[Value::NIL]).expect("room"));
-    let nowhere = check_running(&m.stack, &m.rest, here);
+    let nowhere = check_running(&mut m.stack, &m.rest, here);
     assert!(
         matches!(nowhere, Err(Stop::BadProgram(_))),
         "nothing holds it"
     );
-    let (mut holders, mut apart) = (0, 0);
+    let (mut holders, mut plain, mut stale) = (0, 0, 0);
     let links = [0, up as usize];
     for at in (0..m.stack.len()).filter(|at| !links.contains(at)) {
+        fill(&mut m);
         m.stack[at] = cell;
-        let want = match is_held(at) {
-            true => Ok(()),
-            false => Err(Stop::broken(Broken::HeldApart(cell.view()))),
-        };
-        assert_eq!(check_running(&m.stack, &m.rest, here), want, "{at}");
-        m.stack[at] = Value::NIL;
-        match is_held(at) {
-            true => holders += 1,
-            false => apart += 1,
+        let found = check_running(&mut m.stack, &m.rest, here);
+        match of(at) {
+            Some((r, map)) if map.held.has(r) => {
+                holders += 1;
+                assert_eq!(found, Ok(()), "{at}");
+            }
+            Some((r, map)) if map.plain.has(r) => {
+                plain += 1;
+                let apart = Stop::broken(Broken::HeldApart(cell.view()));
+                assert_eq!(found, Err(apart), "{at}");
+            }
+            of => {
+                stale += 1;
+                assert_eq!(found, nowhere, "{at}");
+                // The frames below are the callers' to write, and those above are nobody's yet.
+                let running = of.is_some() && at > up as usize;
+                let made = m.stack[at].bits() == Value::POISON.bits();
+                assert_eq!(made, running, "{at}");
+            }
         }
     }
-    // The caller's string and the callee's parameter.
-    assert!(holders == 2 && apart > 300, "{holders} {apart}");
+    // The caller's string, and the callee's, and its Int, which may be a big one.
+    assert!(
+        holders == 3 && plain >= 2 && stale > 300,
+        "{holders} {plain} {stale}"
+    );
     // A link to an instruction that has no map is told apart from a frame that is not there.
-    let nowhere = Link::new(1, f.own, ResultReg::new(Dst::fresh(RESULT)));
-    window::<true>(&mut m.stack, up)
-        .expect("a window")
-        .start(nowhere);
+    start(&mut m, up, Link::new(1, f.own, Dst(RESULT)));
     let no_map = Err(Stop::broken(Broken::NoMap { at: 0 }));
-    assert_eq!(check_running(&m.stack, &m.rest, here), no_map);
+    fill(&mut m);
+    assert_eq!(check_running(&mut m.stack, &m.rest, here), no_map);
 }
 
 impl<'c> Rest<'c, '_> {
@@ -5605,11 +5695,53 @@ impl<'c> Rest<'c, '_> {
 impl Machine<'_, '_> {
     /// [`Machine::go_on`], for a test that does not ask where a run stopped.
     fn goes_on(&mut self, at: At) -> Result<Value, Stop> {
-        self.go_on(at).map_err(Stop::from)
+        let got = self.go_on(at).map_err(Stop::from);
+        self.forget_stale(at.pc..usize::MAX, &got);
+        got
     }
 
     /// The same of [`Machine::call`].
     fn calls(&mut self, entry: &Entry, args: &[Value]) -> Result<Value, Stop> {
-        self.call(entry, args).map_err(Stop::from)
+        self.start_with_nils();
+        // Those that a test leaves out.
+        let params = usize::from(FIRST.0)..usize::from(FIRST.0) + entry.params;
+        self.stack[params].fill(Value::NIL);
+        let got = self.call(entry, args).map_err(Stop::from);
+        self.forget_stale(entry.pc.index()..entry.end.index(), &got);
+        got
+    }
+
+    /// Make each register that the run of the function in `func` has left stale what a debug build
+    /// has there already, so that a test can tell it from one that holds something. A frame that
+    /// has returned holds nothing, and at a [`Ins::Bad`] the maps say what is held.
+    fn forget_stale(&mut self, func: std::ops::Range<usize>, got: &Result<Value, Stop>) {
+        if POISONS {
+            return;
+        }
+        let code = self.rest.code;
+        let mut kept = RegSet::default();
+        if let Err(stop) = got {
+            let is = |ins: &Ins<Reg>| matches!(ins, Ins::Bad { why } if code.why(*why) == *stop);
+            let at = (0..code.ins.len()).find(|at| func.contains(at) && is(&code.ins[*at]));
+            let Some(map) = at.and_then(|at| code.map_at(at)) else {
+                return;
+            };
+            kept = map.held.with(&map.plain);
+        }
+        for (r, v) in self.stack.iter_mut().enumerate().skip(1) {
+            let held = u8::try_from(r).is_ok_and(|r| kept.has(Reg(r)));
+            if v.as_cell().is_some() && !held {
+                *v = Value::POISON;
+            }
+        }
+    }
+
+    /// Have the first registers be `Nil`s, for a function that gives back one that it never
+    /// wrote.
+    fn start_with_nils(&mut self) {
+        if self.stack.is_empty() {
+            self.grow(0).expect("room");
+            self.stack.fill(Value::NIL);
+        }
     }
 }

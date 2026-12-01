@@ -186,6 +186,8 @@ impl Value {
     /// What fills room for values before they are there. It is the Float 0.0,
     /// and all of its bits are 0.
     pub(crate) const UNSET: Value = Value(0);
+    /// What nothing may read. It looks like a cell that no heap has.
+    pub(crate) const POISON: Value = Value(TAG_CELL);
     const FALSE: Value = Value(TAG_IMMEDIATE | 1);
     const TRUE: Value = Value(TAG_IMMEDIATE | 2);
     /// The array with no elements. No cell is one ([`crate::array`]).

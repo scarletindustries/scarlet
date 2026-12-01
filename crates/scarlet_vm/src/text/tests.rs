@@ -621,7 +621,7 @@ fn a_piece_of_no_string_is_refused() {
 fn given(v: Value) -> Given {
     let mut stack = vec![Value::NIL; WINDOW];
     stack[usize::from(FIRST.0)] = v;
-    let win = window::<true>(&mut stack, 0).expect("a window");
+    let win = window(&mut stack, 0).expect("a window");
     win.given(Taken(FIRST))
 }
 

@@ -253,12 +253,12 @@ fn a_call_holds_where_its_callee_starts() {
                     Some((own, Some((to, false))))
                 }
                 Ins::Enter { to } => Some((entry.own, Some((to, true)))),
-                Ins::CallValue { own, .. }
-                | Ins::CallValueWide { own, .. }
-                | Ins::TailCallValue { own, .. }
-                | Ins::TailCallValueWide { own, .. } => Some((own, None)),
-                Ins::Ret { last, .. } | Ins::RetClosure { last, .. } => {
-                    assert_eq!(last.0, entry.own.last().0, "{}", entry.name);
+                Ins::CallValue { own, .. } | Ins::CallValueWide { own, .. } => Some((own, None)),
+                Ins::TailCallValue { .. } | Ins::TailCallValueWide { .. } => {
+                    kinds.insert(ins.op().name());
+                    None
+                }
+                Ins::Ret { .. } | Ins::RetClosure { .. } => {
                     kinds.insert(ins.op().name());
                     None
                 }
@@ -309,7 +309,6 @@ fn fitted(ins: Vec<Ins<VReg>>, regs: Vec<Option<Reg>>) -> Fitted {
         kinds: vec![Some(Makes::Any); regs.len()],
         params: Vec::new(),
         words: Vec::new(),
-        left: RegSet::default(),
         regs,
         own: Room(5),
         closure: ReadsClosure::Nothing,
@@ -332,7 +331,7 @@ fn each_functions_lists_are_its_own() {
     let wide = |v: u32| {
         let mut f = fitted(
             vec![Ins::ConcatWide {
-                dst: super::super::Dst::fresh(VReg(0)),
+                dst: super::super::Dst(VReg(0)).into(),
                 parts: super::super::LookList(0),
             }],
             vec![Some(Reg(0)), Some(Reg(1)), Some(Reg(2))],
@@ -343,7 +342,6 @@ fn each_functions_lists_are_its_own() {
             callee: Arg::shared(VReg(0)),
             args: ArgList(0),
             gone: Default::default(),
-            own: OwnRoom,
         });
         f
     };
@@ -370,7 +368,7 @@ fn each_functions_updates_are_its_own() {
     let update = |list: u32, values: &[u32]| {
         let mut f = fitted(
             vec![Ins::UpdateWide {
-                dst: super::super::Dst::fresh(VReg(0)),
+                dst: super::super::Dst(VReg(0)),
                 base: Arg::moved(VReg(0)),
                 layout,
                 sets: AssignList(list),
@@ -470,14 +468,13 @@ fn what_has_no_place_is_refused() {
         let mut f = fitted(
             vec![
                 Ins::ConcatWide {
-                    dst: super::super::Dst::fresh(VReg(0)),
+                    dst: super::super::Dst(VReg(0)).into(),
                     parts: super::super::LookList(regs),
                 },
                 Ins::TailCallValueWide {
                     callee: Arg::shared(VReg(0)),
                     args: ArgList(args),
                     gone: Default::default(),
-                    own: OwnRoom,
                 },
             ],
             vec![Some(Reg(0))],
@@ -496,7 +493,7 @@ fn what_has_no_place_is_refused() {
 /// itself pass the closure on, and one that reads only itself needs none.
 #[test]
 fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
-    let (dst, own, to) = (Dst::fresh(VReg(0)), OwnRoom, Callee(FuncIdx(1)));
+    let (dst, own, to) = (Dst(VReg(0)), OwnRoom, Callee(FuncIdx(1)));
     let (a, b, c) = (Taken(VReg(0)), Taken(VReg(0)), Taken(VReg(0)));
     let shared = Arg::shared(VReg(0));
     let (few, wide) = (
@@ -504,26 +501,11 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
         ArgList(0),
     );
     let by_name: [Ins<VReg>; 10] = [
-        Ins::Call0 {
-            dst: dst.into(),
-            own,
-            to,
-        },
-        Ins::Call1 {
-            dst: dst.into(),
-            own,
-            to,
-            a,
-        },
-        Ins::Call2 {
-            dst: dst.into(),
-            own,
-            to,
-            a,
-            b,
-        },
+        Ins::Call0 { dst, own, to },
+        Ins::Call1 { dst, own, to, a },
+        Ins::Call2 { dst, own, to, a, b },
         Ins::Call3 {
-            dst: dst.into(),
+            dst,
             own,
             to,
             a,
@@ -531,20 +513,20 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
             c,
         },
         Ins::Call1Share {
-            dst: dst.into(),
+            dst,
             own,
             to,
             a: shared,
         },
         Ins::Call2Share {
-            dst: dst.into(),
+            dst,
             own,
             to,
             a: shared,
             b: shared,
         },
         Ins::Call3Share {
-            dst: dst.into(),
+            dst,
             own,
             to,
             a: shared,
@@ -552,12 +534,13 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
             c: shared,
         },
         Ins::Call {
+            dst,
             own,
             to,
-            args: super::super::Fill::new(dst, few),
+            args: few,
         },
         Ins::CallWide {
-            dst: dst.into(),
+            dst,
             own,
             to,
             args: wide,
@@ -567,12 +550,13 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
     let to = OwnEntry;
     let to_itself: [Ins<VReg>; 2] = [
         Ins::CallSelf {
+            dst,
             own,
             to,
-            args: super::super::Fill::new(dst, few),
+            args: few,
         },
         Ins::CallSelfWide {
-            dst: dst.into(),
+            dst,
             own,
             to,
             args: wide,

@@ -1,8 +1,7 @@
 //! Which register each value has.
 //!
 //! Two values share a register whenever neither is written while the other is
-//! held. A frame gives up what its registers hold when it returns, so fewer of
-//! them is less work there.
+//! held. So a frame is no larger than it has to be.
 //!
 //! A value that a tail call passes takes the register of the parameter it is for,
 //! when it can and the frame is no larger for it. The two values of a `Move` are
@@ -12,16 +11,16 @@
 //! is on the way that gives `x`. With `b` in the register of `x` every way has
 //! one for the call, and the way that gives `best` one more.
 //!
-//! A `Drop` names its register, so a value keeps it until its `Drop`, unless that `Drop`
-//! is left out. A value whose `Drop` is, is released when the next one is written over it or
-//! the frame ends, and by then nothing reads it.
+//! A `Drop` names its register, so a value keeps it until its `Drop`, and one that has none until
+//! where it ends ([`Step::End`]). What is written there next, or the end of the frame, gives it
+//! up.
 
 use std::collections::HashSet;
 
-use super::ins::{Ins, Label, Lists, Makes, Role, VReg};
+use super::ins::{Ins, Label, Lists, Makes, VReg};
 use super::live::Held;
 use super::regset::RegSet;
-use super::translate::{Draft, Ints, Step, TailTo};
+use super::translate::{Draft, Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit};
 use crate::frame::{CLOSURE, FIRST, LINK, WINDOW};
 use crate::stop::Limit;
@@ -39,13 +38,9 @@ pub(super) struct Assigned {
     pub(super) params: Vec<VReg>,
     /// [`Draft::words`].
     pub(super) words: Vec<(Label, VReg)>,
-    /// Whether each value, by its number, is one that what is written over its register gives
-    /// up, or what ends the frame ([`Draft::late`]).
-    pub(super) late: Vec<bool>,
-    /// [`Held::doomed`], of each of `steps`.
-    pub(super) doomed: Vec<bool>,
-    /// [`Draft::ints`].
-    pub(super) ints: Ints,
+    /// The steps that write over a value that ends straight behind them, in order, with what they
+    /// write there.
+    pub(super) over: Vec<(usize, VReg)>,
     /// How many registers its frame has.
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
@@ -63,7 +58,7 @@ pub(super) fn param(i: usize) -> Option<Reg> {
     u8::try_from(r).ok().map(Reg)
 }
 
-/// Give each value of `draft` a register, and take out the instructions that
+/// Give each value of `draft` a register, and take out the steps that
 /// then do nothing.
 pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
     let clashes = Clashes::new(draft.values as usize, &held.clashes);
@@ -84,13 +79,12 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
         kinds: draft.kinds,
         params: draft.params,
         words: draft.words,
-        late: draft.late,
-        doomed: held.doomed.clone(),
-        ints: draft.ints,
+        over: Vec::new(),
         own: room(end),
         closure: draft.closure,
     };
-    let idle = overwrite(held, &mut assigned)?;
+    let mut idle = held.idle.clone();
+    assigned.over = overwrite(held, &assigned, &mut idle);
     tidy(&mut assigned, &idle);
     Ok(assigned)
 }
@@ -128,8 +122,8 @@ fn passing(
 /// The two values of each `Move`.
 fn moves(draft: &Draft) -> impl Iterator<Item = (VReg, VReg)> {
     draft.steps.iter().filter_map(|step| match step {
-        Step::Ins(Ins::Move { dst, src }) => Some((dst.reg, src.reg)),
-        Step::Ins(_) | Step::TailCall { .. } => None,
+        Step::Ins(Ins::Move { dst, src }) => Some((dst.0, src.reg)),
+        Step::Ins(_) | Step::End(_) | Step::TailCall { .. } => None,
     })
 }
 
@@ -153,29 +147,29 @@ fn passed(draft: &Draft) -> Vec<(VReg, usize)> {
 /// The register of each value that has one, and one past the highest.
 type Coloured = (Vec<Option<Reg>>, usize);
 
-/// Whether each step does nothing, now that the values have registers. An instruction that
-/// writes over what ends straight behind it says so in the place of the `Drop`.
-fn overwrite(held: &Held, f: &mut Assigned) -> Result<Vec<bool>, Unfit> {
-    let mut idle = held.idle.clone();
-    let regs = &f.regs;
-    let reg = |v: VReg| regs.get(v.0 as usize).copied().flatten();
-    for drop in &held.overwritten {
-        if reg(drop.dropped) == reg(drop.written)
-            && let Some(idle) = idle.get_mut(drop.step)
-            && let Some(Step::Ins(writer)) = f.steps.get_mut(drop.writer)
+/// Leave out of `idle` and of the function what says that a value ends that a step writes over,
+/// now that the values have registers. Gives those steps, in order, with what each writes there.
+fn overwrite(held: &Held, f: &Assigned, idle: &mut [bool]) -> Vec<(usize, VReg)> {
+    let reg = |v: VReg| f.regs.get(v.0 as usize).copied().flatten();
+    let mut over = Vec::new();
+    for end in &held.overwritten {
+        if reg(end.dropped) == reg(end.written)
+            && let Some(idle) = idle.get_mut(end.step)
         {
             *idle = true;
-            let mut over = vec![drop.written];
-            writer.operands(&f.lists, &mut |v, role| match role {
-                Role::Write { over: true } | Role::WriteOnHit { over: true } => over.push(v),
-                Role::Write { over: false } | Role::WriteOnHit { over: false } => {}
-                Role::Look | Role::End(_) | Role::Share => {}
-                Role::Pass { .. } | Role::Take | Role::Drop => {}
-            });
-            writer.say_over(&mut f.lists, &mut |v| over.contains(&v));
+            // A `Move` of the value that ends is no instruction when the two share a register.
+            let moved = match f.steps.get(end.writer) {
+                Some(Step::Ins(Ins::Move { src, .. })) => reg(src.reg) == reg(end.written),
+                Some(Step::Ins(_) | Step::End(_) | Step::TailCall { .. }) | None => false,
+            };
+            if !moved {
+                over.push((end.writer, end.written));
+            }
         }
     }
-    Ok(idle)
+    // The walk that found them goes from the function's end to its start.
+    over.reverse();
+    over
 }
 
 /// The register of the parameter that each of `passed` is for. A value passed for
@@ -429,20 +423,13 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
     let mut stays = vec![false; f.steps.len()];
     let mut runs = vec![f.steps.len(); f.steps.len().saturating_add(1)];
     let mut next = f.steps.len();
-    let mut late = std::mem::take(&mut f.late);
     let mut kinds = std::mem::take(&mut f.kinds);
     for (i, step) in f.steps.iter().enumerate().rev() {
         let nothing = if let Step::Ins(Ins::Move { dst, src }) = step {
-            let one = reg(dst.reg) == reg(src.reg);
+            let one = reg(dst.0) == reg(src.reg);
             if one {
-                let (to, from) = (dst.reg.0 as usize, src.reg.0 as usize);
-                // What ends late as the one is in its register from where the other was
-                // written, and is what the types of both say.
-                if late.get(to) == Some(&true)
-                    && let Some(late) = late.get_mut(from)
-                {
-                    *late = true;
-                }
+                let (to, from) = (dst.0.0 as usize, src.reg.0 as usize);
+                // The one value is what the types of both say.
                 let kind = kinds.get(to).copied().flatten();
                 if let (Some(kind), Some(Some(of))) = (kind, kinds.get_mut(from)) {
                     *of = kind.min(*of);
@@ -465,7 +452,6 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
             *runs = next;
         }
     }
-    f.late = late;
     f.kinds = kinds;
     // Where each step moves to, and where the next one does for one that goes.
     let mut moves_to = vec![0usize; f.steps.len().saturating_add(1)];
@@ -474,11 +460,10 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
         *to = kept;
         kept = kept.saturating_add(usize::from(stays.get(i) == Some(&true)));
     }
-    for at in &mut f.labels {
+    let over = f.over.iter_mut().map(|(at, _)| at);
+    for at in f.labels.iter_mut().chain(over) {
         *at = moves_to.get(*at).copied().unwrap_or(kept);
     }
-    let mut each = stays.iter();
-    f.doomed.retain(|_| each.next().copied().unwrap_or(true));
     let mut each = stays.iter();
     f.steps.retain(|_| each.next().copied().unwrap_or(true));
 }
