@@ -27,10 +27,11 @@ use crate::array::End;
 use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
-    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst,
-    DstList, EntryPc, Fields, Gone, GoneList, Hit, HitList, Hits, IntSrc, IntTable, Joins, Length,
-    LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Over, Pc,
-    PlaceList, Room, Sets, Shared, Split, Src, Table, Taken, Why, WhyId,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
+    CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit, HitList, Hits,
+    How, IntSrc, IntTable, Joins, Length, LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit,
+    Near, Newline, On, Over, Pc, PlaceList, Room, Sets, Shared, Split, Src, Table, Taken,
+    Uncounted, Why, WhyId,
 };
 use crate::frame::FIRST;
 use crate::frozen::{Lit, LitKind};
@@ -388,6 +389,45 @@ registers!(Src<Reg>, Shared<Reg>, Dead<Reg>);
 impl Show for Arg<Reg> {
     fn show(self, line: &mut Line<'_>) {
         line.part(self);
+    }
+}
+
+impl fmt::Display for CallArg<Reg> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.how {
+            How::Takes => "move ",
+            How::Shares => "",
+            How::Lends => "lend ",
+        })?;
+        self.reg.fmt(f)
+    }
+}
+
+impl Show for CallArg<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        line.part(self);
+    }
+}
+
+impl Show for CallArgs<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        self.iter().for_each(|a| line.part(a));
+    }
+}
+
+impl Show for Uncounted<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        line.part(match self.lent {
+            true => CallArg::lends(self.reg),
+            false => CallArg::takes(self.reg),
+        });
+    }
+}
+
+impl Show for CallList {
+    fn show(self, line: &mut Line<'_>) {
+        let code = line.code;
+        self.args(&code.lists).iter().for_each(|a| line.part(a));
     }
 }
 

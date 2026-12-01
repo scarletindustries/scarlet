@@ -29,7 +29,7 @@ pub enum Raw {}                       // Use = LocalId, and nothing makes an Rc
 pub enum Counted {}                   // Use = Use, Rc = ()
 
 pub struct Use { pub local: LocalId, pub pass: Pass }
-pub enum Pass { Lend, Give, Copy }
+pub enum Pass { Lend, Give, Copy, Part }
 
 pub enum CoreExpr<S: Stage> {
     Let { bind: CoreBind, rhs: Atom<S>, body: Box<Self> },
@@ -162,11 +162,17 @@ A frame holds one reference to each value that may be a heap cell, from where th
 - What nothing reads ends where it is bound, with a `Drop`. Where a `Switch`, an `If` or a `Probe` goes on in one of several ways, each starts with a `Drop` of what only the others read. The operand of a `Switch` or an `If` is lent, and so is one that a probe only looks at, so each way has a `Drop` of it when nothing there reads it again. What a probe keeps it takes on a hit, and on a miss it is as it was. A write that has become a test of its index (an `ArraySet` whose array nothing reads) has no item any more, so the item ends at its last read in front of it.
 - A jump hands over its arguments and what its continuation owns. Everything else ends in front of it, so every jump to a join leaves the same.
 - A return gives the value it returns, and a tail call what it passes. Everything else ends in front of them. `NoArm` stops the run, so nothing need end in front of it.
-- A part that is read out of a value has a reference of its own. Where a run of `Field` reads takes apart a value whose constructor a `Switch` around it has found, and the value ends there, the reads and its end are one `Open`.
+- A part that is read out of a value has a reference of its own, but for what is lent (below). Where a run of `Field` reads takes apart a value whose constructor a `Switch` around it has found, and the value ends there, the reads and its end are one `Open`.
 
-`scarlet dis` prints the mark of an operand only where it is not the usual one. That is a lend for what is looked at, and a give for what is kept, so `give %3` is the last read of a value that is looked at, and `copy %3` is a value that is kept there and held here too. A `Drop` of several locals is one line.
+A frame holds its parameters, so a caller that reads an argument again behind the call copies it, and the callee gives the copy up. A function that only looks at a parameter needs neither (`crates/scarlet_lower/src/borrow.rs`). A parameter *can be lent* when nothing in the body keeps it: it is in no place that `Takes` says keeps, it is not returned and no jump passes it, it goes to no function value, and every function that it is passed to can be lent it there. That is the greatest such set over the whole program, so a walk that calls itself can be lent what it walks. An Int cannot be lent, and neither can a parameter of a function that reads the closure it runs as. A `Repr::Word` is nothing to lend. Nor can a value be lent when a run of reads takes more than three of its fields, in a case that says which constructor it is: one `Open` takes them all out of a value that the frame holds, and of a lent one each is read by itself.
 
-`verify` goes over a counted function once, forward, with a state for each local: owned, ended, or not counted. It refuses
+- A call lends an argument where the frame still holds the value behind the call, or where the value is lent to the frame itself, for each parameter that can be lent. A tail call can do the second alone, and once for each value, so it stays a jump. Every other argument is given or copied as before, to a callee that holds it. So nothing is held for longer because it can be lent: what a walk over a list frees as it goes, it still frees.
+- The callee is then a *version* of the function (`LoweredFn::borrows`), which is the same raw body counted again. It comes behind every function and clone of the program, with the same name. `Borrows` says what it is a version of and which of its parameters are lent to it. A version is made where a call asks for it. It saves a share and a drop for each call and is a function more to compile and to load, so a frame that nothing is lent to asks only for one of a function that calls itself, nothing can be lent to a body of more than 80 nodes, and there are at most two versions of a function. When there are two, a call gets the one that is lent most of what it can lend, or the function itself. A closure is of the function itself, never of a version.
+- In a version, a lent local is looked at and lent on, and copied where it is kept. It is not given, dropped or opened. A part that is read of it and that nothing keeps is lent with it, which the operand of the `Field` or `TupleField` says by `Pass::Part`. Any other part of it has a reference of its own, and so has an Int.
+
+`scarlet dis` prints the mark of an operand only where it is not the usual one. That is a lend for what is looked at, and a give for what is kept, so `give %3` is the last read of a value that is looked at, `copy %3` is a value that is kept there and held here too, `lend %3` is an argument that is lent, and `part %3` is what a lent part is read of. It lists a version with what it is a version of and the parameters that are lent to it. A `Drop` of several locals is one line.
+
+`verify` goes over a counted function once, forward, with a state for each local: owned, lent, ended, or not counted. It refuses
 
 - a mark that its place does not take: a lend to a place that keeps, or a copy for one that looks;
 - a local named where it is not bound, or after it has ended, and one given up that is not owned;
@@ -174,6 +180,9 @@ A frame holds one reference to each value that may be a heap cell, from where th
 - jumps to one join that leave different values, and a jump to a join that is not around it;
 - an `Open` of what no case says is that constructor, or of fields that it has not, and a part read that its case or its tuple's type has not;
 - a switch on a type's constructors that names one twice, or leaves one out and has no default;
+- one that is lent to the frame and given, dropped or opened, a part read by `Pass::Part` of anything else, and a part of a `Repr::Word` read so;
+- a call that lends what is not there behind it, lends for a parameter that the callee holds, or does not lend for one that is lent to it, and a tail call that lends one local twice;
+- a version of no function, of another version, with other parameters or with none that are lent, one that reads a closure, and a closure of one;
 - a call by name with another number of arguments than the function has, a closure of a function that is not there, and a global that is set twice or in a function.
 
 It passes over a case that cannot be, because the cases around it have left its value no such constructor, which `rc` may have written drops in. What is left to walk is a list and what a branch changes is undone behind it, so it takes no stack and copies nothing. Two things that the plan for it asked are not asked. A field that is read of a value no case is of is not held against the value's type, because the simplifier may know the constructor of a value whose switch it took out, and the VM refuses a wrong read by itself. And a closure's number of captures is not in the IR.

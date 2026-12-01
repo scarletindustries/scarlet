@@ -1,10 +1,35 @@
+use std::collections::BTreeSet;
+
 use super::*;
-use crate::typed_ir::RTy;
+use crate::borrow::Lending;
+use crate::program::InternalLinkError;
+use crate::rc::Calls;
+use crate::typed_ir::{RTy, ResolvedPool, Shapes};
 use scarlet_ir::TypeId;
+use scarlet_ir::tivec::TiVec;
+
+/// [`rc::count`](crate::rc::count) of a function that nothing can be lent to and that lends nothing.
+pub(crate) fn count_alone(
+    pool: &ResolvedPool,
+    shapes: &Shapes,
+    locals: &TiVec<LocalId, RTy>,
+    reached: &BTreeSet<JoinId>,
+    f: CoreFn,
+) -> Result<CoreFn<Counted>, InternalLinkError> {
+    let none = std::iter::empty();
+    let lending = &mut Lending::new(pool, none).expect("there is room for none");
+    let calls = Calls {
+        lending,
+        this: None,
+    };
+    crate::rc::count(pool, shapes, locals, reached, f, calls)
+}
 
 #[path = "rc/tests/ownership.rs"]
 pub(crate) mod ownership;
 pub(crate) mod programs;
+#[path = "rc/tests/types.rs"]
+mod types;
 
 mod dice;
 pub(crate) use dice::Dice;

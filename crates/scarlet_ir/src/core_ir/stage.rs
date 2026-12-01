@@ -60,6 +60,7 @@ impl Operand for Use {
             (Takes::Looks | Takes::Shares, Pass::Lend) | (Takes::Keeps, Pass::Give) => "",
             (Takes::Looks | Takes::Shares, Pass::Give) => "give ",
             (_, Pass::Copy) => "copy ",
+            (_, Pass::Part) => "part ",
             (Takes::Keeps, Pass::Lend) => "lend ",
         }
     }
@@ -89,6 +90,10 @@ impl Use {
     pub fn copy(local: LocalId) -> Use {
         Use::new(local, Pass::Copy)
     }
+
+    pub fn part(local: LocalId) -> Use {
+        Use::new(local, Pass::Part)
+    }
 }
 
 /// What becomes of the frame's reference to an operand.
@@ -106,4 +111,7 @@ pub enum Pass {
     /// The place keeps the value and gets a reference of its own. The frame holds it as
     /// before.
     Copy,
+    /// A part is read out of it and gets no reference. What lends the value lends the part
+    /// with it, so the frame may look at both and holds neither.
+    Part,
 }

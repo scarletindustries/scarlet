@@ -3210,7 +3210,7 @@ fn what_an_inlined_function_held_is_given_up() {
 fn clones(src: &str) -> Vec<String> {
     let program = compile(src);
     let all = (&program.fns).into_iter();
-    let clones = all.filter(|f| f.clone_of.is_some());
+    let clones = all.filter(|f| f.clone_of.is_some() && f.borrows.is_none());
     clones.map(|f| f.name.clone()).collect()
 }
 

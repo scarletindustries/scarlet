@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::{
-    Arms, Atom, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, GlobalSlot, JoinId,
-    LocalId, LoweredFn, Pass, PrimOp, ProbeOp, Program, Takes, Use, VariantRef,
+    Arms, Atom, Borrows, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, GlobalSlot,
+    JoinId, Lent, Load, LocalId, LoweredFn, Pass, PrimOp, ProbeOp, Program, Takes, Use, VariantRef,
 };
 use crate::TypeId;
 use crate::rty::{ForeignRTy, RTy, Repr};
@@ -86,6 +86,16 @@ pub enum Wrong {
     Call(Callee<Counted>),
     /// A closure is of no function.
     NoFunction(FuncIdx),
+    /// A closure is of a function that something is lent to.
+    LentTo(FuncIdx),
+    /// A part is read without a reference of what is not lent to the frame.
+    NotLent(LocalId),
+    /// A tail call lends it for two parameters. It moves what it lends, which it can do once.
+    LentTwice(LocalId),
+    /// What a function with lent parameters is a version of has other parameters, or is none.
+    Version(FuncIdx),
+    /// A function with lent parameters reads the closure that it runs as, and it runs as none.
+    NoClosure,
     /// A global is set in a function, or set again.
     Global(GlobalSlot),
     /// A type is of another pool.
@@ -115,6 +125,7 @@ impl fmt::Display for Wrong {
                     Pass::Lend => "lent",
                     Pass::Give => "given",
                     Pass::Copy => "copied",
+                    Pass::Part => "read in part",
                 };
                 let place = match takes {
                     Takes::Looks | Takes::Shares => "looks at it",
@@ -140,6 +151,11 @@ impl fmt::Display for Wrong {
             Wrong::Probe(op) => write!(f, "a probe {op:?} is of other operands"),
             Wrong::Call(callee) => write!(f, "a call of {callee} cannot be right"),
             Wrong::NoFunction(func) => write!(f, "there is no {func}"),
+            Wrong::LentTo(func) => write!(f, "{func} can only be called by name"),
+            Wrong::NotLent(l) => write!(f, "{l} is not lent, and a part of it is"),
+            Wrong::LentTwice(l) => write!(f, "{l} is lent twice in one tail call"),
+            Wrong::Version(of) => write!(f, "it is no version of {of}"),
+            Wrong::NoClosure => f.write_str("it reads the closure that it does not run as"),
             Wrong::Global(slot) => write!(f, "global {} is set again or in a function", slot.0),
             Wrong::Foreign(of) => write!(f, "{of}"),
         }
@@ -178,6 +194,8 @@ enum Is {
     Plain,
     /// Its type has no cells, so nothing is counted of it.
     Word,
+    /// It is lent to the frame, which holds no reference to it.
+    Lent,
     /// It has ended.
     Gone,
 }
@@ -303,6 +321,8 @@ struct Checker<'p> {
     todo: Vec<Todo<'p>>,
     /// How many parameters the function has, when it may call itself.
     own_params: Option<usize>,
+    /// The parameters that are lent to it.
+    lent: Lent,
     body: Body,
 }
 
@@ -332,6 +352,7 @@ impl<'p> Checker<'p> {
             gone: Vec::new(),
             todo: Vec::new(),
             own_params: None,
+            lent: Lent::NONE,
             body: Body::Function,
         }
     }
@@ -348,11 +369,28 @@ impl<'p> Checker<'p> {
             Body::Function => Some(f.core.params.len()),
             Body::Toplevel => None,
         };
-        self.core(core).map_err(|wrong| OwnershipError {
+        self.lent = f.lent();
+        let checked = self.version(f).and_then(|()| self.core(core));
+        checked.map_err(|wrong| OwnershipError {
             module: f.module.clone(),
             name: f.name.clone(),
             wrong,
         })
+    }
+
+    /// Whether what `f` is a version of, if it is one, can be called in its place.
+    fn version(&self, f: &LoweredFn) -> R<()> {
+        let Some(Borrows { of, lent }) = f.borrows else {
+            return Ok(());
+        };
+        let params = f.core.params.len();
+        let there = self.program.fns.get(of);
+        let fits = there.is_some_and(|of| of.borrows.is_none() && of.core.params.len() == params);
+        let all = (0..params).fold(Lent::NONE, Lent::with);
+        match fits && !lent.none() && lent.within(all) {
+            true => Ok(()),
+            false => Err(Wrong::Version(of)),
+        }
     }
 
     fn core(&mut self, f: &'p CoreFn<Counted>) -> R<()> {
@@ -367,7 +405,12 @@ impl<'p> Checker<'p> {
         self.todo.clear();
         self.level = 0;
         (self.owned, self.gone) = (vec![0], vec![0]);
-        f.params.iter().try_for_each(|p| self.bind(p))?;
+        for (i, p) in f.params.iter().enumerate() {
+            match self.lent.has(i) {
+                true => self.bind_lent(p)?,
+                false => self.bind(p)?,
+            }
+        }
         self.walk(&f.body)?;
         while let Some(todo) = self.todo.pop() {
             match todo {
@@ -436,7 +479,17 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Bind what the frame holds.
     fn bind(&mut self, b: &CoreBind) -> R<()> {
+        self.bind_as(b, Is::Owned)
+    }
+
+    /// Bind what something else holds for as long as the frame is there.
+    fn bind_lent(&mut self, b: &CoreBind) -> R<()> {
+        self.bind_as(b, Is::Lent)
+    }
+
+    fn bind_as(&mut self, b: &CoreBind, counted: Is) -> R<()> {
         let at = index(b.id);
         if self.locals.len() <= at {
             self.locals.resize(at.saturating_add(1), Local::default());
@@ -452,7 +505,7 @@ impl<'p> Checker<'p> {
         self.named.push(b.id);
         let is = match self.program.pool.repr(b.ty)? {
             Repr::Word => Is::Word,
-            Repr::Counted => Is::Owned,
+            Repr::Counted => counted,
         };
         self.set(b.id, is);
         Ok(())
@@ -461,7 +514,7 @@ impl<'p> Checker<'p> {
     /// Whether `l` can be read here.
     fn read(&self, l: LocalId) -> R<()> {
         match self.local(l).is {
-            Is::Owned | Is::Plain | Is::Word => Ok(()),
+            Is::Owned | Is::Plain | Is::Word | Is::Lent => Ok(()),
             Is::Unbound => Err(Wrong::OutOfScope(l)),
             Is::Gone => Err(Wrong::Ended(l)),
         }
@@ -473,15 +526,32 @@ impl<'p> Checker<'p> {
         match (takes, x.pass) {
             (Takes::Looks | Takes::Shares, Pass::Lend) | (Takes::Keeps, Pass::Copy) => {}
             (Takes::Looks | Takes::Shares | Takes::Keeps, Pass::Give) => {
-                if self.local(x.local).is == Is::Owned {
-                    self.set(x.local, Is::Gone);
+                match self.local(x.local).is {
+                    Is::Owned => self.set(x.local, Is::Gone),
+                    Is::Lent => return Err(Wrong::NotOwned(x.local)),
+                    Is::Plain | Is::Word | Is::Unbound | Is::Gone => {}
                 }
             }
-            (Takes::Looks | Takes::Shares, Pass::Copy) | (Takes::Keeps, Pass::Lend) => {
+            (Takes::Looks | Takes::Shares, Pass::Copy)
+            | (Takes::Keeps, Pass::Lend)
+            | (Takes::Looks | Takes::Shares | Takes::Keeps, Pass::Part) => {
                 return Err(Wrong::Marked(x, takes));
             }
         }
         Ok(())
+    }
+
+    /// Pass `args` to a function that `lent` of them are lent to. Those are still there when it
+    /// returns.
+    fn pass_all(&mut self, args: &[Use], lent: Lent) -> R<()> {
+        for (i, x) in args.iter().enumerate() {
+            match lent.has(i) {
+                true => self.look(*x)?,
+                false => self.pass(*x, Takes::Keeps)?,
+            }
+        }
+        let mut lent = args.iter().enumerate().filter(|(i, _)| lent.has(*i));
+        lent.try_for_each(|(_, x)| self.read(x.local))
     }
 
     /// Pass `x` to what only looks at it and goes on in one of several ways. Each of these
@@ -490,7 +560,7 @@ impl<'p> Checker<'p> {
         self.read(x.local)?;
         match x.pass {
             Pass::Lend => Ok(()),
-            Pass::Give | Pass::Copy => Err(Wrong::Marked(x, Takes::Looks)),
+            Pass::Give | Pass::Copy | Pass::Part => Err(Wrong::Marked(x, Takes::Looks)),
         }
     }
 
@@ -499,7 +569,7 @@ impl<'p> Checker<'p> {
         match self.local(l).is {
             Is::Owned => self.set(l, Is::Gone),
             Is::Plain => {}
-            Is::Unbound | Is::Word | Is::Gone => return Err(Wrong::NotOwned(l)),
+            Is::Unbound | Is::Word | Is::Lent | Is::Gone => return Err(Wrong::NotOwned(l)),
         }
         Ok(())
     }
@@ -509,8 +579,16 @@ impl<'p> Checker<'p> {
         loop {
             match e {
                 CoreExpr::Let { bind, rhs, body } => {
-                    self.atom(rhs)?;
-                    self.bind(bind)?;
+                    match part_of(rhs) {
+                        Some(x) => {
+                            self.lent_part(x, bind, rhs)?;
+                            self.bind_lent(bind)?;
+                        }
+                        None => {
+                            self.atom(rhs)?;
+                            self.bind(bind)?;
+                        }
+                    }
                     e = body;
                 }
                 CoreExpr::SetGlobal { slot, value, body } => {
@@ -596,11 +674,12 @@ impl<'p> Checker<'p> {
                     return self.nothing_left(0);
                 }
                 CoreExpr::TailCall { callee, args } => {
-                    self.callee(*callee, args.len())?;
-                    let all = callee.operand().into_iter().chain(args.iter().copied());
-                    for x in all {
-                        self.pass(x, Takes::Keeps)?;
+                    let lent = self.callee(*callee, args.len())?;
+                    if let Some(f) = callee.operand() {
+                        self.pass(f, Takes::Keeps)?;
                     }
+                    self.pass_all(args, lent)?;
+                    lent_once(args, lent)?;
                     return self.nothing_left(0);
                 }
                 CoreExpr::Jump { to, args } => return self.jump(*to, args),
@@ -620,12 +699,24 @@ impl<'p> Checker<'p> {
 
     fn atom(&mut self, rhs: &Atom<Counted>) -> R<()> {
         match rhs {
-            Atom::Call { callee, args } => self.callee(*callee, args.len())?,
+            Atom::Call { callee, args } => {
+                let lent = self.callee(*callee, args.len())?;
+                if let Some(f) = callee.operand() {
+                    self.pass(f, Takes::Keeps)?;
+                }
+                return self.pass_all(args, lent);
+            }
             Atom::Closure { func_idx, .. } => {
                 let there = self.program.fns.get(*func_idx);
-                there.ok_or(Wrong::NoFunction(*func_idx))?;
+                let there = there.ok_or(Wrong::NoFunction(*func_idx))?;
+                if !there.lent().none() {
+                    return Err(Wrong::LentTo(*func_idx));
+                }
             }
             Atom::PrimOp { op, args } => self.part(*op, args)?,
+            Atom::Load(Load::Capture(_) | Load::SelfClosure) if !self.lent.none() => {
+                return Err(Wrong::NoClosure);
+            }
             Atom::Local(_)
             | Atom::Const(_)
             | Atom::Load(_)
@@ -642,6 +733,23 @@ impl<'p> Checker<'p> {
             }
         });
         passed
+    }
+
+    /// Read the part `bind` without a reference, as `x` is that it is read of.
+    fn lent_part(&self, x: Use, bind: &CoreBind, rhs: &Atom<Counted>) -> R<()> {
+        self.read(x.local)?;
+        if self.program.pool.repr(bind.ty)? == Repr::Word {
+            return Err(Wrong::Marked(x, Takes::Looks));
+        }
+        if let Atom::PrimOp { op, args } = rhs {
+            self.part(*op, args)?;
+        }
+        match self.local(x.local).is {
+            Is::Lent => Ok(()),
+            Is::Owned | Is::Plain | Is::Word | Is::Unbound | Is::Gone => {
+                Err(Wrong::NotLent(x.local))
+            }
+        }
     }
 
     /// Whether what `op` reads a part of has that part, where a case or its type says what it
@@ -666,15 +774,18 @@ impl<'p> Checker<'p> {
         Ok(())
     }
 
-    /// Whether `callee` can be called with so many arguments.
-    fn callee(&self, callee: Callee<Counted>, args: usize) -> R<()> {
-        let want = match callee {
-            Callee::Known(f) => self.program.fns.get(f).map(|f| f.core.params.len()),
-            Callee::Self_ => self.own_params,
-            Callee::Local(_) => Some(args),
+    /// Whether `callee` can be called with so many arguments. Gives those that are lent to it.
+    fn callee(&self, callee: Callee<Counted>, args: usize) -> R<Lent> {
+        let (want, lent) = match callee {
+            Callee::Known(f) => match self.program.fns.get(f) {
+                Some(f) => (Some(f.core.params.len()), f.lent()),
+                None => (None, Lent::NONE),
+            },
+            Callee::Self_ => (self.own_params, self.lent),
+            Callee::Local(_) => (Some(args), Lent::NONE),
         };
         if want == Some(args) {
-            Ok(())
+            Ok(lent)
         } else {
             Err(Wrong::Call(callee))
         }
@@ -894,7 +1005,7 @@ impl<'p> Checker<'p> {
             match is(&l) {
                 Is::Plain => left.plain.push(l),
                 Is::Gone => left.gone.push(l),
-                Is::Owned | Is::Unbound | Is::Word => {}
+                Is::Owned | Is::Unbound | Is::Word | Is::Lent => {}
             }
         }
         let mut ended = 0usize;
@@ -902,7 +1013,9 @@ impl<'p> Checker<'p> {
             match is(l) {
                 Is::Gone => ended = ended.saturating_add(1),
                 Is::Plain => {}
-                Is::Owned | Is::Unbound | Is::Word => return Err(Wrong::JumpsDiffer(to)),
+                Is::Owned | Is::Unbound | Is::Word | Is::Lent => {
+                    return Err(Wrong::JumpsDiffer(to));
+                }
             }
         }
         let all: usize = self.gone.iter().take(level).sum();
@@ -932,6 +1045,20 @@ impl<'p> Checker<'p> {
     }
 }
 
+/// What `rhs` reads a part of that is lent.
+fn part_of(rhs: &Atom<Counted>) -> Option<Use> {
+    if let Atom::PrimOp {
+        op: PrimOp::Field(_) | PrimOp::TupleField(_),
+        args,
+    } = rhs
+        && let [x] = args.as_slice()
+        && x.pass == Pass::Part
+    {
+        return Some(*x);
+    }
+    None
+}
+
 fn index(l: LocalId) -> usize {
     l.0 as usize
 }
@@ -956,6 +1083,15 @@ fn probe_fits(op: ProbeOp, args: usize, binds: usize) -> bool {
             let end = found.and_then(|n| n.checked_add(from));
             args == 1 && end.is_some_and(|end| end <= len)
         }
+    }
+}
+
+fn lent_once(args: &[Use], lent: Lent) -> R<()> {
+    let mut seen = BTreeSet::new();
+    let mut lent = args.iter().enumerate().filter(|(i, _)| lent.has(*i));
+    match lent.find(|(_, x)| !seen.insert(x.local)) {
+        Some((_, x)) => Err(Wrong::LentTwice(x.local)),
+        None => Ok(()),
     }
 }
 

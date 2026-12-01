@@ -1049,6 +1049,64 @@ pub struct LoweredFn {
     pub holds: BTreeSet<FuncIdx>,
     /// What it is a copy of, when the compiler made it. Nothing makes a closure of it.
     pub clone_of: Option<CloneOf>,
+    /// The function whose body it has, when some of its parameters are lent to it. Nothing makes
+    /// a closure of one.
+    pub borrows: Option<Borrows>,
+}
+
+impl LoweredFn {
+    /// The parameters that are lent to it.
+    pub fn lent(&self) -> Lent {
+        self.borrows.map_or(Lent::NONE, |borrows| borrows.lent)
+    }
+}
+
+/// A function that is there again for callers that still hold what they pass for the parameters
+/// in `lent`. It looks at those and gives none of them up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Borrows {
+    pub of: FuncIdx,
+    pub lent: Lent,
+}
+
+/// Some of a function's first 64 parameters, by their places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Lent(u64);
+
+impl Lent {
+    pub const NONE: Lent = Lent(0);
+
+    pub fn none(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn has(self, param: usize) -> bool {
+        self.0 & Lent::bit(param) != 0
+    }
+
+    /// The same, and `param` when it is one that there is room for.
+    pub fn with(self, param: usize) -> Lent {
+        Lent(self.0 | Lent::bit(param))
+    }
+
+    pub fn without(self, param: usize) -> Lent {
+        Lent(self.0 & !Lent::bit(param))
+    }
+
+    /// Whether `other` has them all.
+    pub fn within(self, other: Lent) -> bool {
+        self.0 & !other.0 == 0
+    }
+
+    /// How many there are.
+    pub fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    fn bit(param: usize) -> u64 {
+        let shift = u32::try_from(param).ok();
+        shift.and_then(|n| 1u64.checked_shl(n)).unwrap_or(0)
+    }
 }
 
 /// The function that one is a copy of, and the lambdas that the copy has in it in the place

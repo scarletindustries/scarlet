@@ -1,6 +1,6 @@
 use super::tree::{Apart, Boxes};
 use super::*;
-use crate::rc::count;
+use crate::testkit::count_alone;
 use crate::testkit::{
     bind, bound, func, iff, join, jump, local, ownership, probe, ret, switch_on, tail_call, vref,
 };
@@ -307,7 +307,7 @@ fn counted(
 ) -> CoreFn<Counted> {
     let reached = core.body.always_reached();
     let core = core.clone();
-    let core = count(pool, &shapes(), locals, &reached, core);
+    let core = count_alone(pool, &shapes(), locals, &reached, core);
     let core = core.expect("it is well made");
     let body = match body {
         Body::Function => ownership::Body::Function,

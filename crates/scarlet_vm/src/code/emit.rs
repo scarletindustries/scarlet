@@ -17,7 +17,7 @@ use super::ins::{
 };
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
-use super::{BlockId, Entry, EntryPc, Op, Pc, Reg, Room};
+use super::{Block, BlockId, Entry, EntryPc, Pc, Reg, Room};
 use crate::Audit;
 use crate::frame::RESULT;
 use crate::stop::{Broken, Stop};
@@ -26,7 +26,7 @@ use crate::stop::{Broken, Stop};
 pub(super) struct Extra<'a> {
     /// Where to list the blocks, for a load that counts them. Each starts
     /// with an [`Ins::Count`].
-    pub(super) count: Option<&'a mut Vec<Box<[Op]>>>,
+    pub(super) count: Option<&'a mut Vec<Block>>,
     /// When the run is to audit its heap. A load for one that is to do it
     /// before every instruction has an [`Ins::Audit`] in front of each, the
     /// `Count`s among them, and an [`Ins::AuditMade`] for each value whose type
@@ -255,6 +255,7 @@ impl Out<'_, '_> {
             start: EntryPc(position(plan.start)?),
             regs: position(self.lists.regs.len())?,
             args: position(self.lists.args.len())?,
+            calls: position(self.lists.calls.len())?,
             dsts: position(self.lists.dsts.len())?,
             sets: position(self.lists.sets.len())?,
             tables: position(self.lists.tables.len())?,
@@ -270,6 +271,11 @@ impl Out<'_, '_> {
             let args = list.iter().map(|a| super::ins::Place::place(*a, &at));
             let args: Result<Box<[_]>, _> = args.collect();
             self.lists.args.push(args.map_err(stop)?);
+        }
+        for list in &body.lists.calls {
+            let args = list.iter().map(|a| super::ins::Place::place(*a, &at));
+            let args: Result<Box<[_]>, _> = args.collect();
+            self.lists.calls.push(args.map_err(stop)?);
         }
         for list in &body.lists.dsts {
             let dsts = list.iter().map(|d| super::ins::Place::place(*d, &at));
@@ -314,7 +320,7 @@ impl Out<'_, '_> {
             Ok::<(), Stop>(())
         };
         made(out, None)?;
-        let mut block: Vec<Op> = Vec::new();
+        let mut block = Block::default();
         let mut real = Vec::with_capacity(body.ins.len());
         for (ins, head) in body.ins.iter().zip(&plan.heads) {
             if let Some(number) = head {
@@ -323,7 +329,8 @@ impl Out<'_, '_> {
                 out.push(Ins::Count { block: *number });
             }
             if self.extra.count.is_some() {
-                block.push(ins.op());
+                block.ops.push(ins.op());
+                block.lent = block.lent.saturating_add(ins.lends(&body.lists));
             }
             out.extend(audit);
             real.push(position(out.len())?);
@@ -346,11 +353,11 @@ impl Out<'_, '_> {
     }
 
     /// Put `block` on the list of blocks, for a load that has one.
-    fn close(extra: &mut Extra<'_>, block: &mut Vec<Op>) {
+    fn close(extra: &mut Extra<'_>, block: &mut Block) {
         if let Some(blocks) = &mut extra.count
-            && !block.is_empty()
+            && !block.ops.is_empty()
         {
-            blocks.push(std::mem::take(block).into_boxed_slice());
+            blocks.push(std::mem::take(block));
         }
     }
 }
@@ -362,7 +369,7 @@ fn audits(body: &Body, ins: Option<&Ins<VReg>>) -> Vec<Ins<VReg>> {
         // A register that a tail call moves to has a number no value has.
         let kind = body.kinds.get(v.0 as usize).copied().flatten();
         let may = made.min(kind.unwrap_or(Makes::Any));
-        if may != Makes::Any {
+        if matches!(may, Makes::NoCell | Makes::Int) {
             checks.push(Ins::AuditMade { src: Src(v), may });
         }
     };
@@ -399,6 +406,7 @@ struct At<'a> {
     /// How many lists the functions before this one have.
     regs: u32,
     args: u32,
+    calls: u32,
     dsts: u32,
     sets: u32,
     tables: u32,
@@ -443,6 +451,10 @@ impl Places for At<'_> {
 
     fn arg_list(&self, i: u32) -> Result<u32, Unplaced> {
         list(self.body.lists.args.get(i as usize), self.args, i)
+    }
+
+    fn call_list(&self, i: u32) -> Result<u32, Unplaced> {
+        list(self.body.lists.calls.get(i as usize), self.calls, i)
     }
 
     fn dst_list(&self, i: u32) -> Result<u32, Unplaced> {

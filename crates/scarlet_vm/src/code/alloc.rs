@@ -17,7 +17,9 @@
 
 use std::collections::HashSet;
 
-use super::ins::{Ins, Label, Lists, Makes, VReg};
+use scarlet_ir::core_ir::Lent;
+
+use super::ins::{Arg, Ins, Label, Lists, Makes, VReg};
 use super::live::Held;
 use super::regset::RegSet;
 use super::translate::{Draft, Step, TailTo};
@@ -45,6 +47,8 @@ pub(super) struct Assigned {
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
     pub(super) closure: ReadsClosure,
+    /// [`Draft::lent`].
+    pub(super) lent: Lent,
 }
 
 /// Room for the registers before `end`, or for as many as a frame has.
@@ -82,6 +86,7 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
         over: Vec::new(),
         own: room(end),
         closure: draft.closure,
+        lent: draft.lent,
     };
     let mut idle = held.idle.clone();
     assigned.over = overwrite(held, &assigned, &mut idle);
@@ -119,12 +124,21 @@ fn passing(
     first().or_else(|| with(groups))
 }
 
-/// The two values of each `Move`.
+/// The two values of each `Move`. One of what is lent that makes a reference to it has two that
+/// differ in that.
 fn moves(draft: &Draft) -> impl Iterator<Item = (VReg, VReg)> {
     draft.steps.iter().filter_map(|step| match step {
-        Step::Ins(Ins::Move { dst, src }) => Some((dst.0, src.reg)),
+        Step::Ins(Ins::Move { dst, src }) if !makes_a_reference(&draft.kinds, *src) => {
+            Some((dst.0, src.reg))
+        }
         Step::Ins(_) | Step::End(_) | Step::TailCall { .. } => None,
     })
+}
+
+/// Whether a `Move` of `src` makes a reference to what is lent.
+fn makes_a_reference(kinds: &[Option<Makes>], src: Arg<VReg>) -> bool {
+    let kind = kinds.get(src.reg.0 as usize).copied().flatten();
+    !src.moved && kind == Some(Makes::Lent)
 }
 
 /// Each value a tail call passes, with its place among the arguments. Those of
@@ -426,7 +440,7 @@ fn tidy(f: &mut Assigned, idle: &[bool]) {
     let mut kinds = std::mem::take(&mut f.kinds);
     for (i, step) in f.steps.iter().enumerate().rev() {
         let nothing = if let Step::Ins(Ins::Move { dst, src }) = step {
-            let one = reg(dst.0) == reg(src.reg);
+            let one = reg(dst.0) == reg(src.reg) && !makes_a_reference(&kinds, *src);
             if one {
                 let (to, from) = (dst.0.0 as usize, src.reg.0 as usize);
                 // The one value is what the types of both say.

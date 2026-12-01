@@ -18,6 +18,8 @@ pub struct Counts {
     /// Every kind of instruction the VM has, by name, and how many times the
     /// run ran it. A kind that never ran is listed with 0.
     pub ops: Vec<(&'static str, u64)>,
+    /// Arguments that calls lent.
+    pub lent: u64,
     /// Cells the heap handed out, from the arena's end or from a free list.
     pub cells_made: usize,
     /// Cells not yet freed when the program ended, big Int constants' among

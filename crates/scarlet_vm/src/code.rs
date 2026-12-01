@@ -35,7 +35,7 @@
 //! the VM has come.
 
 use scarlet_ir::core_ir::{
-    self, Abi, Counted, FuncIdx, LoweredFn, MAX_PARAMS, OwnershipError, Program, Verified,
+    self, Abi, Counted, FuncIdx, Lent, LoweredFn, MAX_PARAMS, OwnershipError, Program, Verified,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
@@ -62,11 +62,11 @@ mod verify;
 
 pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
-    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst,
-    DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit, HitList, Hits, Ins, IntSrc,
-    IntTable, Joins, Length, Lists, LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near,
-    Newline, On, Op, Over, Pc, PlaceList, Reg, Room, Sets, Shared, Split, SplitWide, Src, Table,
-    Taken, WhyId,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
+    CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
+    HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Length, Lists, LookList, Looks, Makes,
+    MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Pc, PlaceList, Reg, Room, Sets,
+    Shared, Split, SplitWide, Src, Table, Taken, Uncounted, WhyId,
 };
 pub(crate) use regset::RegSet;
 pub(crate) use verify::{Checked, Unchecked};
@@ -196,9 +196,17 @@ pub(crate) struct Entry {
 pub(crate) struct CountedCode {
     /// The program, with an [`Ins::Count`] at the head of every basic block.
     pub(crate) code: Checked,
-    /// The kinds of the instructions in each block, by the number the
-    /// block's `Count` holds.
-    pub(crate) blocks: Vec<Box<[Op]>>,
+    /// Each block, by the number its `Count` holds.
+    pub(crate) blocks: Vec<Block>,
+}
+
+/// What each run of a block comes to.
+#[derive(Default)]
+pub(crate) struct Block {
+    /// The kinds of its instructions.
+    pub(crate) ops: Vec<Op>,
+    /// The arguments that its calls lend.
+    pub(crate) lent: u64,
 }
 
 /// Load `program` for a run that checks its heap when `audit` says. One that
@@ -386,7 +394,8 @@ fn fit<'p>(
     let name = format!("{}.{}", f.module, f.name);
     let whys = tables.whys.len();
     let ints = Ints::of(f);
-    let mut fitted = fit_core(source, &f.core, this, ints, tables);
+    let lent = f.lent();
+    let mut fitted = fit_core(source, &f.core, this, ints, lent, tables);
     // A literal is built a piece at a time only here, so that a function with room
     // for its literals makes each at once.
     for cuts in Cuts::ALL {
@@ -400,7 +409,7 @@ fn fit<'p>(
                 None => core_ir::Body::Toplevel,
             };
             fitted = match recheck(f, body, &core) {
-                Ok(()) => fit_core(source, &core, this, ints, tables),
+                Ok(()) => fit_core(source, &core, this, ints, lent, tables),
                 Err(why) => Err(Broken::Unverified(Box::new(why)).into()),
             };
         }
@@ -416,7 +425,7 @@ fn fit<'p>(
         Err(Unfit::TooLong) => return Err(Stop::ProgramTooLong),
     };
     let why = tables.why(why).map_err(|_| Stop::ProgramTooLong)?;
-    Ok(Fitted::bad(name, f.core.params.len(), why))
+    Ok(Fitted::bad(name, f.core.params.len(), lent, why))
 }
 
 fn fit_core<'p>(
@@ -424,12 +433,13 @@ fn fit_core<'p>(
     core: &CoreFn,
     this: Option<FuncIdx>,
     ints: Ints,
+    lent: Lent,
     tables: &mut Tables<'p>,
 ) -> Result<Body, Unfit> {
     if core.params.len() > MAX_PARAMS {
         return Err(Unfit::TooMany(Limit::Parameters));
     }
-    let mut draft = translate::translate(source, core, this, ints, tables)?;
+    let mut draft = translate::translate(source, core, this, ints, lent, tables)?;
     let misses = std::mem::take(&mut draft.misses);
     let held = live::settle(&mut draft)?;
     let body = moves::expand(alloc::allocate(draft, &held)?)?;

@@ -67,6 +67,7 @@ fn tail_call(params: u32, values: u32, step: Step) -> Body {
         words: Vec::new(),
         own: room(values as usize + 2),
         closure: ReadsClosure::Nothing,
+        lent: Lent::NONE,
     };
     let mut body = expand(f).expect("it expands");
     body.ins.drain(..(values - params) as usize);
@@ -629,6 +630,7 @@ fn a_tail_call_with_an_argument_that_has_no_place_is_refused() {
             words: Vec::new(),
             own: room(4),
             closure: ReadsClosure::Nothing,
+            lent: Lent::NONE,
         };
         expand(f).map(|body| shown(&body)).err()
     };
@@ -850,6 +852,34 @@ fn a_drop_of_what_is_no_cell_is_left_out() {
     let out = dropped(of::constant(2));
     assert_eq!(out[0], "JumpIfFalse 3 -> 2");
     assert_eq!(out[2..], ["Drop 2", "Halt 3!"]);
+}
+
+/// What a move shares of something lent has a reference of its own, which a drop of it gives up.
+/// What a move takes of it is lent still, and so there is nothing to give up.
+#[test]
+fn a_reference_made_to_what_is_lent_is_given_up() {
+    let out = |src: Arg<VReg>, ends: bool| {
+        let copy = Ins::Move {
+            dst: Dst(VReg(2)),
+            src,
+        };
+        let mut steps: Vec<Step> = vec![copy.into(), of::len(3, 2).into(), of::len(4, 0).into()];
+        steps.extend(ends.then(|| of::drop(2).into()));
+        steps.extend([of::drop(1).into(), of::halt(3).into()]);
+        let mut d = draft(5, 2, steps, &[]);
+        d.lent = Lent::NONE.with(0);
+        d.kinds[0] = Some(Makes::Lent);
+        d.kinds[3] = Some(Makes::NoCell);
+        d.kinds[4] = Some(Makes::NoCell);
+        shown(&expanded(d).expect("it fits"))
+    };
+    let shares = out(Arg::shared(VReg(0)), true);
+    assert_eq!(shares[0], "Move 4 2");
+    let drops = |all: &[String]| all.iter().filter(|s| s.starts_with("Drop")).count();
+    assert_eq!(drops(&shares), 2, "{shares:?}");
+    assert!(shares.contains(&"Drop 4".to_string()), "{shares:?}");
+    let takes = out(Arg::moved(VReg(0)), false);
+    assert_eq!(drops(&takes), 1, "{takes:?}");
 }
 
 /// The labels of a function whose tail calls are longer than they were lead to
@@ -1090,6 +1120,8 @@ fn one_tail_call_does_not_change_the_next() {
 struct Made {
     by: u64,
     cell: Option<u64>,
+    /// Whether it is lent, and is a cell that something else holds.
+    lent: bool,
 }
 
 fn mix(of: impl IntoIterator<Item = u64>) -> u64 {
@@ -1158,7 +1190,7 @@ fn in_a_cell(may: Makes, by: u64) -> bool {
     match may {
         Makes::NoCell => false,
         Makes::Int => by % 4 == 3,
-        Makes::Any => by % 4 != 1,
+        Makes::Lent | Makes::Any => by % 4 != 1,
     }
 }
 
@@ -1247,11 +1279,18 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
     };
     let at_reg = |v: VReg| usize::from(body.regs[v.0 as usize].expect("a register").0);
     let may = |v: VReg| body.kinds.get(v.0 as usize).copied().flatten();
-    for (i, p) in (1..).zip(&body.params) {
-        f.made += 1;
-        let by = mix([i]);
-        let cell = in_a_cell(may(*p).expect("a type"), by).then_some(f.made);
-        f.regs[at_reg(*p)] = Some(Made { by, cell });
+    // What `may` be a value, which has a reference unless it is lent.
+    let value = |may: Makes, by: u64, made: &mut u64| {
+        *made += 1;
+        let (is, lent) = (in_a_cell(may, by), may == Makes::Lent);
+        let cell = (is && !lent).then_some(*made);
+        let lent = is && lent;
+        Made { by, cell, lent }
+    };
+    for ((i, p), at) in (1..).zip(&body.params).zip(0..) {
+        let may = may(*p).expect("a type");
+        assert!(!body.lent.has(at) || matches!(may, Makes::Lent | Makes::NoCell));
+        f.regs[at_reg(*p)] = Some(value(may, mix([i]), &mut f.made));
     }
     let mut at = 0;
     while trace.len() < TURNS {
@@ -1275,8 +1314,21 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
             let r = at_reg(v);
             match role {
                 Role::Write { over } | Role::WriteOnHit { over } => writes.push((v, r, over)),
-                Role::Drop => takes.push(r),
+                Role::Drop => {
+                    if f.regs[r].is_some_and(|m| m.lent) {
+                        wrong = Some(format!("{here}: r{r} is lent and given up"));
+                    }
+                    takes.push(r);
+                }
                 Role::Look | Role::End(_) | Role::Share | Role::Pass { .. } | Role::Take => {
+                    let lent = f.regs[r].is_some_and(|m| m.lent);
+                    if lent && role.gives_away() && !ins.moves() {
+                        wrong = Some(format!("{here}: r{r} is lent and handed on"));
+                    }
+                    let held = f.regs[r].is_some_and(|m| m.cell.is_some());
+                    if held && matches!(ins, Ins::FieldLent { .. }) {
+                        wrong = Some(format!("{here}: r{r} is not lent"));
+                    }
                     match f.regs[r] {
                         Some(m) => read.push(m),
                         None => wrong = Some(format!("{here}: r{r} is empty")),
@@ -1305,6 +1357,14 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
                 let left = f.cells().find(|r| !(2..params + 2).contains(r));
                 if let Some(r) = left {
                     return Err(format!("{here}: r{r} is left with a cell"));
+                }
+                let mixed = (0..params).find(|i| {
+                    let m = f.regs[i + 2].expect("it is passed");
+                    let (lent, held) = (m.lent, m.cell.is_some());
+                    lent && !body.lent.has(*i) || held && body.lent.has(*i)
+                });
+                if let Some(i) = mixed {
+                    return Err(format!("{here}: parameter {i} is not lent as it was"));
                 }
                 let passed = (0..params).map(|i| f.regs[i + 2].map_or(0, |m| m.by));
                 trace.push(('t', passed.collect()));
@@ -1342,12 +1402,13 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
         let moved = |m: Made, taken: bool, made: &mut u64| {
             // A share is a reference more to the same cell. Here each reference
             // is told apart, so that one that is lost or had twice shows.
-            if m.cell.is_none() || taken {
+            if m.cell.is_none() && !m.lent || taken {
                 return m;
             }
             *made += 1;
             Made {
                 cell: Some(*made),
+                lent: false,
                 ..m
             }
         };
@@ -1360,10 +1421,8 @@ fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
                 .zip(&writes)
                 .map(|(i, (v, ..))| {
                     let by = gives(ins, &by, i);
-                    f.made += 1;
                     let may = ins.makes().min(may(*v).expect("a type"));
-                    let cell = in_a_cell(may, by).then_some(f.made);
-                    Made { by, cell }
+                    value(may, by, &mut f.made)
                 })
                 .collect(),
         };

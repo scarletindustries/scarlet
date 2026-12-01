@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use scarlet_ir::core_ir::{
-    Cases, CoreBind, CoreExpr, CoreFn, Counted, JoinId, LocalId, Pass, Takes, Use,
+    Atom, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, JoinId, Lent, Load, LocalId,
+    Pass, PrimOp, Takes, Use,
 };
 use scarlet_ir::rty::{Repr, ResolvedPool};
 
@@ -23,6 +24,10 @@ pub(crate) enum Wrong {
     Marked(Use),
     /// It ends, and the frame holds no reference to it.
     NotOwned(LocalId),
+    /// A part is read without a reference of what is not lent to the frame.
+    NotLent(LocalId),
+    /// It is the closure of a function that has none.
+    NoClosure,
     /// The way comes to an end and the frame holds it still.
     Left(LocalId),
     /// The ways are too long to go through.
@@ -35,6 +40,7 @@ enum Is {
     /// A constructor with no fields, by the case that this is.
     Plain,
     Word,
+    Lent,
     Gone,
 }
 
@@ -57,9 +63,15 @@ struct At<'e> {
     joins: BTreeMap<JoinId, Rc<To<'e>>>,
 }
 
+/// What is lent to each function.
+pub(crate) type Lends<'p> = &'p dyn Fn(FuncIdx) -> Lent;
+
 pub(crate) struct Ways<'p> {
     pool: &'p ResolvedPool,
     fields: Fields<'p>,
+    /// What is lent to the function itself, and to others.
+    lent: Lent,
+    lends: Lends<'p>,
     /// How many nodes more it goes past.
     left: usize,
 }
@@ -67,13 +79,90 @@ pub(crate) struct Ways<'p> {
 type R = Result<(), Wrong>;
 
 impl<'p> Ways<'p> {
-    /// Go through `f`.
+    /// Go through `f`, which nothing is lent to and which lends nothing.
     pub(crate) fn check(pool: &'p ResolvedPool, fields: Fields<'p>, f: &CoreFn<Counted>) -> R {
-        let left = 20_000;
-        let mut ways = Ways { pool, fields, left };
+        Ways::check_version(pool, fields, f, Lent::NONE, &|_| Lent::NONE)
+    }
+
+    /// Go through `f`, which `lent` of its parameters are lent to.
+    pub(crate) fn check_version(
+        pool: &'p ResolvedPool,
+        fields: Fields<'p>,
+        f: &CoreFn<Counted>,
+        lent: Lent,
+        lends: Lends<'p>,
+    ) -> R {
+        let mut ways = Ways {
+            pool,
+            fields,
+            lent,
+            lends,
+            left: 20_000,
+        };
         let mut at = At::default();
-        f.params.iter().for_each(|p| ways.bind(&mut at, p));
+        for (i, p) in f.params.iter().enumerate() {
+            ways.bind(&mut at, p);
+            if lent.has(i) {
+                ways.lend(&mut at, p);
+            }
+        }
         ways.way(&f.body, at)
+    }
+
+    /// `b` is lent, when there is anything to lend.
+    fn lend(&self, at: &mut At<'_>, b: &CoreBind) {
+        if at.is.get(&b.id) == Some(&Is::Owned) {
+            at.is.insert(b.id, Is::Lent);
+        }
+    }
+
+    /// What is lent to `callee`.
+    fn lent_to(&self, callee: &Callee<Counted>) -> Lent {
+        match callee {
+            Callee::Known(f) => (self.lends)(*f),
+            Callee::Self_ => self.lent,
+            Callee::Local(_) => Lent::NONE,
+        }
+    }
+
+    fn call(&self, at: &mut At<'_>, callee: &Callee<Counted>, args: &[Use]) -> R {
+        if let Callee::Local(f) = callee {
+            pass(at, *f, Takes::Keeps)?;
+        }
+        let lent = self.lent_to(callee);
+        for (i, x) in args.iter().enumerate() {
+            match lent.has(i) {
+                true => look(at, *x)?,
+                false => pass(at, *x, Takes::Keeps)?,
+            }
+        }
+        // It is there when the callee is done.
+        let mut lent = args.iter().enumerate().filter(|(i, _)| lent.has(*i));
+        lent.try_for_each(|(_, x)| read(at, x.local))
+    }
+
+    /// Whether `rhs` is a part that is read without a reference.
+    fn part(&self, at: &At<'_>, bind: &CoreBind, rhs: &Atom<Counted>) -> Result<bool, Wrong> {
+        let Atom::PrimOp {
+            op: PrimOp::Field(_) | PrimOp::TupleField(_),
+            args,
+        } = rhs
+        else {
+            return Ok(false);
+        };
+        match args.as_slice() {
+            [x] if x.pass == Pass::Part => {
+                read(at, x.local)?;
+                if self.pool.repr(bind.ty).unwrap() == Repr::Word {
+                    return Err(Wrong::Marked(*x));
+                }
+                match at.is.get(&x.local) {
+                    Some(Is::Lent) => Ok(true),
+                    _ => Err(Wrong::NotLent(x.local)),
+                }
+            }
+            _ => Ok(false),
+        }
     }
 
     fn bind(&self, at: &mut At<'_>, b: &CoreBind) {
@@ -89,12 +178,26 @@ impl<'p> Ways<'p> {
             self.left = self.left.checked_sub(1).ok_or(Wrong::Long)?;
             match e {
                 CoreExpr::Let { bind, rhs, body } => {
+                    let part = self.part(&at, bind, rhs)?;
                     let mut uses = Vec::new();
-                    rhs.for_each_use(|x, takes| uses.push((x, takes)));
+                    match rhs {
+                        Atom::Call { callee, args } => self.call(&mut at, callee, args)?,
+                        Atom::Closure { func_idx, .. } if !(self.lends)(*func_idx).none() => {
+                            return Err(Wrong::NoClosure);
+                        }
+                        Atom::Load(Load::Capture(_) | Load::SelfClosure) if !self.lent.none() => {
+                            return Err(Wrong::NoClosure);
+                        }
+                        _ if part => {}
+                        rhs => rhs.for_each_use(|x, takes| uses.push((x, takes))),
+                    }
                     for (x, takes) in uses {
                         pass(&mut at, x, takes)?;
                     }
                     self.bind(&mut at, bind);
+                    if part {
+                        self.lend(&mut at, bind);
+                    }
                     e = body;
                 }
                 CoreExpr::SetGlobal { value, body, .. } => {
@@ -190,9 +293,7 @@ impl<'p> Ways<'p> {
                     return nothing_left(&at, |_| true);
                 }
                 CoreExpr::TailCall { callee, args } => {
-                    for x in callee.operand().into_iter().chain(args.iter().copied()) {
-                        pass(&mut at, x, Takes::Keeps)?;
-                    }
+                    self.call(&mut at, callee, args)?;
                     return nothing_left(&at, |_| true);
                 }
                 CoreExpr::Jump { to, args } => {
@@ -251,7 +352,7 @@ impl<'p> Ways<'p> {
 
 fn read(at: &At<'_>, l: LocalId) -> R {
     match at.is.get(&l) {
-        Some(Is::Owned | Is::Plain | Is::Word) => Ok(()),
+        Some(Is::Owned | Is::Plain | Is::Word | Is::Lent) => Ok(()),
         Some(Is::Gone) | None => Err(Wrong::Ended(l)),
     }
 }
@@ -260,7 +361,7 @@ fn look(at: &At<'_>, x: Use) -> R {
     read(at, x.local)?;
     match x.pass {
         Pass::Lend => Ok(()),
-        Pass::Give | Pass::Copy => Err(Wrong::Marked(x)),
+        Pass::Give | Pass::Copy | Pass::Part => Err(Wrong::Marked(x)),
     }
 }
 
@@ -268,15 +369,17 @@ fn pass(at: &mut At<'_>, x: Use, takes: Takes) -> R {
     read(at, x.local)?;
     let keeps = takes == Takes::Keeps;
     match x.pass {
-        Pass::Give => {
-            if at.is.get(&x.local) == Some(&Is::Owned) {
+        Pass::Give => match at.is.get(&x.local) {
+            Some(Is::Owned) => {
                 at.is.insert(x.local, Is::Gone);
+                Ok(())
             }
-            Ok(())
-        }
+            Some(Is::Lent) => Err(Wrong::NotOwned(x.local)),
+            Some(Is::Plain | Is::Word | Is::Gone) | None => Ok(()),
+        },
         Pass::Copy if keeps => Ok(()),
         Pass::Lend if !keeps => Ok(()),
-        Pass::Copy | Pass::Lend => Err(Wrong::Marked(x)),
+        Pass::Copy | Pass::Lend | Pass::Part => Err(Wrong::Marked(x)),
     }
 }
 
@@ -287,7 +390,7 @@ fn end(at: &mut At<'_>, l: LocalId) -> R {
             Ok(())
         }
         Some(Is::Plain) => Ok(()),
-        Some(Is::Word | Is::Gone) | None => Err(Wrong::NotOwned(l)),
+        Some(Is::Word | Is::Lent | Is::Gone) | None => Err(Wrong::NotOwned(l)),
     }
 }
 

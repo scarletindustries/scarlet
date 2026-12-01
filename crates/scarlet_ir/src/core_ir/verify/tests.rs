@@ -1,6 +1,6 @@
 use super::*;
 use crate::core_ir::{
-    Abi, ConstId, FloatKey, Intrinsic, Load, Simplified, TypeNames, VariantNames,
+    Abi, CaptureIdx, ConstId, FloatKey, Intrinsic, Simplified, TypeNames, VariantNames,
 };
 use crate::rty::{PrimIds, ResolvedPool};
 
@@ -31,6 +31,7 @@ fn program(params: &[RTy], body: Expr) -> Program {
         simplified: Simplified::default(),
         holds: BTreeSet::new(),
         clone_of: None,
+        borrows: None,
     };
     let variant = |n: usize| VariantNames {
         name: "V".to_string(),
@@ -799,4 +800,317 @@ fn a_walk_takes_no_stack_and_a_time_that_grows_with_the_function() {
         }
     });
     run.expect("a thread").join().expect("it ends");
+}
+
+/// A program with a function `fn#3` of `params` that does `body` and that `lent` of them are lent
+/// to. `fn#0` is what it is a version of, and `fn#2` is `fn#1` with its first parameter lent.
+fn lending(params: &[RTy], lent: &[usize], body: Expr) -> Program {
+    let mut p = program(params, CoreExpr::NoArm);
+    let of = |of: u32, lent: &[usize]| {
+        Some(Borrows {
+            of: FuncIdx(of),
+            lent: lent.iter().copied().fold(Lent::NONE, Lent::with),
+        })
+    };
+    let version = |p: &Program, f: u32| p.fns.get(FuncIdx(f)).cloned().expect("it is there");
+    let mut second = version(&p, 1);
+    second.borrows = of(1, &[0]);
+    let mut third = version(&p, 0);
+    third.borrows = of(0, lent);
+    third.core.body = body;
+    assert_eq!(p.fns.push(second), Ok(FuncIdx(2)));
+    assert_eq!(p.fns.push(third), Ok(FuncIdx(3)));
+    p
+}
+
+/// What is wrong with a function of two cells that does `body` and that its first is lent to.
+fn wrong_lent(body: Expr) -> Option<Wrong> {
+    let program = lending(&[CELL, CELL], &[0], body);
+    verify(&program).err().map(|why| why.wrong)
+}
+
+/// What is wrong with a function of two cells that it holds both of, in the same program.
+fn wrong_beside(body: Expr) -> Option<Wrong> {
+    let mut program = lending(&[CELL, CELL], &[0], ret(1));
+    let first = program.fns.get_mut(FuncIdx(0)).expect("it is there");
+    first.core.body = body;
+    verify(&program).err().map(|why| why.wrong)
+}
+
+fn call_of(f: u32, args: &[Use]) -> Atom<Counted> {
+    Atom::Call {
+        callee: Callee::Known(FuncIdx(f)),
+        args: args.to_vec(),
+    }
+}
+
+fn part(op: PrimOp, id: u32) -> Atom<Counted> {
+    prim(op, &[Use::part(l(id))])
+}
+
+/// What is lent may be looked at and copied. It is not the frame's to give, to drop or to open,
+/// and nothing is left of it.
+#[test]
+fn what_is_lent_is_not_the_frames() {
+    assert_eq!(wrong_lent(ret(1)), None);
+    let looked = bound(
+        2,
+        CELL,
+        prim(PrimOp::ArrayLen, &[lend(0)]),
+        drop(&[2], ret(1)),
+    );
+    assert_eq!(wrong_lent(looked), None);
+    let copied = bound(2, PAIR, tuple(&[copy(0), give(1)]), ret(2));
+    assert_eq!(wrong_lent(copied), None);
+    assert_eq!(
+        wrong_lent(drop(&[1], CoreExpr::Ret(copy(0)))),
+        None,
+        "a reference of its own is returned"
+    );
+    assert_eq!(wrong_lent(drop(&[1], ret(0))), Some(Wrong::NotOwned(l(0))));
+    assert_eq!(wrong_lent(drop(&[0], ret(1))), Some(Wrong::NotOwned(l(0))));
+    let given = bound(2, PAIR, tuple(&[give(0), give(1)]), ret(2));
+    assert_eq!(wrong_lent(given), Some(Wrong::NotOwned(l(0))));
+    let ended = bound(
+        2,
+        CELL,
+        prim(PrimOp::ArrayLen, &[give(0)]),
+        drop(&[2], ret(1)),
+    );
+    assert_eq!(wrong_lent(ended), Some(Wrong::NotOwned(l(0))));
+    let opened = open(0, 0, &[(0, 2)], drop(&[2], ret(1)));
+    let opened = switch(0, vec![(vec![0], opened)], Some(ret(1)));
+    assert_eq!(wrong_lent(opened), Some(Wrong::NotOwned(l(0))));
+    // A case for no cell makes nothing the frame's.
+    let plain = |end| switch(0, vec![(vec![1, 3], end)], Some(ret(1)));
+    assert_eq!(wrong_lent(plain(ret(1))), None);
+    assert_eq!(
+        wrong_lent(plain(drop(&[0], ret(1)))),
+        Some(Wrong::NotOwned(l(0)))
+    );
+    let set = probe(
+        ProbeOp::ArraySet,
+        &[give(0), lend(1), copy(1)],
+        &[None],
+        ret(1),
+        ret(1),
+    );
+    assert_eq!(wrong_lent(set), Some(Wrong::NotOwned(l(0))));
+    // What has no cells is nothing to lend.
+    let word = lending(
+        &[WORD, CELL],
+        &[0],
+        bound(2, PAIR, tuple(&[give(0), give(1)]), ret(2)),
+    );
+    assert!(verify(&word).is_ok());
+}
+
+/// A part is read without a reference of what is lent and of nothing else, and it is lent then.
+#[test]
+fn a_part_is_lent_by_what_is_lent() {
+    let read = |of, end| bound(2, CELL, part(PrimOp::Field(0), of), end);
+    assert_eq!(wrong_lent(read(0, ret(1))), None);
+    assert_eq!(wrong_lent(read(1, ret(1))), Some(Wrong::NotLent(l(1))));
+    assert_eq!(wrong(&[CELL], read(0, ret(0))), Some(Wrong::NotLent(l(0))));
+    assert_eq!(
+        wrong_lent(read(0, drop(&[1], ret(2)))),
+        Some(Wrong::NotOwned(l(2)))
+    );
+    assert_eq!(
+        wrong_lent(read(0, drop(&[2], ret(1)))),
+        Some(Wrong::NotOwned(l(2)))
+    );
+    // A part of a part.
+    let inner = |end| read(0, bound(3, CELL, part(PrimOp::Field(1), 2), end));
+    assert_eq!(wrong_lent(inner(ret(1))), None);
+    assert_eq!(
+        wrong_lent(inner(drop(&[3], ret(1)))),
+        Some(Wrong::NotOwned(l(3)))
+    );
+    // One with a reference of its own is the frame's.
+    let own = |end| bound(2, CELL, prim(PrimOp::Field(0), &[lend(0)]), end);
+    assert_eq!(wrong_lent(own(drop(&[1], ret(2)))), None);
+    assert_eq!(wrong_lent(own(ret(1))), Some(Wrong::Left(l(2))));
+    // What has no cells is read as it is.
+    let word = read_word(Use::part(l(0)));
+    assert_eq!(
+        wrong_lent(word),
+        Some(Wrong::Marked(Use::part(l(0)), Takes::Looks))
+    );
+    assert_eq!(wrong_lent(read_word(lend(0))), None);
+    // Only a read of a part can be of one, and only of a part that there is.
+    let other = bound(2, CELL, part(PrimOp::ArrayLen, 0), drop(&[2], ret(1)));
+    let marked = Wrong::Marked(Use::part(l(0)), Takes::Looks);
+    assert_eq!(wrong_lent(other), Some(marked));
+    let past = read(0, bound(3, CELL, part(PrimOp::Field(3), 0), ret(1)));
+    let past = switch(0, vec![(vec![0], past)], Some(ret(1)));
+    assert_eq!(wrong_lent(past), Some(Wrong::NoPart(l(0), 3)));
+    let pair = |i| {
+        let body = bound(2, CELL, part(PrimOp::TupleField(i), 0), ret(1));
+        let program = lending(&[PAIR, CELL], &[0], body);
+        verify(&program).err().map(|why| why.wrong)
+    };
+    assert_eq!(pair(1), None);
+    assert_eq!(pair(2), Some(Wrong::NoPart(l(0), 2)));
+    for at in [
+        CoreExpr::Ret(Use::part(l(0))),
+        bound(2, CELL, call(&[Use::part(l(0)), give(1)]), ret(2)),
+        bound(2, CELL, call_of(2, &[Use::part(l(0)), give(1)]), ret(2)),
+        iff_part(),
+    ] {
+        assert!(matches!(wrong_lent(at), Some(Wrong::Marked(..))));
+    }
+}
+
+fn read_word(of: Use) -> Expr {
+    bound(2, WORD, prim(PrimOp::Field(0), &[of]), ret(1))
+}
+
+fn iff_part() -> Expr {
+    CoreExpr::If {
+        cond: Use::part(l(0)),
+        then: Box::new(ret(1)),
+        els: Box::new(ret(1)),
+    }
+}
+
+/// A call lends what is still there behind it, for the parameters that are lent to the callee and
+/// no others.
+#[test]
+fn a_call_lends_what_is_there_behind_it() {
+    let then = |args: &[Use], end| bound(2, CELL, call_of(2, args), end);
+    assert_eq!(
+        wrong_beside(then(&[lend(0), give(1)], drop(&[2], ret(0)))),
+        None
+    );
+    assert_eq!(
+        wrong_beside(then(&[lend(0), copy(0)], drop(&[0, 1], ret(2)))),
+        None
+    );
+    assert_eq!(
+        wrong_beside(then(&[lend(0), give(0)], drop(&[1], ret(2)))),
+        Some(Wrong::Ended(l(0))),
+        "it is lent and given"
+    );
+    assert_eq!(
+        wrong_beside(then(&[lend(0), give(1)], ret(2))),
+        Some(Wrong::Left(l(0)))
+    );
+    for pass in [give(0), copy(0)] {
+        let wrong = wrong_beside(then(&[pass, give(1)], drop(&[0], ret(2))));
+        assert_eq!(wrong, Some(Wrong::Marked(pass, Takes::Looks)));
+    }
+    let kept = then(&[lend(0), lend(1)], drop(&[0, 1], ret(2)));
+    assert_eq!(
+        wrong_beside(kept),
+        Some(Wrong::Marked(lend(1), Takes::Keeps))
+    );
+    let own = bound(2, CELL, call_of(1, &[lend(0), give(1)]), drop(&[0], ret(2)));
+    assert_eq!(
+        wrong_beside(own),
+        Some(Wrong::Marked(lend(0), Takes::Keeps))
+    );
+    // What is lent to the frame is lent on, to itself too, and a part of it.
+    assert_eq!(wrong_lent(then(&[lend(0), give(1)], ret(2))), None);
+    let itself = Atom::Call {
+        callee: Callee::Self_,
+        args: vec![lend(0), give(1)],
+    };
+    assert_eq!(wrong_lent(bound(2, CELL, itself, ret(2))), None);
+    let on = then(&[lend(3), give(1)], ret(2));
+    let on = bound(3, CELL, part(PrimOp::Field(0), 0), on);
+    assert_eq!(wrong_lent(on), None);
+}
+
+/// A tail call lends what is lent to the frame, and nothing that the frame holds.
+#[test]
+fn a_tail_call_lends_nothing_of_the_frames() {
+    let tail = |callee, args: &[Use]| CoreExpr::TailCall {
+        callee,
+        args: args.to_vec(),
+    };
+    let second = Callee::Known(FuncIdx(2));
+    assert_eq!(wrong_lent(tail(second, &[lend(0), give(1)])), None);
+    assert_eq!(wrong_lent(tail(Callee::Self_, &[lend(0), give(1)])), None);
+    let own = wrong_lent(tail(second, &[lend(1), copy(0)]));
+    assert_eq!(own, Some(Wrong::Left(l(1))));
+    let kept = wrong_beside(tail(second, &[lend(0), give(1)]));
+    assert_eq!(kept, Some(Wrong::Left(l(0))));
+    let given = wrong_lent(tail(Callee::Known(FuncIdx(1)), &[give(0), give(1)]));
+    assert_eq!(given, Some(Wrong::NotOwned(l(0))));
+    let both = |args: &[Use]| {
+        let program = lending(&[CELL, CELL], &[0, 1], tail(Callee::Self_, args));
+        verify(&program).err().map(|why| why.wrong)
+    };
+    assert_eq!(both(&[lend(1), lend(0)]), None);
+    assert_eq!(both(&[lend(1), lend(1)]), Some(Wrong::LentTwice(l(1))));
+    // A call that is none may lend one value twice, and a tail call may lend it and copy it.
+    let twice = Atom::Call {
+        callee: Callee::Self_,
+        args: vec![lend(0), lend(0)],
+    };
+    let twice = lending(&[CELL, CELL], &[0, 1], bound(2, CELL, twice, ret(2)));
+    assert!(verify(&twice).is_ok());
+    assert_eq!(
+        wrong_lent(drop(&[1], tail(second, &[lend(0), copy(0)]))),
+        None
+    );
+}
+
+/// A function that something is lent to is called by name, and runs as no closure.
+#[test]
+fn a_version_is_no_closure() {
+    let closure = |func_idx| Atom::Closure {
+        func_idx,
+        captures: Vec::new(),
+    };
+    let of = |f| wrong_lent(bound(2, CELL, closure(FuncIdx(f)), drop(&[1], ret(2))));
+    assert_eq!(of(1), None);
+    assert_eq!(of(2), Some(Wrong::LentTo(FuncIdx(2))));
+    assert_eq!(of(3), Some(Wrong::LentTo(FuncIdx(3))));
+    for load in [Load::SelfClosure, Load::Capture(CaptureIdx(0))] {
+        let read = |load| bound(2, CELL, Atom::Load(load), drop(&[1], ret(2)));
+        assert_eq!(wrong_lent(read(load)), Some(Wrong::NoClosure));
+    }
+}
+
+/// A version has the parameters of what it is a version of, which is none itself, and some of
+/// them are lent to it.
+#[test]
+fn a_version_is_of_something_else_and_is_lent_something() {
+    let of = |of: u32, lent: &[usize]| {
+        let mut p = lending(&[CELL, CELL], &[0], ret(1));
+        let borrows = Borrows {
+            of: FuncIdx(of),
+            lent: lent.iter().copied().fold(Lent::NONE, Lent::with),
+        };
+        p.fns.get_mut(FuncIdx(3)).expect("it is there").borrows = Some(borrows);
+        verify(&p).err().map(|why| why.wrong)
+    };
+    let wrong = |of| Some(Wrong::Version(FuncIdx(of)));
+    assert_eq!(of(0, &[0]), None);
+    assert_eq!(of(0, &[]), wrong(0));
+    assert_eq!(of(0, &[0, 2]), wrong(0));
+    assert_eq!(of(2, &[0]), wrong(2));
+    assert_eq!(of(3, &[0]), wrong(3));
+    assert_eq!(of(9, &[0]), wrong(9));
+    // One of another number.
+    let mut p = lending(&[CELL, CELL], &[0], ret(1));
+    let first = p.fns.get_mut(FuncIdx(0)).expect("it is there");
+    first.core.params.pop();
+    assert_eq!(verify(&p).err().map(|why| why.wrong), wrong(0));
+}
+
+/// The first 64 parameters have a place in a [`Lent`], and no others.
+#[test]
+fn a_set_of_lent_parameters_has_the_first_64() {
+    let all = (0..70).fold(Lent::NONE, Lent::with);
+    assert_eq!(all.count(), 64);
+    assert!((0..64).all(|i| all.has(i)) && !all.has(64) && !all.has(usize::MAX));
+    assert_eq!(Lent::NONE.with(64), Lent::NONE);
+    assert!(Lent::NONE.none() && !all.none());
+    let some = Lent::NONE.with(0).with(63);
+    assert_eq!((some.count(), some.without(63)), (2, Lent::NONE.with(0)));
+    assert!(some.within(all) && !all.within(some) && Lent::NONE.within(some));
+    assert!(some.has(63) && !some.has(62));
 }

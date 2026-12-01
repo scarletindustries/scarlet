@@ -30,6 +30,8 @@ pub(crate) enum AuditFault {
     /// A reference to something that is not a live cell. It is held by
     /// `holder`, or by the run itself.
     Dangling { holder: Option<Index>, to: Index },
+    /// Something is lent that is not a live cell which something holds.
+    Lent { to: Index },
     /// A reference that does not carry the variant of the cell it is to. It is
     /// held by `holder`, or by the run itself.
     WrongVariant {
@@ -142,6 +144,15 @@ impl Heap {
     /// refuses a cell whose count overflowed as well, but a heap has no room
     /// for that many holders.
     pub(crate) fn audit(&self, roots: impl Iterator<Item = Value>) -> Result<(), AuditFailure> {
+        self.audit_lent(roots, std::iter::empty())
+    }
+
+    /// [`Self::audit`], and that each of `lent` is something that is held.
+    pub(crate) fn audit_lent(
+        &self,
+        roots: impl Iterator<Item = Value>,
+        lent: impl Iterator<Item = Value>,
+    ) -> Result<(), AuditFailure> {
         let mut seen = table(self.arena.len(), NO_CELL)?;
         let mut at = 1;
         while let Some(slot) = seen.get_mut(at) {
@@ -183,6 +194,16 @@ impl Heap {
             let values = data.get(held(class(self.header(cell)), data.len()));
             for w in values.unwrap_or(&[]) {
                 holds(Some(cell), Value::from_bits(*w))?;
+            }
+        }
+        for value in lent {
+            let Some(cell) = value.as_cell() else {
+                continue;
+            };
+            let to = cell.index();
+            match seen.get(to.at()) {
+                Some(1..FREE) => self.audit_variant(None, cell)?,
+                Some(_) | None => return Err(AuditFault::Lent { to }.into()),
             }
         }
         for cell in self.cells() {
@@ -459,6 +480,9 @@ impl fmt::Display for AuditFault {
                 "{} holds cell {to}, which is not a live cell",
                 Holder(holder)
             ),
+            AuditFault::Lent { to: Index(to) } => {
+                write!(f, "cell {to} is lent, and nothing holds it")
+            }
             AuditFault::WrongVariant {
                 holder,
                 to: Index(to),

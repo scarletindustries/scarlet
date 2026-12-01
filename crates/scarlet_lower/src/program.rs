@@ -22,9 +22,9 @@ use scarlet_check::CleanModule;
 use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Abi, AddressTypes, CaptureIdx, CloneOf, Const, ConstId, FuncIdx, GlobalSlot, HttpTypes,
-    IoErrors, JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp, Program,
-    Radix, TlsTypes, TypeNames, VariantNames, VariantRef,
+    Abi, AddressTypes, Borrows, CaptureIdx, CloneOf, Const, ConstId, CoreFn, FuncIdx, GlobalSlot,
+    HttpTypes, IoErrors, JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp,
+    Program, Radix, Simplified, TlsTypes, TypeNames, VariantNames, VariantRef,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
@@ -34,6 +34,7 @@ use scarlet_types::known::Known;
 use scarlet_types::name::{CtorName, ModuleKey, Name, TypeName, ValueName};
 use scarlet_types::ty::Type;
 
+use crate::borrow::{Lending, Version};
 use crate::immediates::Immediates;
 use crate::inline::{Cloned, Code, Host, Parts, Passes};
 use crate::lower::{Around, Lowered};
@@ -842,24 +843,24 @@ impl Typed<'_> {
         Ok((lowered, Done::default()))
     }
 
-    /// `tail_args`, then `rc`, of what was simplified.
+    /// `tail_args` of what was simplified.
     fn finish(
         &self,
-        shapes: &Shapes,
         name: String,
         module: &ModuleKey,
         lowered: Lowered,
         done: Done,
-    ) -> Result<LoweredFn, LinkError> {
+    ) -> Result<Finished, LinkError> {
         let Lowered { core, locals, .. } = lowered;
         let Done { rules, has } = done;
-        let pool = self.pool();
         let reached = core.body.always_reached();
-        let core = tail_args::schedule(pool, &reached, core)?;
-        Ok(LoweredFn {
+        let core = tail_args::schedule(self.pool(), &reached, core)?;
+        Ok(Finished {
             module: module.as_str().to_string(),
             name,
-            core: rc::count(pool, shapes, &locals, &reached, core)?,
+            core,
+            locals,
+            reached,
             simplified: rules,
             holds: has.holds,
             clone_of: None,
@@ -873,6 +874,43 @@ impl Typed<'_> {
     }
 }
 
+/// A function that has been through every pass but `rc`.
+#[derive(Clone)]
+struct Finished {
+    module: String,
+    name: String,
+    core: CoreFn,
+    locals: TiVec<LocalId, RTy>,
+    /// [`CoreExpr::always_reached`](crate::CoreExpr::always_reached) of its body.
+    reached: BTreeSet<JoinId>,
+    simplified: Simplified,
+    holds: BTreeSet<FuncIdx>,
+    clone_of: Option<CloneOf>,
+}
+
+impl Finished {
+    /// `rc` of it.
+    fn counted(
+        self,
+        pool: &ResolvedPool,
+        shapes: &Shapes,
+        calls: rc::Calls<'_>,
+    ) -> Result<LoweredFn, LinkError> {
+        let version = calls.this.filter(|this| !this.lent.none());
+        let borrows = version.map(|Version { of, lent }| Borrows { of, lent });
+        let core = rc::count(pool, shapes, &self.locals, &self.reached, self.core, calls)?;
+        Ok(LoweredFn {
+            module: self.module,
+            name: self.name,
+            core,
+            simplified: self.simplified,
+            holds: self.holds,
+            clone_of: self.clone_of,
+            borrows,
+        })
+    }
+}
+
 /// The passes over a program's functions.
 struct Middle<'t, 'a> {
     typed: &'t mut Typed<'a>,
@@ -880,8 +918,8 @@ struct Middle<'t, 'a> {
     fns: &'t [Named],
     modules: &'t [&'t TypedModule],
     tops: &'t [TypedFn],
-    finished: BTreeMap<FuncIdx, LoweredFn>,
-    finished_tops: Vec<LoweredFn>,
+    finished: BTreeMap<FuncIdx, Finished>,
+    finished_tops: Vec<Finished>,
 }
 
 impl<'t> Middle<'t, '_> {
@@ -968,14 +1006,14 @@ impl Passes for Middle<'_, '_> {
             Code::Function(f) => {
                 let Named { name, module, .. } = self.named(f)?;
                 let name = name.clone();
-                let body = self.typed.finish(self.shapes, name, module, simple, done)?;
+                let body = self.typed.finish(name, module, simple, done)?;
                 self.finished.insert(f, body);
             }
             Code::Top(i) => {
                 let (module, _) = self.top(i)?;
                 // An import's top level is named for its module.
                 let name = module.as_str().to_string();
-                let body = self.typed.finish(self.shapes, name, module, simple, done)?;
+                let body = self.typed.finish(name, module, simple, done)?;
                 self.finished_tops.push(body);
             }
         }
@@ -993,13 +1031,13 @@ impl Passes for Middle<'_, '_> {
         let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
         let name = self.name_of(key.of, &shapes)?;
         let module = &key.module;
-        let body = self.typed.finish(self.shapes, name, module, simple, done)?;
+        let body = self.typed.finish(name, module, simple, done)?;
         let clone_of = Some(CloneOf {
             of: key.of,
             with: shapes.into_iter().flat_map(Shape::funcs).collect(),
             deep: *deep,
         });
-        self.finished.insert(f, LoweredFn { clone_of, ..body });
+        self.finished.insert(f, Finished { clone_of, ..body });
         Ok(())
     }
 }
@@ -1092,16 +1130,12 @@ pub fn build_program(
     };
     inline::each(parts, lowered, &mut middle)?;
     let Middle {
-        mut finished,
-        finished_tops: mut inits,
+        finished,
+        finished_tops,
         ..
     } = middle;
     let all = fns.len().max(finished.len());
-    let fns: TiVec<FuncIdx, LoweredFn> = (0..)
-        .map(FuncIdx)
-        .take(all)
-        .map(|f| Ok(finished.remove(&f).ok_or(InternalLinkError::NoBody(f))?))
-        .collect::<Result<_, LinkError>>()?;
+    let (fns, mut inits) = counted(typed.pool(), &shapes, all, finished, finished_tops)?;
     let mut toplevel = inits.pop().ok_or(InternalLinkError::NoEntryModule)?;
     toplevel.name = "__main__".to_string();
 
@@ -1134,6 +1168,41 @@ pub fn build_program(
         abi,
         pool,
     })
+}
+
+/// Every toplevel with its counts, and the first `all` functions, behind which are the versions of
+/// them that calls lend to.
+fn counted(
+    pool: &ResolvedPool,
+    shapes: &Shapes,
+    all: usize,
+    mut fns: BTreeMap<FuncIdx, Finished>,
+    tops: Vec<Finished>,
+) -> Result<(TiVec<FuncIdx, LoweredFn>, Vec<LoweredFn>), LinkError> {
+    let no_body = |f| LinkError::from(InternalLinkError::NoBody(f));
+    let cores = (0..).map(FuncIdx).take(all);
+    let cores = cores.map(|f| fns.get(&f).map(|f| &f.core).ok_or(no_body(f)));
+    let lending = &mut Lending::new(pool, cores)?;
+    let tops = tops.into_iter().map(|top| {
+        let this = None;
+        top.counted(pool, shapes, rc::Calls { lending, this })
+    });
+    let tops = tops.collect::<Result<_, LinkError>>()?;
+    let mut out = TiVec::new();
+    for at in (0..).map(FuncIdx) {
+        let Some(this) = lending.version(at) else {
+            break;
+        };
+        let f = match lending.opens(this.of) {
+            true => fns.get(&this.of).cloned(),
+            false => fns.remove(&this.of),
+        };
+        let f = f.ok_or(no_body(this.of))?;
+        let this = Some(this);
+        out.push(f.counted(pool, shapes, rc::Calls { lending, this })?)
+            .map_err(|_| LinkError::TooMany(Table::Functions))?;
+    }
+    Ok((out, tops))
 }
 
 /// Why a stdlib type's constructors can't be listed.

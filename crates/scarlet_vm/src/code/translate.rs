@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    CloneOf, Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Load, LocalId, LoweredFn,
+    CloneOf, Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Lent, Load, LocalId, LoweredFn,
     MAX_PARAMS, Pass, PrimOp, ProbeOp, Takes, Use, VariantRef,
 };
 use scarlet_ir::intrinsic::Intrinsic;
@@ -34,10 +34,10 @@ use scarlet_ir::tivec::Idx;
 
 use super::forms::Form;
 use super::ins::{
-    AnyDst, Arg, ArgList, Args, Assign, AssignList, BitsOp, Dead, Dst, DstList, Fields, Hit,
-    HitList, Hits, Ins, IntSrc, IntTable, Joins, Label, Length, Lists, LookList, Looks, Makes,
-    MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnEntry, OwnRoom, PlaceList, RetGives,
-    Role, Sets, Shared, Split, SplitWide, Src, Table, TailGives, Taken, VReg,
+    AnyDst, Arg, ArgList, Args, Assign, AssignList, BitsOp, CallArg, CallArgs, CallList, Dead, Dst,
+    DstList, Fields, Hit, HitList, Hits, Ins, IntSrc, IntTable, Joins, Label, Length, Lists,
+    LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnEntry, OwnRoom,
+    PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table, TailGives, Taken, VReg,
 };
 use super::{
     Arms, Atom, Callee, Cases, CoreExpr, CoreFn, ReadsClosure, Source, Tables, Unfit, Why, add,
@@ -129,6 +129,8 @@ pub(super) struct Draft {
     pub(super) closes_nothing: Vec<bool>,
     /// What it reads of the closure it runs as.
     pub(super) closure: ReadsClosure,
+    /// The parameters that are lent to it.
+    pub(super) lent: Lent,
     /// The misses of its probes that have the steps of a join or of another miss
     /// behind them.
     pub(super) misses: Vec<Miss>,
@@ -170,6 +172,7 @@ pub(super) fn translate<'c, 'p>(
     core: &'c CoreFn,
     this: Option<FuncIdx>,
     ints: Ints,
+    lent: Lent,
     tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
     let survey = survey(core);
@@ -177,7 +180,14 @@ pub(super) fn translate<'c, 'p>(
         None => 0,
         Some(h) => h.checked_add(1).ok_or(Unfit::TooMany(Limit::Values))?,
     };
-    let kinds = survey.kinds(&source.program.pool, values)?;
+    let mut kinds = survey.kinds(&source.program.pool, values)?;
+    for (i, p) in core.params.iter().enumerate() {
+        if let Some(kind) = kinds.get_mut(p.id.0 as usize)
+            && lent.has(i)
+        {
+            *kind = kind.map(lent_to);
+        }
+    }
     let closes_nothing = survey.closes_nothing(&source.program.pool, values)?;
     let mut t = Translator {
         source,
@@ -218,6 +228,7 @@ pub(super) fn translate<'c, 'p>(
         kinds: t.kinds,
         closes_nothing: t.closes_nothing,
         closure: t.closure,
+        lent,
         misses: t.misses,
     })
 }
@@ -243,8 +254,13 @@ fn int(x: Use) -> IntSrc<VReg> {
 fn given(x: Use) -> bool {
     match x.pass {
         Pass::Give => true,
-        Pass::Lend | Pass::Copy => false,
+        Pass::Lend | Pass::Copy | Pass::Part => false,
     }
+}
+
+/// What one that may be `kind` by its type is when it is lent to the frame.
+fn lent_to(kind: Makes) -> Makes {
+    kind.min(Makes::Lent)
 }
 
 /// A number the program spells, which an operator's instruction can hold.
@@ -309,6 +325,21 @@ impl<'c, 'p> Translator<'c, 'p> {
             reg: of(x.local),
             moved: given(x) || uncounted,
         }
+    }
+
+    /// `x`, for a call by name.
+    fn call_arg(&self, x: Use) -> CallArg<VReg> {
+        let Arg { reg, moved } = self.arg(x);
+        match x.pass {
+            Pass::Lend => CallArg::lends(reg),
+            Pass::Give | Pass::Copy | Pass::Part if moved => CallArg::takes(reg),
+            Pass::Give | Pass::Copy | Pass::Part => CallArg::shares(reg),
+        }
+    }
+
+    /// Whether `x` is lent to the frame.
+    fn is_lent(&self, x: Use) -> bool {
+        self.kinds.get(x.local.0 as usize) == Some(&Some(Makes::Lent))
     }
 
     fn small(&self, x: Use) -> Option<SmallInt> {
@@ -480,7 +511,15 @@ impl<'c, 'p> Translator<'c, 'p> {
             }
             Calls::Bad(bad) => return Ok(Step::Ins(bad)),
         };
-        let args = args.iter().map(|x| of(x.local)).collect();
+        let mut regs = Vec::with_capacity(args.len());
+        for x in args {
+            regs.push(match x.pass {
+                // It gets a reference first.
+                Pass::Copy if self.is_lent(*x) => self.handed(*x)?.0,
+                Pass::Copy | Pass::Lend | Pass::Give | Pass::Part => of(x.local),
+            });
+        }
+        let args = regs.into();
         Ok(Step::TailCall { to, args })
     }
 
@@ -516,27 +555,33 @@ impl<'c, 'p> Translator<'c, 'p> {
                 dst: few,
                 own,
                 to,
-                a: self.arg(a),
+                a: self.call_arg(a),
             },
             [a, b] => Ins::Call2Share {
                 dst: few,
                 own,
                 to,
-                a: self.arg(a),
-                b: self.arg(b),
+                a: self.call_arg(a),
+                b: self.call_arg(b),
             },
             [a, b, c] => Ins::Call3Share {
                 dst: few,
                 own,
                 to,
-                a: self.arg(a),
-                b: self.arg(b),
-                c: self.arg(c),
+                a: self.call_arg(a),
+                b: self.call_arg(b),
+                c: self.call_arg(c),
             },
-            _ => match self.args(args)? {
-                Fit::Inline(args) => Ins::Call { dst, own, to, args },
-                Fit::Listed(args) => Ins::CallWide { dst, own, to, args },
-            },
+            _ => {
+                let all: Vec<CallArg<VReg>> = args.iter().map(|x| self.call_arg(*x)).collect();
+                match CallArgs::new(&all) {
+                    Some(args) => Ins::Call { dst, own, to, args },
+                    None => {
+                        let args = add(&mut self.lists.calls, all.into()).map(CallList)?;
+                        Ins::CallWide { dst, own, to, args }
+                    }
+                }
+            }
         })
     }
 
@@ -784,7 +829,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// Whether `l` may be a cell of the heap that the frame gives up where it ends.
     fn holds(&self, l: LocalId) -> bool {
         match self.kinds.get(l.0 as usize).copied().flatten() {
-            Some(Makes::NoCell) | None => false,
+            Some(Makes::NoCell | Makes::Lent) | None => false,
             Some(Makes::Int | Makes::Any) => true,
         }
     }
@@ -797,7 +842,7 @@ impl<'c, 'p> Translator<'c, 'p> {
     fn ends(&self, x: Use) -> Option<LocalId> {
         match x.pass {
             Pass::Give => self.holds(x.local).then_some(x.local),
-            Pass::Lend | Pass::Copy => None,
+            Pass::Lend | Pass::Copy | Pass::Part => None,
         }
     }
 
@@ -1730,7 +1775,15 @@ impl<'c, 'p> Translator<'c, 'p> {
                 Fit::Listed(elements) => Ins::TupleWide { dst, elements },
             }),
             PrimOp::TupleField(index) | PrimOp::Field(index) => {
-                one().map(|src| Ins::Field { dst, src, index })
+                let src = one()?;
+                let lent = args.iter().any(|x| x.pass == Pass::Part);
+                if !lent {
+                    return Ok(Ins::Field { dst, src, index });
+                }
+                if let Some(kind) = self.kinds.get_mut(dst.0.0 as usize) {
+                    *kind = kind.map(lent_to);
+                }
+                Ok(Ins::FieldLent { dst, src, index })
             }
         }
     }

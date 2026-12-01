@@ -820,6 +820,7 @@ fn named(name: String, core: CoreFn<Counted>) -> LoweredFn {
         simplified: Simplified::default(),
         holds: BTreeSet::new(),
         clone_of: None,
+        borrows: None,
     }
 }
 

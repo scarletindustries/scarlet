@@ -169,7 +169,7 @@ impl<'a> Literal<'a> {
 fn ends(x: Use) -> bool {
     match x.pass {
         Pass::Give => true,
-        Pass::Lend | Pass::Copy => false,
+        Pass::Lend | Pass::Copy | Pass::Part => false,
     }
 }
 

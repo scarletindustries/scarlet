@@ -10,6 +10,10 @@
 //! head of each what only the others read (Fig. 5's rule for a match). A jump hands over its
 //! arguments and what the continuation owns.
 //!
+//! What is lent to the frame ([`crate::borrow`]) it holds no reference to. That is looked at and
+//! lent on, copied where it is kept, and never given or dropped. A part of it that nothing keeps is
+//! lent with it. A call lends what is live behind it, when there is a version of the callee for it.
+//!
 //! A test that goes on in one of several ways only looks, and each way gives up what ends
 //! there. What a probe keeps it takes on a hit, and a miss leaves it.
 //!
@@ -22,9 +26,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::spine::{End, Frame, peel};
 use super::{
-    Atom, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, JoinId, LocalId, Pass, PrimOp,
-    ProbeOp, Takes, Use, VariantRef,
+    Atom, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, JoinId, Lent, LocalId, Pass,
+    PrimOp, ProbeOp, Takes, Use, VariantRef,
 };
+use crate::borrow::{Lending, Version};
 use crate::program::InternalLinkError;
 use crate::typed_ir::{RTy, ResolvedPool, Shape, Shapes};
 use scarlet_ir::rty::Repr;
@@ -40,12 +45,17 @@ pub(crate) fn count(
     locals: &TiVec<LocalId, RTy>,
     reached: &BTreeSet<JoinId>,
     f: CoreFn,
+    calls: Calls<'_>,
 ) -> Result<CoreFn<Counted>, InternalLinkError> {
+    let lent = calls.this.map(|this| calls.lending.locals(this));
+    let lent = lent.unwrap_or_default();
     let mut cx = Counter {
         pool,
         shapes,
         locals,
         reached,
+        lent,
+        calls,
         entered: BTreeMap::new(),
         around: Vec::new(),
         plain: BTreeSet::new(),
@@ -57,7 +67,8 @@ pub(crate) fn count(
         ret_ty,
     } = f;
     let (body, live) = cx.expr(body)?;
-    // The frame owns its parameters. One that nothing reads ends where it starts.
+    // The frame owns its parameters but for those that are lent to it. One of them that nothing
+    // reads ends where it starts.
     let dead = params.iter().map(|p| p.id);
     let body = cx.drops(dead.filter(|id| !live.contains(id)), body)?;
     Ok(CoreFn {
@@ -65,6 +76,20 @@ pub(crate) fn count(
         body,
         ret_ty,
     })
+}
+
+/// Where a call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Line,
+    Tail,
+}
+
+/// What the calls in a body can be.
+pub(crate) struct Calls<'l> {
+    pub lending: &'l mut Lending,
+    /// The function that the body is of. A toplevel is none.
+    pub this: Option<Version>,
 }
 
 /// A body whose counts are stated.
@@ -81,6 +106,9 @@ struct Counter<'p> {
     locals: &'p TiVec<LocalId, RTy>,
     /// The joins that every way through their body comes to.
     reached: &'p BTreeSet<JoinId>,
+    calls: Calls<'p>,
+    /// The locals that the frame holds no reference to, because they are lent to it.
+    lent: BTreeSet<LocalId>,
     /// What is live where the continuation of each join in scope starts, beside
     /// its parameters and what is in [`Self::around`].
     entered: BTreeMap<JoinId, Live>,
@@ -142,16 +170,17 @@ impl Counter<'_> {
 
     /// Whether the frame holds a reference to what `id` is.
     fn owns(&self, id: LocalId) -> Result<bool, InternalLinkError> {
-        Ok(self.repr(id)? == Repr::Counted && !self.plain.contains(&id))
+        let counted = self.repr(id)? == Repr::Counted;
+        Ok(counted && !self.plain.contains(&id) && !self.lent.contains(&id))
     }
 
     fn is_around(&self, id: LocalId) -> bool {
         self.around.iter().any(|live| live.contains(&id))
     }
 
-    /// Whether `id` is live where `live` is.
+    /// Whether `id` is live where `live` is, or lent, and so there whatever comes next.
     fn is_live(&self, live: &Live, id: LocalId) -> bool {
-        live.contains(&id) || self.is_around(id)
+        live.contains(&id) || self.is_around(id) || self.lent.contains(&id)
     }
 
     /// Make `id` live.
@@ -195,12 +224,7 @@ impl Counter<'_> {
             Node::Frame(Frame::Let { bind, rhs }) => {
                 let dead = !live.remove(&bind.id);
                 let out = self.drops(dead.then_some(bind.id), out)?;
-                let mut uses = Vec::new();
-                rhs.for_each_use(|l, takes| uses.push((l, takes)));
-                let mut marks = Marks::new(self.passes(&uses, live)?);
-                uses.iter().for_each(|(l, _)| self.read(live, *l));
-                let rhs = rhs.map(|l| marks.next(l));
-                marks.done()?;
+                let rhs = self.atom(bind.id, rhs, live)?;
                 CoreExpr::Let {
                     bind,
                     rhs,
@@ -250,6 +274,118 @@ impl Counter<'_> {
                 }
             }
         })
+    }
+
+    /// `rhs`, which is what `bind` is, with `live` live behind it. Leaves in `live` what is live in
+    /// front.
+    fn atom(
+        &mut self,
+        bind: LocalId,
+        rhs: Atom,
+        live: &mut Live,
+    ) -> Result<Atom<Counted>, InternalLinkError> {
+        let mut uses = Vec::new();
+        let rhs = match rhs {
+            Atom::Call { callee, args } => {
+                let (callee, args) = self.call(callee, args, live, Place::Line)?;
+                return Ok(Atom::Call { callee, args });
+            }
+            rhs @ (Atom::Local(_)
+            | Atom::Const(_)
+            | Atom::Load(_)
+            | Atom::Nil
+            | Atom::Bool(_)
+            | Atom::Ctor { .. }
+            | Atom::Update { .. }
+            | Atom::PrimOp { .. }
+            | Atom::Intrinsic { .. }
+            | Atom::Closure { .. }) => rhs,
+        };
+        rhs.for_each_use(|l, takes| uses.push((l, takes)));
+        let mut passes = self.passes(&uses, live)?;
+        uses.iter().for_each(|(l, _)| self.read(live, *l));
+        if self.lent.contains(&bind) {
+            passes.iter_mut().for_each(|x| *x = Use::part(x.local));
+        }
+        let mut marks = Marks::new(passes);
+        let rhs = rhs.map(|l| marks.next(l));
+        marks.done()?;
+        Ok(rhs)
+    }
+
+    /// A call of `callee` with `args`, with `live` live behind it. Leaves in `live` what is live
+    /// in front. An argument that is live behind it, or is lent to the frame, is lent to the
+    /// callee when that has a version for it.
+    fn call(
+        &mut self,
+        callee: Callee,
+        args: Vec<LocalId>,
+        live: &mut Live,
+        place: Place,
+    ) -> Result<(Callee<Counted>, Vec<Use>), InternalLinkError> {
+        let this = self.calls.this;
+        let to = match callee {
+            Callee::Known(f) => Some(f),
+            Callee::Self_ => this.map(|this| this.of),
+            Callee::Local(_) => None,
+        };
+        let mut lent = Lent::NONE;
+        let mut callee = callee;
+        if let Some(to) = to {
+            let can = self.can_lend(to, &args, live, place)?;
+            let (at, version) = self.calls.lending.lend(to, can);
+            lent = version.lent;
+            // The running function is called as itself when that is what is called.
+            callee = match callee {
+                Callee::Self_ if this == Some(version) => Callee::Self_,
+                Callee::Self_ | Callee::Known(_) | Callee::Local(_) => Callee::Known(at),
+            };
+        }
+        let held = args.iter().enumerate().filter(|(i, _)| !lent.has(*i));
+        let held = held.map(|(_, x)| *x);
+        let uses = callee.local().into_iter().chain(held);
+        let uses: Vec<(LocalId, Takes)> = uses.map(|l| (l, Takes::Keeps)).collect();
+        let mut marks = Marks::new(self.passes(&uses, live)?);
+        let callee: Callee<Counted> = callee.map(|l| marks.next(l));
+        let args = args.into_iter().enumerate();
+        let args = args.map(|(i, l)| match lent.has(i) {
+            true => Use::lend(l),
+            false => marks.next(l),
+        });
+        let args: Vec<Use> = args.collect();
+        marks.done()?;
+        let reads = callee.operand().into_iter().chain(args.iter().copied());
+        reads.for_each(|x| self.read(live, x.local));
+        Ok((callee, args))
+    }
+
+    /// Those of `args` that a call of `to` can lend it, with `live` live behind it.
+    fn can_lend(
+        &self,
+        to: FuncIdx,
+        args: &[LocalId],
+        live: &Live,
+        place: Place,
+    ) -> Result<Lent, InternalLinkError> {
+        let mut lent = Lent::NONE;
+        if self.lent.is_empty() && !self.calls.lending.walks(to) {
+            return Ok(lent);
+        }
+        let lendable = self.calls.lending.lendable(to);
+        for (i, x) in args.iter().enumerate() {
+            let held = match self.lent.contains(x) {
+                // A tail call moves an argument, which it can do once.
+                true => match place {
+                    Place::Line => true,
+                    Place::Tail => !args.iter().take(i).any(|before| before == x),
+                },
+                false => self.is_live(live, *x) && self.owns(*x)?,
+            };
+            if lendable.has(i) && held {
+                lent = lent.with(i);
+            }
+        }
+        Ok(lent)
     }
 
     /// What becomes of `l`, which what comes next keeps, with `live` live behind that. Leaves
@@ -401,10 +537,7 @@ impl Counter<'_> {
             }
             End::TailCall { callee, args } => {
                 let mut live = Live::new();
-                let mut marks = Marks::new(self.passed(callee.local(), &args, &mut live)?);
-                let callee: Callee<Counted> = callee.map(|l| marks.next(l));
-                let args = args.into_iter().map(|l| marks.next(l)).collect();
-                marks.done()?;
+                let (callee, args) = self.call(callee, args, &mut live, Place::Tail)?;
                 Ok((CoreExpr::TailCall { callee, args }, live))
             }
             // The jump hands over exactly what is live where the continuation
@@ -414,7 +547,7 @@ impl Counter<'_> {
             End::Jump { to, args } => {
                 let entered = self.entered.get(&to).cloned();
                 let mut live = entered.ok_or(InternalLinkError::UnboundJoin(to))?;
-                let args = self.passed(None, &args, &mut live)?;
+                let args = self.passed(&args, &mut live)?;
                 Ok((CoreExpr::Jump { to, args }, live))
             }
             End::If { cond, then, els } => self.branch(cond, *then, *els),
@@ -434,16 +567,11 @@ impl Counter<'_> {
         }
     }
 
-    /// What becomes of `first` and of each of `args`, which what comes next keeps, with
-    /// `live` live behind that. Leaves in `live` what is live in front.
-    fn passed(
-        &self,
-        first: Option<LocalId>,
-        args: &[LocalId],
-        live: &mut Live,
-    ) -> Result<Vec<Use>, InternalLinkError> {
-        let all = first.into_iter().chain(args.iter().copied());
-        let uses: Vec<(LocalId, Takes)> = all.map(|l| (l, Takes::Keeps)).collect();
+    /// What becomes of each of `args`, which what comes next keeps, with `live` live behind that.
+    /// Leaves in `live` what is live in front.
+    fn passed(&self, args: &[LocalId], live: &mut Live) -> Result<Vec<Use>, InternalLinkError> {
+        let uses = args.iter().map(|l| (*l, Takes::Keeps));
+        let uses: Vec<(LocalId, Takes)> = uses.collect();
         let passed = self.passes(&uses, live)?;
         uses.iter().for_each(|(l, _)| self.read(live, *l));
         Ok(passed)

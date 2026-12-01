@@ -217,8 +217,16 @@ fn why(program: &Program, f: &CoreFn, at: usize, l: LocalId) -> Option<Why> {
     here.plain.contains(&l).then_some(Why::Plain)
 }
 
+/// Put `core` in the place of the function `at`, or of the toplevel.
+pub(super) fn put(holds: &mut Program, at: Option<FuncIdx>, core: CoreFn) {
+    match at {
+        Some(at) => holds.fns.get_mut(at).expect("it is there").core = core,
+        None => holds.toplevel.core = core,
+    }
+}
+
 /// `program` with nothing in any of its functions.
-fn emptied(program: &Program) -> Program {
+pub(super) fn emptied(program: &Program) -> Program {
     let empty = |f: &LoweredFn| {
         let mut f = f.clone();
         f.core.body = CoreExpr::NoArm;
@@ -256,27 +264,22 @@ fn every_wrong_count_is_refused() {
             if !seen.insert(format!("{}.{} {}", f.module, f.name, f.core)) {
                 continue;
             }
-            let put = |holds: &mut Program, core: CoreFn| match at {
-                Some(i) => {
-                    let i = FuncIdx(u32::try_from(i).expect("a few"));
-                    holds.fns.get_mut(i).expect("it is there").core = core;
-                }
-                None => holds.toplevel.core = core,
-            };
+            let at = at.map(|i| FuncIdx(u32::try_from(i).expect("a few")));
             let name = format!("{what}: {}.{}", f.module, f.name);
-            put(&mut holds, f.core.clone());
+            put(&mut holds, at, f.core.clone());
             assert!(verify(&holds).is_ok(), "{name}");
             let mut kept = None;
             for (place, l, how) in changes(&f.core) {
                 let mut changed = f.core.clone();
                 change(&mut changed, place, how);
-                put(&mut holds, changed);
+                put(&mut holds, at, changed);
                 if verify(&holds).is_err() {
                     refused += 1;
                     let kind = match how {
                         Change::Pass { is: Pass::Lend, .. } => "lend",
                         Change::Pass { is: Pass::Give, .. } => "give",
                         Change::Pass { is: Pass::Copy, .. } => "copy",
+                        Change::Pass { is: Pass::Part, .. } => "part",
                         Change::Leave(_) => "leave",
                         Change::Again(_) => "again",
                     };
@@ -299,7 +302,7 @@ fn every_wrong_count_is_refused() {
             }
             let mut empty = f.core.clone();
             empty.body = CoreExpr::NoArm;
-            put(&mut holds, empty);
+            put(&mut holds, at, empty);
         }
     });
     assert!(refused > 50_000, "{refused}");
@@ -308,7 +311,7 @@ fn every_wrong_count_is_refused() {
     let rare = left(Why::Plain) + left(Why::Unreached);
     assert!(rare < refused / 2000, "{rare}");
     assert!(
-        kinds.len() == 5 && kinds.values().all(|n| *n > 1000),
+        kinds.len() == 6 && kinds.values().all(|n| *n > 1000),
         "{kinds:?}"
     );
 }

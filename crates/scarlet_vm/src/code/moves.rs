@@ -31,9 +31,10 @@
 
 use std::collections::BTreeMap;
 
-use super::alloc::{Assigned, param, room};
+use scarlet_ir::core_ir::Lent;
 use smallvec::SmallVec;
 
+use super::alloc::{Assigned, param, room};
 use super::ins::{
     Arg, Callee, Dead, DeadList, Dst, Gone, Ins, Label, Lists, Makes, RetGives, Role, TailGives,
     Taken, VReg,
@@ -61,6 +62,8 @@ pub(super) struct Body {
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
     pub(super) closure: ReadsClosure,
+    /// The parameters that are lent to it.
+    pub(super) lent: Lent,
 }
 
 /// A function ready to be given its place among the others.
@@ -78,7 +81,7 @@ impl Fitted {
 
     /// A function that stops with `why` when it is called. Its arguments still
     /// arrive in its registers.
-    pub(super) fn bad(name: String, params: usize, why: WhyId) -> Fitted {
+    pub(super) fn bad(name: String, params: usize, lent: Lent, why: WhyId) -> Fitted {
         let body = Body {
             ins: vec![Ins::Bad { why }],
             lists: Lists::default(),
@@ -89,6 +92,7 @@ impl Fitted {
             words: Vec::new(),
             own: room(params.saturating_add(usize::from(FIRST.0))),
             closure: ReadsClosure::Nothing,
+            lent,
         };
         Fitted { name, params, body }
     }
@@ -124,6 +128,7 @@ pub(super) fn expand(mut f: Assigned) -> Result<Body, Unfit> {
         words: f.words,
         own: f.own,
         closure: f.closure,
+        lent: f.lent,
     })
 }
 
@@ -375,7 +380,7 @@ impl Held {
         match makes {
             Makes::NoCell => self.plain.add(r),
             Makes::Int => self.ints.add(r),
-            Makes::Any => self.cells.add(r),
+            Makes::Lent | Makes::Any => self.cells.add(r),
         }
     }
 

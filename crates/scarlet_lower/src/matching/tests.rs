@@ -4,7 +4,7 @@ use scarlet_ir::rty::{PrimIds, Repr, ResolvedPool};
 use crate::immediates;
 use crate::lower::{Around, Lowered, lower_fn};
 use crate::program::{Consts, LinkError, PreludeCtors};
-use crate::rc::count;
+use crate::testkit::count_alone;
 use crate::testkit::{Dice, ownership, vref};
 use crate::typed_ir::{
     BindingId, Gives, TypedBinPatSeg, TypedCallee, TypedExpr, TypedFn, ValueRef,
@@ -130,7 +130,7 @@ impl Case<'_> {
         let reached = core.body.always_reached();
         let core = tail_args::schedule(self.pool, &reached, core);
         let core = core.expect("it is in order");
-        let core = count(self.pool, self.shapes, locals, &reached, core);
+        let core = count_alone(self.pool, self.shapes, locals, &reached, core);
         let core = core.expect("it is well made");
         let fields = |ty| match self.shapes.of(ty) {
             Some(shape) => {
@@ -487,7 +487,7 @@ impl Write {
         assert_eq!(all, [INT, OF_T, BOOL_TY, TUPLE].map(Ok));
         let Lowered { core, locals, .. } = self.tried(arms).expect("it is lowered");
         let reached = core.body.always_reached();
-        count(&pool, &shapes(), &locals, &reached, core).expect("it is well made")
+        count_alone(&pool, &shapes(), &locals, &reached, core).expect("it is well made")
     }
 }
 

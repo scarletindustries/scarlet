@@ -7,12 +7,12 @@ use super::super::ins::{Makes, Role, VReg};
 use super::super::live::settle;
 use super::super::translate::{Draft, Ints, Step, translate};
 use super::super::{Atom, CoreExpr, CoreFn, Cuts, Source, Tables, literals};
+use super::mutants::{emptied, put};
 use super::{SHAPES, program};
-use ownership::Body;
 
 /// The checker that `scarlet_lower`'s tests have.
-#[path = "../../../../scarlet_lower/src/rc/tests/ownership.rs"]
-mod ownership;
+#[path = "../../../../scarlet_lower/src/rc/tests/types.rs"]
+mod types;
 
 /// The changes that `scarlet_lower`'s tests make.
 #[path = "../../../../scarlet_lower/src/rc/tests/changes.rs"]
@@ -33,13 +33,13 @@ pub(super) fn each_draft(
         let what = format!("{what}: {}.{}", f.module, f.name);
         let mut tables = Tables::default();
         let ints = ints(f);
-        let Ok(d) = translate(source, &f.core, this, ints, &mut tables) else {
+        let Ok(d) = translate(source, &f.core, this, ints, f.lent(), &mut tables) else {
             return;
         };
         if !check(d, &what) {
             let pieces = literals::in_pieces(&f.core, &program.pool, Cuts::Long);
             let core = pieces.unwrap_or_else(|| panic!("{what} does not fit"));
-            let d = translate(source, &core, this, ints, &mut tables);
+            let d = translate(source, &core, this, ints, f.lent(), &mut tables);
             assert!(check(d.expect("it loads"), &what), "{what} does not fit");
         }
         checked += 1;
@@ -129,21 +129,31 @@ fn made_of(e: &CoreExpr) -> Vec<FuncIdx> {
     made
 }
 
-/// Nothing makes a closure of a clone, and the clones are the last functions.
+/// Nothing makes a closure of a clone or of a version, and the clones are the last functions but
+/// for the versions.
 #[test]
 fn no_closure_is_of_a_clone() {
     let (mut clones, mut closures) = (0, 0);
     every_program(&mut |program, what| {
         let all: Vec<&LoweredFn> = (&program.fns).into_iter().collect();
+        let versions = all.iter().filter(|f| f.borrows.is_some()).count();
+        let (all, last) = all.split_at(all.len() - versions);
+        assert!(last.iter().all(|f| f.borrows.is_some()), "{what}");
         let of_program = all.iter().filter(|f| f.clone_of.is_some()).count();
         let (_, last) = all.split_at(all.len() - of_program);
         assert!(last.iter().all(|f| f.clone_of.is_some()), "{what}");
         clones += of_program;
         let tops = program.inits.iter().chain([&program.toplevel]);
-        for f in all.iter().copied().chain(tops) {
+        let each = (&program.fns).into_iter();
+        for f in each.chain(tops) {
             for of in made_of(&f.core.body) {
                 let of = program.fns.get(of).expect("it is there");
-                assert_eq!(of.clone_of, None, "{what}: {}", f.name);
+                assert_eq!(
+                    (&of.clone_of, of.borrows),
+                    (&None, None),
+                    "{what}: {}",
+                    f.name
+                );
                 closures += 1;
             }
         }
@@ -159,28 +169,30 @@ fn every_program_gives_up_each_value_once() {
     let (mut functions, mut joins, mut cut) = (0, 0, [0; 3]);
     every_program(&mut |program, what| {
         let pool = &program.pool;
-        let fields = |ty| {
-            let names = program.types.get(&ty);
-            let variants = names.map_or(&[][..], |names| &names.variants);
-            variants.iter().map(|v| v.fields.len()).collect()
-        };
         verify(program).unwrap_or_else(|why| panic!("{what}: {why}"));
-        let check = |f: &CoreFn, body: Body, what: &str| {
-            ownership::check(pool, &fields, f, body)
-                .unwrap_or_else(|why| panic!("{what}: {why}\n{f}"));
+        let check = |f: &CoreFn, what: &str| {
+            types::types(pool, f).unwrap_or_else(|why| panic!("{what}: {why}\n{f}"));
         };
+        // One in which only the function that is cut does anything.
+        let mut holds = emptied(program);
         let tops = program.inits.iter().chain([&program.toplevel]);
-        let tops = tops.map(|f| (f, Body::Toplevel));
-        let all = (&program.fns).into_iter().map(|f| (f, Body::Function));
-        for (f, body) in all.chain(tops) {
+        let tops = tops.map(|f| (f, None));
+        let all = (&program.fns).into_iter().zip(0..);
+        let all = all.map(|(f, i)| (f, Some(FuncIdx(i))));
+        for (f, at) in all.chain(tops) {
             let what = format!("{what}: {}.{}", f.module, f.name);
-            check(&f.core, body, &what);
+            check(&f.core, &what);
             functions += 1;
             joins += f.core.to_string().matches("join j").count();
             for (cuts, times) in Cuts::ALL.into_iter().zip(&mut cut) {
                 if let Some(cut_up) = literals::in_pieces(&f.core, pool, cuts) {
                     let what = format!("{what} cut as {cuts:?}");
-                    check(&cut_up, body, &what);
+                    check(&cut_up, &what);
+                    put(&mut holds, at, cut_up);
+                    verify(&holds).unwrap_or_else(|why| panic!("{what}: {why}"));
+                    let mut empty = f.core.clone();
+                    empty.body = CoreExpr::NoArm;
+                    put(&mut holds, at, empty);
                     *times += 1;
                 }
             }

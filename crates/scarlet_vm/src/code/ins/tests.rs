@@ -7,6 +7,12 @@ use crate::value::{SMALL_INT_MAX, SMALL_INT_MIN};
 
 mod marks;
 
+impl<R> Uncounted<R> {
+    pub(crate) fn takes(reg: R) -> Uncounted<R> {
+        Uncounted { reg, lent: false }
+    }
+}
+
 /// The registers `ins` names and what it does with each, in order.
 fn operands<R: Names>(ins: &Ins<R>, lists: &Lists<R>) -> Vec<(R, Role)> {
     let mut out = Vec::new();
@@ -451,20 +457,18 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
     assert!(wide.taking().is_none());
 }
 
-/// A call that takes its one, two or three arguments becomes the call with that
+/// A call that takes or lends each of its one, two or three arguments becomes the call with that
 /// number at its end, and one that shares any of them stays as it is.
 #[test]
-fn a_call_that_takes_its_arguments_has_a_form_of_its_own() {
+fn a_call_that_shares_nothing_has_a_form_of_its_own() {
     let (dst, own, to) = (Dst(VReg(3)), OwnRoom, Callee(FuncIdx(1)));
-    let arg = |reg: u32, bits: u32| Arg {
-        reg: VReg(reg),
-        moved: bits >> (reg - 10) & 1 == 1,
-    };
-    for bits in 0..8 {
-        let (a, b, c) = (arg(10, bits), arg(11, bits), arg(12, bits));
-        let calls: [(Ins<VReg>, u32, Op); 3] = [
+    let each = [CallArg::shares, CallArg::takes, CallArg::lends];
+    for ways in 0..27 {
+        let [a, b, c] = [(10, 1), (11, 3), (12, 9)].map(|(reg, by)| each[ways / by % 3](VReg(reg)));
+        let shares = [a, b, c].map(|a| a.how == How::Shares);
+        let calls: [(Ins<VReg>, usize, Op); 3] = [
             (Ins::Call1Share { dst, own, to, a }, 1, Op::Call1),
-            (Ins::Call2Share { dst, own, to, a, b }, 3, Op::Call2),
+            (Ins::Call2Share { dst, own, to, a, b }, 2, Op::Call2),
             (
                 Ins::Call3Share {
                     dst,
@@ -474,22 +478,53 @@ fn a_call_that_takes_its_arguments_has_a_form_of_its_own() {
                     b,
                     c,
                 },
-                7,
+                3,
                 Op::Call3,
             ),
         ];
-        for (call, all, form) in calls {
+        for (call, n, form) in calls {
             let taking = call.taking();
-            assert_eq!(taking.is_some(), bits & all == all, "{form:?} {bits:b}");
+            assert_eq!(taking.is_none(), shares[..n].contains(&true), "{call:?}");
             let Some(taking) = taking else { continue };
             assert_eq!(taking.op(), form);
             let lists = &Lists::default();
-            let (was, is) = (operands(&call, lists), operands(&taking, lists));
-            let registers = |of: &[(VReg, Role)]| of.iter().map(|(r, _)| *r).collect::<Vec<_>>();
-            assert_eq!(registers(&was), registers(&is));
-            assert!(is[1..].iter().all(|(_, role)| *role == Role::Take));
+            let was = operands(&call, lists).into_iter().map(|(r, role)| {
+                let takes = role == Role::Pass { moved: true };
+                (r, if takes { Role::Take } else { role })
+            });
+            assert_eq!(was.collect::<Vec<_>>(), operands(&taking, lists));
+            assert_eq!(taking.lends(lists), call.lends(lists));
         }
     }
+}
+
+/// A call holds up to six arguments, each in one of three ways, and gives them back as they were.
+#[test]
+fn a_call_holds_its_arguments() {
+    let each = [
+        CallArg::shares(Reg(7)),
+        CallArg::takes(Reg(3)),
+        CallArg::lends(Reg(250)),
+    ];
+    let at = |n: usize, ways: usize| -> Vec<CallArg<Reg>> {
+        (0..n)
+            .map(|i| each[ways / 3usize.pow(u32::try_from(i).expect("a few")) % 3])
+            .collect()
+    };
+    for n in 0..=6 {
+        for ways in 0..3usize.pow(u32::try_from(n).expect("a few")) {
+            let args = at(n, ways);
+            let held = CallArgs::new(&args).expect("room");
+            assert!(held.iter().eq(args.iter().copied()), "{args:?}");
+            let each = args.iter().enumerate();
+            each.for_each(|(i, a)| assert_eq!(held.lends(i), a.how == How::Lends));
+            // What is lent is passed on as what is taken is.
+            let moved = args.iter().map(|a| a.how != How::Shares);
+            assert!(held.args().map(|a| a.moved).eq(moved), "{args:?}");
+        }
+    }
+    assert!(CallArgs::new(&at(7, 0)).is_none());
+    assert!(CallArgs::new(&[each[0]; 300]).is_none());
 }
 
 /// What a new cell is given comes in the order of the operands, each as the
@@ -557,6 +592,10 @@ impl Places for Shifted {
         Ok(i + 20)
     }
 
+    fn call_list(&self, i: u32) -> Result<u32, Unplaced> {
+        Ok(i + 80)
+    }
+
     fn dst_list(&self, i: u32) -> Result<u32, Unplaced> {
         Ok(i + 30)
     }
@@ -591,10 +630,15 @@ fn placing_an_instruction_keeps_what_it_does() {
     let at = Shifted { fits: 50 };
     let args = Args::new(&[Arg::shared(VReg(1)), Arg::moved(VReg(2))]).expect("it fits");
     let dst = Dst(VReg(3));
+    let by_name = [
+        CallArg::shares(VReg(1)),
+        CallArg::takes(VReg(2)),
+        CallArg::lends(VReg(0)),
+    ];
     let call: Ins<VReg> = Ins::Call {
         dst,
         to: Callee(FuncIdx(1)),
-        args,
+        args: CallArgs::new(&by_name).expect("it fits"),
         own: OwnRoom,
     };
     let placed = call.place(&at).expect("a place for everything");
@@ -602,6 +646,7 @@ fn placing_an_instruction_keeps_what_it_does() {
         (Reg(4), Role::Write { over: false }),
         (Reg(2), Role::Pass { moved: false }),
         (Reg(3), Role::Pass { moved: true }),
+        (Reg(1), Role::Look),
     ];
     assert_eq!(operands(&placed, &Lists::default()), roles);
     let Ins::Call { to, own, .. } = placed else {

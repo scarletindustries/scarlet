@@ -2,8 +2,9 @@ use super::*;
 use crate::OsHost;
 use crate::bigint;
 use crate::code::{
-    Args, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeAnyHit, MaybeHit, Pc,
-    PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Table, Why, WhyId,
+    Args, CallArg, CallArgs, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeAnyHit,
+    MaybeHit, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Table, Uncounted, Why,
+    WhyId,
 };
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
@@ -754,7 +755,6 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
         heap.release(cell).expect("a live cell");
         Some(Value::cell(cell))
     };
-    let one = || Args::new(&shared(&[r(0)])).expect("room for one");
     let held = || Args::new(&shared(&[r(0)])).expect("room for one");
     let shares = [
         mv(1, 0, false),
@@ -790,19 +790,19 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
             own: Room(4),
             to: EntryPc(START),
             dst: Dst(r(1)),
-            args: one(),
+            args: CallArgs::new(&[CallArg::shares(r(0))]).expect("room for one"),
         },
         Ins::Call1Share {
             dst: Dst(r(1)),
             own: Room(4),
             to: EntryPc(START),
-            a: Arg::shared(r(0)),
+            a: CallArg::shares(r(0)),
         },
         Ins::CallWide {
             dst: Dst(r(1)),
             own: Room(4),
             to: EntryPc(START),
-            args: crate::code::ArgList(2),
+            args: CallList(2),
         },
     ];
     for share in shares {
@@ -943,6 +943,11 @@ fn function_that(
             wide.into_boxed_slice(),
             Box::new([]),
             Box::new([Arg::shared(r(0))]),
+        ],
+        calls: vec![
+            Box::new([CallArg::takes(r(0))]),
+            Box::new([]),
+            Box::new([CallArg::shares(r(0))]),
         ],
         dsts: Vec::new(),
         sets: Vec::new(),
@@ -1152,6 +1157,36 @@ fn a_cell_of_each_kind(heap: &mut Heap) -> Vec<(Cell, usize)> {
     all
 }
 
+/// A lent field is the one that a read with a reference gives, and its count is as it was.
+#[test]
+fn a_lent_field_gets_no_reference() {
+    let (dst, src) = (Dst(r(1)), Src(r(0)));
+    on_a_machine(|m| {
+        // The last is out of the interpreter's reach, and the wide one is in a box.
+        for (fields, index) in [(1, 0), (3, 1), (3, 2), (270, 4), (270, 269), (9000, 8999)] {
+            let (held, lent) = (
+                stores(Ins::Field { dst, src, index }, 1),
+                stores(Ins::FieldLent { dst, src, index }, 1),
+            );
+            let heap = &mut m.rest.heap;
+            let part = heap.tuple(&[Value::NIL]).expect("room");
+            let mut all = vec![Value::NIL; fields];
+            all[usize::from(index)] = Value::cell(part);
+            let whole = heap.tuple(&all).expect("room");
+            for (code, unique) in [(lent, true), (held, false)] {
+                m.rest.runs(code);
+                m.rest.heap.own(Value::cell(whole)).expect("live");
+                let got = m.calls(&code.toplevels[0], &[Value::cell(whole)]);
+                assert_eq!(got.map(Value::bits), Ok(Value::cell(part).bits()));
+                assert_eq!(m.rest.heap.unique(part), Ok(unique), "{index}");
+            }
+            assert_eq!(m.rest.heap.release(part), Ok(()));
+            assert_eq!(m.rest.heap.release(whole), Ok(()));
+            assert_eq!(m.rest.heap.live(), 0, "{index}");
+        }
+    });
+}
+
 /// A field is read from any cell that starts with that many values. The
 /// instruction does not ask which kind it is, because the type checker has.
 /// Any other cell, whatever words it has there, and any other value stops the
@@ -1164,11 +1199,19 @@ fn a_field_that_is_not_there_stops_the_run() {
             src: Src(r(0)),
             index,
         };
-        stores(field, 1)
+        let lent = Ins::FieldLent {
+            dst: Dst(r(1)),
+            src: Src(r(0)),
+            index,
+        };
+        [stores(field, 1), stores(lent, 1)]
     };
+    let indices = [0, 1, 2, 4, 5, 252, 253, 254, 299, 300, u16::MAX];
     on_a_machine(|m| {
-        for index in [0, 1, 2, 4, 5, 252, 253, 254, 299, 300, u16::MAX] {
-            let code = read(index);
+        for (index, code) in indices
+            .into_iter()
+            .flat_map(|i| read(i).map(|code| (i, code)))
+        {
             let stop = || Err(Stop::broken(Broken::NoField { index }));
             for v in one_of_each_kind(&mut m.rest.heap) {
                 if v.as_cell().is_none() {
@@ -1826,7 +1869,7 @@ fn what_an_instruction_takes_leaves_its_register() {
     let (dst, own, to) = (Dst(r(5)), Room(40), EntryPc(START));
     let (whole, value, n) = (Arg::moved(r(0)), Arg::moved(r(2)), Src(r(1)));
     let (some, args) = (crate::code::ArgList(1), crate::code::ArgList(0));
-    let (a, b, c) = (Taken(r(0)), Taken(r(2)), Taken(r(3)));
+    let [a, b, c] = [r(0), r(2), r(3)].map(Uncounted::takes);
     let all_moved = [whole, value, Arg::moved(r(3))];
     let three = Args::new(&shared(&[r(0), r(2), r(3)])).expect("three");
     let callee = Arg::shared(r(6));
@@ -1957,9 +2000,14 @@ fn what_an_instruction_takes_leaves_its_register() {
             dst,
             own,
             to,
-            a: whole,
+            a: CallArg::takes(whole.reg),
         },
-        Ins::CallWide { dst, own, to, args },
+        Ins::CallWide {
+            dst,
+            own,
+            to,
+            args: CallList(0),
+        },
         Ins::CallSelfWide { dst, own, to, args },
         Ins::CallValueWide {
             dst,
@@ -1970,9 +2018,9 @@ fn what_an_instruction_takes_leaves_its_register() {
     ];
     for bits in 0..8u8 {
         let moved = [0, 1, 2].map(|i| bits & (1 << i) != 0);
-        let [a, b, c] = [(0, r(0)), (1, r(2)), (2, r(3))].map(|(i, reg)| Arg {
-            reg,
-            moved: moved[i],
+        let [a, b, c] = [(0, r(0)), (1, r(2)), (2, r(3))].map(|(i, reg)| match moved[i] {
+            true => CallArg::takes(reg),
+            false => CallArg::shares(reg),
         });
         let args = three;
         let mut calls = [
@@ -1985,7 +2033,12 @@ fn what_an_instruction_takes_leaves_its_register() {
                 b,
                 c,
             },
-            Ins::Call { own, to, dst, args },
+            Ins::Call {
+                own,
+                to,
+                dst,
+                args: CallArgs::new(&[a, b, c]).expect("three"),
+            },
             Ins::CallSelf { own, to, dst, args },
             Ins::CallValue {
                 dst,
@@ -2002,6 +2055,7 @@ fn what_an_instruction_takes_leaves_its_register() {
     }
     let lists = || Lists {
         args: vec![Box::new(all_moved), Box::new([value, Arg::moved(r(3))])],
+        calls: vec![Box::new(all_moved.map(|a| CallArg::takes(a.reg)))],
         splits: vec![SplitWide {
             split: Split {
                 length: Length { len: 1, more: true },
@@ -2821,7 +2875,7 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
         Ins::CallWide {
             dst: Dst(r(2)),
             to,
-            args: list,
+            args: CallList(0),
             own,
         },
         Ins::CallSelfWide {
@@ -3883,10 +3937,10 @@ const DEEP: [(&[&str], &str, &str); 12] = [
     ),
     (
         &["Call2Share"],
-        "fn down(s String, n Int) Int {\n\
-         \tif n == 0 { 0 } else { down(s, n - 1) + string::length(s) }\n}\n\
-         pub fn main() { println(down(\"ab\", N)) }\n",
-        "60\n",
+        "fn down(s String, n Int) String {\n\
+         \tif n == 0 { s } else { down(s, n - 1) + s }\n}\n\
+         pub fn main() { println(string::length(down(\"ab\", N))) }\n",
+        "62\n",
     ),
     (
         &["Call3", "Call3Share"],
@@ -5744,4 +5798,42 @@ impl Machine<'_, '_> {
             self.stack.fill(Value::NIL);
         }
     }
+}
+
+/// An audit asks of what is lent to a frame that something holds it.
+#[test]
+fn an_audit_finds_what_is_lent_and_held_by_nothing() {
+    let source = "import scarlet/array\n\
+                  type L {\n\tC(h Int, t L)\n\tN\n}\n\
+                  fn size(l L, n Int) Int { match l {\n\tC(_, t) -> size(t, n + 1)\n\tN -> n\n} }\n\
+                  fn both(l L) (Int, L) { (size(l, 0), l) }\n\
+                  fn made(n Int) L { if n == 0 { N } else { C(n, made(n - 1)) } }\n\
+                  pub fn main() {\n\tprintln(both(made(array::length([1, 2]))).0)\n}\n";
+    let code = loaded(source, Audit::EachInstruction);
+    let lent = |pc: &usize| code.map_at(*pc).is_some_and(|map| map.lent.len() > 0);
+    let pc = (0..code.ins.len()).find(lent).expect("something is lent");
+    let map = code.map_at(pc).expect("a map");
+    let mut lent = (0..=u8::MAX).map(Reg).filter(|r| map.lent.has(*r));
+    let at = lent.next().expect("a register");
+    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+    let mut m = Machine::new(code, &mut host);
+    m.grow(1000).expect("room");
+    m.stack.fill(Value::int(7).expect("small"));
+    let here = At {
+        pc: pc + 1,
+        base: 0,
+    };
+    let cell = m.rest.heap.tuple(&[Value::NIL]).expect("room");
+    m.stack[usize::from(at.0)] = Value::cell(cell);
+    let to = cell.place();
+    let fault = Stop::broken(Broken::Audit(AuditFault::Lent { to }));
+    let nowhere = check_running(&mut m.stack, &m.rest, here);
+    assert_eq!(nowhere, Err(fault));
+    m.rest.globals.push(Value::cell(cell));
+    assert_eq!(check_running(&mut m.stack, &m.rest, here), Ok(()));
+    m.rest.globals.clear();
+    m.rest.heap.release(cell).expect("live");
+    let fault = Stop::broken(Broken::Audit(AuditFault::Lent { to }));
+    let gone = check_running(&mut m.stack, &m.rest, here);
+    assert_eq!(gone, Err(fault));
 }

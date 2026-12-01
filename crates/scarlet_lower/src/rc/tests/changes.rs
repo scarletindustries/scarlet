@@ -104,7 +104,7 @@ pub(crate) fn changes(f: &CoreFn<Counted>) -> Vec<(usize, LocalId, Change)> {
     each_stated(&mut f.body, &mut |stated| {
         match stated {
             Stated::Use(x) => {
-                let others = [Pass::Lend, Pass::Give, Pass::Copy].into_iter();
+                let others = [Pass::Lend, Pass::Give, Pass::Copy, Pass::Part].into_iter();
                 let (was, l) = (x.pass, x.local);
                 let others = others.filter(|pass| *pass != was);
                 all.extend(others.map(|is| (n, l, Change::Pass { was, is })));

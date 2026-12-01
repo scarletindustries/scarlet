@@ -24,14 +24,14 @@ use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
 use crate::bigint;
 use crate::binary;
 use crate::code::{
-    AnyDst, AnyHit, Arg, AssignList, BitsOp, Checked, Code, CountedCode, Dead, Dst, Elements,
-    Entry, Fields, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeAnyHit, MaybeDst, MaybeHit,
-    Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
+    AnyDst, AnyHit, Arg, AssignList, BitsOp, CallArgs, CallList, Checked, Code, CountedCode, Dead,
+    Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeAnyHit,
+    MaybeDst, MaybeHit, Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
 use crate::float;
-use crate::frame::{self, CLOSURE, FIRST, Given, Link, RESULT, WINDOW, Window, window};
+use crate::frame::{self, CLOSURE, FIRST, Given, Link, POISONS, RESULT, WINDOW, Window, window};
 use crate::heap::{Cell, Ctor, DeadCell, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape};
 use crate::host::Host;
 use crate::int;
@@ -465,8 +465,10 @@ impl<'c, 'h> Machine<'c, 'h> {
     /// instruction in it ran as often as the block did.
     pub(crate) fn counts(&self, counted: &CountedCode, _: &Ended) -> Result<Counts, Stop> {
         let mut ran = [0u64; Op::ALL.len()];
+        let mut lent = 0u64;
         for (block, times) in counted.blocks.iter().zip(&self.rest.ran) {
-            for op in block {
+            lent = lent.saturating_add(times.saturating_mul(block.lent));
+            for op in &block.ops {
                 if let Some(n) = ran.get_mut(*op as usize) {
                     *n = n.saturating_add(*times);
                 }
@@ -481,6 +483,7 @@ impl<'c, 'h> Machine<'c, 'h> {
         let heap = &self.rest.heap;
         Ok(Counts {
             ops: ops.map(|(op, n)| (op.name(), n)).collect(),
+            lent,
             cells_made: heap.made(),
             cells_live: heap.live_cells()?,
             heap_words: heap.words_carved(),
@@ -544,6 +547,19 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             win = window(stack, base).ok_or_else(lost_window)?;
             win.start(Link::new(pc, $own, $dst));
         }};
+    }
+
+    // Give up what a return gives up. Most that give anything up have one register to. A loop over
+    // the others here would cost every return a register of the interpreter's.
+    macro_rules! leave {
+        ($gone:expr) => {
+            if let Some((first, others)) = $gone.first() {
+                win.drop(&mut rest.heap, Dead(first))?;
+                if !others.none() {
+                    leave_others(win.lend(), &mut rest.heap, others)?;
+                }
+            }
+        };
     }
 
     loop {
@@ -968,7 +984,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 a,
             } => {
                 let up = room!(own);
-                let a = win.take(a);
+                let a = win.pass_uncounted(a);
                 open!(up, own, dst);
                 win.receive(&[a]);
                 pc = to.index();
@@ -981,8 +997,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 b,
             } => {
                 let up = room!(own);
-                let a = win.take(a);
-                let b = win.take(b);
+                let a = win.pass_uncounted(a);
+                let b = win.pass_uncounted(b);
                 open!(up, own, dst);
                 win.receive(&[a, b]);
                 pc = to.index();
@@ -996,9 +1012,9 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 c,
             } => {
                 let up = room!(own);
-                let a = win.take(a);
-                let b = win.take(b);
-                let c = win.take(c);
+                let a = win.pass_uncounted(a);
+                let b = win.pass_uncounted(b);
+                let c = win.pass_uncounted(c);
                 open!(up, own, dst);
                 win.receive(&[a, b, c]);
                 pc = to.index();
@@ -1010,7 +1026,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 a,
             } => {
                 let up = room!(own);
-                let a = win.pass(&mut rest.heap, a)?;
+                let a = win.pass_to(&mut rest.heap, a)?;
                 open!(up, own, dst);
                 win.receive(&[a]);
                 pc = to.index();
@@ -1023,8 +1039,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 b,
             } => {
                 let up = room!(own);
-                let a = win.pass(&mut rest.heap, a)?;
-                let b = win.pass(&mut rest.heap, b)?;
+                let a = win.pass_to(&mut rest.heap, a)?;
+                let b = win.pass_to(&mut rest.heap, b)?;
                 open!(up, own, dst);
                 win.receive(&[a, b]);
                 pc = to.index();
@@ -1038,9 +1054,9 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 c,
             } => {
                 let up = room!(own);
-                let a = win.pass(&mut rest.heap, a)?;
-                let b = win.pass(&mut rest.heap, b)?;
-                let c = win.pass(&mut rest.heap, c)?;
+                let a = win.pass_to(&mut rest.heap, a)?;
+                let b = win.pass_to(&mut rest.heap, b)?;
+                let c = win.pass_to(&mut rest.heap, c)?;
                 open!(up, own, dst);
                 win.receive(&[a, b, c]);
                 pc = to.index();
@@ -1053,7 +1069,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             } => {
                 let up = room!(own);
                 let mut values = UNSET;
-                let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
+                let values = pass_to_few(win.lend(), rest, args, &mut values)?;
                 open!(up, own, dst);
                 win.receive(values);
                 pc = to.index();
@@ -1065,7 +1081,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 args,
             } => {
                 let up = room!(own);
-                pass_all(stack, rest, base, up, args.args(rest.lists()))?;
+                pass_each(stack, rest, base, up, args)?;
                 open!(up, own, dst);
                 pc = to.index();
             }
@@ -1271,6 +1287,17 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                         let v = far_field(rest, win.look(src), index)?;
                         win.put_over(&mut rest.heap, dst.0, v)?;
                     }
+                }
+            }
+            Ins::FieldLent {
+                ref dst,
+                src,
+                index,
+            } => {
+                let cell = win.look(src).as_cell();
+                match cell.and_then(|c| rest.heap.near_field(c, usize::from(index))) {
+                    Some(v) => win.put(*dst, v),
+                    None => far_part(win.lend(), rest, dst, src, index)?,
                 }
             }
             Ins::Tuple2 {
@@ -1647,11 +1674,9 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             // The frame is ending, so the result's register gives its
             // reference up instead of sharing it.
             Ins::RetClosure { src, ref gone } => {
-                let v = win.take(src);
-                if !gone.none() {
-                    win.leave(&mut rest.heap, *gone)?;
-                }
+                leave!(gone);
                 win.drop(&mut rest.heap, Dead(CLOSURE))?;
+                let v = win.take(src);
                 let link = win.link();
                 base = base.wrapping_sub(link.below());
                 win = window(stack, base).ok_or_else(lost_window)?;
@@ -1659,10 +1684,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 pc = link.pc();
             }
             Ins::Ret { src, ref gone } => {
+                leave!(gone);
                 let v = win.take(src);
-                if !gone.none() {
-                    win.leave(&mut rest.heap, *gone)?;
-                }
                 let link = win.link();
                 base = base.wrapping_sub(link.below());
                 win = window(stack, base).ok_or_else(lost_window)?;
@@ -1671,6 +1694,12 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             }
         }
     }
+}
+
+/// What a return gives up behind the first.
+#[inline(never)]
+fn leave_others(mut win: Window<'_>, heap: &mut Heap, gone: Gone) -> Result<(), DeadCell> {
+    win.leave(heap, gone)
 }
 
 /// Give each of `dsts` what its one of `srcs` held.
@@ -1697,6 +1726,26 @@ fn pass_few<'v, const N: usize>(
     Ok(values.get(..len).unwrap_or_default())
 }
 
+/// [`pass_few`], for a call by name. What is lent is passed as what is taken is, but that a debug
+/// build leaves its register as it was.
+#[inline(always)]
+fn pass_to_few<'v, const N: usize>(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    args: &CallArgs<Reg>,
+    values: &'v mut [Value; N],
+) -> Result<&'v [Value], DeadCell> {
+    let each = args.args();
+    let len = each.len();
+    for (i, (slot, a)) in values.iter_mut().zip(each).enumerate() {
+        *slot = match POISONS && args.lends(i) {
+            true => win.get(a.reg),
+            false => win.pass(&mut rest.heap, a)?,
+        };
+    }
+    Ok(values.get(..len).unwrap_or_default())
+}
+
 /// Put what `args` pass from the frame at `base` in the parameters of the one
 /// at `up`, which is starting and is above it.
 #[inline(never)]
@@ -1710,6 +1759,29 @@ fn pass_all(
     for (a, param) in args.iter().zip(FIRST.0..) {
         let mut from = window(stack, base).ok_or_else(lost_window)?;
         let v = from.pass(&mut rest.heap, *a)?;
+        let mut to = window(stack, up).ok_or_else(lost_window)?;
+        to.put(Dst(Reg(param)), v);
+    }
+    Ok(())
+}
+
+/// [`pass_all`], for a call by name.
+#[inline(never)]
+fn pass_each(
+    stack: &mut [Value],
+    rest: &mut Rest<'_, '_>,
+    base: u32,
+    up: u32,
+    args: CallList,
+) -> Result<(), BadProgram> {
+    for (a, param) in args.args(rest.lists()).iter().zip(FIRST.0..) {
+        let mut from = window(stack, base).ok_or_else(lost_window)?;
+        // What is no cell is passed as it is, whether it is shared or not.
+        let v = from.get(a.reg);
+        let v = match v.as_cell() {
+            Some(_) => from.pass_to(&mut rest.heap, *a)?,
+            None => v,
+        };
         let mut to = window(stack, up).ok_or_else(lost_window)?;
         to.put(Dst(Reg(param)), v);
     }
@@ -3461,10 +3533,31 @@ fn no_case() -> BadProgram {
 /// here has no such field.
 #[inline(never)]
 fn far_field(rest: &mut Rest<'_, '_>, of: Value, index: u16) -> Result<Value, BadProgram> {
+    let v = far_field_lent(rest, of, index)?;
+    Ok(rest.share(v)?)
+}
+
+/// The rest of [`Ins::FieldLent`].
+#[cold]
+#[inline(never)]
+fn far_part(
+    mut win: Window<'_>,
+    rest: &Rest<'_, '_>,
+    dst: &Dst<Reg>,
+    src: Src<Reg>,
+    index: u16,
+) -> Result<(), BadProgram> {
+    let v = far_field_lent(rest, win.look(src), index)?;
+    win.put(*dst, v);
+    Ok(())
+}
+
+/// [`far_field`], which gets no reference.
+#[inline(always)]
+fn far_field_lent(rest: &Rest<'_, '_>, of: Value, index: u16) -> Result<Value, BadProgram> {
     let field = of.as_cell();
     let field = field.and_then(|c| rest.heap.field(c, usize::from(index)));
-    let v = field.ok_or_else(|| BadProgram::from(Broken::NoField { index }))?;
-    Ok(rest.share(v)?)
+    field.ok_or_else(|| BadProgram::from(Broken::NoField { index }))
 }
 
 /// [`far_field`], of a capture of the closure the frame runs as, for the
@@ -3500,8 +3593,9 @@ fn name_before(code: &Code, pc: usize) -> String {
 }
 
 /// Check the heap against every reference the run holds in front of the instruction that `after`
-/// is behind: in the registers that the loader says hold one, in the globals and in `os.env`'s map. In
-/// the running frame, those that it says are stale are made something that nothing can read.
+/// is behind: in the registers that the loader says hold one, in the globals and in `os.env`'s map.
+/// What it says is lent to a frame has to be held by something. In the running frame, those that it
+/// says are stale are made something that nothing can read.
 #[cold]
 #[inline(never)]
 fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<(), Stop> {
@@ -3509,14 +3603,14 @@ fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<
     let (mut pc, mut base) = (after.pc.wrapping_sub(1), after.base);
     // A tail call puts arguments past the end of the frame that it takes over.
     let mut own = Room::WHOLE;
-    let mut roots = Vec::new();
+    let (mut roots, mut lent) = (Vec::new(), Vec::new());
     let map_at = |pc: usize| {
         let map = rest.code.map_at(pc).copied();
         map.ok_or_else(|| Stop::broken(Broken::NoMap { at: pc }))
     };
     let map = map_at(pc)?;
     let mut win = window(stack, base).ok_or_else(lost_window)?;
-    win.poison(&map.held.with(&map.plain));
+    win.poison(&map.held.with(&map.plain).with(&map.lent));
     loop {
         let start = base as usize;
         let frame = stack.get(start..start.saturating_add(own.len()));
@@ -3525,6 +3619,8 @@ fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<
         for (v, r) in frame.iter().zip(0..=u8::MAX) {
             if map.held.has(Reg(r)) {
                 roots.push(*v);
+            } else if map.lent.has(Reg(r)) {
+                lent.push(*v);
             } else if map.plain.has(Reg(r)) && v.as_cell().is_some() {
                 return Err(Stop::broken(Broken::HeldApart(v.view())));
             }
@@ -3535,9 +3631,8 @@ fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<
         let caller = frame::caller(stack, base).ok_or_else(lost_window)?;
         (pc, base, own) = (caller.pc, caller.base, caller.own);
     }
-    Ok(rest
-        .heap
-        .audit(roots.into_iter().chain(held_outside(rest)))?)
+    let roots = roots.into_iter().chain(held_outside(rest));
+    Ok(rest.heap.audit_lent(roots, lent.into_iter())?)
 }
 
 /// Check the heap against every reference that a run which has ended holds: in the globals, in
@@ -3561,7 +3656,7 @@ fn check_made(heap: &Heap, v: Value, may: Makes) -> Result<(), BadProgram> {
     let fits = match may {
         Makes::NoCell => cell.is_none(),
         Makes::Int => cell.is_none_or(|c| heap.is(c, Kind::BigInt)),
-        Makes::Any => true,
+        Makes::Lent | Makes::Any => true,
     };
     if fits {
         Ok(())

@@ -16,7 +16,9 @@ use std::fmt::Write as _;
 
 use scarlet_vm::Listing;
 
-use crate::core_ir::{CloneOf, CoreExpr, Counted, FuncIdx, LoweredFn, Program, Simplified};
+use crate::core_ir::{
+    Borrows, CloneOf, CoreExpr, Counted, FuncIdx, LoweredFn, Program, Simplified,
+};
 use crate::module::ModuleKey;
 
 /// Which functions a listing shows.
@@ -82,6 +84,13 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
                 let with: Vec<String> = with.iter().filter_map(|f| name(*f)).collect();
                 let of = name(*of).unwrap_or_default();
                 let _ = writeln!(out, "; a clone of {of} with {}", with.join(", "));
+            }
+            if let Some(Borrows { of, lent }) = f.borrows {
+                let params = f.core.params.iter().enumerate();
+                let lent = params.filter(|(i, _)| lent.has(*i));
+                let lent: Vec<String> = lent.map(|(_, p)| p.id.to_string()).collect();
+                let of = name(of).unwrap_or_default();
+                let _ = writeln!(out, "; a version of {of} that is lent {}", lent.join(", "));
             }
             let held = f.holds.iter().filter_map(|of| name(*of));
             let held: Vec<String> = held.collect();

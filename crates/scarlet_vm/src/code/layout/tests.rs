@@ -9,6 +9,7 @@ use super::super::tests::{of, targets};
 use super::super::translate::Draft;
 use super::*;
 use crate::stop::Limit;
+use scarlet_ir::core_ir::Lent;
 
 /// The body of `ins`, with a register for no value.
 fn body_of(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Body {
@@ -22,6 +23,7 @@ fn body_of(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Body {
         words: Vec::new(),
         own: room(2),
         closure: ReadsClosure::Nothing,
+        lent: Lent::NONE,
     }
 }
 
@@ -339,6 +341,7 @@ fn copy_of(body: &Body) -> Body {
         lists: Lists {
             regs: body.lists.regs.clone(),
             args: body.lists.args.clone(),
+            calls: body.lists.calls.clone(),
             dsts: body.lists.dsts.clone(),
             sets: body.lists.sets.clone(),
             tables: body.lists.tables.clone(),
@@ -353,6 +356,7 @@ fn copy_of(body: &Body) -> Body {
         params: body.params.clone(),
         own: body.own,
         closure: body.closure,
+        lent: body.lent,
     }
 }
 

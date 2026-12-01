@@ -1,14 +1,15 @@
 use super::*;
 use crate::testkit::ownership::{self, Body};
 use crate::testkit::{
-    FIELDS, bind, bound, ctor, field, func, iff, join, jump, local, probe, ret, switch, switch_on,
-    tail_call, variant,
+    FIELDS, bind, bound, count_alone, ctor, field, func, iff, join, jump, local, probe, ret,
+    switch, switch_on, tail_call, variant,
 };
 use crate::{Callee, CaptureIdx, ConstId, FuncIdx, GlobalSlot, Load};
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
 
 mod changes;
+mod lend;
 mod ways;
 
 use changes::{change, changes};
@@ -83,7 +84,7 @@ fn run(
     locals: &TiVec<LocalId, RTy>,
     f: CoreFn,
 ) -> Result<CoreFn<Counted>, InternalLinkError> {
-    count(pool, &shapes(), locals, &f.body.always_reached(), f)
+    count_alone(pool, &shapes(), locals, &f.body.always_reached(), f)
 }
 
 /// Type 0 is the one that the tests' constructors are of.
@@ -114,6 +115,10 @@ fn checked(pool: &ResolvedPool, f: &CoreFn<Counted>, body: Body) {
 fn lines(pool: &ResolvedPool, f: CoreFn) -> Vec<String> {
     let f = counted(pool, f);
     checked(pool, &f, Body::Function);
+    untyped(&f)
+}
+
+fn untyped(f: &CoreFn<Counted>) -> Vec<String> {
     let text = f.body.to_string();
     let untyped = |l: &str| {
         let words = l.split(' ').map(|word| match word.split_once(':') {
@@ -1639,11 +1644,15 @@ fn what_is_live_around_a_join_is_found_either_way() {
         }
         let types = types_of(f);
         let shapes = shapes();
+        let lending = &mut Lending::new(p, std::iter::empty()).expect("there is room for none");
+        let this = None;
         let mut cx = Counter {
             pool: p,
             shapes: &shapes,
             locals: &types,
             reached: &BTreeSet::new(),
+            calls: Calls { lending, this },
+            lent: BTreeSet::new(),
             entered: BTreeMap::new(),
             around: Vec::new(),
             plain: BTreeSet::new(),

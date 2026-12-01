@@ -342,7 +342,10 @@ impl Walk<'_> {
     /// Note that each value in `writes` clashes with every one that has a count and may be there,
     /// so that it stays until the run stops. `writes` has the last step first.
     fn keep_what_is_doomed(&mut self, draft: &Draft, mut writes: Vec<(usize, VReg)>) {
-        let counted = |w: &VReg| draft.kinds.get(w.0 as usize) != Some(&Some(Makes::NoCell));
+        let counted = |w: &VReg| match draft.kinds.get(w.0 as usize).copied().flatten() {
+            Some(Makes::NoCell | Makes::Lent) => false,
+            Some(Makes::Int | Makes::Any) | None => true,
+        };
         let mut there: Vec<VReg> = draft.params.iter().copied().filter(counted).collect();
         for (at, step) in draft.steps.iter().enumerate() {
             while let Some((_, v)) = writes.pop_if(|(write, _)| *write == at) {

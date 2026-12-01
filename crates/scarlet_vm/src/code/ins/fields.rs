@@ -251,6 +251,7 @@ pub(crate) trait Places {
     /// Where the function's own list `i` is among the program's.
     fn reg_list(&self, i: u32) -> Result<u32, Unplaced>;
     fn arg_list(&self, i: u32) -> Result<u32, Unplaced>;
+    fn call_list(&self, i: u32) -> Result<u32, Unplaced>;
     fn dst_list(&self, i: u32) -> Result<u32, Unplaced>;
     fn set_list(&self, i: u32) -> Result<u32, Unplaced>;
     /// Where the function's own table is among the program's.
@@ -463,7 +464,7 @@ impl Gone {
     /// Take out of `regs` all that there is room for.
     pub(crate) fn of(regs: &mut RegSet) -> Gone {
         let mut gone = Gone::default();
-        for (bit, r) in (0..u64::BITS).zip(FIRST.0..) {
+        for (bit, r) in (0..u64::BITS).rev().zip(FIRST.0..) {
             if regs.has(Reg(r)) {
                 gone.0 |= 1 << bit;
                 regs.remove(Reg(r));
@@ -477,19 +478,30 @@ impl Gone {
         self.0 == 0
     }
 
-    /// Them all, from the highest down.
+    /// Them all, from the highest down. The lowest bit is for the highest register, because the
+    /// lowest of them is taken out of the rest without its number.
     #[inline(always)]
     pub(crate) fn regs(self) -> impl Iterator<Item = Reg> {
-        let mut left = self.0;
+        let mut left = self;
         std::iter::from_fn(move || {
-            let bit = left.checked_ilog2()?;
-            left ^= 1 << bit;
-            // It is below 64.
-            let [bit, ..] = bit.to_le_bytes();
-            Some(Reg(bit.wrapping_add(FIRST.0)))
+            let (first, others) = left.first()?;
+            left = others;
+            Some(first)
         })
     }
+
+    /// The highest of them, and the others.
+    #[inline(always)]
+    pub(crate) fn first(self) -> Option<(Reg, Gone)> {
+        let others = self.0 & self.0.checked_sub(1)?;
+        // It is below 64.
+        let [above, ..] = self.0.trailing_zeros().to_le_bytes();
+        Some((Reg(LAST_GONE.wrapping_sub(above)), Gone(others)))
+    }
 }
+
+/// The highest register that a [`Gone`] has room for.
+const LAST_GONE: u8 = FIRST.0 + 63;
 
 impl Part<Reg> for Gone {
     fn operands(self, _: &Lists<Reg>, f: &mut impl FnMut(Reg, Role)) {
@@ -667,6 +679,204 @@ impl Place for Arg<VReg> {
             reg: at.reg(self.reg)?,
             moved: self.moved,
         })
+    }
+}
+
+/// An argument of a call by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CallArg<R> {
+    pub(crate) reg: R,
+    pub(crate) how: How,
+}
+
+/// What a call does with the register of an argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    /// The callee gets a reference of its own.
+    Shares,
+    /// The reference goes to the callee.
+    Takes,
+    /// The callee gets none, and the register keeps its own.
+    Lends,
+}
+
+impl<R> CallArg<R> {
+    pub(crate) fn takes(reg: R) -> CallArg<R> {
+        let how = How::Takes;
+        CallArg { reg, how }
+    }
+
+    pub(crate) fn shares(reg: R) -> CallArg<R> {
+        let how = How::Shares;
+        CallArg { reg, how }
+    }
+
+    pub(crate) fn lends(reg: R) -> CallArg<R> {
+        let how = How::Lends;
+        CallArg { reg, how }
+    }
+
+    /// The same for a call that has nothing in it to share with, when it is not shared.
+    #[inline(always)]
+    pub(crate) fn uncounted(self) -> Option<Uncounted<R>> {
+        let reg = self.reg;
+        match self.how {
+            How::Takes => Some(Uncounted { reg, lent: false }),
+            How::Lends => Some(Uncounted { reg, lent: true }),
+            How::Shares => None,
+        }
+    }
+}
+
+impl<R: Names> Part<R> for CallArg<R> {
+    fn operands(self, _: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        let role = match self.how {
+            How::Takes => Role::Pass { moved: true },
+            How::Shares => Role::Pass { moved: false },
+            How::Lends => Role::Look,
+        };
+        f(self.reg, role);
+    }
+}
+
+impl Place for CallArg<VReg> {
+    type Placed = CallArg<Reg>;
+    fn place(self, at: &impl Places) -> Result<CallArg<Reg>, Unplaced> {
+        let reg = at.reg(self.reg)?;
+        let how = self.how;
+        Ok(CallArg { reg, how })
+    }
+}
+
+/// A [`CallArg`] that is taken or lent, so that no count changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Uncounted<R> {
+    pub(crate) reg: R,
+    pub(crate) lent: bool,
+}
+
+impl<R: Names> Part<R> for Uncounted<R> {
+    fn operands(self, _: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        let role = match self.lent {
+            true => Role::Look,
+            false => Role::Take,
+        };
+        f(self.reg, role);
+    }
+}
+
+impl Place for Uncounted<VReg> {
+    type Placed = Uncounted<Reg>;
+    fn place(self, at: &impl Places) -> Result<Uncounted<Reg>, Unplaced> {
+        let reg = at.reg(self.reg)?;
+        let lent = self.lent;
+        Ok(Uncounted { reg, lent })
+    }
+}
+
+/// Up to six [`CallArg`]s, held in the instruction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallArgs<R> {
+    /// How many there are, and above that whether each of the first five is lent.
+    len: u8,
+    regs: [R; MOST_ARGS],
+    /// Whether each is taken or lent, and above that whether the sixth is lent.
+    uncounted: u8,
+}
+
+const MOST_ARGS: usize = 6;
+
+impl<R: Names> CallArgs<R> {
+    /// The bits of `len` that say how many there are.
+    const LEN: u8 = 7;
+    const LENT_AT: usize = 3;
+
+    /// `of`, or `None` when there is no room for it here.
+    pub(crate) fn new(of: &[CallArg<R>]) -> Option<CallArgs<R>> {
+        let mut regs = [R::UNUSED; MOST_ARGS];
+        let (mut uncounted, mut lent) = (0u8, 0u8);
+        for (i, a) in of.iter().enumerate() {
+            *regs.get_mut(i)? = a.reg;
+            uncounted |= u8::from(a.how != How::Shares) << i;
+            lent |= u8::from(a.how == How::Lends) << i;
+        }
+        let len = u8::try_from(of.len()).ok()?;
+        Some(CallArgs {
+            len: len | lent << Self::LENT_AT,
+            regs,
+            uncounted: uncounted | lent >> 5 << MOST_ARGS,
+        })
+    }
+
+    /// Each of them, and one that is lent as if it were taken.
+    #[inline(always)]
+    pub(crate) fn args(&self) -> impl ExactSizeIterator<Item = Arg<R>> {
+        // There are never more than that. With that said, the compiler leaves out the test of
+        // whether the slice is there.
+        let n = usize::from(self.len & Self::LEN).min(MOST_ARGS);
+        each_arg(self.regs.get(..n).unwrap_or_default(), self.uncounted)
+    }
+
+    /// Whether the one at `i` is lent.
+    #[inline(always)]
+    pub(crate) fn lends(&self, i: usize) -> bool {
+        let lent = self.len >> Self::LENT_AT | self.uncounted >> MOST_ARGS << 5;
+        lent >> i & 1 == 1
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = CallArg<R>> {
+        let args = self.args().enumerate();
+        args.map(|(i, Arg { reg, moved })| match (moved, self.lends(i)) {
+            (false, _) => CallArg::shares(reg),
+            (true, true) => CallArg::lends(reg),
+            (true, false) => CallArg::takes(reg),
+        })
+    }
+}
+
+impl<R: Names> Part<R> for CallArgs<R> {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        self.iter().for_each(|a| a.operands(lists, f));
+    }
+}
+
+impl Place for CallArgs<VReg> {
+    type Placed = CallArgs<Reg>;
+    fn place(self, at: &impl Places) -> Result<CallArgs<Reg>, Unplaced> {
+        let mut regs = [Reg::UNUSED; MOST_ARGS];
+        for (to, from) in regs.iter_mut().zip(self.args()) {
+            *to = at.reg(from.reg)?;
+        }
+        Ok(CallArgs {
+            len: self.len,
+            regs,
+            uncounted: self.uncounted,
+        })
+    }
+}
+
+/// A list of [`CallArg`]s kept beside the code.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallList(pub(crate) u32);
+
+impl CallList {
+    pub(crate) fn args<R: Names>(self, lists: &Lists<R>) -> &[CallArg<R>] {
+        lists.calls.get(self.0 as usize).map_or(&[], |l| l)
+    }
+}
+
+impl<R: Names> Part<R> for CallList {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        for a in self.args(lists) {
+            a.operands(lists, f);
+        }
+    }
+}
+
+impl Place for CallList {
+    type Placed = CallList;
+    fn place(self, at: &impl Places) -> Result<CallList, Unplaced> {
+        at.call_list(self.0).map(CallList)
     }
 }
 
@@ -1415,6 +1625,7 @@ type PlacesByInt<To> = Box<[(i64, To)]>;
 pub(crate) struct Lists<R: Names> {
     pub(crate) regs: Vec<Box<[R]>>,
     pub(crate) args: Vec<Box<[Arg<R>]>>,
+    pub(crate) calls: Vec<Box<[CallArg<R>]>>,
     pub(crate) dsts: Vec<Box<[MaybeDst<R>]>>,
     pub(crate) sets: Vec<Box<[Assign<R>]>>,
     /// Every [`Table`], one after another.
@@ -1431,6 +1642,7 @@ impl<R: Names> Default for Lists<R> {
         Lists {
             regs: Vec::new(),
             args: Vec::new(),
+            calls: Vec::new(),
             dsts: Vec::new(),
             sets: Vec::new(),
             tables: Vec::new(),

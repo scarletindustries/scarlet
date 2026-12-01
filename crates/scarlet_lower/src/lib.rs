@@ -29,6 +29,7 @@
     )
 )]
 
+mod borrow;
 mod callgraph;
 pub mod immediates;
 mod inline;

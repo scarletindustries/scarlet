@@ -55,7 +55,7 @@ impl Checked<'_, '_> {
         let mut made = cells(&lowered.core);
         let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
             let (pool, reached) = (typed.pool(), core.body.always_reached());
-            let counted = count(pool, shapes, locals, &reached, core.clone());
+            let counted = count_alone(pool, shapes, locals, &reached, core.clone());
             let counted = counted.unwrap_or_else(|why| panic!("{what}: {why}\n{core}"));
             let body = match body {
                 Body::Function => ownership::Body::Function,

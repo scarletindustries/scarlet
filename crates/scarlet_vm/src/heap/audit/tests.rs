@@ -1370,3 +1370,55 @@ fn a_size_that_none_is_rounded_to_is_found() {
         }
     }
 }
+
+/// What is lent is held by something, and is as much a cell of its kind as what is held. It holds
+/// nothing itself, whatever it is lent as often.
+#[test]
+fn what_is_lent_is_held_by_something() {
+    let (mut heap, [pair, _]) = heap();
+    let inner = tuple(&mut heap, &[Value::NIL]);
+    let ctor = heap.ctor(pair, &[Value::cell(inner), Value::NIL]);
+    let ctor = ctor.expect("room");
+    let lent = |heap: &Heap, lent: &[Value]| {
+        let roots = std::iter::once(Value::cell(ctor));
+        match heap.audit_lent(roots, lent.iter().copied()) {
+            Ok(()) => Ok(()),
+            Err(AuditFailure::Found(fault)) => Err(fault),
+            Err(AuditFailure::NoRoom) => panic!("no memory for a small table"),
+        }
+    };
+    let (a, b) = (Value::cell(ctor), Value::cell(inner));
+    for values in [&[][..], &[a], &[b, a, b, Value::NIL], &[Value::EMPTY_ARRAY]] {
+        assert_eq!(lent(&heap, values), Ok(()));
+    }
+    let constant = heap.string(b"a constant").expect("room");
+    heap.keep_constant(scarlet_ir::core_ir::ConstId(1), constant)
+        .expect("room");
+    assert_eq!(lent(&heap, &[Value::cell(constant)]), Ok(()));
+    let dangling = |to| Err(AuditFault::Lent { to });
+    // It has been freed, or no cell was ever there.
+    let gone = tuple(&mut heap, &[Value::NIL]);
+    heap.release(gone).expect("live");
+    assert_eq!(lent(&heap, &[a, Value::cell(gone)]), dangling(gone.index()));
+    let within = Cell::new(Index(ctor.index().0 + 1), 0);
+    assert_eq!(
+        lent(&heap, &[Value::cell(within)]),
+        dangling(within.index())
+    );
+    let poison = Value::POISON;
+    let nowhere = poison.as_cell().expect("a cell").index();
+    assert_eq!(lent(&heap, &[poison]), dangling(nowhere));
+    // Something else is there by now.
+    let other = Cell::new(ctor.index(), ctor.variant() + 1);
+    assert!(lent(&heap, &[Value::cell(other)]).is_err());
+    // Nobody holds it, though it is there.
+    let alone = tuple(&mut heap, &[Value::NIL]);
+    assert_eq!(lent(&heap, &[Value::cell(alone)]), dangling(alone.index()));
+    let uncounted = lent(&heap, &[]);
+    let fault = AuditFault::Miscounted {
+        cell: alone.index(),
+        count: 1,
+        holders: 0,
+    };
+    assert_eq!(uncounted, Err(fault));
+}

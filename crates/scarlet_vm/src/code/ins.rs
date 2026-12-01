@@ -33,11 +33,12 @@ use crate::value::{Float, SmallInt, Tag, Value};
 mod fields;
 
 pub(crate) use fields::{
-    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, Dead, DeadList, Dst,
-    DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit, HitList, Hits, IntSrc,
-    IntTable, Joins, Length, Lists, LookList, Looks, MaybeAnyHit, MaybeDst, MaybeHit, Names, Near,
-    Newline, On, Over, Part, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets, Shared, Split,
-    SplitWide, Src, Table, Taken, Unplaced, VReg, WhyId,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
+    CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
+    HitList, Hits, How, IntSrc, IntTable, Joins, Length, Lists, LookList, Looks, MaybeAnyHit,
+    MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Pc, Place, PlaceList, Places, Reg,
+    Role, Room, Sets, Shared, Split, SplitWide, Src, Table, Taken, Uncounted, Unplaced, VReg,
+    WhyId,
 };
 pub(super) use fields::{Callee, Label, OwnEntry, OwnRoom, RetGives, TailGives};
 
@@ -304,18 +305,22 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     DropWide { regs: DeadList },
     /// A call to the function at `to`. `own` is this frame's size, which is
     /// how far above it the callee's frame starts. One with a number at its
-    /// end has that many arguments and takes each of them, so it has nothing to
-    /// share ([`Ins::taking`]).
+    /// end has that many arguments and takes or lends each of them, so it has
+    /// nothing to share ([`Ins::taking`]).
     Call0 { dst: Dst<R>, own: R::Own, to: R::Entry },
-    Call1 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R> },
-    Call2 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R> },
-    Call3 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Taken<R>, b: Taken<R>, c: Taken<R> },
+    Call1 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Uncounted<R> },
+    Call2 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Uncounted<R>, b: Uncounted<R> },
+    Call3 {
+        dst: Dst<R>, own: R::Own, to: R::Entry, a: Uncounted<R>, b: Uncounted<R>, c: Uncounted<R>,
+    },
     /// The same, for a call that shares an argument.
-    Call1Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R> },
-    Call2Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R> },
-    Call3Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: Arg<R>, b: Arg<R>, c: Arg<R> },
-    Call { dst: Dst<R>, own: R::Own, to: R::Entry, args: Args<R, 6> },
-    CallWide { dst: Dst<R>, own: R::Own, to: R::Entry, args: ArgList },
+    Call1Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: CallArg<R> },
+    Call2Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: CallArg<R>, b: CallArg<R> },
+    Call3Share {
+        dst: Dst<R>, own: R::Own, to: R::Entry, a: CallArg<R>, b: CallArg<R>, c: CallArg<R>,
+    },
+    Call { dst: Dst<R>, own: R::Own, to: R::Entry, args: CallArgs<R> },
+    CallWide { dst: Dst<R>, own: R::Own, to: R::Entry, args: CallList },
     /// A call to the function running now, as the same closure. One that keeps
     /// no closure is called by name.
     CallSelf { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: Args<R, 6> },
@@ -451,6 +456,9 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     Field { dst: Dst<R>, src: Src<R>, index: u16 },
     /// The same over what ends there, which is most often `src`.
     FieldOver { dst: Over<R>, src: Src<R>, index: u16 },
+    /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
+    /// reference.
+    FieldLent { dst: Dst<R>, src: Src<R>, index: u16 },
     /// Stop the run, because the program broke a promise the compiler makes,
     /// or reached something the VM does not run yet. `why` says which. A
     /// function that needs something not built is one of these and nothing
@@ -465,7 +473,7 @@ const _: () = assert!(size_of::<Ins<Reg>>() == 16);
 impl<R: Names> Ins<R> {
     /// The call, the constructor or the tuple that does the same as this one and
     /// has nothing in it to share with, when this one has few operands to hand on
-    /// and takes them all.
+    /// and shares none.
     pub(super) fn taking(&self) -> Option<Ins<R>> {
         if let Ins::Tuple { dst, elements } = *self {
             let two = elements
@@ -489,13 +497,12 @@ impl<R: Names> Ins<R> {
             }
             return one_of!(Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6 Ctor7 Ctor8);
         }
-        let took = |a: Arg<R>| a.moved.then_some(Taken(a.reg));
         if let Ins::Call1Share { dst, own, to, a } = *self {
-            let a = took(a)?;
+            let a = a.uncounted()?;
             return Some(Ins::Call1 { dst, own, to, a });
         }
         if let Ins::Call2Share { dst, own, to, a, b } = *self {
-            let (a, b) = (took(a)?, took(b)?);
+            let (a, b) = (a.uncounted()?, b.uncounted()?);
             return Some(Ins::Call2 { dst, own, to, a, b });
         }
         if let Ins::Call3Share {
@@ -507,7 +514,7 @@ impl<R: Names> Ins<R> {
             c,
         } = *self
         {
-            let (a, b, c) = (took(a)?, took(b)?, took(c)?);
+            let (a, b, c) = (a.uncounted()?, b.uncounted()?, c.uncounted()?);
             return Some(Ins::Call3 {
                 dst,
                 own,
@@ -643,9 +650,22 @@ impl Ins<Reg> {
 pub(crate) enum Makes {
     /// Nothing that has a count.
     NoCell,
+    /// What is lent to the frame, which holds no reference to it.
+    Lent,
     /// A number, which is a cell when it is a big Int.
     Int,
     Any,
+}
+
+impl Makes {
+    /// The same of what is handed on from there. What is lent gets a reference when it is not
+    /// `moved`.
+    pub(super) fn handed_on(self, moved: bool) -> Makes {
+        match self {
+            Makes::Lent if !moved => Makes::Any,
+            Makes::NoCell | Makes::Lent | Makes::Int | Makes::Any => self,
+        }
+    }
 }
 
 // The operator instructions by family, each beside the operator it does. This
@@ -746,6 +766,8 @@ impl<R: Names> Ins<R> {
                 | Ins::StackDepth { .. }
         ) {
             Makes::Int
+        } else if matches!(self, Ins::FieldLent { .. }) {
+            Makes::Lent
         } else {
             Makes::Any
         }
@@ -790,6 +812,25 @@ impl<R: Names> Ins<R> {
                 | Ins::CallValue { .. }
                 | Ins::CallValueWide { .. }
         )
+    }
+
+    /// How many arguments it lends.
+    pub(super) fn lends(&self, lists: &Lists<R>) -> u64 {
+        let mut lent = 0u64;
+        if let Ins::Call1 { .. }
+        | Ins::Call2 { .. }
+        | Ins::Call3 { .. }
+        | Ins::Call1Share { .. }
+        | Ins::Call2Share { .. }
+        | Ins::Call3Share { .. }
+        | Ins::Call { .. }
+        | Ins::CallWide { .. } = self
+        {
+            self.operands(lists, &mut |_, role| {
+                lent = lent.saturating_add(u64::from(role == Role::Look));
+            });
+        }
+        lent
     }
 
     /// Whether the instruction may wait long for something outside the program. A `Print` waits
@@ -863,6 +904,7 @@ impl<R: Names> Ins<R> {
     pub(super) fn reads_part_of(&self) -> Option<Src<R>> {
         if let Ins::Field { src, .. }
         | Ins::FieldOver { src, .. }
+        | Ins::FieldLent { src, .. }
         | Ins::ArrayGet { src, .. }
         | Ins::MapGet { map: src, .. } = *self
         {
@@ -905,6 +947,7 @@ impl<R: Names> Ins<R> {
                     | Ins::Not { .. }
                     | Ins::Field { .. }
                     | Ins::FieldOver { .. }
+                    | Ins::FieldLent { .. }
                     | Ins::Jump { .. }
                     | Ins::JumpIfFalse { .. }
                     | Ins::JumpUnlessTag { .. }

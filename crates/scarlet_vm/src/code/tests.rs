@@ -102,7 +102,7 @@ pub(super) fn translate<'c, 'p>(
     this: Option<FuncIdx>,
     tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
-    translate::translate(source, core, this, Ints::Stay, tables)
+    translate::translate(source, core, this, Ints::Stay, Lent::NONE, tables)
 }
 
 /// Each of `regs`, shared.
@@ -165,6 +165,7 @@ pub(super) fn draft(
         kinds: vec![Some(Makes::Any); values as usize],
         closes_nothing: vec![false; values as usize],
         closure: ReadsClosure::Nothing,
+        lent: Lent::NONE,
         misses: Vec::new(),
     }
 }
@@ -195,6 +196,7 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
         lists: Lists {
             regs: d.lists.regs.clone(),
             args: d.lists.args.clone(),
+            calls: d.lists.calls.clone(),
             dsts: d.lists.dsts.clone(),
             sets: d.lists.sets.clone(),
             tables: d.lists.tables.clone(),
@@ -209,6 +211,7 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
         words: d.words.clone(),
         kinds: d.kinds.clone(),
         closure: d.closure,
+        lent: d.lent,
         misses: d.misses.clone(),
     }
 }
@@ -395,8 +398,9 @@ pub(super) mod of {
     }
 
     pub(crate) fn call(dst: u32, args: &[u32]) -> Ins<VReg> {
-        let args: Vec<VReg> = args.iter().copied().map(VReg).collect();
-        let args = Args::new(&shared(&args)).expect("a few arguments");
+        let args = args.iter().map(|a| CallArg::shares(VReg(*a)));
+        let args: Vec<CallArg<VReg>> = args.collect();
+        let args = CallArgs::new(&args).expect("a few arguments");
         Ins::Call {
             to: super::super::ins::Callee(FuncIdx(0)),
             dst: Dst(VReg(dst)),

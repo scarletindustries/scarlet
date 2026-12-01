@@ -25,7 +25,8 @@
 //! up or reads a part of it stops, and a test or a comparison of one goes the wrong way.
 
 use crate::code::{
-    AnyDst, AnyHit, Arg, Dead, Dst, Gone, Hit, IntSrc, Reg, RegSet, Room, Src, Taken,
+    AnyDst, AnyHit, Arg, CallArg, Dead, Dst, Gone, Hit, IntSrc, Reg, RegSet, Room, Src, Taken,
+    Uncounted,
 };
 use crate::heap::{DeadCell, Heap};
 use crate::value::Value;
@@ -196,6 +197,26 @@ impl Window<'_> {
         } else {
             heap.own(self.get(a.reg))
         }
+    }
+
+    /// What a call passes for `a`.
+    #[inline(always)]
+    pub(crate) fn pass_to(&mut self, heap: &mut Heap, a: CallArg<Reg>) -> Result<Value, DeadCell> {
+        match a.uncounted() {
+            Some(a) => Ok(self.pass_uncounted(a)),
+            None => heap.own(self.get(a.reg)),
+        }
+    }
+
+    /// [`Self::pass_to`], where no count changes. The register that is lent from is as it was, and
+    /// so is one that is taken from but in a debug build.
+    #[inline(always)]
+    pub(crate) fn pass_uncounted(&mut self, a: Uncounted<Reg>) -> Value {
+        let v = self.get(a.reg);
+        if POISONS && !a.lent {
+            self.taken(Taken(a.reg));
+        }
+        v
     }
 
     // What handing `a` on does, for a handler that has something to ask for in

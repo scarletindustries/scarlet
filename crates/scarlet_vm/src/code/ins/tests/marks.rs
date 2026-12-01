@@ -22,7 +22,7 @@ macro_rules! unmarked {
 unmarked! {
     [R: Names] R => Dst<R>, [R: Names] R => Over<R>, [R: Names] R => Hit<R>,
     [R: Names] R => Src<R>, [R: Names] R => Shared<R>, [R: Names] R => Taken<R>,
-    [R: Names] R => Dead<R>, [R: Names] R => IntSrc<R>,
+    [R: Names] R => Dead<R>, [R: Names] R => IntSrc<R>, [R: Names] R => Uncounted<R>,
     [R: Names, const N: usize] R => [Dst<R>; N], [R: Names, const N: usize] R => [Taken<R>; N],
     [R: Names, const N: usize] R => Fields<R, N>, [R: Names, const N: usize] R => Looks<R, N>,
     [R: Names, const N: usize] R => Joins<R, N>, [R: Names, const N: usize] R => Hits<R, N>,
@@ -74,6 +74,37 @@ impl<R: Names> Marked<R> for ArgList {
         for a in lists.args[self.0 as usize].iter_mut() {
             a.moved = moved(a.reg, a.moved);
         }
+    }
+}
+
+impl<R: Names> Marked<R> for CallArg<R> {
+    fn passes(&mut self, _: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        let was = match self.how {
+            How::Takes => true,
+            How::Shares => false,
+            // It is not handed on.
+            How::Lends => return,
+        };
+        *self = match moved(self.reg, was) {
+            true => CallArg::takes(self.reg),
+            false => CallArg::shares(self.reg),
+        };
+    }
+}
+
+impl<R: Names> Marked<R> for CallArgs<R> {
+    fn passes(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        let mut all: Vec<CallArg<R>> = self.iter().collect();
+        all.iter_mut().for_each(|a| a.passes(lists, moved));
+        *self = CallArgs::new(&all).expect("it fitted");
+    }
+}
+
+impl<R: Names> Marked<R> for CallList {
+    fn passes(&mut self, lists: &mut Lists<R>, moved: &mut impl FnMut(R, bool) -> bool) {
+        let mut all = std::mem::take(&mut lists.calls[self.0 as usize]);
+        all.iter_mut().for_each(|a| a.passes(lists, moved));
+        lists.calls[self.0 as usize] = all;
     }
 }
 

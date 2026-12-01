@@ -191,3 +191,31 @@ fn dis_lists_a_chain_as_one_join() {
     let names = (parts.len(), parts[1], parts[4]);
     assert_eq!(names, (6, "%0", "give %0"), "{row}");
 }
+
+/// A function that something is lent to says what it is a version of, and which parameters it is
+/// lent.
+#[test]
+fn a_version_says_what_it_is_lent() {
+    let p = Project::new("dis_versions");
+    let src = "type L {\n\tC(h Int, t L)\n\tN\n}\n\
+        fn size(n Int, l L) Int { match l {\n\tC(_, t) -> size(n + 1, t)\n\tN -> n\n} }\n\
+        fn made(n Int) L { if n == 0 { N } else { C(n, made(n - 1)) } }\n\
+        fn both(l L) (Int, L) { (size(0, l), l) }\n\
+        pub fn main() {\n\tprintln(both(made(3)).0)\n}\n";
+    p.write("lends.sca", src);
+    let out = Command::new(env!("CARGO_BIN_EXE_scarlet"))
+        .args(["dis", "--instrs"])
+        .arg(p.dir.join("lends.sca"))
+        .output()
+        .expect("spawn scarlet");
+    let out = String::from_utf8_lossy(&out.stdout);
+    let at = out.find("; a version of fn#").expect("a version");
+    let line = out[at..].lines().next().expect("a line");
+    assert!(line.ends_with(" main.size that is lent %1"), "{line}");
+    let of = line.trim_start_matches("; a version of ");
+    let of = of.split(' ').next().expect("a function");
+    assert!(out.contains(&format!("\n; {of}\n")), "{of}");
+    assert!(out[at..].contains("FieldLent(r3, 1)"), "{out}");
+    assert!(out.contains("Call2(fn#"), "{out}");
+    assert!(out.contains(", lend r"), "{out}");
+}

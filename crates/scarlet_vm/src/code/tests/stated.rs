@@ -163,7 +163,7 @@ fn every_reference_ends_by_an_instruction() {
                 };
                 let what = format!("{what}: {} cut as {cuts:?}", f.name);
                 let (this, mut tables) = (Some(FuncIdx(i)), Tables::default());
-                let d = translate(source, &core, this, Ints::Drop, &mut tables);
+                let d = translate(source, &core, this, Ints::Drop, f.lent(), &mut tables);
                 cut += d.map_or(0, |d| ends_once(&d, &what));
             }
         }

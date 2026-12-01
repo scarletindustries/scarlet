@@ -4,9 +4,12 @@ use super::super::ins::{
 };
 use super::super::tests::{SHAPES, a_ctor, body, entries, named, of, program, targets};
 use super::super::tests::{load, load_counted};
-use super::super::{Arg, Args, Dst, Entry, ReadsClosure};
+use super::super::{
+    Arg, Args, CallArg, CallArgs, CallList, Dst, Entry, Op, ReadsClosure, Uncounted,
+};
 use super::*;
 use crate::heap::Layout;
+use scarlet_ir::core_ir::Lent;
 
 fn is_count(ins: &Ins<Reg>) -> bool {
     matches!(ins, Ins::Count { .. })
@@ -42,7 +45,7 @@ fn a_counted_load_is_the_same_program_with_a_count_at_each_block_head() {
                 assert_eq!(*block, BlockId(numbered), "blocks are numbered in order");
                 let rest = new[i + 1..].iter().take_while(|i| !is_count(i));
                 let kinds: Vec<Op> = rest.map(Ins::op).collect();
-                assert_eq!(*counted.blocks[numbered as usize], kinds);
+                assert_eq!(counted.blocks[numbered as usize].ops, kinds);
                 numbered += 1;
             } else if (!ins.falls_through() || !targets(ins, &counted.code.lists).is_empty())
                 && let Some(next) = new.get(i + 1)
@@ -77,7 +80,10 @@ fn an_audited_load_is_the_same_program_with_an_audit_before_each_instruction() {
     let audited = load(&program, Audit::EachInstruction).expect("the program loads");
     let counted = load_counted(&program, Audit::Never).expect("the program loads");
     let both = load_counted(&program, Audit::EachInstruction).expect("the program loads");
-    assert_eq!(counted.blocks, both.blocks);
+    assert_eq!(counted.blocks.len(), both.blocks.len());
+    for (block, audited) in counted.blocks.iter().zip(&both.blocks) {
+        assert_eq!((&block.ops, block.lent), (&audited.ops, audited.lent));
+    }
     // Only a run that audits before each instruction has audits to run.
     let at_end = load(&program, Audit::AtEnd).expect("the program loads");
     let counted_at_end = load_counted(&program, Audit::AtEnd).expect("the program loads");
@@ -86,7 +92,7 @@ fn an_audited_load_is_the_same_program_with_an_audit_before_each_instruction() {
         assert!(!code.ins.iter().any(|ins| is_audit(ins.op())));
     }
     for block in &both.blocks {
-        assert!(!block.iter().any(|op| is_audit(*op)));
+        assert!(!block.ops.iter().any(|op| is_audit(*op)));
     }
     let mut jumps = 0;
     for (a, b) in [(&plain, &audited), (&counted.code, &both.code)] {
@@ -312,6 +318,7 @@ fn fitted(ins: Vec<Ins<VReg>>, regs: Vec<Option<Reg>>) -> Fitted {
         regs,
         own: Room(5),
         closure: ReadsClosure::Nothing,
+        lent: Lent::NONE,
     };
     Fitted::new("f".to_string(), 1, body)
 }
@@ -494,8 +501,9 @@ fn what_has_no_place_is_refused() {
 #[test]
 fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
     let (dst, own, to) = (Dst(VReg(0)), OwnRoom, Callee(FuncIdx(1)));
-    let (a, b, c) = (Taken(VReg(0)), Taken(VReg(0)), Taken(VReg(0)));
+    let [a, b, c] = [Uncounted::takes(VReg(0)); 3];
     let shared = Arg::shared(VReg(0));
+    let handed = CallArg::shares(VReg(0));
     let (few, wide) = (
         Args::new(&super::super::tests::shared(&[VReg(0)])).expect("room for one"),
         ArgList(0),
@@ -516,34 +524,34 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
             dst,
             own,
             to,
-            a: shared,
+            a: handed,
         },
         Ins::Call2Share {
             dst,
             own,
             to,
-            a: shared,
-            b: shared,
+            a: handed,
+            b: handed,
         },
         Ins::Call3Share {
             dst,
             own,
             to,
-            a: shared,
-            b: shared,
-            c: shared,
+            a: handed,
+            b: handed,
+            c: handed,
         },
         Ins::Call {
             dst,
             own,
             to,
-            args: few,
+            args: CallArgs::new(&[handed]).expect("room for one"),
         },
         Ins::CallWide {
             dst,
             own,
             to,
-            args: wide,
+            args: CallList(wide.0),
         },
         Ins::Enter { to },
     ];
@@ -564,6 +572,7 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
     ];
     let of = |ins: Ins<VReg>, closure| {
         let mut f = fitted(vec![ins], vec![Some(Reg(2))]);
+        f.body.lists.calls.push(Box::new([handed]));
         f.body.lists.args.push(Box::new([shared]));
         f.body.closure = closure;
         f

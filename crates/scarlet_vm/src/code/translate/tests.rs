@@ -2131,6 +2131,86 @@ fn a_call_is_the_one_for_its_arguments() {
     }
 }
 
+/// What calls lend and what their callees do with it.
+const LENDS: &str = "type L {\n\tC(h String, t L)\n\tN\n}\n\
+    fn size(l L, n Int) Int { match l {\n\tC(_, t) -> size(t, n + 1)\n\tN -> n\n} }\n\
+    fn four(a L, b L, n Int, s String) Int {\n\
+    \tif n == 0 { size(a, 0) + size(b, 0) } else { four(b, a, n - 1, s) }\n\
+    }\n\
+    fn last(l L, n Int) String { match l {\n\
+    \tC(h, t) -> if n == 0 { h } else { last(t, n - 1) }\n\
+    \tN -> \"\"\n} }\n\
+    fn held(l L, n Int) Int { if n == 0 { size(l, 0) } else { 1 + held(l, n - 1) } }\n\
+    fn made(n Int) L { if n == 0 { N } else { C(\"${n}\", made(n - 1)) } }\n\
+    fn one(l L) (Int, L) { (size(l, 0), l) }\n\
+    fn some(l L, s String) (Int, L, String) { (four(l, l, 3, s), l, s) }\n\
+    fn seven(a L, b L, n Int, s String, i Int, j Int, t String) Int {\n\
+    \tif n == 0 { size(a, 0) + size(b, 0) + i + j } else { seven(b, a, n - 1, s, j, i, t) }\n\
+    }\n\
+    fn wide(l L, s String) (Int, L, String) { (seven(l, l, 3, s, 1, 2, s), l, s) }\n\
+    fn text(l L) (String, L) { (last(l, 1), l) }\n\
+    fn deep(l L) (Int, L) { (held(l, 2), l) }\n\
+    pub fn main() {\n\
+    \tl = made(4)\n\
+    \tprintln(one(l))\n\tprintln(some(l, \"a\"))\n\tprintln(wide(l, \"a\"))\n\
+    \tprintln(text(l))\n\tprintln(deep(l))\n\
+    }\n";
+
+#[test]
+fn a_function_is_lent_what_its_caller_holds() {
+    let code = code(LENDS);
+    // The function, and the version of it behind that.
+    let of = |name: &str, nth: usize| {
+        let mut all = entries(&code)
+            .into_iter()
+            .filter(|e| e.name == format!("main.{name}"));
+        body(&code, all.nth(nth).expect("there is one"))
+    };
+    let kinds = |ins: &[Ins<Reg>]| ins.iter().map(Ins::op).collect::<Vec<_>>();
+    use Op::{
+        Call, Call2, CallWide, Const, Drop, Enter, Field, FieldLent, IntAdd, IntAddK, IntSubK,
+        Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, Open2, Ret, Tuple3,
+    };
+    let walk = [JumpUnlessTag, Open2, IntAddK, Jump, Ret];
+    assert_eq!(kinds(of("size", 0)), walk);
+    let lent = [JumpUnlessTag, FieldLent, IntAddK, Jump, Ret];
+    assert_eq!(kinds(of("size", 1)), lent);
+    // What is lent changes places with what else is, and is given up nowhere.
+    let calls = [Const, Call2, Const, Call2];
+    let four = [
+        &[JumpUnlessIntEqK][..],
+        &calls,
+        &[IntAdd, Ret, IntSubK, Move2, Jump],
+    ];
+    assert_eq!(kinds(of("four", 1)), four.concat());
+    // What is kept of it on one way has a reference of its own.
+    let kept = [JumpUnlessTag, Field, FieldLent, JumpUnlessIntEqK, Ret];
+    let kept = [&kept[..], &[IntSubK, Drop, Jump, Const, Ret]].concat();
+    assert_eq!(kinds(of("last", 1)), kept);
+    // A tail call lends what is lent.
+    let held = [JumpUnlessIntEqK, Const, Enter, IntSubK, Call2, IntAddK, Ret];
+    assert_eq!(kinds(of("held", 1)), held);
+    assert_eq!(kinds(of("some", 0)), [Const, Call, Tuple3, Ret]);
+    let wide = [Const, Const, Const, CallWide, Tuple3, Ret];
+    assert_eq!(kinds(of("wide", 0)), wide);
+    let roles = |ins: &[Ins<Reg>], op: Op| {
+        let call = ins.iter().find(|i| i.op() == op).expect("a call");
+        let mut roles = Vec::new();
+        call.operands(&code.lists, &mut |_, role| roles.push(role));
+        roles.split_off(1)
+    };
+    let (lends, takes) = (Role::Look, Role::Pass { moved: true });
+    let some = [lends, lends, takes, lends];
+    assert_eq!(roles(of("some", 0), Call), some);
+    let wide = [lends, lends, takes, lends, takes, takes, lends];
+    assert_eq!(roles(of("wide", 0), CallWide), wide);
+    assert_eq!(roles(of("held", 1), Call2), [lends, Role::Take]);
+    let count = |ins: &[Ins<Reg>]| ins.iter().map(|i| i.lends(&code.lists)).sum::<u64>();
+    assert_eq!((count(of("some", 0)), count(of("wide", 0))), (3, 4));
+    assert_eq!(count(of("held", 1)), 1);
+    assert_eq!((count(of("size", 1)), count(of("held", 0))), (0, 0));
+}
+
 /// A constructor is loaded as the one for its number of fields when it takes
 /// them all, as the one that counts through them when it shares one, and as the
 /// one with a list past eight. A tuple is loaded by its number of elements, and

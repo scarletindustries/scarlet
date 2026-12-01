@@ -27,6 +27,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use scarlet_ir::tivec::Idx;
+
 use super::alloc::param;
 use super::emit::Laid;
 use super::ins::{Calls, EntryPc, Ins, Label, Makes, Pc, Reg, Role, VReg};
@@ -39,7 +41,7 @@ use crate::stop::{Broken, Stop};
 /// A loaded program whose instructions balance. Only [`check`] makes one, and nothing else runs.
 pub(crate) struct Checked {
     code: Code,
-    maps: BTreeMap<u32, Map>,
+    maps: Box<[(u32, Map)]>,
 }
 
 /// What the registers of a frame are at an instruction.
@@ -47,8 +49,10 @@ pub(crate) struct Checked {
 pub(crate) struct Map {
     /// Those that hold a reference, or what is no cell.
     pub(crate) held: RegSet,
-    /// Those that hold what is no cell. The others are stale.
+    /// Those that hold what is no cell.
     pub(crate) plain: RegSet,
+    /// Those that hold what is lent to the frame. The others are stale.
+    pub(crate) lent: RegSet,
 }
 
 impl std::ops::Deref for Checked {
@@ -63,7 +67,9 @@ impl Checked {
     /// What the registers are at instruction `pc`. At a call that is while its callee runs. Only a
     /// load for an audited run knows.
     pub(crate) fn map_at(&self, pc: usize) -> Option<&Map> {
-        self.maps.get(&u32::try_from(pc).ok()?)
+        let pc = u32::try_from(pc).ok()?;
+        let at = self.maps.binary_search_by_key(&pc, |(at, _)| *at).ok()?;
+        self.maps.get(at).map(|(_, map)| map)
     }
 }
 
@@ -89,6 +95,8 @@ impl fmt::Display for Unchecked {
             Wrong::Left(r) => write!(f, "leaves a reference in {r}"),
             Wrong::Torn(r) => write!(f, "gives up {r}, which may hold what is stale"),
             Wrong::NoPlace(r) => write!(f, "names {r}, which is no place for a value"),
+            Wrong::Lent(r) => write!(f, "hands on {r}, which is only lent"),
+            Wrong::NotLent(r) => write!(f, "lends {r} on as if it was lent"),
             Wrong::Closure => f.write_str("needs the closure that its frame runs as"),
             Wrong::Callee => f.write_str("calls what cannot be called by name"),
             Wrong::Arity => f.write_str("passes the wrong number of arguments"),
@@ -119,6 +127,10 @@ pub(crate) enum Wrong {
     Torn(Reg),
     /// It names a register that is no place for a value of this frame.
     NoPlace(Reg),
+    /// It gives up, takes or hands on as held what is lent to the frame.
+    Lent(Reg),
+    /// It lends on, or reads a lent part of, what the frame holds or what may be stale.
+    NotLent(Reg),
     /// It needs the closure that the frame runs as, and that keeps none, or the other way round.
     Closure,
     /// It calls no function's start, or one that only a function value runs.
@@ -164,7 +176,8 @@ pub(super) fn check(made: Made, maps: bool) -> Result<Checked, Stop> {
             Stop::broken(Broken::Unchecked(Box::new(Unchecked { func, at, why })))
         })?;
     }
-    Ok(Checked { code, maps: all })
+    let maps = all.into_iter().collect();
+    Ok(Checked { code, maps })
 }
 
 /// What the registers of a frame hold. One that is in none of these is stale.
@@ -176,6 +189,8 @@ struct State {
     any: RegSet,
     /// Those of them with one if what they hold is a big Int.
     int: RegSet,
+    /// Those of them that hold what is lent to the frame.
+    lent: RegSet,
     /// Those that hold either a reference that has to be given up or what is no cell.
     left: RegSet,
     /// Those that hold what is no cell, and that nothing may read.
@@ -192,14 +207,15 @@ impl State {
 
     /// Those that hold no cell.
     fn plain(&self) -> RegSet {
-        let uncounted = self.full.without(&self.any).without(&self.int);
-        self.clear.with(&uncounted)
+        let counted = self.any.with(&self.int).with(&self.lent);
+        self.clear.with(&self.full.without(&counted))
     }
 
     fn map(&self) -> Map {
         Map {
             held: self.held(),
             plain: self.plain(),
+            lent: self.lent,
         }
     }
 
@@ -207,6 +223,7 @@ impl State {
         match (self.any.has(r), self.int.has(r)) {
             (true, _) => Makes::Any,
             (false, true) => Makes::Int,
+            (false, false) if self.lent.has(r) => Makes::Lent,
             (false, false) => Makes::NoCell,
         }
     }
@@ -220,6 +237,7 @@ impl State {
         self.full.remove(r);
         self.any.remove(r);
         self.int.remove(r);
+        self.lent.remove(r);
         self.left.remove(r);
         self.clear.remove(r);
         self.torn.remove(r);
@@ -244,6 +262,7 @@ impl State {
         self.full.add(r);
         match kind {
             Makes::NoCell => {}
+            Makes::Lent => self.lent.add(r),
             Makes::Int => self.int.add(r),
             Makes::Any => self.any.add(r),
         }
@@ -251,7 +270,11 @@ impl State {
 
     /// What they hold at a place come to with `self` and with `other`.
     fn or(&self, other: &State) -> State {
+        // Nothing may be read where one way holds it and to the other it is lent.
+        let held_here = self.any.with(&self.int).within(&other.lent);
+        let held_there = other.any.with(&other.int).within(&self.lent);
         let full = self.full.within(&other.full);
+        let full = full.without(&held_here).without(&held_there);
         let any = self.any.with(&other.any).within(&full);
         let int = self.int.with(&other.int).within(&full).without(&any);
         let held = self.held().with(&other.held()).without(&full);
@@ -263,6 +286,7 @@ impl State {
             full,
             any,
             int,
+            lent: self.lent.with(&other.lent).within(&full),
             left: held.within(&sure),
             clear: self.plain().within(&other.plain()).without(&full),
             torn,
@@ -289,8 +313,8 @@ struct Scratch {
     other: Vec<usize>,
     /// What the types say of the values that an instruction writes.
     kinds: Vec<Makes>,
-    /// The registers that a move or a call reads, with what they hold.
-    passed: Vec<(Reg, Makes)>,
+    /// The registers that a move or a call reads, with what it does with each and what they hold.
+    passed: Vec<(Reg, Role, Makes)>,
 }
 
 /// What is wrong, at which instruction.
@@ -315,7 +339,11 @@ impl<'a> Func<'a> {
         regs.enumerate().map(|(i, r)| {
             let v = self.body.params.get(i);
             let kind = v.and_then(|v| self.body.kinds.get(v.0 as usize).copied().flatten());
-            (r, kind.unwrap_or(Makes::Any))
+            let kind = kind.unwrap_or(Makes::Any);
+            match self.body.lent.has(i) {
+                true => (r, kind.min(Makes::Lent)),
+                false => (r, kind),
+            }
         })
     }
 }
@@ -476,9 +504,16 @@ impl Function<'_> {
     /// need not say the same of one value.
     fn passes(&self, at: usize, state: &State, to: &Func<'_>) -> Result<RegSet, Found> {
         let mut left = state.held().with(&state.torn);
-        for (r, _) in to.params() {
+        for (r, kind) in to.params() {
             if !state.full.has(r) {
                 return Err((at, Wrong::Read(r)));
+            }
+            match (kind, state.kind(r)) {
+                (Makes::Lent, Makes::Int | Makes::Any) => return Err((at, Wrong::NotLent(r))),
+                (Makes::Int | Makes::Any, Makes::Lent) => return Err((at, Wrong::Lent(r))),
+                (Makes::Lent, Makes::NoCell | Makes::Lent)
+                | (Makes::Int | Makes::Any, Makes::NoCell | Makes::Int | Makes::Any)
+                | (Makes::NoCell, _) => {}
             }
             left.remove(r);
         }
@@ -522,7 +557,8 @@ impl Function<'_> {
         room.passed.clear();
         if ins.moves() || ins.calls() {
             let read = operands.iter().filter(|(_, role)| !role.writes());
-            room.passed.extend(read.map(|(r, _)| (*r, state.kind(*r))));
+            room.passed
+                .extend(read.map(|(r, role)| (*r, *role, state.kind(*r))));
         }
         let mut jumped = (!room.targets.is_empty()).then_some(*state);
         let (ends, own) = (ins.leaves_frame(), RegSet::first(self.made.entry.own.len()));
@@ -542,6 +578,7 @@ impl Function<'_> {
                     }
                 }
             }
+            self.lends(at, ins, r, role, state.kind(r))?;
             match role {
                 // An Int that ends leaves no cell behind.
                 Role::End(on) => {
@@ -561,6 +598,7 @@ impl Function<'_> {
                 Role::Write { .. } | Role::WriteOnHit { .. } => {}
             }
         }
+        self.makes_function(at, ins)?;
         // Going on from here, the value is what the test is for.
         if let Some(r) = ins.no_cell_next() {
             state.no_cell(r);
@@ -572,6 +610,23 @@ impl Function<'_> {
             self.none_left(at, state.held().with(&state.torn))?;
         }
         Ok(jumped)
+    }
+
+    /// Whether `ins` makes a value of no function that something is lent to. Whoever calls a value
+    /// gives up what it passes.
+    fn makes_function(&self, at: usize, ins: &Ins<Reg>) -> Result<(), Found> {
+        let mut func = None;
+        if let Ins::Closure { func: of, .. } | Ins::ClosureWide { func: of, .. } = *ins {
+            func = Some(of);
+        }
+        if let Ins::Const { value, .. } | Ins::ConstOver { value, .. } = *ins {
+            func = value.as_func();
+        }
+        let made = func.and_then(|func| self.named.get(func.index()));
+        match made.is_some_and(|made| !made.body.lent.none()) {
+            true => Err((at, Wrong::Callee)),
+            false => Ok(()),
+        }
     }
 
     /// Note which labels are places for a value that has no fields.
@@ -694,9 +749,49 @@ impl Function<'_> {
             None => return Ok(()),
         };
         let to = to.ok_or((at, Wrong::Callee))?;
-        match room.passed.len() == to.entry.params {
-            true => Ok(()),
-            false => Err((at, Wrong::Arity)),
+        if room.passed.len() != to.entry.params {
+            return Err((at, Wrong::Arity));
+        }
+        for ((r, role, has), (_, kind)) in room.passed.iter().zip(to.params()) {
+            let lends = *role == Role::Look;
+            match kind {
+                // What is lent has to be there when the callee is done.
+                Makes::Lent if lends && !state.full.has(*r) => return Err((at, Wrong::Read(*r))),
+                Makes::Lent if !lends && *has != Makes::NoCell => {
+                    return Err((at, Wrong::NotLent(*r)));
+                }
+                Makes::Int | Makes::Any if lends && *has != Makes::NoCell => {
+                    return Err((at, Wrong::Lent(*r)));
+                }
+                Makes::Lent | Makes::Int | Makes::Any | Makes::NoCell => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `ins`, which does `role` with `r`, may do that with what it holds, which is
+    /// `kind`. What is lent may be looked at, lent on and shared. Only a move may take it. A part
+    /// that is lent is read of nothing else.
+    fn lends(
+        &self,
+        at: usize,
+        ins: &Ins<Reg>,
+        r: Reg,
+        role: Role,
+        kind: Makes,
+    ) -> Result<(), Found> {
+        let lent_part = matches!(ins, Ins::FieldLent { .. });
+        let wrong = match (kind, role) {
+            (Makes::Lent, Role::End(_) | Role::Drop) => true,
+            (Makes::Lent, Role::Take | Role::Pass { moved: true }) => !ins.moves(),
+            (Makes::Lent, Role::Look | Role::Share | Role::Pass { moved: false }) => false,
+            (Makes::Lent, Role::Write { .. } | Role::WriteOnHit { .. }) => false,
+            (Makes::Int | Makes::Any, _) if lent_part => return Err((at, Wrong::NotLent(r))),
+            (Makes::NoCell | Makes::Int | Makes::Any, _) => false,
+        };
+        match wrong {
+            true => Err((at, Wrong::Lent(r))),
+            false => Ok(()),
         }
     }
 
@@ -736,14 +831,16 @@ impl Function<'_> {
                 (false, _, _) => return Err((at, Wrong::Over(r))),
             }
             let makes = match ins.moves() {
-                true => room.passed.get(nth).map_or(Makes::Any, |(_, kind)| *kind),
+                true => room.passed.get(nth).map_or(Makes::Any, |(_, role, kind)| {
+                    kind.handed_on(*role != (Role::Pass { moved: false }))
+                }),
                 false => makes,
             };
-            let kind = match makes {
-                Makes::NoCell => Makes::NoCell,
-                Makes::Int | Makes::Any => {
-                    makes.min(room.kinds.get(nth).copied().unwrap_or(Makes::Any))
-                }
+            let kind = match (makes, room.kinds.get(nth).copied().unwrap_or(Makes::Any)) {
+                (Makes::NoCell | Makes::Lent, kind) => makes.min(kind),
+                // What has a reference is not lent, whatever is said of it.
+                (Makes::Int | Makes::Any, Makes::Lent) => makes,
+                (Makes::Int | Makes::Any, kind) => makes.min(kind),
             };
             state.fill(r, kind);
         }

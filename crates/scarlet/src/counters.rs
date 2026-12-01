@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 /// - `ops`: the same count split by kind of instruction. Every kind is
 ///   listed, with 0 for one that never ran. `scarlet dis --instrs` prints
 ///   instructions under the same names.
+/// - `lent`: arguments that calls by name lent, which the callee holds no reference to.
 /// - `cells_made`: heap cells handed out.
 /// - `cells_live`: cells not yet freed when the program ended.
 /// - `heap_words`: the words of 8 bytes the heap grew to, less those of cells too
@@ -30,6 +31,7 @@ pub fn json(counts: &Counts) -> String {
     let all = json!({
         "instructions": total,
         "ops": ops,
+        "lent": counts.lent,
         "cells_made": counts.cells_made,
         "cells_live": counts.cells_live,
         "heap_words": counts.heap_words,

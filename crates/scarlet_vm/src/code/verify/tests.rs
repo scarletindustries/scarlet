@@ -14,14 +14,15 @@ use super::super::tests::random::random_function;
 use super::super::{
     Arg, Args, Cuts, ReadsClosure, Source, Tables, Why, WhyId, add, emit, fit_core, literals, make,
 };
+use super::super::{CallArg, CallArgs, CallList, IntSrc, Uncounted};
 use super::*;
 use crate::Audit;
-use scarlet_ir::core_ir::{FuncIdx, Program};
+use scarlet_ir::core_ir::{FuncIdx, Lent, Program};
 
 impl Checked {
     /// `code` as it is, with no maps, for a test of what the interpreter does with it.
     pub(crate) fn trust(code: Code) -> Checked {
-        let maps = BTreeMap::new();
+        let maps = Box::new([]);
         Checked { code, maps }
     }
 
@@ -82,6 +83,7 @@ impl Checked {
             state = ins.falls_through().then_some(now);
             code.ins[pc] = ins;
         }
+        let maps = maps.into_iter().collect();
         Checked { code, maps }
     }
 }
@@ -231,6 +233,8 @@ enum Bad {
     Left,
     /// It needs a closure and has none, or calls with other than is taken.
     Call,
+    /// It does with what is lent what only its owner may, or takes for lent what is not.
+    Lent,
 }
 
 /// Every way through the function, as many as `most`. Gives what is wrong on one of them, or
@@ -244,6 +248,17 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
     let live: Vec<bool> = (0..=u8::MAX).map(readable).collect();
     let mut todo = vec![(0usize, regs, live)];
     let mut steps = 0usize;
+    let held = |r: Option<Makes>| matches!(r, Some(Makes::Int | Makes::Any));
+    // Whether a parameter that may be `kind` may have what is `is`.
+    let takes = |kind: Makes, is: Option<Makes>| match kind {
+        Makes::Lent => !held(is),
+        Makes::Int | Makes::Any => is != Some(Makes::Lent),
+        Makes::NoCell => true,
+    };
+    let params = |made: &Func<'_>| -> Vec<(usize, Makes)> {
+        let params = made.params();
+        params.map(|(r, kind)| (usize::from(r.0), kind)).collect()
+    };
     while let Some((mut at, mut regs, mut live)) = todo.pop() {
         loop {
             steps += 1;
@@ -282,11 +297,23 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
             if matches!(ins, Ins::RetClosure { .. }) {
                 regs[closure] = None;
             }
-            let moved: Vec<Makes> = operands
+            let moved: Vec<(usize, Role, Makes)> = operands
                 .iter()
                 .filter(|(_, role)| !role.writes())
-                .map(|(r, _)| regs[*r].unwrap_or(Makes::NoCell))
+                .map(|(r, role)| (*r, *role, regs[*r].unwrap_or(Makes::NoCell)))
                 .collect();
+            let of_lent = |func: FuncIdx| {
+                let made = f.named.get(usize::try_from(func.0).expect("a place"));
+                made.is_some_and(|made| !made.body.lent.none())
+            };
+            let value = match ins {
+                Ins::Closure { func, .. } | Ins::ClosureWide { func, .. } => Some(func),
+                Ins::Const { value, .. } | Ins::ConstOver { value, .. } => value.as_func(),
+                _ => None,
+            };
+            if value.is_some_and(of_lent) {
+                return (Some(Bad::Call), true);
+            }
             let (mut there, mut live_there) = (regs.clone(), live.clone());
             for (r, role) in &operands {
                 let r = *r;
@@ -299,6 +326,17 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                             return (Some(Bad::Read), true);
                         }
                     }
+                }
+                let lent = match regs[r] {
+                    Some(Makes::Lent) => match role {
+                        Role::Drop | Role::End(_) => false,
+                        Role::Take | Role::Pass { moved: true } => ins.moves(),
+                        _ => true,
+                    },
+                    is => !held(is) || !matches!(ins, Ins::FieldLent { .. }),
+                };
+                if !lent {
+                    return (Some(Bad::Lent), true);
                 }
                 let no_cell = regs[r] == Some(Makes::NoCell);
                 match role {
@@ -319,18 +357,20 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
             if let Some(r) = ins.no_cell_next() {
                 regs[usize::from(r.0)] = Some(Makes::NoCell);
             }
-            let held = |r: Option<Makes>| r.is_some_and(|kind| kind != Makes::NoCell);
             for target in to {
                 if target == 0 {
-                    let params: BTreeSet<usize> =
-                        f.made.params().map(|(r, _)| usize::from(r.0)).collect();
-                    let bad = (0..regs.len())
-                        .find(|r| held(there[*r]) && !params.contains(r) && *r != closure);
+                    let own = params(&f.made);
+                    let passed = |r: &usize| own.iter().any(|(p, _)| p == r);
+                    let bad =
+                        (0..regs.len()).find(|r| held(there[*r]) && !passed(r) && *r != closure);
                     if bad.is_some() {
                         return (Some(Bad::Left), true);
                     }
-                    if !params.iter().all(|r| live_there[*r]) {
+                    if !own.iter().all(|(r, _)| live_there[*r]) {
                         return (Some(Bad::Read), true);
+                    }
+                    if !own.iter().all(|(r, kind)| takes(*kind, there[*r])) {
+                        return (Some(Bad::Lent), true);
                     }
                     continue;
                 }
@@ -346,27 +386,43 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 todo.push((target, regs, live_there.clone()));
             }
             match ins.callee() {
-                Some(Calls::Named(to)) if f.named(to).is_none() => return (Some(Bad::Call), true),
-                Some(Calls::Named(to)) => {
-                    let params = f.named(to).map(|made| made.entry.params);
-                    if params != Some(moved.len()) {
+                Some(to @ (Calls::Named(_) | Calls::Own(_))) => {
+                    let made = match to {
+                        Calls::Named(to) | Calls::Enters(to) => f.named(to),
+                        Calls::Own(_) => Some(f.made),
+                    };
+                    let Some(made) = made.filter(|made| made.entry.params == moved.len()) else {
                         return (Some(Bad::Call), true);
+                    };
+                    for ((r, role, is), (_, kind)) in moved.iter().zip(params(&made)) {
+                        let lends = *role == Role::Look;
+                        let right = match kind {
+                            Makes::Lent => lends && live[*r] || *is == Makes::NoCell,
+                            Makes::Int | Makes::Any => !lends || *is == Makes::NoCell,
+                            Makes::NoCell => true,
+                        };
+                        if !right {
+                            return (Some(Bad::Lent), true);
+                        }
                     }
                 }
                 Some(Calls::Enters(to)) => {
                     let Some(made) = f.named(to) else {
                         return (Some(Bad::Call), true);
                     };
-                    let params: BTreeSet<usize> =
-                        made.params().map(|(r, _)| usize::from(r.0)).collect();
-                    if !params.iter().all(|r| live[*r]) {
+                    let params = params(&made);
+                    if !params.iter().all(|(r, _)| live[*r]) {
                         return (Some(Bad::Read), true);
                     }
-                    if (0..regs.len()).any(|r| held(regs[r]) && !params.contains(&r)) {
+                    if !params.iter().all(|(r, kind)| takes(*kind, regs[*r])) {
+                        return (Some(Bad::Lent), true);
+                    }
+                    let passed = |r: usize| params.iter().any(|(p, _)| *p == r);
+                    if (0..regs.len()).any(|r| held(regs[r]) && !passed(r)) {
                         return (Some(Bad::Left), true);
                     }
                 }
-                Some(Calls::Own(_)) | None => {}
+                None => {}
             }
             let mut nth = 0;
             for (r, role) in &operands {
@@ -380,10 +436,16 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     _ => {}
                 }
                 let makes = match ins.moves() {
-                    true => moved.get(nth).copied().unwrap_or(Makes::Any),
+                    true => moved.get(nth).map_or(Makes::Any, |(_, role, is)| {
+                        is.handed_on(*role != (Role::Pass { moved: false }))
+                    }),
                     false => ins.makes(),
                 };
-                let kind = makes.min(room.kinds.get(nth).copied().unwrap_or(Makes::Any));
+                let kind = room.kinds.get(nth).copied().unwrap_or(Makes::Any);
+                let kind = match held(Some(makes)) && kind == Makes::Lent {
+                    true => makes,
+                    false => makes.min(kind),
+                };
                 (regs[*r], live[*r]) = (Some(kind), true);
                 nth += 1;
             }
@@ -450,7 +512,7 @@ fn a_function_with_its_literals_in_pieces_is_checked() {
                 };
                 let ints = super::super::Ints::of(f);
                 let this = FuncIdx(i);
-                if let Ok(body) = fit_core(source, &core, Some(this), ints, &mut tables)
+                if let Ok(body) = fit_core(source, &core, Some(this), ints, f.lent(), &mut tables)
                     && let Some(fitted) = funcs.get_mut(this)
                 {
                     fitted.body = body;
@@ -677,6 +739,7 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
             out.extend(others(reg.0).map(|reg| Ins::Drop { reg: Dead(reg) }));
         }
         Ins::Field { dst, src, index } => {
+            out.push(Ins::FieldLent { dst, src, index });
             out.extend(others(src.0).map(|reg| Ins::Field {
                 dst,
                 src: Src(reg),
@@ -688,6 +751,28 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
                 index,
             }));
         }
+        Ins::FieldLent { dst, src, index } => {
+            let src_of = |reg| Ins::FieldLent {
+                dst,
+                src: Src(reg),
+                index,
+            };
+            out.extend(others(src.0).map(src_of));
+            out.extend(others(dst.0).map(|reg| Ins::FieldLent {
+                dst: Dst(reg),
+                src,
+                index,
+            }));
+            out.push(Ins::Field { dst, src, index });
+        }
+        Ins::Call1Share { dst, own, to, a } => {
+            let of = |a| Ins::Call1Share { dst, own, to, a };
+            out.extend(others(a.reg).map(|reg| of(CallArg { reg, ..a })));
+        }
+        Ins::Call2Share { dst, own, to, a, b } => {
+            let b = CallArg { reg: a.reg, ..b };
+            out.push(Ins::Call2Share { dst, own, to, a, b });
+        }
         Ins::Ret { src, gone } => {
             out.extend(others(src.0).map(|reg| Ins::Ret {
                 src: Taken(reg),
@@ -695,11 +780,11 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
             }));
         }
         Ins::Call1 { dst, own, to, a } => {
-            out.extend(others(a.0).map(|reg| Ins::Call1 {
+            out.extend(others(a.reg).map(|reg| Ins::Call1 {
                 dst,
                 own,
                 to,
-                a: Taken(reg),
+                a: Uncounted { reg, ..a },
             }));
         }
         Ins::Ctor2 { dst, ctor, fields } => {
@@ -716,6 +801,72 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
             }));
         }
         _ => {}
+    }
+    out
+}
+
+/// A call by name with one of its arguments, of the first eight, passed in another way.
+fn passed_otherwise(ins: &Ins<Reg>, lists: &mut Lists<Reg>) -> Vec<Ins<Reg>> {
+    let mut out = Vec::new();
+    let uncounted = |a: Uncounted<Reg>| match a.lent {
+        true => CallArg::lends(a.reg),
+        false => CallArg::takes(a.reg),
+    };
+    let (dst, own, to, args) = match *ins {
+        Ins::Call1 { dst, own, to, a } => (dst, own, to, vec![uncounted(a)]),
+        Ins::Call2 { dst, own, to, a, b } => (dst, own, to, [a, b].map(uncounted).to_vec()),
+        Ins::Call3 {
+            dst,
+            own,
+            to,
+            a,
+            b,
+            c,
+        } => (dst, own, to, [a, b, c].map(uncounted).to_vec()),
+        Ins::Call1Share { dst, own, to, a } => (dst, own, to, vec![a]),
+        Ins::Call2Share { dst, own, to, a, b } => (dst, own, to, vec![a, b]),
+        Ins::Call3Share {
+            dst,
+            own,
+            to,
+            a,
+            b,
+            c,
+        } => (dst, own, to, vec![a, b, c]),
+        Ins::Call { dst, own, to, args } => (dst, own, to, args.iter().collect()),
+        Ins::CallWide { dst, own, to, args } => (dst, own, to, args.args(lists).to_vec()),
+        _ => return out,
+    };
+    let ways = [CallArg::takes, CallArg::shares, CallArg::lends];
+    for (i, was) in args.iter().enumerate().take(8) {
+        for now in ways.map(|way| way(was.reg)) {
+            if now == *was {
+                continue;
+            }
+            let mut args = args.clone();
+            args[i] = now;
+            out.push(match *args {
+                [a] => Ins::Call1Share { dst, own, to, a },
+                [a, b] => Ins::Call2Share { dst, own, to, a, b },
+                [a, b, c] => Ins::Call3Share {
+                    dst,
+                    own,
+                    to,
+                    a,
+                    b,
+                    c,
+                },
+                _ => match CallArgs::new(&args) {
+                    Some(args) => Ins::Call { dst, own, to, args },
+                    None => {
+                        let list = u32::try_from(lists.calls.len()).expect("a few");
+                        lists.calls.push(args.into());
+                        let args = CallList(list);
+                        Ins::CallWide { dst, own, to, args }
+                    }
+                },
+            });
+        }
     }
     out
 }
@@ -794,7 +945,8 @@ fn a_changed_instruction_is_refused() {
                     turn(&mut back, &mut made.code.lists, k);
                     made.code.ins[pc] = was;
                 }
-                for mutant in registers(&was, own) {
+                let calls = passed_otherwise(&was, &mut made.code.lists);
+                for mutant in registers(&was, own).into_iter().chain(calls) {
                     made.code.ins[pc] = mutant;
                     match made.nth(i, |f| (f.checks().is_err(), ways(f, 400).0)) {
                         (true, _) => others += 1,
@@ -829,7 +981,7 @@ fn a_changed_instruction_is_refused() {
 /// A function of two parameters, of which the first may be a big Int and the second any cell. Its
 /// frame has six registers, and what it writes may be anything.
 fn small(ins: &[Ins<Reg>], closure: ReadsClosure) -> Made {
-    let mut body = Fitted::bad("f".to_string(), 2, super::super::WhyId(0)).body;
+    let mut body = Fitted::bad("f".to_string(), 2, Lent::NONE, super::super::WhyId(0)).body;
     body.ins = vec![
         Ins::Bad {
             why: super::super::WhyId(0)
@@ -882,8 +1034,8 @@ fn drop(r: u8) -> Ins<Reg> {
 }
 
 fn call(a: u8, own: u16, to: u32) -> Ins<Reg> {
-    let a = Arg::moved(Reg(a));
-    let args = Args::new(&[a, Arg::moved(Reg(3))]).expect("two");
+    let args = [Reg(a), Reg(3)].map(CallArg::takes);
+    let args = CallArgs::new(&args).expect("two");
     Ins::Call {
         dst: Dst(Reg(4)),
         own: Room(own),
@@ -957,7 +1109,7 @@ fn each_rule_refuses_what_breaks_it() {
         dst: Dst(r(4)),
         own: Room(6),
         to: EntryPc(START),
-        a: Taken(r(2)),
+        a: Uncounted::takes(r(2)),
     };
     assert_eq!(wrong(&[one, give_back(4, &[3])]), Err((0, Wrong::Arity)));
     // It goes on past its end, or jumps there.
@@ -1191,12 +1343,12 @@ fn what_may_be_stale_is_not_given_up() {
         let end = [drop(7), give_back(2, &[3, 4])];
         wrong(&[&[constant(5, false)], &ways[..], &other, &end].concat())
     };
-    let shared = [2, 3].map(|v| Arg::shared(r(v)));
+    let shared = [2, 3].map(|v| CallArg::shares(r(v)));
     let call = Ins::Call {
         dst: Dst(r(4)),
         own: Room(6),
         to: EntryPc(START),
-        args: Args::new(&shared).expect("two"),
+        args: CallArgs::new(&shared).expect("two"),
     };
     assert_eq!(one_way(call), Err((8, Wrong::Torn(r(7)))));
     assert_eq!(one_way(field(4, false)), Ok(()));
@@ -1460,14 +1612,255 @@ fn a_map_says_what_is_held_at_a_call() {
         let map = audited.map_at(pc);
         let asked = matches!(ins, Ins::Audit) || ins.calls();
         assert!(map.is_some() || !asked, "{pc} {ins:?}");
-        if let Some(Map { held, plain }) = map {
+        if let Some(Map { held, plain, .. }) = map {
             assert_eq!(held.within(plain).len(), 0, "{pc}");
             if let Ins::Call1 { a, .. } = ins {
-                calls += usize::from(!held.has(a.0));
+                calls += usize::from(!held.has(a.reg));
             }
         }
     }
     assert!(calls > 0);
     let plain = load(Audit::Never).expect("it balances");
     assert!((0..plain.ins.len()).all(|pc| plain.map_at(pc).is_none()));
+}
+
+/// What is wrong with a function of these instructions that is lent what is in its first parameter,
+/// which may be any cell, and holds the second.
+fn wrong_lent(ins: &[Ins<Reg>]) -> Result<(), Found> {
+    wrong_when(ins, |body, _| {
+        body.kinds = vec![Some(Makes::Any), Some(Makes::Any)];
+        body.lent = Lent::NONE.with(0);
+    })
+}
+
+fn moved(dst: u8, src: u8) -> Ins<Reg> {
+    Ins::Move {
+        dst: Dst(Reg(dst)),
+        src: Arg::moved(Reg(src)),
+    }
+}
+
+fn shared(dst: u8, src: u8) -> Ins<Reg> {
+    Ins::Move {
+        dst: Dst(Reg(dst)),
+        src: Arg::shared(Reg(src)),
+    }
+}
+
+fn part(dst: u8, src: u8) -> Ins<Reg> {
+    Ins::FieldLent {
+        dst: Dst(Reg(dst)),
+        src: Src(Reg(src)),
+        index: 0,
+    }
+}
+
+/// A call of the function at `START`, as it is loaded.
+fn call_it(dst: u8, a: CallArg<Reg>, b: CallArg<Reg>) -> Ins<Reg> {
+    let call = Ins::Call2Share {
+        dst: Dst(Reg(dst)),
+        own: Room(6),
+        to: EntryPc(START),
+        a,
+        b,
+    };
+    call.taking().unwrap_or(call)
+}
+
+/// What is lent may be looked at, shared, lent on, moved about and written over. It may not be
+/// given up, put in a cell, returned or given to a callee.
+#[test]
+fn what_is_lent_is_not_given_up() {
+    let r = Reg;
+    let (takes, lends) = (CallArg::takes, CallArg::lends);
+    let gives = CallArg::shares;
+    assert_eq!(wrong_lent(&[give_back(3, &[])]), Ok(()));
+    let given_up = wrong_lent(&[give_back(3, &[2])]);
+    assert_eq!(given_up, Err((0, Wrong::NotHeld(r(2)))));
+    let dropped = wrong_lent(&[drop(2), give_back(3, &[])]);
+    assert_eq!(dropped, Err((0, Wrong::NotHeld(r(2)))));
+    let returned = wrong_lent(&[give_back(2, &[3])]);
+    assert_eq!(returned, Err((0, Wrong::Lent(r(2)))));
+    let kept = Ins::Tuple2 {
+        dst: Dst(r(4)),
+        elements: [Taken(r(2)), Taken(r(3))],
+    };
+    let kept = wrong_lent(&[kept, give_back(4, &[])]);
+    assert_eq!(kept, Err((0, Wrong::Lent(r(2)))));
+    let ended = Ins::IntAddK {
+        dst: Dst(r(4)),
+        a: IntSrc {
+            reg: r(2),
+            ends: Some(On::Every),
+        },
+        k: crate::value::SmallInt::new(0).expect("small"),
+    };
+    let ended = wrong_lent(&[ended, give_back(4, &[3])]);
+    assert_eq!(ended, Err((0, Wrong::Lent(r(2)))));
+    // It is moved and still lent, and shared and then held.
+    assert_eq!(wrong_lent(&[moved(4, 2), give_back(3, &[])]), Ok(()));
+    let returned = wrong_lent(&[moved(4, 2), give_back(4, &[3])]);
+    assert_eq!(returned, Err((1, Wrong::Lent(r(4)))));
+    assert_eq!(wrong_lent(&[shared(4, 2), give_back(4, &[3])]), Ok(()));
+    let left = wrong_lent(&[shared(4, 2), give_back(3, &[])]);
+    assert_eq!(left, Err((1, Wrong::Left(r(4)))));
+    // What is written over it is no more lent than anything.
+    assert_eq!(wrong_lent(&[constant(2, false), give_back(3, &[])]), Ok(()));
+    let over = wrong_lent(&[constant(2, true), give_back(3, &[])]);
+    assert_eq!(over, Err((0, Wrong::NotOver(r(2)))));
+    // A callee is lent it, or shares it.
+    let on = |a, b, gone: &[u8]| wrong_lent(&[call_it(4, a, b), give_back(4, gone)]);
+    assert_eq!(on(lends(r(2)), takes(r(3)), &[]), Ok(()));
+    assert_eq!(on(lends(r(2)), gives(r(2)), &[3]), Ok(()));
+    assert_eq!(on(lends(r(3)), gives(r(3)), &[3]), Ok(()));
+    assert_eq!(
+        on(lends(r(3)), takes(r(3)), &[]),
+        Err((0, Wrong::Read(r(3)))),
+        "it would be gone"
+    );
+    let given = on(takes(r(2)), takes(r(3)), &[]);
+    assert_eq!(given, Err((0, Wrong::Lent(r(2)))));
+    let given = on(gives(r(3)), takes(r(3)), &[]);
+    assert_eq!(given, Err((0, Wrong::NotLent(r(3)))));
+    let lent = on(lends(r(2)), lends(r(3)), &[3]);
+    assert_eq!(lent, Err((0, Wrong::Lent(r(3)))));
+    let takes_lent = wrong(&[call_it(4, lends(r(2)), takes(r(3))), give_back(4, &[2])]);
+    assert_eq!(takes_lent, Err((0, Wrong::Lent(r(2)))), "it holds its own");
+    // The result may be written over what was lent to the frame, and not over what it lends.
+    let over = [call_it(2, lends(r(2)), takes(r(3))), give_back(2, &[])];
+    assert_eq!(wrong_lent(&over), Ok(()));
+    let over = [call_it(3, lends(r(3)), gives(r(3))), give_back(3, &[])];
+    assert_eq!(wrong_lent(&over), Err((0, Wrong::Over(r(3)))));
+    // What is no cell may be handed over in any way.
+    let plain = [
+        constant(4, false),
+        call_it(5, takes(r(4)), lends(r(4))),
+        give_back(5, &[3]),
+    ];
+    assert_eq!(wrong_lent(&plain), Ok(()));
+}
+
+/// A part is read without a reference only of what is lent, and it is lent then.
+#[test]
+fn only_a_part_of_what_is_lent_is_lent() {
+    let r = Reg;
+    assert_eq!(wrong_lent(&[part(4, 2), give_back(3, &[])]), Ok(()));
+    assert_eq!(
+        wrong_lent(&[part(2, 2), part(2, 2), give_back(3, &[])]),
+        Ok(())
+    );
+    let held = wrong_lent(&[part(4, 3), give_back(3, &[])]);
+    assert_eq!(held, Err((0, Wrong::NotLent(r(3)))));
+    let returned = wrong_lent(&[part(4, 2), give_back(4, &[3])]);
+    assert_eq!(returned, Err((1, Wrong::Lent(r(4)))));
+    let dropped = wrong_lent(&[part(4, 2), drop(4), give_back(3, &[])]);
+    assert_eq!(dropped, Err((1, Wrong::NotHeld(r(4)))));
+    let field = Ins::Field {
+        dst: Dst(r(4)),
+        src: Src(r(2)),
+        index: 0,
+    };
+    assert_eq!(wrong_lent(&[field, give_back(4, &[3])]), Ok(()));
+    let left = wrong_lent(&[field, give_back(3, &[])]);
+    assert_eq!(left, Err((1, Wrong::Left(r(4)))));
+}
+
+/// A turn and a jump into another function find each parameter lent or held as they take it.
+#[test]
+fn a_parameter_is_lent_again_or_held_again() {
+    let r = Reg;
+    let jump = |to: u32| Ins::Jump { to: Pc(START + to) };
+    for back in [jump(0), Ins::Enter { to: EntryPc(START) }] {
+        assert_eq!(wrong_lent(&[back]), Ok(()));
+        assert_eq!(wrong_lent(&[part(2, 2), back]), Ok(()));
+        let given = wrong_lent(&[moved(2, 3), constant(3, false), back]);
+        assert_eq!(given, Err((2, Wrong::NotLent(r(2)))));
+        let lent = wrong_lent(&[drop(3), part(3, 2), back]);
+        assert_eq!(lent, Err((2, Wrong::Lent(r(3)))));
+        assert_eq!(wrong_lent(&[drop(3), shared(3, 2), back]), Ok(()));
+        let plain = [drop(3), constant(2, false), constant(3, false), back];
+        assert_eq!(wrong_lent(&plain), Ok(()));
+    }
+    // What one way holds and is lent to the other may not be read where they meet.
+    let meet = |first: Ins<Reg>, second: Ins<Reg>| {
+        let test = Ins::JumpIfFalse {
+            cond: Src(r(3)),
+            to: Pc(START + 3),
+        };
+        wrong_lent(&[test, first, jump(4), second, part(5, 4), give_back(3, &[])])
+    };
+    assert_eq!(meet(moved(4, 2), moved(4, 2)), Ok(()));
+    assert_eq!(meet(constant(4, false), moved(4, 2)), Ok(()));
+    // What is lent to one way and no cell on the other is lent.
+    let both = |first: Ins<Reg>, second: Ins<Reg>| {
+        let test = Ins::JumpIfFalse {
+            cond: Src(r(3)),
+            to: Pc(START + 3),
+        };
+        wrong_lent(&[test, first, jump(4), second, give_back(4, &[3])])
+    };
+    for (a, b) in [
+        (constant(4, false), part(4, 2)),
+        (part(4, 2), constant(4, false)),
+        (part(4, 2), part(4, 2)),
+    ] {
+        assert_eq!(both(a, b), Err((4, Wrong::Lent(r(4)))));
+    }
+    for (a, b) in [(shared(4, 2), moved(4, 2)), (moved(4, 2), shared(4, 2))] {
+        assert_eq!(meet(a, b), Err((4, Wrong::Read(r(4)))));
+    }
+}
+
+/// A value of a function that something is lent to is refused, because whoever calls it gives
+/// what it passes.
+#[test]
+fn a_function_that_is_lent_something_is_no_value() {
+    let r = Reg;
+    let value = crate::value::Value::func(FuncIdx(0));
+    let makes = [
+        Ins::Const {
+            dst: Dst(r(4)),
+            value,
+        },
+        Ins::Closure {
+            dst: Dst(r(4)),
+            func: FuncIdx(0),
+            captures: Args::new(&[]).expect("none"),
+        },
+    ];
+    for ins in makes {
+        let made = [ins, give_back(4, &[3])];
+        assert_eq!(wrong_lent(&made), Err((0, Wrong::Callee)), "{ins:?}");
+    }
+    let over = [
+        Ins::ConstOver {
+            dst: Over(r(3)),
+            value,
+        },
+        give_back(3, &[]),
+    ];
+    assert_eq!(wrong_lent(&over), Err((0, Wrong::Callee)));
+    let own = [makes[0], give_back(4, &[2, 3])];
+    assert_eq!(wrong(&own), Ok(()), "nothing is lent to that one");
+}
+
+/// A map says of what is lent that it is, and neither that it is held nor that it is no cell.
+#[test]
+fn a_map_tells_what_is_lent_apart() {
+    let ins = [part(4, 2), shared(5, 4), give_back(3, &[5])];
+    let mut made = small(&ins, ReadsClosure::Nothing);
+    let of = made.funcs.get_mut(FuncIdx(0)).expect("a function");
+    of.body.lent = Lent::NONE.with(0);
+    of.body.kinds = vec![Some(Makes::Any), Some(Makes::Any)];
+    let mut maps = BTreeMap::new();
+    let found = made.nth(0, |f| f.check(&mut Scratch::default(), Some(&mut maps)));
+    assert_eq!(found, Ok(()));
+    let regs = |set: RegSet| set.highest_first().map(|r| r.0).collect::<Vec<u8>>();
+    let at = |at: u32| {
+        let map = &maps[&(START + at)];
+        (regs(map.lent), regs(map.held), regs(map.plain))
+    };
+    assert_eq!(at(0), (vec![2], vec![3], vec![]));
+    assert_eq!(at(1), (vec![4, 2], vec![3], vec![]));
+    assert_eq!(at(2), (vec![4, 2], vec![5, 3], vec![]));
 }
