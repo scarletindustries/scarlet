@@ -151,9 +151,9 @@ enum Op {
 }
 
 impl Op {
-    fn takes(self, i: usize, n: usize) -> Takes {
+    fn takes(self, i: usize) -> Takes {
         match self {
-            Op::Prim(op) => op.takes(i, n),
+            Op::Prim(op) => op.takes(i),
             Op::Built(op) => op.takes(i),
             Op::Probe(op, _) => op.takes(i),
         }
@@ -701,17 +701,13 @@ fn function(case: &Case, types: &Types, stop: FuncIdx) -> CoreFn<Counted> {
     params.push(bind(n, types.word));
     let args: Vec<Use> = (0..n)
         .zip(&case.given)
-        .map(
-            |(i, given)| match (case.op.takes(i as usize, n as usize), given) {
-                (Takes::Keeps, true) => give(i),
-                (Takes::Keeps, false) => Use::copy(LocalId(i)),
-                // A probe only lends those.
-                (Takes::Looks | Takes::Shares, true) if !matches!(case.op, Op::Probe(..)) => {
-                    give(i)
-                }
-                (Takes::Looks | Takes::Shares, _) => Use::lend(LocalId(i)),
-            },
-        )
+        .map(|(i, given)| match (case.op.takes(i as usize), given) {
+            (Takes::Keeps, true) => give(i),
+            (Takes::Keeps, false) => Use::copy(LocalId(i)),
+            // A probe only lends those.
+            (Takes::Looks | Takes::Shares, true) if !matches!(case.op, Op::Probe(..)) => give(i),
+            (Takes::Looks | Takes::Shares, _) => Use::lend(LocalId(i)),
+        })
         .collect();
     let left = |given: bool| -> Vec<u32> {
         let held = |i: &u32| {
@@ -921,7 +917,7 @@ fn every_operation_does_to_its_operands_what_the_table_says() {
     for case in &cases {
         let n = case.operands.len();
         for i in 0..n {
-            if case.op.takes(i, n) == Takes::Shares {
+            if case.op.takes(i) == Takes::Shares {
                 want.insert((case.op.name(), i));
             }
         }
@@ -960,7 +956,7 @@ fn takes_what_it_keeps(code: &Checked, case: &Case, at: FuncIdx) {
         let is = |want: &str| roles.iter().any(|(r, role)| *r == reg && role == want);
         let taken = is("Take") || is("Pass { moved: true }");
         let (dropped, over) = (dropped.contains(&reg), is("Write { over: true }"));
-        let keeps = case.op.takes(k, n) == Takes::Keeps;
+        let keeps = case.op.takes(k) == Takes::Keeps;
         let given = case.given[k] && (keeps || !matches!(case.op, Op::Probe(..)));
         let what = format!("{:?} {:?} {:?} {k}", all[first], case.op, case.given);
         assert_eq!(taken || dropped || over, given, "{what}");
@@ -1016,7 +1012,7 @@ fn run_each(
             for (k, v) in values.iter().enumerate() {
                 let reg = usize::from(FIRST.0) + k;
                 let there = m.stack[reg].bits() == v.bits();
-                let takes = case.op.takes(k, values.len());
+                let takes = case.op.takes(k);
                 let looks = takes != Takes::Keeps;
                 let given =
                     case.given[k] && !missed && !(looks && matches!(case.op, Op::Probe(..)));

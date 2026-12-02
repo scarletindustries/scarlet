@@ -1,0 +1,201 @@
+// Long strings and binaries that are put together a part at a time, from 2,000 bytes on: how
+// many cells that makes, that they are what they would be if they had been joined at once, and
+// that whatever else holds one keeps what it held.
+
+import scarlet/binary
+import scarlet/internal
+import scarlet/map
+import scarlet/string
+
+type Page {
+	body String
+	lines Int
+}
+
+fn double(n Int, part String) String {
+	if n == 0 {
+		part
+	} else {
+		double(n - 1, part + part)
+	}
+}
+
+// 2,000 bytes, from a new cell.
+fn start() String {
+	double(
+		4,
+		"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY",
+	)
+}
+
+fn text(n Int, part String, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		text(n - 1, part, acc + part)
+	}
+}
+
+fn listed(n Int, part String, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		listed(n - 1, part, acc + "," + part)
+	}
+}
+
+fn numbered(n Int, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		numbered(n - 1, "${acc}${n};")
+	}
+}
+
+fn counted(n Int, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		counted(n - 1, "${acc}${n * n}")
+	}
+}
+
+fn mixed(n Int, part String, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		mixed(n - 1, part, "${acc}<${part} ${n} ${0.5} ${n == 3}>")
+	}
+}
+
+fn bytes(n Int, acc Binary) Binary {
+	if n == 0 {
+		acc
+	} else {
+		bytes(n - 1, <<acc:binary, n:8>>)
+	}
+}
+
+fn bits(n Int, acc Binary) Binary {
+	if n == 0 {
+		acc
+	} else {
+		bits(n - 1, <<acc:binary, n:3>>)
+	}
+}
+
+fn chunks(n Int, part Binary, acc Binary) Binary {
+	if n == 0 {
+		acc
+	} else {
+		chunks(n - 1, part, binary::append(acc, part))
+	}
+}
+
+fn framed(n Int, part Binary, acc Binary) Binary {
+	if n == 0 {
+		acc
+	} else {
+		framed(n - 1, part, <<acc:binary, n:16, part:binary>>)
+	}
+}
+
+fn cells(what String, f fn() Int) {
+	before = internal::cells_made()
+	size = f()
+	made = internal::cells_made() - before
+	println("${what}: ${size} long, ${made} made")
+}
+
+fn add(page Page, line String) Page {
+	Page(..page, body: page.body + line, lines: page.lines + 1)
+}
+
+fn pages(n Int, page Page) Page {
+	if n == 0 {
+		page
+	} else {
+		pages(n - 1, add(page, "a line of some length\n"))
+	}
+}
+
+fn same(a String, b String) Bool {
+	m = map::set(map::new(), a, 1)
+	a == b && binary::from_string(a) == binary::from_string(b) && map::get(m, b) == Some(1)
+}
+
+// Every way in which something else may hold what is put behind.
+fn held(s String) {
+	named = s
+	f = fn() s
+	all = [s, s]
+	m = map::set(map::new(), "s", s)
+	page = Page(s, 1)
+	t = text(8, "0123456789", s)
+	u = listed(8, "01234567", s)
+	v = numbered(8, s)
+	println("${string::length(s)} ${string::length(t)} ${string::length(u)} ${string::length(v)}")
+	println(
+		"${named ==
+			s} ${f() == s} ${all == [s, s]} ${map::get(m, "s") == Some(s)} ${page.body == s}",
+	)
+}
+
+fn cut(b Binary) {
+	size = binary::bit_size(b)
+	first = binary::slice_bits(b, 0, 12000) or <<>>
+	last = binary::slice_bits(b, size - 3, 3) or <<>>
+	longer = chunks(20, <<1, 2, 3>>, b)
+	spelt = framed(20, <<1, 2, 3>>, b)
+	println("${size} ${binary::bit_size(longer)} ${binary::bit_size(spelt)}")
+	println(first == { binary::slice_bits(longer, 0, 12000) or <<>> })
+	println(last == { binary::slice_bits(spelt, size - 3, 3) or <<>> })
+}
+
+pub fn main() {
+	cells("a byte", fn() string::length(text(150, "x", start())))
+	cells("ten", fn() string::length(text(100, "0123456789", start())))
+	cells(
+		"a thousand",
+		fn() string::length(text(8, double(3, double(2, "0123456789") + "0123456789"), start())),
+	)
+	cells("a list", fn() string::length(listed(100, "012345678", start())))
+	cells("numbers", fn() string::length(counted(100, start())))
+	cells("bytes", fn() binary::byte_size(bytes(150, binary::from_string(start()))))
+	cells("bits", fn() binary::bit_size(bits(150, binary::from_string(start()))))
+	cells(
+		"chunks",
+		fn() binary::byte_size(
+			chunks(
+				30,
+				<<"0123456789012345678901234567890123456789012345678901234567890123">>,
+				binary::from_string(start()),
+			),
+		),
+	)
+	cells(
+		"frames",
+		fn() binary::byte_size(framed(60, <<"01234567">>, binary::from_string(start()))),
+	)
+	s = start()
+	println(same(text(60, "x", s), s + text(60, "x", "")))
+	println(same(text(33, "é", s), string::concat([s, text(33, "é", "")])))
+	println(same(listed(40, "ab", s), string::join([s, text(39, "ab,", "") + "ab"], ",")))
+	println(same(numbered(40, s), string::concat([s, numbered(40, "")])))
+	println(same(mixed(20, "é", s), string::concat([s, mixed(20, "é", "")])))
+	b = binary::from_string(s)
+	println(bytes(90, b) == binary::concat([b, bytes(90, <<>>)]))
+	println(bits(91, b) == binary::concat([b, bits(91, <<>>)]))
+	println(framed(20, <<5:3>>, b) == binary::concat([b, framed(20, <<5:3>>, <<>>)]))
+	page = pages(40, Page(start(), 0))
+	println("${page.lines} ${string::length(page.body)}")
+	held(start())
+	held(text(16, "x", start()))
+	held(text(17, "x", start()))
+	held(text(200, "x", start()))
+	cut(b)
+	cut(bytes(50, binary::from_string(start())))
+	cut(bits(51, binary::from_string(start())))
+	long = text(100, "ab", start())
+	println(string::length(string::replace(long, "ba", "")))
+}

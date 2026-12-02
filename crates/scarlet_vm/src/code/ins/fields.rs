@@ -1687,8 +1687,9 @@ pub(crate) enum BitsOp {
     FromString,
     /// A literal's segments, joined.
     Concat,
-    /// The same of two. It is the only one that may take its first, and then the other goes
-    /// behind that in its cell if nothing else holds it and there is room.
+    /// The same of two, or of more that takes its first. It is the only one that may, and then
+    /// the others go behind that in its cell if nothing else holds it and there is room. One of
+    /// too many for [`Joins`] takes nothing.
     Append,
     BitSize,
     /// `len` bits from bit `at`, shared, for a pattern.

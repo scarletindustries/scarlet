@@ -6,6 +6,8 @@ use scarlet_ir::core_ir::{FuncIdx, TypeNames, VariantNames, VariantRef};
 
 use super::*;
 use crate::bigint;
+use crate::code::Taken;
+use crate::frame::{FIRST, Given, WINDOW, window};
 use crate::frozen::{Freezing, Frozen};
 
 const COLOUR: TypeId = TypeId(1);
@@ -449,4 +451,104 @@ fn a_number_in_a_join_has_its_digits() {
         }
         n *= 10;
     }
+}
+
+/// `v` in a register that the running instruction takes.
+fn given(v: Value) -> Given {
+    let mut stack = vec![Value::NIL; WINDOW];
+    stack[usize::from(FIRST.0)] = v;
+    let win = window(&mut stack, 0).expect("a window");
+    win.given(Taken(FIRST))
+}
+
+/// Parts of every kind go behind a string in a box as they are joined, whether it has room for
+/// them or its box is made longer, and no cell is made.
+#[test]
+fn parts_go_behind_a_string_in_a_box() {
+    let mut dice = Dice(0x46);
+    let texts: Vec<String> = EDGES.iter().map(|n| text(*n, *n)).collect();
+    let (mut heap, strings) = heap_of(&texts);
+    let mut kinds: Vec<(Value, String)> = Vec::new();
+    for (both, text) in strings.iter().zip(&texts) {
+        kinds.extend(both.map(|v| (v, text.clone())));
+    }
+    let long = BigInt::from(7).pow(400);
+    let wide = BigInt::from(-1_i64 << 60);
+    for n in [&long, &wide] {
+        let v = bigint::value(&mut heap, n.clone()).expect("room");
+        kinds.push((v, n.to_string()));
+    }
+    let others = [
+        (Value::NIL, "Nil"),
+        (Value::bool(true), "True"),
+        (Value::float(0.5), "0.5"),
+        (Value::int(-12).expect("small"), "-12"),
+        (colour(1), "Ultramarine"),
+    ];
+    kinds.extend(others.map(|(v, text)| (v, text.to_string())));
+    let roots: Vec<Value> = kinds.iter().map(|(v, _)| *v).collect();
+    let roots: Vec<Value> = roots
+        .into_iter()
+        .filter(|v| v.as_cell().is_some())
+        .collect();
+    for len in [2017, 2023, 2024, 2025, 4088, 4089, 9000] {
+        let mut want = text(len, 3);
+        let cell = heap.string(want.as_bytes()).expect("room");
+        let v = Value::cell(cell);
+        for _ in 0..60 {
+            let parts: Vec<&(Value, String)> = (0..dice.roll(7))
+                .map(|_| &kinds[dice.roll(kinds.len())])
+                .collect();
+            // What is behind its last word may be anything.
+            heap.spoil(&[cell]);
+            let (made, grown) = (heap.made(), heap.grown());
+            let sole = text::sole_in_box(&heap, &given(v)).expect("alone in a box");
+            let values = parts.iter().map(|(v, _)| *v);
+            let put = put_behind(&mut heap, &types(), sole, values);
+            assert_eq!(put, Ok(true));
+            let was = want.len();
+            want.extend(parts.iter().map(|(_, text)| text.as_str()));
+            assert!(heap.string_is(cell, want.as_bytes()), "{len} {parts:?}");
+            let longer = usize::from(want.len() > was);
+            assert_eq!((heap.made(), heap.grown()), (made, grown + longer));
+            assert!(text::audit(&heap, cell));
+        }
+        assert_eq!(heap.audit(roots.iter().copied().chain([v])), Ok(()));
+        heap.release(cell).expect("live");
+    }
+}
+
+/// A part that is none is refused, and one that there is no room for goes nowhere. What was to
+/// have them is as it was.
+#[test]
+fn parts_that_cannot_go_behind_a_string_leave_it_as_it_was() {
+    let texts = [text(3000, 0), text(40, 1)];
+    let (mut heap, strings) = heap_of(&texts);
+    let first = strings[0][0];
+    let part = strings[1][1];
+    let cell = first.as_cell().expect("a cell");
+    let tuple = heap.make(Kind::Tuple, &[Value::NIL.bits(); 2]);
+    let tuple = Value::cell(tuple.expect("room"));
+    let before = heap.data(cell).to_vec();
+    let put = |heap: &mut Heap, parts: &[Value]| {
+        let sole = text::sole_in_box(heap, &given(first)).expect("alone in a box");
+        let put = put_behind(heap, &types(), sole, parts.iter().copied());
+        assert_eq!(heap.data(cell), before);
+        assert_eq!(heap.grown(), 0);
+        put
+    };
+    for parts in [&[tuple][..], &[part, tuple], &[tuple, part]] {
+        let stop = Stop::missing(Missing::Join(tuple.view()));
+        assert_eq!(put(&mut heap, parts), Err(stop));
+    }
+    heap.limit_to(0);
+    assert_eq!(put(&mut heap, &[part, part]), Ok(false));
+    assert_eq!(put(&mut heap, &[]), Ok(true));
+    heap.limit_to(usize::MAX);
+    // One in the arena takes none.
+    let short = heap.string(b"short").expect("room");
+    let sole = text::sole(&heap, &given(Value::cell(short))).expect("alone");
+    let put = put_behind(&mut heap, &types(), sole, [part].into_iter());
+    assert_eq!(put, Ok(false));
+    assert!(heap.string_is(short, b"short"));
 }

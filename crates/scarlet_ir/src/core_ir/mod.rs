@@ -607,7 +607,7 @@ impl<S: Stage> Atom<S> {
             }
             Atom::PrimOp { op, args } => {
                 for (i, x) in args.iter().enumerate() {
-                    f(*x, op.takes(i, args.len()));
+                    f(*x, op.takes(i));
                 }
             }
             Atom::Intrinsic { intrinsic, args } => {
@@ -1234,9 +1234,8 @@ impl<S: Stage> fmt::Display for Atom<S> {
             }
             Atom::PrimOp { op, args } => {
                 write!(f, "{op:?}(")?;
-                let n = args.len();
                 let args = args.iter().enumerate();
-                let shown = args.map(|(i, x)| Shown(*x, op.takes(i, n)));
+                let shown = args.map(|(i, x)| Shown(*x, op.takes(i)));
                 write_list(f, &shown.collect::<Vec<_>>())?;
                 f.write_str(")")
             }

@@ -719,7 +719,7 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
     );
 }
 
-/// A binary that grows past the arena's longest cell goes on in boxes, and the old ones are as
+/// A binary that grows past the arena's longest cell goes on in one box, and the old ones are as
 /// they were.
 #[test]
 fn a_binary_grows_in_place_across_the_end_of_the_arena() {
@@ -741,7 +741,8 @@ fn a_binary_grows_in_place_across_the_end_of_the_arena() {
          \tprintln(\"${binary::byte_size(t)} ${binary::byte_size(u.0)} ${binary::byte_size(u.1)}\")\n\
          \tprintln(binary::append(u.0, <<1>>) == u.1)\n\
          }\n",
-        "4\n\
+        // A new one at 2,007 bytes and at 2,017.
+        "2\n\
          2006 2037\n\
          -1 98\n\
          2037 2038 2039\n\
@@ -749,7 +750,7 @@ fn a_binary_grows_in_place_across_the_end_of_the_arena() {
     );
 }
 
-/// A string that grows past the arena's longest cell goes on in boxes, and the old ones are as
+/// A string that grows past the arena's longest cell goes on in one box, and the old ones are as
 /// they were.
 #[test]
 fn a_string_grows_in_place_across_the_end_of_the_arena() {
@@ -771,8 +772,8 @@ fn a_string_grows_in_place_across_the_end_of_the_arena() {
          \tprintln(\"${string::length(t)} ${string::length(u.0)} ${string::length(u.1)}\")\n\
          \tprintln(u.0 + \"x\" == u.1)\n\
          }\n",
-        // A new one at 2,007 bytes, at 2,017, at 2,025 and at 2,033.
-        "4\n27\n2006 2037\nFalse\n2037 2038 2039\nTrue\n",
+        // A new one at 2,007 bytes and at 2,017.
+        "2\n29\n2006 2037\nFalse\n2037 2038 2039\nTrue\n",
     );
 }
 
@@ -6533,10 +6534,10 @@ fn a_closure_too_wide_for_the_arena_is_a_closure() {
 /// A string of 2,016 bytes is the longest whose cell the arena holds, and a
 /// longer one keeps its text in a box. `a` is 2,010 bytes and `b` is 2,020,
 /// and `lengths` grows a string a byte at a time from one side of the line
-/// to the other. Its 294 joins make 28 cells, one each time the last has no
-/// room for another byte. Strings and binaries on both sides are compared, joined,
-/// searched, split, sliced and used as map keys, and print what they printed
-/// before the heap had an arena.
+/// to the other. Its 294 joins make 24 cells, one each time the last has no
+/// room for another byte and is not in a box. Strings and binaries on both
+/// sides are compared, joined, searched, split, sliced and used as map keys,
+/// and print what they printed before the heap had an arena.
 #[test]
 fn a_string_or_binary_too_long_for_the_arena_reads_the_same() {
     prints(
@@ -6584,7 +6585,7 @@ fn a_string_or_binary_too_long_for_the_arena_reads_the_same() {
          \t\tErr(Nil) -> println(\"no slice\")\n\
          \t}\n\
          }\n",
-        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n28\nSome(1)\nSome(2)\nNone\n\
+        "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n24\nSome(1)\nSome(2)\nNone\n\
          10000\n106\n20000\n5000\n106\nOk(abcdefghij)\n",
     );
 }

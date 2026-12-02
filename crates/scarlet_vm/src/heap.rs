@@ -20,7 +20,8 @@
 //! | 32 to 39 | its scan: how many of the words after the header are values |
 //! | 40 to 47 | its size in words, the header's among them, or 0 for a cell |
 //! |          | whose words are in a box. Some of a string's, a big Int's   |
-//! |          | or a binary's may be spare ([`rounded`])                    |
+//! |          | or a binary's may be spare ([`rounded`]), and some of a     |
+//! |          | string's or a binary's in a box ([`grown`])                 |
 //! | 48 to 63 | its class: one of the kinds ([`Kind`]), or one of the       |
 //! |          | program's constructors ([`Ctors`])                          |
 //!
@@ -819,6 +820,36 @@ impl Heap {
         }
         self.made = self.made.wrapping_add(1);
         cell
+    }
+
+    /// Make room for `n` words after the header of the long cell `cell`, which has one holder,
+    /// and say whether it has room. A box that has too few is made longer ([`grown`]), and its
+    /// new words are zeros. Nothing has changed when there is no room, or `cell` is in the arena.
+    pub(crate) fn make_room(&mut self, cell: Cell, n: usize) -> bool {
+        let index = cell.index();
+        let slot = self.slot(index, self.header(index));
+        let Some(place) = slot.and_then(|slot| self.outside.get_mut(slot as usize)) else {
+            return false;
+        };
+        if place.as_ref().is_some_and(|words| words.len() >= n) {
+            return true;
+        }
+        let Some(words) = place.take() else {
+            return false;
+        };
+        let room = grown(n);
+        let more = room.saturating_sub(words.len());
+        let held = self.arena.len().saturating_add(self.boxed);
+        let mut words = words.into_vec();
+        let fits = n <= room
+            && held.saturating_add(more) <= self.limit
+            && words.try_reserve_exact(more).is_ok();
+        if fits {
+            words.resize(room, 0);
+            self.boxed = self.boxed.saturating_add(more);
+        }
+        *place = Some(words.into_boxed_slice());
+        fits
     }
 
     /// Take box `number` out of the table, and keep its place for the next
@@ -1919,6 +1950,13 @@ impl Heap {
         h & CLASS_AND_COUNT == with_class(1, Class::of(kind))
     }
 
+    /// [`Self::is_alone`], of a cell whose words are in a box.
+    #[inline(always)]
+    pub(crate) fn is_alone_in_box(&self, cell: Cell, kind: Kind) -> bool {
+        let h = self.header(cell.index());
+        h & (CLASS_AND_COUNT | SIZE) == with_class(1, Class::of(kind))
+    }
+
     /// [`Self::data_mut`] of a cell whose words are in the arena. A long cell has none.
     #[inline(always)]
     pub(crate) fn short_mut(&mut self, cell: Cell) -> &mut [u64] {
@@ -2108,6 +2146,9 @@ fn class(h: u64) -> Class {
 /// The bits of a header that say how many holders its cell has and what it is.
 const CLASS_AND_COUNT: u64 = with_class(COUNT, Class(0xFFFF));
 
+/// The bits of a header that say how many words its cell has in the arena.
+const SIZE: u64 = 0xFF << 40;
+
 /// The header `h`, of a cell of `class` instead.
 const fn with_class(h: u64, class: Class) -> u64 {
     h & !(0xFFFF << CLASS_SHIFT) | (class.0 as u64) << CLASS_SHIFT
@@ -2130,7 +2171,7 @@ fn space(size: usize) -> usize {
 /// `n`. Its size is rounded up to one of a few: any up to 8 words, then four to each
 /// doubling, and the most that a cell in the arena has. So what is freed of one length
 /// serves others near it. What is left over is spare, and may hold anything. A longer
-/// cell is in a box, and has none.
+/// cell is in a box, and has none until that is made longer ([`grown`]).
 #[inline(always)]
 fn rounded(n: usize) -> usize {
     if n < LEAST_WORDS_ROUNDED {
@@ -2140,6 +2181,14 @@ fn rounded(n: usize) -> usize {
     let step = (1usize << 61) >> n.leading_zeros();
     let last = n | step.wrapping_sub(1);
     last.min(ARENA_CELL_WORDS - 1).max(n)
+}
+
+/// How many words the box of a string or a binary gets that needs `n`, when it is made longer.
+/// They are no more than twice as many, so one that is made longer a little at a time is copied
+/// about as often as its length doubles. One that is as long as a cell can be gets no more.
+fn grown(n: usize) -> usize {
+    let twice = n.checked_next_power_of_two().unwrap_or(n);
+    twice.min(MAX_CELL_WORDS - 1)
 }
 
 /// The second word of a free cell of `space` words, when `next` is the next

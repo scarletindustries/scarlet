@@ -2294,3 +2294,105 @@ fn what_is_not_written_is_no_cell() {
         assert_eq!(ran, len + 8 <= 2016, "{len}");
     }
 }
+
+/// A box that is made longer gets as many words as the next power of two, or as many as the
+/// longest cell has.
+#[test]
+fn a_longer_box_is_no_more_than_twice_what_is_needed() {
+    const MOST: usize = MAX_CELL_WORDS - 1;
+    let all = [
+        (254, 256),
+        (256, 256),
+        (257, 512),
+        (1 << 20, 1 << 20),
+        ((1 << 20) + 1, 1 << 21),
+        (1 << 27, 1 << 27),
+        ((1 << 27) + 1, MOST),
+        (MOST, MOST),
+        (MOST + 1, MOST),
+        (usize::MAX, MOST),
+    ];
+    for (n, want) in all {
+        assert_eq!(grown(n), want, "{n}");
+        assert!(n > MOST || (n <= want && want < 2 * n), "{n}");
+    }
+}
+
+/// A box is made longer where the words of a long cell are, which keeps its name, its other
+/// words and its count. Its new words are zeros, and they count against the limit. They go when
+/// the cell does, however it goes.
+#[test]
+fn a_box_is_made_longer_in_its_place() {
+    for discarded in [false, true] {
+        let mut heap = Heap::default();
+        let cell = heap.owner(300, 7);
+        let other = heap.owner(400, 8);
+        let (before, others) = (heap.data(cell).to_vec(), heap.data(other).to_vec());
+        let used = heap.words_used();
+        for n in [0, 1, 299, 300] {
+            assert!(heap.make_room(cell, n));
+            assert_eq!((heap.data(cell), heap.words_used()), (&before[..], used));
+        }
+        assert!(heap.make_room(cell, 301));
+        assert_eq!(heap.data(cell)[..300], before);
+        assert_eq!(heap.data(cell)[300..], [0; 212]);
+        assert_eq!(heap.words_used(), used + 212);
+        for n in [512, 301] {
+            assert!(heap.make_room(cell, n));
+            assert_eq!(
+                (heap.data(cell).len(), heap.words_used()),
+                (512, used + 212)
+            );
+        }
+        assert!(heap.make_room(cell, 5000));
+        assert_eq!(
+            (heap.data(cell).len(), heap.words_used()),
+            (8192, used + 7892)
+        );
+        assert_eq!(heap.data(cell)[..300], before);
+        assert_eq!(
+            (heap.held_by(cell), heap.data(other)),
+            (Some(1), &others[..])
+        );
+        match discarded {
+            true => heap.discard(cell).expect("live"),
+            false => heap.release(cell).expect("live"),
+        }
+        assert_eq!((heap.words_used(), heap.live()), (used - 300, 1));
+        // Nothing is left of the length in the place, which the next box gets.
+        let next = heap.owner(300, 9);
+        assert_eq!((heap.data(next).len(), heap.words_used()), (300, used));
+        let held = [next, other].map(Value::cell);
+        assert_eq!(heap.audit(held.into_iter()), Ok(()));
+    }
+}
+
+/// There is no longer box for a cell in the arena, or one that is gone, or past the limit, or
+/// past the longest cell. Nothing has changed then.
+#[test]
+fn a_box_that_cannot_be_longer_is_as_it_was() {
+    let mut heap = Heap::default();
+    let long = heap.owner(300, 7);
+    let short = heap.owner(5, 7);
+    let gone = heap.owner(300, 7);
+    heap.release(gone).expect("live");
+    let used = heap.words_used();
+    let before = [short, long].map(|cell| heap.data(cell).to_vec());
+    for n in [0, 5, 6, 300] {
+        assert!(!heap.make_room(short, n));
+        assert!(!heap.make_room(gone, n));
+    }
+    for n in [MAX_CELL_WORDS, usize::MAX] {
+        assert!(!heap.make_room(long, n));
+    }
+    heap.limit_to(used + 211);
+    assert!(!heap.make_room(long, 301));
+    assert_eq!([short, long].map(|cell| heap.data(cell).to_vec()), before);
+    assert_eq!(heap.words_used(), used);
+    heap.limit_to(used + 212);
+    assert!(heap.make_room(long, 301));
+    assert_eq!(
+        heap.audit([short, long].map(Value::cell).into_iter()),
+        Ok(())
+    );
+}

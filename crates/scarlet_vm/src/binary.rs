@@ -9,7 +9,7 @@
 //!   its bytes, eight to a word, with the first byte in the lowest bits. What is
 //!   behind its last bit in that bit's word is zeros, because an append writes over
 //!   them ([`Sole`]). The words behind those are spare and may hold anything
-//!   (`rounded` in `heap.rs`).
+//!   (`rounded` and `grown` in `heap.rs`).
 //! - A **slice** holds the owner's value, a bit offset and a length in bits.
 //!   `binary.slice_bits` and a pattern's `rest:binary` make one, so they copy
 //!   nothing, as their docs promise. A slice of a slice points at the owner, so
@@ -493,6 +493,14 @@ pub(crate) fn sole(heap: &Heap, given: &Given) -> Option<Sole> {
     heap.is_alone(cell, Kind::Binary).then_some(Sole(cell))
 }
 
+/// [`sole`], when it is in a box.
+#[inline(always)]
+pub(crate) fn sole_in_box(heap: &Heap, given: &Given) -> Option<Sole> {
+    let cell = given.value().as_cell()?;
+    heap.is_alone_in_box(cell, Kind::Binary)
+        .then_some(Sole(cell))
+}
+
 impl Sole {
     /// Put the bits `more` behind it, when they are no more than a word, this one is in the
     /// arena and there is room.
@@ -506,13 +514,9 @@ impl Sole {
             len @ 1..=64 => (len, Some(more.word(0))),
             len @ 65.. => (len, None),
         };
-        // A long one has none here. Its box has exactly the words its bits are in, so there is
-        // room for no more than 63 bits.
+        // A long one has none here.
         let Some((now, words)) = heap.short_mut(self.0).split_first_mut() else {
-            return match len {
-                0..64 => Behind::More(self),
-                64.. => Behind::Not,
-            };
+            return Behind::More(self);
         };
         let end = now.wrapping_add(len);
         if end.div_ceil(64) > words.len() as u64 {
@@ -528,15 +532,66 @@ impl Sole {
         Behind::Put
     }
 
-    /// Put the bits `more` behind it, when there is room for them, and say whether they are
-    /// there. When they are not, nothing has changed.
+    /// Put the bits `more` behind it, when there is room for them or its box can be made longer,
+    /// and say whether they are there. When they are not, nothing that can be read has changed.
     #[inline(never)]
     pub(crate) fn append(self, heap: &mut Heap, more: Value) -> bool {
-        self.put(heap, more).is_some()
+        let put = match self.put(heap, more) {
+            Some(()) => Some(()),
+            None => self.put_in_more(heap, more),
+        };
+        put.is_some()
+    }
+
+    /// [`Self::put`], where there is no room yet.
+    #[cold]
+    #[inline(never)]
+    fn put_in_more(&self, heap: &mut Heap, more: Value) -> Option<()> {
+        let len = self.len_behind(heap, more)?;
+        self.make_room(heap, len)?;
+        self.put(heap, more)
+    }
+
+    /// Put all of `parts` behind it, when it is in a box and there is room for them, and say
+    /// whether they are there.
+    pub(crate) fn extend(
+        self,
+        heap: &mut Heap,
+        parts: impl Iterator<Item = Value> + Clone,
+    ) -> Result<bool, Fault> {
+        let mut len = 0u64;
+        for v in parts.clone() {
+            match self.len_behind(heap, v) {
+                Some(more) => len = len.saturating_add(more),
+                None => return Ok(false),
+            }
+        }
+        if self.make_room(heap, len).is_none() {
+            return Ok(false);
+        }
+        for v in parts {
+            self.put(heap, v).ok_or(Fault::DeadCell)?;
+        }
+        Ok(true)
+    }
+
+    /// How many bits `more` has, when that is a binary which can go behind this one. Only this one
+    /// itself cannot, and that is asked before its box is made longer.
+    #[inline(always)]
+    fn len_behind(&self, heap: &Heap, more: Value) -> Option<u64> {
+        let Bits { owner, len, .. } = bits(heap, more)?;
+        (owner.as_cell() != Some(self.0)).then_some(len)
+    }
+
+    /// Make room for `len` bits behind it, when it is in a box.
+    fn make_room(&self, heap: &mut Heap, len: u64) -> Option<()> {
+        let end = heap.binary_data(self.0).first()?.saturating_add(len);
+        let n = to_usize(end.div_ceil(64)).saturating_add(1);
+        heap.make_room(self.0, n).then_some(())
     }
 
     #[inline(always)]
-    fn put(self, heap: &mut Heap, more: Value) -> Option<()> {
+    fn put(&self, heap: &mut Heap, more: Value) -> Option<()> {
         let Bits { owner, at, len } = bits(heap, more)?;
         let (data, to) = heap.pair(owner, self.0)?;
         let (now, words) = to.split_first_mut()?;

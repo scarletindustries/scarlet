@@ -19,12 +19,11 @@ enum How {
     Appended,
     /// It was seen at once that there is no room.
     Not,
-    /// The append found that there is none.
+    /// The append found that it cannot be.
     Refused,
 }
 
-/// The most bits of an owner in the arena. A longer one is in a box, which has exactly the
-/// words it needs.
+/// The most bits of an owner in the arena. A longer one is in a box, which can be made longer.
 const SHORT: u64 = 2016 * 8;
 
 /// What came of putting `more` behind `first`, as an append does it, unless something else
@@ -40,8 +39,8 @@ fn put_behind(heap: &mut Heap, first: Value, more: Value) -> Option<How> {
     })
 }
 
-/// Put `more` behind an owner of the first `n` bits of `noise`. When it has room it is there,
-/// and nothing else has changed, and otherwise nothing has.
+/// Put `more` behind an owner of the first `n` bits of `noise`. When it has room or is in a box
+/// it is there, and nothing else has changed, and otherwise nothing has.
 fn check(heap: &mut Heap, noise: &[u8], n: u64, more: Value) {
     let part = bits(heap, more).expect("a binary");
     let what = format!("{n} and {} from {}", part.len, part.at);
@@ -53,12 +52,11 @@ fn check(heap: &mut Heap, noise: &[u8], n: u64, more: Value) {
     let behind = heap.string(b"the cell behind").expect("room");
     heap.spoil(&[cell]);
     let before = heap.data(cell).to_vec();
-    let fits = want.len() <= (before.len() - 1) * 64;
+    let room = want.len() <= (before.len() - 1) * 64;
+    let fits = room || n > SHORT;
     let how = match fits {
         true if part.len() <= 64 && n <= SHORT => How::Pushed,
         true => How::Appended,
-        // No box is asked for room that it cannot have.
-        false if part.len() < 64 && n > SHORT => How::Refused,
         false => How::Not,
     };
     let made = heap.made();
@@ -79,7 +77,11 @@ fn check(heap: &mut Heap, noise: &[u8], n: u64, more: Value) {
         };
         assert_eq!(words(heap, cell), words(heap, fresh), "{what}");
         heap.discard(fresh).expect("live");
-        assert_eq!(heap.data(cell).len(), before.len());
+        let len = match room {
+            true => before.len(),
+            false => (1 + want.len().div_ceil(64)).next_power_of_two(),
+        };
+        assert_eq!(heap.data(cell).len(), len, "{what}");
     } else {
         assert_eq!(heap.data(cell), before, "{what}");
     }
@@ -168,12 +170,18 @@ fn an_owner_fills_its_cell_bit_by_bit() {
             assert_eq!(each_bit(&heap, grown), want, "{words}");
             let full = heap.data(cell).to_vec();
             let put = put_behind(&mut heap, first.owner, lit);
-            let how = match first.len <= SHORT {
-                true => How::Not,
-                false => How::Refused,
-            };
-            assert_eq!(put, Some(how));
-            assert_eq!(heap.data(cell), full);
+            if first.len <= SHORT {
+                assert_eq!(put, Some(How::Not));
+                assert_eq!(heap.data(cell), full);
+            } else {
+                // Its box is made as long as the next power of two.
+                assert_eq!(put, Some(How::Appended));
+                assert_eq!(heap.data(cell).len(), if words < 256 { 256 } else { 512 });
+                want.extend(&more);
+                let longer = bits(&heap, first.owner).expect("an owner");
+                assert_eq!(each_bit(&heap, longer), want, "{words}");
+                assert!(audit_owner(&heap, cell), "{words}");
+            }
         }
     }
 }
@@ -234,7 +242,9 @@ fn nothing_but_an_owner_alone_is_sole() {
 #[test]
 fn an_append_of_what_is_no_binary_changes_nothing() {
     for len in [8, 16_129] {
-        let mut heap = Heap::default();
+        let mut freezing = crate::frozen::Freezing::default();
+        let lit = Value::frozen(freezing.binary(&[0xFF; 3000], 24_000).expect("room"));
+        let mut heap = Heap::with_literals(freezing.finish());
         let b = owner(&mut heap, &[0xA5; 3000], len);
         let cell = b.owner.as_cell().expect("an owner");
         let gone = owner(&mut heap, &[1], 8).owner;
@@ -244,6 +254,10 @@ fn an_append_of_what_is_no_binary_changes_nothing() {
         let before = heap.data(cell).to_vec();
         for v in [gone, text, Value::NIL, Value::MINUS_ONE] {
             assert_eq!(put_behind(&mut heap, b.owner, v), Some(How::Not), "{v:?}");
+            let there = sole_in_box(&heap, &given(b.owner));
+            assert_eq!(there.is_some(), len > SHORT);
+            let extended = there.map(|there| there.extend(&mut heap, [v].into_iter()));
+            assert!(matches!(extended, None | Some(Ok(false))), "{v:?}");
             let sole = sole(&heap, &given(b.owner)).expect("alone");
             assert!(!sole.append(&mut heap, v), "{v:?}");
             assert_eq!(heap.data(cell), before);
@@ -256,5 +270,105 @@ fn an_append_of_what_is_no_binary_changes_nothing() {
         let sole = super::sole(&heap, &given(b.owner)).expect("alone");
         assert!(!sole.append(&mut heap, b.owner));
         assert_eq!(heap.data(cell), before);
+        for parts in [&[b.owner][..], &[none, b.owner], &[lit, b.owner, none]] {
+            let there = sole_in_box(&heap, &given(b.owner));
+            let extended = there.map(|there| there.extend(&mut heap, parts.iter().copied()));
+            assert!(matches!(extended, None | Some(Ok(false))));
+            assert_eq!(heap.data(cell), before);
+        }
     }
+}
+
+/// Parts of every length and from every place in a word go behind an owner in a box, however
+/// many there are, as if they had been joined. One in the arena takes none.
+#[test]
+fn several_parts_go_behind_an_owner_in_a_box() {
+    let noise = noise(6000);
+    let mut freezing = crate::frozen::Freezing::default();
+    let lit = Value::frozen(freezing.binary(&noise[7..], 1_003).expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    heap.spoil_all_sizes();
+    let whole = owner(&mut heap, &noise, 9_000);
+    let mut cuts: Vec<Value> = Vec::new();
+    for (at, len) in [
+        (0, 0),
+        (3, 1),
+        (8, 64),
+        (13, 65),
+        (64, 640),
+        (120, 3_000),
+        (1, 7),
+    ] {
+        let cut = slice(&mut heap, whole, at, len).expect("room");
+        cuts.push(Value::cell(cut));
+    }
+    cuts.extend([lit, whole.owner]);
+    heap.share(whole.owner.as_cell().expect("an owner"))
+        .expect("live");
+    for n in [
+        16_129, 16_135, 16_191, 16_192, 16_193, 32_704, 32_705, 40_001,
+    ] {
+        for from in 0..cuts.len() {
+            for len in 0..=cuts.len() {
+                let parts: Vec<Value> = cuts.iter().cycle().skip(from).take(len).copied().collect();
+                let first = owner(&mut heap, &noise, n);
+                let cell = first.owner.as_cell().expect("an owner");
+                let mut want = each_bit(&heap, first);
+                let made = heap.made();
+                for _ in 0..2 {
+                    for part in &parts {
+                        want.extend(each_bit(&heap, bits(&heap, *part).expect("a binary")));
+                    }
+                    let sole = sole_in_box(&heap, &given(first.owner)).expect("alone in a box");
+                    assert_eq!(sole.extend(&mut heap, parts.iter().copied()), Ok(true));
+                    // What is behind its last word may be anything.
+                    heap.spoil(&[cell]);
+                }
+                assert_eq!(heap.made(), made);
+                let now = bits(&heap, first.owner).expect("an owner");
+                assert_eq!(each_bit(&heap, now), want, "{n} {from} {len}");
+                let roots = cuts.iter().copied().chain([first.owner, whole.owner]);
+                assert_eq!(heap.audit(roots.filter(|v| v.as_cell().is_some())), Ok(()));
+                heap.discard(cell).expect("live");
+            }
+        }
+    }
+    for n in [0, 8, 16_128] {
+        let first = owner(&mut heap, &noise, n).owner;
+        assert!(sole_in_box(&heap, &given(first)).is_none());
+    }
+}
+
+/// Where the heap has no room for a longer box, nothing has changed. A box that has room already
+/// is asked for none.
+#[test]
+fn an_append_with_no_room_for_a_longer_box_changes_nothing() {
+    let mut heap = Heap::default();
+    let first = owner(&mut heap, &[0xA5; 3000], 24_000);
+    let cell = first.owner.as_cell().expect("an owner");
+    let more = owner(&mut heap, &[0xFF; 8], 64).owner;
+    let before = heap.data(cell).to_vec();
+    let used = heap.words_used();
+    // 376 words are to be 512.
+    heap.limit_to(used + 135);
+    assert_eq!(put_behind(&mut heap, first.owner, more), Some(How::Refused));
+    let sole = sole_in_box(&heap, &given(first.owner)).expect("alone in a box");
+    assert_eq!(sole.extend(&mut heap, [more, more].into_iter()), Ok(false));
+    assert_eq!((heap.data(cell), heap.words_used()), (&before[..], used));
+    heap.limit_to(used + 136);
+    assert_eq!(
+        put_behind(&mut heap, first.owner, more),
+        Some(How::Appended)
+    );
+    assert_eq!(
+        (heap.data(cell).len(), heap.words_used()),
+        (512, used + 136)
+    );
+    heap.limit_to(0);
+    assert_eq!(
+        put_behind(&mut heap, first.owner, more),
+        Some(How::Appended)
+    );
+    let now = bits(&heap, first.owner).expect("an owner");
+    assert_eq!(now.len, 24_128);
 }

@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
     CloneOf, Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Lent, Load, LocalId, LoweredFn,
-    MAX_PARAMS, Pass, PrimOp, ProbeOp, Takes, Use, VariantRef,
+    MAX_PARAMS, Pass, PrimOp, ProbeOp, Use, VariantRef,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::rty::{ForeignRTy, Prim, RTy, Repr, ResolvedPool};
@@ -207,7 +207,7 @@ pub(super) fn translate<'c, 'p>(
         closure: survey.closure,
         reads: survey.reads,
         numbers: HashMap::new(),
-        literals: HashSet::new(),
+        int_bits: HashSet::new(),
         misses: Vec::new(),
         no_arm: None,
     };
@@ -308,8 +308,8 @@ struct Translator<'c, 'p> {
     reads: HashMap<LocalId, u32>,
     /// Each local met so far that is a constant number.
     numbers: HashMap<LocalId, Number>,
-    /// Each local met so far that is a literal string or binary.
-    literals: HashSet<LocalId>,
+    /// Each local met so far that is the bits of one Int.
+    int_bits: HashSet<LocalId>,
     /// [`Draft::misses`].
     misses: Vec<Miss>,
     /// Where the probes that cannot miss go when they do, behind everything else.
@@ -636,9 +636,11 @@ impl<'c, 'p> Translator<'c, 'p> {
                         if let Some(n) = number(c) {
                             self.numbers.insert(bind.id, n);
                         }
-                        if let Some(Const::String(_) | Const::Binary { .. }) = c {
-                            self.literals.insert(bind.id);
-                        }
+                    }
+                    if let Atom::PrimOp { op, .. } = rhs
+                        && *op == PrimOp::BinaryFromInt
+                    {
+                        self.int_bits.insert(bind.id);
                     }
                     let from = self.steps.len();
                     self.atom(of(bind.id), rhs)?;
@@ -1575,16 +1577,19 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
-    /// The instruction that joins `parts` in `dst`. Only one of two strings whose first is no
-    /// literal takes that. A longer join seldom has room behind its first part, and to
-    /// look costs more than it saves.
-    fn join(&mut self, dst: Dst<VReg>, op: PrimOp, parts: &[Use]) -> Result<Ins<VReg>, Unfit> {
+    /// Whether a join of which `first` is the first part takes it, so that the others may go
+    /// behind it in its cell. A literal is no cell, and a number is none to put anything behind.
+    fn takes_first(&self, first: Option<&Use>) -> bool {
+        first.is_some_and(|x| {
+            let kind = self.kinds.get(x.local.0 as usize).copied().flatten();
+            given(*x) && kind == Some(Makes::Any)
+        })
+    }
+
+    /// The instruction that joins `parts` in `dst`.
+    fn join(&mut self, dst: Dst<VReg>, parts: &[Use]) -> Result<Ins<VReg>, Unfit> {
         let regs: Vec<VReg> = parts.iter().map(|x| of(x.local)).collect();
-        let first = parts.first().copied();
-        let is_literal = first.is_some_and(|x| self.literals.contains(&x.local));
-        let keeps = op.takes(0, parts.len()) == Takes::Keeps;
-        let takes = parts.len() == 2 && keeps && !is_literal;
-        let parts = if takes && first.is_some_and(given) {
+        let parts = if parts.len() > 1 && self.takes_first(parts.first()) {
             Joins::taking(&regs)
         } else {
             Joins::looking(&regs)
@@ -1631,12 +1636,9 @@ impl<'c, 'p> Translator<'c, 'p> {
 
     fn bits(&mut self, dst: Dst<VReg>, op: BitsOp, args: &[Use]) -> Result<Ins<VReg>, Unfit> {
         let regs: Vec<VReg> = args.iter().map(|x| of(x.local)).collect();
-        let first = args.first().copied();
-        let is_literal = first.is_some_and(|x| self.literals.contains(&x.local));
+        let takes = regs.len() > 1 && self.takes_first(args.first());
         let args = match op {
-            BitsOp::Append if !is_literal && regs.len() == 2 && first.is_some_and(given) => {
-                Joins::taking(&regs)
-            }
+            BitsOp::Append if takes => Joins::taking(&regs),
             BitsOp::Append
             | BitsOp::FromInt
             | BitsOp::Take
@@ -1729,15 +1731,26 @@ impl<'c, 'p> Translator<'c, 'p> {
                 dst: over,
                 a: Shared(a),
             }),
-            PrimOp::StringConcat | PrimOp::StringConcatMany => self.join(dst, op, args),
+            PrimOp::StringConcat | PrimOp::StringConcatMany => self.join(dst, args),
             PrimOp::Eq => both().map(|(a, b)| Ins::Equal { dst: over, a, b }),
             PrimOp::Ne => both().map(|(a, b)| Ins::NotEqual { dst: over, a, b }),
             PrimOp::Not => one().map(|a| Ins::Not { dst, a }),
             PrimOp::BinaryFromInt => bits(self, BitsOp::FromInt, Arity::Two),
             PrimOp::BinaryTake => bits(self, BitsOp::Take, Arity::Two),
             PrimOp::BinaryFromString => bits(self, BitsOp::FromString, Arity::One),
-            PrimOp::BinaryConcatMany if args.len() == 2 => self.bits(dst, BitsOp::Append, args),
-            PrimOp::BinaryConcatMany => self.bits(dst, BitsOp::Concat, args),
+            PrimOp::BinaryConcatMany => {
+                let first = args.first();
+                // The bits of an Int are seldom so many that they are in a box, and to look costs
+                // more than it saves.
+                let long = first.is_some_and(|x| !self.int_bits.contains(&x.local));
+                let appends = args.len() == 2 || long && self.takes_first(first);
+                let op = if appends {
+                    BitsOp::Append
+                } else {
+                    BitsOp::Concat
+                };
+                self.bits(dst, op, args)
+            }
             PrimOp::BinaryBitSize => bits(self, BitsOp::BitSize, Arity::One),
             PrimOp::BinaryView => bits(self, BitsOp::View, Arity::Three),
             PrimOp::BinaryMatchPrefix => bits(self, BitsOp::MatchPrefix, Arity::Three),

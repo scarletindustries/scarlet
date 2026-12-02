@@ -303,6 +303,72 @@ fn a_size_the_cell_does_not_have_is_found() {
     assert_eq!(empty, Err(AuditFault::Misshapen { cell }));
 }
 
+/// The box of a string or a binary that was made longer is as long as the next power of two, and
+/// no other that has more words than are used.
+#[test]
+fn a_box_has_one_length_when_it_was_made_longer() {
+    // The bytes of a word, and its bits.
+    for (kind, unit) in [(Kind::String, 8), (Kind::Binary, 64)] {
+        let mut heap = Heap::default();
+        let long = match kind {
+            Kind::String => heap.string(&[b'a'; 3000]).expect("room"),
+            _ => heap.owner(300, 9),
+        };
+        assert_eq!(audit(&heap, &[long]), Ok(()));
+        let cell = long.index();
+        // With a last word that is full, and with one of which only a little is used.
+        let mut used = |n: usize, used: u64, last: u64| {
+            let mut words = vec![9; n];
+            words[0] = (used - 2) * unit + last;
+            if let Some(end) = words.get_mut(used as usize - 1) {
+                *end = 0;
+            }
+            heap.outside[0] = Some(words.into_boxed_slice());
+            heap.boxed = n;
+            audit(&heap, &[long])
+        };
+        let right = [
+            (254, 254),
+            (256, 254),
+            (256, 256),
+            (512, 257),
+            (512, 511),
+            (1024, 513),
+        ];
+        for (n, in_use) in right {
+            for last in [1, unit] {
+                assert_eq!(used(n, in_use, last), Ok(()), "{kind:?} {n} {in_use}");
+            }
+        }
+        let wrong = [
+            (253, 254),
+            (255, 254),
+            (257, 256),
+            (512, 254),
+            (512, 256),
+            (1024, 512),
+            (256, 257),
+        ];
+        for (n, in_use) in wrong {
+            for last in [1, unit] {
+                let found = used(n, in_use, last);
+                let fault = AuditFault::Misshapen { cell };
+                assert_eq!(found, Err(fault), "{kind:?} {n} {in_use} {last}");
+            }
+        }
+    }
+    // A big Int's is never made longer.
+    let mut heap = Heap::default();
+    let big = heap.big_int(&(BigInt::from(1) << 20_000)).expect("room");
+    assert_eq!(audit(&heap, &[big]), Ok(()));
+    let mut words = heap.data(big).to_vec();
+    words.resize(512, 0);
+    heap.outside[0] = Some(words.into_boxed_slice());
+    heap.boxed = 512;
+    let cell = big.index();
+    assert_eq!(audit(&heap, &[big]), Err(AuditFault::Misshapen { cell }));
+}
+
 /// A freed cell's header is all zeros. One that still says anything is not a
 /// freed cell, and not a live one either.
 #[test]

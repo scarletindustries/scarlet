@@ -20,8 +20,8 @@ pub enum Takes {
 use Takes::{Keeps, Looks, Shares};
 
 impl PrimOp {
-    /// What operand `i` of `n` is there for.
-    pub fn takes(self, i: usize, n: usize) -> Takes {
+    /// What operand `i` is there for.
+    pub fn takes(self, i: usize) -> Takes {
         match self {
             PrimOp::IntAdd
             | PrimOp::IntSub
@@ -58,7 +58,6 @@ impl PrimOp {
             | PrimOp::Le
             | PrimOp::Gt
             | PrimOp::Ge
-            | PrimOp::StringConcatMany
             | PrimOp::MakeRange
             | PrimOp::ArrayLen
             | PrimOp::BinaryFromInt
@@ -73,10 +72,10 @@ impl PrimOp {
             // A string shows as itself.
             PrimOp::ToString => Shares,
             PrimOp::BinaryTake | PrimOp::BinaryView => first(i, Shares),
-            // The second may go behind the first in its cell. A longer join makes a cell.
-            PrimOp::StringConcat => first(i, Keeps),
-            PrimOp::BinaryConcatMany if n == 2 => first(i, Keeps),
-            PrimOp::BinaryConcatMany => Looks,
+            // The others may go behind the first in its cell.
+            PrimOp::StringConcat | PrimOp::StringConcatMany | PrimOp::BinaryConcatMany => {
+                first(i, Keeps)
+            }
             PrimOp::MakeTuple
             | PrimOp::MakeArray
             | PrimOp::ArrayPrepend

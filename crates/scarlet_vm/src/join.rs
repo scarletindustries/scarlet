@@ -14,11 +14,11 @@ use smallvec::SmallVec;
 use crate::Stop;
 use crate::digits::{Base, Digits};
 use crate::float;
-use crate::heap::{Cell, FEW_WORDS, Heap, Kind};
+use crate::heap::{Cell, FEW_WORDS, Fault, Heap, Kind};
 use crate::int;
 use crate::show::{self, Types};
 use crate::stop::{Missing, fault};
-use crate::text;
+use crate::text::{self, Sole};
 use crate::value::{Value, View};
 
 /// How many words there are on the stack for a join that has no room in a few.
@@ -269,6 +269,36 @@ fn long<const N: usize>(
     } else {
         Err(fault(heap.unwritten(cell)))
     }
+}
+
+/// Put `parts` behind `sole`, when that is in a box and there is room for them, and say whether
+/// they are there. They are gone over twice, as [`long`] does.
+#[inline(never)]
+pub(crate) fn put_behind(
+    heap: &mut Heap,
+    types: &Types,
+    sole: Sole,
+    parts: impl Iterator<Item = Value> + Clone,
+) -> Result<bool, Stop> {
+    let mut texts = Texts::new();
+    let mut len = sole.len(heap).ok_or(Fault::DeadCell).map_err(fault)?;
+    for v in parts.clone() {
+        let more = match text::of(heap, v) {
+            Some(text) => text.len(),
+            None => {
+                let text = Shown::of(heap, types, v)?;
+                let len = text.bytes().len();
+                texts.try_reserve(1).map_err(|_| Stop::HeapFull)?;
+                texts.push(text);
+                len
+            }
+        };
+        len = len.saturating_add(more);
+    }
+    let put = sole.extend(heap, len, |heap, cell, at| {
+        fill(heap, cell, at, parts, &texts)
+    });
+    put.map_err(fault)
 }
 
 /// Put `parts` in the string `cell`, from byte `at` on, where those that are no strings are

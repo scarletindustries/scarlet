@@ -152,10 +152,9 @@ impl<'a> Literal<'a> {
             Some(_) => self.next,
         };
         let all: Vec<(LocalId, bool)> = so_far.into_iter().chain(piece).collect();
-        let n = all.len();
-        let mut args = Vec::with_capacity(n);
+        let mut args = Vec::with_capacity(all.len());
         for (i, (l, ends)) in all.into_iter().enumerate() {
-            args.push(match (op.takes(i, n), ends) {
+            args.push(match (op.takes(i), ends) {
                 (_, true) => Use::give(l),
                 (Takes::Keeps, false) => Use::copy(l),
                 (Takes::Looks | Takes::Shares, false) => Use::lend(l),

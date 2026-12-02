@@ -29,14 +29,14 @@ use crate::heap::{Cell, DeadCell, Fault, Heap, Kind, Shape};
 use crate::host::{Host, IoError};
 use crate::http;
 use crate::int;
-use crate::join::join;
+use crate::join::{join, put_behind};
 use crate::json;
 use crate::map;
 use crate::ops::{Arith, Compare, NumOp};
 use crate::replace::replace;
 use crate::show;
 use crate::stop::{BadProgram, Broken, Missing, fault};
-use crate::text::{self, Cuts, Text};
+use crate::text::{self, Cuts, Sole, Text};
 use crate::value::{Value, View};
 
 mod net;
@@ -844,6 +844,18 @@ impl<'c> Rest<'c, '_> {
             .collect::<Result<_, Stop>>()?;
         let cell = binary::join(&mut self.heap, &parts);
         Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    /// Put all but the first of the binaries in `regs` behind `sole`, when that is in a box and
+    /// there is room, and say whether they are there.
+    pub(super) fn extend_bits(
+        &mut self,
+        frame: &[Value; WINDOW],
+        sole: binary::Sole,
+        regs: &[Reg],
+    ) -> Result<bool, Stop> {
+        let more = values(frame, regs).skip(1);
+        sole.extend(&mut self.heap, more).map_err(fault)
     }
 
     #[inline(never)]
@@ -1785,8 +1797,19 @@ impl<'c> Rest<'c, '_> {
     /// The parts in `regs` of `frame`, joined in order.
     #[inline(always)]
     pub(super) fn concat(&mut self, frame: &[Value; WINDOW], regs: &[Reg]) -> Result<Value, Stop> {
-        let part = |r: &Reg| frame.get(usize::from(r.0)).copied().unwrap_or(Value::NIL);
-        join(&mut self.heap, &self.code.types, regs.iter().map(part))
+        join(&mut self.heap, &self.code.types, values(frame, regs))
+    }
+
+    /// Put what is in `regs` behind `sole`, when that is in a box and there is room, and say
+    /// whether it is there.
+    pub(super) fn put_behind(
+        &mut self,
+        frame: &[Value; WINDOW],
+        sole: Sole,
+        regs: &[Reg],
+    ) -> Result<bool, Stop> {
+        let parts = values(frame, regs);
+        put_behind(&mut self.heap, &self.code.types, sole, parts)
     }
 
     /// The function that the value in `callee` runs, and what a frame for it has in its
@@ -1959,6 +1982,13 @@ fn shift(
     } else {
         Ok(x >> count)
     }
+}
+
+/// What is in `regs` of `frame`.
+#[inline(always)]
+fn values(frame: &[Value; WINDOW], regs: &[Reg]) -> impl Iterator<Item = Value> + Clone {
+    let value = |r: &Reg| frame.get(usize::from(r.0)).copied().unwrap_or(Value::NIL);
+    regs.iter().map(value)
 }
 
 /// Some elements that an array has: those from `from` up to `to`.

@@ -2317,8 +2317,8 @@ fn bits(
     op: BitsOp,
     args: &Joins<Reg, 8>,
 ) -> Result<(), Stop> {
-    if let (BitsOp::Append, [a, b]) = (op, args.regs()) {
-        return append_bits(win, rest, dst, args.taken(), *a, *b);
+    if op == BitsOp::Append {
+        return append_bits(win, rest, dst, args);
     }
     let v = rest.bits_op(op, win.regs(), args.regs())?;
     Ok(win.put_any(&mut rest.heap, dst, v)?)
@@ -2336,28 +2336,65 @@ fn bits_wide(
     Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
-/// The binaries in `a` and `b` joined. When `a` is taken and nothing else holds it, `b` goes
-/// behind it in its cell if it has room there.
+/// The binaries in `args` joined. When the first is taken and nothing else holds it, the others go
+/// behind it in its cell if they have room there.
 #[inline(never)]
 fn append_bits(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &AnyDst<Reg>,
-    taken: Option<Taken<Reg>>,
-    a: Reg,
-    b: Reg,
+    args: &Joins<Reg, 8>,
 ) -> Result<(), Stop> {
-    let left = match taken.map(|first| win.given(first)) {
-        Some(given) if put_bits(&mut rest.heap, &given, win.get(b)) => {
+    let [a, b] = args.regs() else {
+        return append_many_bits(win, rest, dst, args);
+    };
+    let left = match args.taken().map(|first| win.given(first)) {
+        Some(given) if put_bits(&mut rest.heap, &given, win.get(*b)) => {
             return put_given(win, rest, dst, given);
         }
         given => given,
     };
-    let v = rest.append(win.get(a), win.get(b))?;
+    let v = rest.append(win.get(*a), win.get(*b))?;
     if let Some(given) = left {
         win.drop_given(&mut rest.heap, given)?;
     }
     Ok(win.put_any(&mut rest.heap, dst, v)?)
+}
+
+/// [`append_bits`] of more than two, which go behind the first only where it is in a box.
+#[inline(never)]
+fn append_many_bits(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: &AnyDst<Reg>,
+    args: &Joins<Reg, 8>,
+) -> Result<(), Stop> {
+    let left = match args.taken().map(|first| win.given(first)) {
+        Some(given) if put_many_bits(&win, rest, &given, args.regs())? => {
+            return put_given(win, rest, dst, given);
+        }
+        given => given,
+    };
+    let v = rest.bits_op(BitsOp::Concat, win.regs(), args.regs())?;
+    if let Some(given) = left {
+        win.drop_given(&mut rest.heap, given)?;
+    }
+    Ok(win.put_any(&mut rest.heap, dst, v)?)
+}
+
+/// Put all but the first of the binaries in `regs` behind `given`, which is the first, when
+/// nothing else holds it and it is in a box with room for them, and say whether they are there.
+#[inline(always)]
+fn put_many_bits(
+    win: &Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    given: &Given,
+    regs: &[Reg],
+) -> Result<bool, Stop> {
+    match binary::sole_in_box(&rest.heap, given) {
+        Some(sole) => rest.extend_bits(win.regs(), sole, regs),
+        None => Ok(false),
+    }
 }
 
 /// Put the bits `more` behind `given` in its cell, when nothing else holds it and there is room,
@@ -2400,9 +2437,9 @@ fn make_text(
     Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
 
-/// Join `parts`. When there are two, the first is taken and nothing else holds it, the other
-/// goes behind it in its cell if it has room there. One of no more than a word does so here,
-/// in no more than a call from the loop.
+/// Join `parts`. When the first is taken and nothing else holds it, the others go behind it in
+/// its cell if they have room there. A single one of no more than a word does so here, in no
+/// more than a call from the loop.
 #[inline(never)]
 fn concat(
     win: Window<'_>,
@@ -2415,14 +2452,33 @@ fn concat(
         return new_string(win, rest, dst, regs);
     };
     let given = win.given(first);
-    let behind = match (text::sole(&rest.heap, &given), regs) {
-        (Some(sole), [_, more]) => sole.push(&mut rest.heap, win.get(*more)),
-        (Some(_) | None, _) => Behind::Not,
+    let [_, more] = regs else {
+        return concat_many(win, rest, dst, given, parts);
+    };
+    let behind = match text::sole(&rest.heap, &given) {
+        Some(sole) => sole.push(&mut rest.heap, win.get(*more)),
+        None => Behind::Not,
     };
     match behind {
         Behind::Put => put_given(win, rest, dst, given),
         Behind::Not => new_string_taken(win, rest, dst, given, regs),
         Behind::More(sole) => append(win, rest, dst, given, sole, parts),
+    }
+}
+
+/// [`concat`] of more than two parts, of which the first is given. They go behind it only where
+/// it is in a box. A shorter one seldom has room for them, and to look costs more than it saves.
+#[inline(never)]
+fn concat_many(
+    win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: &AnyDst<Reg>,
+    given: Given,
+    parts: &Joins<Reg, 8>,
+) -> Result<(), Stop> {
+    match text::sole_in_box(&rest.heap, &given) {
+        Some(sole) => append(win, rest, dst, given, sole, parts),
+        None => new_string_taken(win, rest, dst, given, parts.regs()),
     }
 }
 
@@ -2463,7 +2519,7 @@ fn put_given(
     Ok(win.put_given(&mut rest.heap, dst, given)?)
 }
 
-/// [`concat`] of what is more than a word behind `sole`, which is `given`.
+/// [`concat`] of what is more than a word, or than one string, behind `sole`, which is `given`.
 #[inline(never)]
 fn append(
     win: Window<'_>,
@@ -2474,9 +2530,12 @@ fn append(
     parts: &Joins<Reg, 8>,
 ) -> Result<(), Stop> {
     let regs = parts.regs();
-    if let [_, more] = regs
-        && sole.append(&mut rest.heap, win.get(*more))
-    {
+    let put = match regs {
+        [_, more] if sole.append(&mut rest.heap, win.get(*more)) => true,
+        [_, more @ ..] => rest.put_behind(win.regs(), sole, more)?,
+        [] => false,
+    };
+    if put {
         put_given(win, rest, dst, given)
     } else {
         new_string_taken(win, rest, dst, given, regs)

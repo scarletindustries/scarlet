@@ -16,8 +16,8 @@ it stresses and where it came from.
 - `binary_trees`, `fannkuch` and `spectral_norm` are ports from the
   [Computer Language Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/)
   (BSD-3-Clause).
-- `closures`, `fib`, `map_churn`, `string_keys`, `strings` and `tak` were
-  written here.
+- `closures`, `fib`, `map_churn`, `string_build`, `string_keys`, `strings` and
+  `tak` were written here.
 
 Ratios are against LuaJIT with its JIT off, the fastest interpreter we know
 of.

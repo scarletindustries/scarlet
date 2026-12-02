@@ -334,6 +334,9 @@ suite! {
         // width, what is made of them, and binaries that grow while something else holds
         // them and while nothing does, and how many cells they make.
         binary_bytes,
+        // Long strings and binaries that are put together a part at a time, while something else
+        // holds them and while nothing does, and how many cells they make.
+        long_appends,
         // Maps that are edited while names, records, closures, arrays and maps hold the old
         // ones, which print as they did before.
         map_edits,

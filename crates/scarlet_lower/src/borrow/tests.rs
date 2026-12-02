@@ -64,6 +64,16 @@ fn what_the_body_keeps_cannot_be_lent() {
     assert_eq!(lendable(|t| bound(bind(3, t), ctor(&[0]), ret(2))), one);
     let named = |t| bound(bind(3, t), Atom::Local(LocalId(0)), ret(2));
     assert_eq!(lendable(named), one);
+    for op in [
+        PrimOp::MakeTuple,
+        PrimOp::MakeArray,
+        PrimOp::ArrayAppend,
+        PrimOp::ArrayPrepend,
+        PrimOp::ArrayConcat,
+    ] {
+        let array = |t| bound(bind(3, t), Atom::prim(op, vec![LocalId(0)]), ret(2));
+        assert_eq!(lendable(array), one, "{op:?}");
+    }
     let update = |t| {
         let rhs = Atom::Update {
             base: LocalId(0),
@@ -117,6 +127,52 @@ fn what_the_body_keeps_cannot_be_lent() {
         bound(bind(3, t), rhs, ret(2))
     };
     assert_eq!(lendable(built), one);
+}
+
+/// The others can go behind the first part of a join only where nothing else holds that, so to be
+/// lent it costs nothing. Every part of it can be, and so can what they are read out of.
+#[test]
+fn what_is_a_part_of_a_join_can_be_lent() {
+    let both = of(&[0, 1]);
+    let append = |args| Atom::Intrinsic {
+        intrinsic: Intrinsic::BinaryAppend,
+        args,
+    };
+    let prim = |op| move |args| Atom::prim(op, args);
+    type Make<'a> = &'a dyn Fn(Vec<LocalId>) -> Atom;
+    let joins: [(Make<'_>, usize); 6] = [
+        (&prim(PrimOp::StringConcat), 2),
+        (&prim(PrimOp::StringConcatMany), 2),
+        (&prim(PrimOp::StringConcatMany), 5),
+        (&prim(PrimOp::BinaryConcatMany), 2),
+        (&prim(PrimOp::BinaryConcatMany), 5),
+        (&append, 2),
+    ];
+    let (p, t, int, _) = pool();
+    for (op, n) in joins {
+        let parts = |from: u32| (from..from + 2).map(LocalId).cycle().take(n).collect();
+        let body = |t| bound(bind(3, t), op(parts(0)), ret(3));
+        assert_eq!(lendable(body), both, "{}", op(parts(0)));
+        // What is made is kept where it goes, and so is a part that something else keeps.
+        let stored = |t| {
+            bound(
+                bind(3, t),
+                op(parts(0)),
+                bound(bind(4, t), ctor(&[0]), ret(2)),
+            )
+        };
+        assert_eq!(lendable(stored), of(&[1]));
+        let made = bound(bind(5, t), op(parts(3)), ret(5));
+        let body = field(bind(3, t), 0, 0, field(bind(4, t), 0, 1, made));
+        let lends = lending(&p, &[func(vec![bind(0, t), bind(1, int)], body, t)]);
+        let version = Version {
+            of: FuncIdx(0),
+            lent: of(&[0]),
+        };
+        assert_eq!(lends.lendable(FuncIdx(0)), of(&[0]));
+        let all = lends.locals(version).into_iter().map(|l| l.0);
+        assert_eq!(all.collect::<Vec<u32>>(), [0, 3, 4]);
+    }
 }
 
 /// Whoever calls a value gives up what it passes, and the value too.

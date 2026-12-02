@@ -655,8 +655,8 @@ fn spoiled(lit: &str) -> (Heap, Value) {
     (heap, lit)
 }
 
-/// Put `more` behind a cell of `first` in `heap`. When it has room it is there, and nothing
-/// else has changed, and otherwise nothing has.
+/// Put `more` behind a cell of `first` in `heap`. When it has room or is in a box it is there,
+/// and nothing else has changed, and otherwise nothing has.
 fn check_append(heap: &mut Heap, first: &str, more: &str, as_cell: Option<Value>) {
     let what = || format!("{} and {}, {as_cell:?}", first.len(), more.len());
     let cell = heap.string(first.as_bytes()).expect("room");
@@ -665,7 +665,8 @@ fn check_append(heap: &mut Heap, first: &str, more: &str, as_cell: Option<Value>
     heap.spoil(&[cell]);
     let before = heap.data(cell).to_vec();
     let want = first.to_string() + more;
-    let fits = want.len() <= (before.len() - 1) * 8;
+    let room = want.len() <= (before.len() - 1) * 8;
+    let fits = room || first.len() > 2016;
     let short = more.len() <= 8 && first.len() <= 2016;
     let how = match (fits, short) {
         (true, true) => How::Pushed,
@@ -687,7 +688,11 @@ fn check_append(heap: &mut Heap, first: &str, more: &str, as_cell: Option<Value>
         let fresh = heap.string(want.as_bytes()).expect("room");
         assert_eq!(of_cell(heap, cell), of_cell(heap, fresh), "{}", what());
         heap.discard(fresh).expect("live");
-        assert_eq!(heap.data(cell).len(), before.len());
+        let len = match room {
+            true => before.len(),
+            false => (1 + want.len().div_ceil(8)).next_power_of_two(),
+        };
+        assert_eq!(heap.data(cell).len(), len, "{}", what());
     } else {
         assert_eq!(heap.data(cell), before, "{}", what());
     }
@@ -760,9 +765,138 @@ fn a_string_fills_its_cell_byte_by_byte() {
         }
         let full = heap.data(cell).to_vec();
         let put = put_behind(&mut heap, Value::cell(cell), lit);
-        assert_eq!(put, Some(How::Not));
-        assert_eq!(heap.data(cell), full);
+        if words <= 252 {
+            assert_eq!(put, Some(How::Not));
+            assert_eq!(heap.data(cell), full);
+        } else {
+            // Its box is made as long as the next power of two.
+            let len = (words + 2).next_power_of_two();
+            assert_eq!((put, heap.data(cell).len()), (Some(How::Appended), len));
+            want.push(b'x');
+            assert!(heap.string_is(cell, &want) && audit(&heap, cell), "{words}");
+        }
     }
+}
+
+/// A string in a box that is made longer again and again is what a new string of those bytes
+/// is, to whatever compares, hashes and audits it, and its box is made longer a few times.
+#[test]
+fn a_string_in_a_box_is_made_longer_a_few_times() {
+    for len in [1usize, 3, 8, 9, 63, 64, 65, 1000] {
+        let more = "abcdefghij".repeat(100)[..len].to_string();
+        let (mut heap, lit) = spoiled(&more);
+        let mut want = "-".repeat(2017);
+        let cell = heap.string(want.as_bytes()).expect("room");
+        let v = Value::cell(cell);
+        let mut lengths = vec![heap.data(cell).len()];
+        let mut times = 0;
+        while want.len() < 40_000 {
+            assert_eq!(put_behind(&mut heap, v, lit), Some(How::Appended));
+            want += &more;
+            times += 1;
+            let now = heap.data(cell).len();
+            if Some(&now) != lengths.last() {
+                lengths.push(now);
+            }
+            assert!(now <= 2 * (1 + want.len().div_ceil(8)));
+        }
+        assert_eq!(lengths[0], 254);
+        // More than a few bytes pass over 256.
+        let doubled = [256, 512, 1024, 2048, 4096, 8192];
+        assert!(lengths[1..].iter().all(|n| doubled.contains(n)));
+        assert_eq!(lengths.len(), if len < 10 { 7 } else { 6 }, "{lengths:?}");
+        assert_eq!(heap.grown(), times);
+        assert_eq!(heap.audit(std::iter::once(v)), Ok(()));
+        let fresh = heap.string(want.as_bytes()).expect("room");
+        assert_eq!(of_cell(&heap, cell), of_cell(&heap, fresh));
+        let hash = |v| crate::hash::hash(&heap, v);
+        assert_eq!(hash(v), hash(Value::cell(fresh)));
+        // What is left of the box goes when the cell does.
+        for cell in [cell, fresh] {
+            heap.release(cell).expect("live");
+        }
+        assert_eq!((heap.live(), heap.words_used()), (0, heap.words_carved()));
+    }
+}
+
+/// Where the heap has no room for a longer box, nothing has changed. A box that has room already
+/// is asked for none.
+#[test]
+fn an_append_with_no_room_for_a_longer_box_changes_nothing() {
+    let (mut heap, lit) = spoiled("and more");
+    let cell = heap.string(&[b'a'; 3000]).expect("room");
+    let v = Value::cell(cell);
+    let before = heap.data(cell).to_vec();
+    let used = heap.words_used();
+    // 376 words are to be 512.
+    heap.limit_to(used + 135);
+    assert_eq!(put_behind(&mut heap, v, lit), Some(How::Not));
+    let sole = sole_in_box(&heap, &given(v)).expect("alone in a box");
+    let filled = sole.extend(&mut heap, 3001, |_, _, _| panic!("there is no room"));
+    assert_eq!(filled, Ok(false));
+    assert_eq!((heap.data(cell), heap.words_used()), (&before[..], used));
+    assert_eq!(heap.grown(), 0);
+    heap.limit_to(used + 136);
+    assert_eq!(put_behind(&mut heap, v, lit), Some(How::Appended));
+    assert_eq!(
+        (heap.data(cell).len(), heap.words_used()),
+        (512, used + 136)
+    );
+    heap.limit_to(0);
+    assert_eq!(put_behind(&mut heap, v, lit), Some(How::Appended));
+    let want = "a".repeat(3000) + "and moreand more";
+    assert!(heap.string_is(cell, want.as_bytes()));
+}
+
+/// Only a string in a box with one holder is one that several parts go behind.
+#[test]
+fn nothing_but_a_string_alone_in_a_box_is_sole_there() {
+    let (mut heap, lit) = spoiled("ab");
+    let bits = Value::cell(heap.owner(300, 0));
+    let tuple = heap.make(Kind::Tuple, &[Value::NIL.bits(); 300]);
+    for v in [lit, Value::NIL, bits, Value::cell(tuple.expect("room"))] {
+        assert!(sole_in_box(&heap, &given(v)).is_none(), "{v:?}");
+    }
+    for (len, in_box) in [
+        (0, false),
+        (100, false),
+        (2016, false),
+        (2017, true),
+        (9000, true),
+    ] {
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        let v = Value::cell(cell);
+        assert_eq!(sole_in_box(&heap, &given(v)).is_some(), in_box, "{len}");
+        heap.share(cell).expect("live");
+        assert!(sole_in_box(&heap, &given(v)).is_none());
+        heap.release(cell).expect("live");
+        assert_eq!(sole_in_box(&heap, &given(v)).is_some(), in_box, "{len}");
+        heap.release(cell).expect("live");
+        assert!(sole_in_box(&heap, &given(v)).is_none());
+    }
+    // One in the arena is made no longer.
+    let cell = heap.string(b"ab").expect("room");
+    let sole = sole(&heap, &given(Value::cell(cell))).expect("alone");
+    let filled = sole.extend(&mut heap, 3, |_, _, _| panic!("it is in no box"));
+    assert_eq!(filled, Ok(false));
+    assert!(heap.string_is(cell, b"ab"));
+}
+
+/// A string that is not filled as it was counted is a fault, and has the bytes it had.
+#[test]
+fn a_string_in_a_box_that_is_not_filled_is_refused() {
+    let (mut heap, _) = spoiled("x");
+    let cell = heap.string(&[b'a'; 3000]).expect("room");
+    for end in [None, Some(3000), Some(3009), Some(3011)] {
+        let sole = sole_in_box(&heap, &given(Value::cell(cell))).expect("alone in a box");
+        let filled = sole.extend(&mut heap, 3010, |_, to, at| {
+            assert_eq!((to, at), (cell, 3000));
+            end
+        });
+        assert_eq!(filled, Err(Fault::DeadCell));
+        assert!(heap.string_is(cell, &[b'a'; 3000]) && audit(&heap, cell));
+    }
+    assert_eq!(heap.grown(), 0);
 }
 
 /// Only a string in a cell with one holder may be written to. What else has the layout of one
@@ -829,6 +963,15 @@ fn an_append_of_what_is_no_string_changes_nothing() {
         let sole = sole(&heap, &given(first)).expect("alone");
         assert!(!sole.append(&mut heap, v), "{v:?}");
         assert!(heap.string_is(cell, b"ab") && audit(&heap, cell));
+    }
+    // Nor does itself, which only a fault of the loader's would bring about, and no box is made
+    // longer for it.
+    for len in [2, 3000] {
+        let cell = heap.string(&vec![b'a'; len]).expect("room");
+        let before = heap.data(cell).to_vec();
+        let sole = sole(&heap, &given(Value::cell(cell))).expect("alone");
+        assert!(!sole.append(&mut heap, Value::cell(cell)));
+        assert_eq!(heap.data(cell), before);
     }
     // Nor does one with no bytes, which is there as it is.
     let empty = Value::cell(heap.string(b"").expect("room"));

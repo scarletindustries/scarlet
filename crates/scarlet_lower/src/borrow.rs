@@ -14,6 +14,10 @@
 //! out of it is lent with it where nothing keeps that either, and has a reference of its own
 //! otherwise. An Int is never lent, because a small one has no reference to give up.
 //!
+//! A join keeps its first part so that the others may go behind that in its cell. What is lent is
+//! held by someone else too, so nothing could go behind it there, and a join of it makes a new cell
+//! whether it is lent or not. So a join only looks at its parts here.
+//!
 //! A walk that reads many parts of each cell at once is not lent the cells, because a cell that the
 //! frame holds it takes apart with one instruction.
 //!
@@ -24,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::rty::{Prim, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
 
@@ -206,6 +211,15 @@ impl<'f> Walk<'_, 'f> {
             }
             Atom::Call { callee, args } => self.call(*callee, args),
             Atom::Load(Load::Capture(_) | Load::SelfClosure) => self.out.closure = true,
+            // A join only looks at what is lent to it.
+            Atom::PrimOp {
+                op: PrimOp::StringConcat | PrimOp::StringConcatMany | PrimOp::BinaryConcatMany,
+                ..
+            }
+            | Atom::Intrinsic {
+                intrinsic: Intrinsic::BinaryAppend,
+                ..
+            } => {}
             Atom::Load(Load::Global(_))
             | Atom::Local(_)
             | Atom::Const(_)

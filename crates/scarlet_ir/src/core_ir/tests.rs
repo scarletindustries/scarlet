@@ -497,14 +497,14 @@ fn an_operand_prints_its_mark_where_it_says_something() {
     assert_eq!(prim(PrimOp::MakeTuple, mixed()), "MakeTuple(copy %0, %1)");
     let looks = vec![lend(0), give(0)];
     assert_eq!(prim(PrimOp::IntMul, looks), "IntMul(%0, give %0)");
-    // The first of two strings is kept, and a longer join only looks.
+    // The first of a join is kept.
     let joined = || vec![give(0), give(1)];
     assert_eq!(
         prim(PrimOp::StringConcat, joined()),
         "StringConcat(%0, give %1)"
     );
     let many = prim(PrimOp::StringConcatMany, joined());
-    assert_eq!(many, "StringConcatMany(give %0, give %1)");
+    assert_eq!(many, "StringConcatMany(%0, give %1)");
     let set = Atom::Intrinsic {
         intrinsic: Intrinsic::MapDelete,
         args: vec![copy(0), give(1)],

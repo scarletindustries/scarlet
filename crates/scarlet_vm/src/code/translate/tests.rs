@@ -212,7 +212,7 @@ fn joins(code: &Code, name: &str) -> Vec<(usize, bool)> {
 }
 
 /// A join of two strings takes the first when nothing reads it again and it is no literal.
-/// A longer one takes nothing, and neither does one of a number.
+/// One whose first is a number takes nothing.
 #[test]
 fn the_loader_hands_a_join_its_first_string() {
     let code = code(
@@ -241,8 +241,15 @@ fn the_loader_hands_a_join_its_first_string() {
          \tif c { a } else { b }\n\
          }\n\
          fn three(a String, b String) String { a + \"x\" + b }\n\
-         fn eight(a String, b String) String { a + b + a + b + \"x\" + b + a + b }\n\
+         fn eight(a String, b String) String { a + b + b + b + \"x\" + b + b + b }\n\
+         fn nine(a String, b String) String { a + b + b + b + \"x\" + b + b + b + b }\n\
+         fn numbers(a String, n Int) String { \"${a},${n},${n};\" }\n\
+         fn again(a String, b String) String { a + b + a }\n\
          fn literal(b String) String { \"x\" + b }\n\
+         fn literal_of_three(b String) String { \"x${b}y\" }\n\
+         fn number_of_three(a String, n Int) String { \"${n},${a}\" }\n\
+         fn float_first(a String, f Float) String { \"${f}${a}\" }\n\
+         fn same_of_three(a String) String { a + \",\" + a }\n\
          fn named_literal(b String) String {\n\
          \tx = \"x\"\n\
          \tx + b\n\
@@ -276,19 +283,27 @@ fn the_loader_hands_a_join_its_first_string() {
         ".matched",
         // It is read by the closure, which has a reference of its own by then.
         ".captured",
+        ".number",
+        ".float",
     ] {
         assert_eq!(joins(&code, name)[0], (2, true), "{name}");
     }
     assert_eq!(joins(&code, ".chained"), [(2, true), (2, true), (2, false)]);
+    for (name, parts) in [(".three", 3), (".eight", 8), (".numbers", 6)] {
+        assert_eq!(joins(&code, name), [(parts, true)], "{name}");
+    }
+    // An instruction has room for eight.
+    assert_eq!(joins(&code, ".nine"), []);
     for (name, parts) in [
         (".one_way", 2),
-        (".three", 3),
-        (".eight", 8),
         (".literal", 2),
+        (".literal_of_three", 3),
         (".named_literal", 2),
-        (".number", 2),
-        (".float", 2),
         (".number_first", 2),
+        (".number_of_three", 3),
+        (".float_first", 2),
+        (".same_of_three", 3),
+        (".again", 3),
         (".same", 2),
         (".kept", 2),
         (".captured_after", 2),
@@ -299,7 +314,7 @@ fn the_loader_hands_a_join_its_first_string() {
 }
 
 /// An append of two binaries takes the first when nothing reads it again and it is no
-/// literal. A binary that is spelt of three parts takes nothing.
+/// literal. So does a binary that is spelt of more, unless the first is the bits of an Int.
 #[test]
 fn the_loader_hands_an_append_its_first_binary() {
     let code = code(
@@ -336,6 +351,11 @@ fn the_loader_hands_an_append_its_first_binary() {
          \t}\n\
          }\n\
          fn three(a Binary, n Int) Binary { <<a:binary, n:8, n:8>> }\n\
+         fn eight(a Binary, n Int) Binary { <<a:binary, n:8, n:8, n:8, n:8, n:8, n:8, n:8>> }\n\
+         fn nine(a Binary, n Int) Binary { <<a:binary, n:8, n:8, n:8, n:8, n:8, n:8, n:8, n:8>> }\n\
+         fn three_ints(n Int) Binary { <<n:8, n:16, n:24>> }\n\
+         fn same_of_three(a Binary, n Int) Binary { <<a:binary, n:8, a:binary>> }\n\
+         fn literal_of_three(a Binary, n Int) Binary { <<1, n:8, a:binary>> }\n\
          fn one(a Binary) Binary { <<a:binary>> }\n\
          pub fn main() { Nil }\n",
     );
@@ -352,7 +372,7 @@ fn the_loader_hands_an_append_its_first_binary() {
         all.iter().filter_map(append).collect()
     };
     for name in [
-        ".two", ".spelt", ".ints", ".turn", ".matched",
+        ".two", ".spelt", ".ints", ".turn", ".matched", ".three", ".eight",
         // The cell is taken. Its slice holds it too, so that is seen when it runs.
         ".cut",
     ] {
@@ -361,7 +381,15 @@ fn the_loader_hands_an_append_its_first_binary() {
     for name in [".literal", ".named_literal", ".same", ".kept"] {
         assert_eq!(appends(name), [false], "{name}");
     }
-    for name in [".three", ".one", ".value"] {
+    let none = [
+        ".nine",
+        ".three_ints",
+        ".same_of_three",
+        ".literal_of_three",
+        ".one",
+        ".value",
+    ];
+    for name in none {
         assert_eq!(appends(name), [], "{name}");
     }
 }
@@ -1173,7 +1201,7 @@ fn translator<'c>(
         closure: ReadsClosure::Nothing,
         reads,
         numbers: HashMap::new(),
-        literals: HashSet::new(),
+        int_bits: HashSet::new(),
         misses: Vec::new(),
         no_arm: None,
     }

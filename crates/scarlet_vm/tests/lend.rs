@@ -234,6 +234,64 @@ fn what_was_lent_is_changed_in_place_behind_the_call() {
     assert!(lent >= 5, "{lent}");
 }
 
+/// A join of what is lent makes a new string or binary, in the arena and in a box, whatever the
+/// number of its parts and whether it is a parameter or read out of one. What the caller holds is
+/// as it was, and the caller writes to it in place when it holds the last reference.
+#[test]
+fn what_is_lent_is_first_in_a_join() {
+    let src = r#"import scarlet/binary
+import scarlet/internal
+import scarlet/string
+
+type R {
+	R(s String, b Binary)
+}
+
+fn two(s String, n Int) String { if n > 9 { two(s, n - 1) } else { s + "x" } }
+fn three(s String, n Int) String { if n > 9 { three(s, n - 1) } else { "${s}:${n}" } }
+fn field(r R, n Int) String { if n > 9 { field(r, n - 1) } else { "${r.s}/${n}" } }
+fn bin(b Binary, n Int) Binary { if n > 9 { bin(b, n - 1) } else { binary::append(b, <<n:8>>) } }
+fn bins(b Binary, n Int) Binary { if n > 9 { bins(b, n - 1) } else { <<b:binary, n:8, n:3>> } }
+fn of(r R, n Int) Binary { if n > 9 { of(r, n - 1) } else { <<r.b:binary, n:8, n:8>> } }
+fn held(s String, n Int) String {
+	if n > 9 { held(s, n - 1) } else {
+		a = two(s, n)
+		b = three(s, n)
+		before = internal::strings_appended_in_place()
+		c = s + "!" + a
+		grown = internal::strings_appended_in_place() - before
+		"${grown} ${string::length(a)} ${string::length(b)} ${string::length(c)} ${c == a}"
+	}
+}
+fn read(r R, n Int) String {
+	if n > 9 { read(r, n - 1) } else {
+		a = string::length(field(r, n))
+		b = binary::bit_size(of(r, n))
+		c = binary::bit_size(bin(r.b, n))
+		d = binary::bit_size(bins(r.b, n))
+		"${a} ${b} ${c} ${d} ${string::length(r.s)} ${binary::bit_size(r.b)}"
+	}
+}
+fn more(n Int, s String) String { if n == 0 { s } else { more(n - 1, s + "abcde") } }
+pub fn main() {
+	println(held(more(2, ""), 11))
+	println(held(more(600, ""), 11))
+	println(read(R(more(2, ""), binary::from_string(more(2, ""))), 11))
+	println(read(R(more(600, ""), binary::from_string(more(600, ""))), 11))
+}
+"#;
+    let want = "0 11 12 22 False\n\
+         1 3001 3002 6002 False\n\
+         12 96 88 91 10 80\n\
+         3002 24016 24008 24011 3000 24000\n";
+    for src in [src, &apart(src)] {
+        let (out, counts) = run(src).unwrap_or_else(|why| panic!("{why:?}\n{src}"));
+        assert_eq!(out, want, "{src}");
+        // Each of the six is lent what it joins, in both lengths.
+        assert_eq!(counts.lent, 12);
+    }
+}
+
 /// A function used by name and as a value is lent something by name alone.
 #[test]
 fn a_function_value_owns_what_it_is_passed() {

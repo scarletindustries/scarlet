@@ -10,7 +10,7 @@ use std::fmt;
 
 use super::{
     ARENA_CELL_WORDS, Cell, FREED, Heap, Index, Kind, LEAST_WORDS, Make, UNCOUNTED, class, count,
-    freed, held, scan, size, space,
+    freed, grown, held, scan, size, space,
 };
 use crate::array::flat::{self, Wrong};
 use crate::array::{self, Malformed};
@@ -44,8 +44,9 @@ pub(crate) enum AuditFault {
     /// words are in a box. Or it is an array's or a slice's and has not the words
     /// of one, or is a root that does not say what is under it. Or it is a string's, a
     /// big Int's or a binary's and has fewer words than it says that it uses, or more than
-    /// that in a box. Or it is a string's that has no zeros behind its bytes, or a map's that
-    /// does not end with its size. Or it has a size that its kind is never rounded to.
+    /// that in a box which is not as long as one that was made longer. Or it is a string's
+    /// that has no zeros behind its bytes, or a map's that does not end with its size. Or it
+    /// has a size that its kind is never rounded to.
     Misshapen { cell: Index },
     /// A closure's cell does not start with a function.
     NoFunction { cell: Index },
@@ -245,7 +246,12 @@ impl Heap {
                 whole && used(kind, words) <= n
             }
             Some(number) if !self.has_box(number) => return Ok(()),
-            Some(_) => scan(h) == 0 && n >= ARENA_CELL_WORDS && used(kind, words) == n,
+            Some(_) => {
+                let used = used(kind, words);
+                let made_longer =
+                    || matches!(kind, Kind::String | Kind::Binary) && n == grown(used);
+                scan(h) == 0 && n >= ARENA_CELL_WORDS && (used == n || made_longer())
+            }
         };
         let fields = match kind {
             Kind::Ctor => self.ctors.shape(class(h)).map(|(fields, _)| fields),

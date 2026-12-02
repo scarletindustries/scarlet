@@ -6,7 +6,7 @@
 //! last word. [`of`] gives either, and [`of_literal`] gives a literal to what has
 //! one in hand and no value.
 //!
-//! A cell may have more words than its string has bytes for (`rounded` in
+//! A cell may have more words than its string has bytes for (`rounded` and `grown` in
 //! `heap.rs`). Those are spare and may hold anything, so a reader goes by the length
 //! and never by the cell's size. [`Text`] has only the words that the bytes are in.
 //!
@@ -183,6 +183,14 @@ pub(crate) fn sole(heap: &Heap, given: &Given) -> Option<Sole> {
     heap.is_alone(cell, Kind::String).then_some(Sole(cell))
 }
 
+/// [`sole`], when it is in a box.
+#[inline(always)]
+pub(crate) fn sole_in_box(heap: &Heap, given: &Given) -> Option<Sole> {
+    let cell = given.value().as_cell()?;
+    heap.is_alone_in_box(cell, Kind::String)
+        .then_some(Sole(cell))
+}
+
 /// What came of a [`Sole::push`], and of a [`crate::binary::Sole::push`].
 pub(crate) enum Behind<S> {
     Put,
@@ -199,7 +207,10 @@ impl Sole {
     #[inline(always)]
     pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind<Sole> {
         let Some(Text { len, words }) = of(heap, more) else {
-            return Behind::Not;
+            return match heap.is_alone_in_box(self.0, Kind::String) {
+                true => Behind::More(self),
+                false => Behind::Not,
+            };
         };
         let word = match *words {
             [] => return Behind::Put,
@@ -226,20 +237,41 @@ impl Sole {
         Behind::Put
     }
 
-    /// Put the string `more` behind it, when there is room for it, and say whether it is there.
-    /// When it is not, nothing has changed.
+    /// Put the string `more` behind it, when there is room for it or its box can be made longer,
+    /// and say whether it is there. When it is not, nothing that can be read has changed.
     #[inline]
-    pub(crate) fn append(self, heap: &mut Heap, more: Value) -> bool {
-        let put = is(heap, more).then(|| self.put(heap, more)).flatten();
+    pub(crate) fn append(&self, heap: &mut Heap, more: Value) -> bool {
+        if !is(heap, more) {
+            return false;
+        }
+        let put = match self.put(heap, more) {
+            Some(len) => Some(len),
+            None => self.put_in_more(heap, more),
+        };
         if put.is_some_and(|len| len > 0) {
             heap.count_grown();
         }
         put.is_some()
     }
 
-    /// [`Self::append`], which counts nothing and gives how many bytes are put.
+    /// [`Self::put`], where there is no room yet.
+    #[cold]
+    #[inline(never)]
+    fn put_in_more(&self, heap: &mut Heap, more: Value) -> Option<usize> {
+        if more.as_cell() == Some(self.0) {
+            return None;
+        }
+        let len = of(heap, more)?.len;
+        let end = self.len(heap)?.saturating_add(len);
+        self.make_room(heap, end)
+            .then(|| self.put(heap, more))
+            .flatten()
+    }
+
+    /// [`Self::append`] where there is room, which counts nothing and gives how many bytes are
+    /// put.
     #[inline(always)]
-    fn put(self, heap: &mut Heap, more: Value) -> Option<usize> {
+    fn put(&self, heap: &mut Heap, more: Value) -> Option<usize> {
         let (from, to) = heap.pair(more, self.0)?;
         let text = Text::at(from)?;
         let (now, words) = to.split_first_mut()?;
@@ -253,6 +285,45 @@ impl Sole {
         text.write(to, at)?;
         *to.first_mut()? = end as u64;
         Some(text.len)
+    }
+
+    /// Make it `len` bytes long, when its words are in a box and that has room or can be made
+    /// longer, and say whether it is. `fill` is given its cell and the byte behind it, puts the
+    /// rest there and gives the byte behind that.
+    pub(crate) fn extend(
+        self,
+        heap: &mut Heap,
+        len: usize,
+        fill: impl FnOnce(&mut Heap, Cell, usize) -> Option<usize>,
+    ) -> Result<bool, Fault> {
+        let at = self.len(heap).ok_or(Fault::DeadCell)?;
+        if !self.make_room(heap, len) {
+            return Ok(false);
+        }
+        let words = heap.data_mut(self.0).get_mut(1..).unwrap_or_default();
+        // The word that it ends in now has zeros behind it already.
+        let new = words.get_mut(at.div_ceil(8)..len.div_ceil(8));
+        if let Some(last) = new.and_then(<[u64]>::last_mut) {
+            *last = 0;
+        }
+        match (fill(heap, self.0, at), heap.data_mut(self.0).first_mut()) {
+            (Some(end), Some(now)) if end == len => *now = end as u64,
+            (Some(_) | None, _) => return Err(Fault::DeadCell),
+        }
+        if len > at {
+            heap.count_grown();
+        }
+        Ok(true)
+    }
+
+    /// How many bytes it has.
+    pub(crate) fn len(&self, heap: &Heap) -> Option<usize> {
+        heap.data(self.0).first().map(|len| to_usize(*len))
+    }
+
+    /// Make room for it to have `len` bytes, when it is in a box, and say whether it has.
+    fn make_room(&self, heap: &mut Heap, len: usize) -> bool {
+        heap.make_room(self.0, len.div_ceil(8).saturating_add(1))
     }
 }
 

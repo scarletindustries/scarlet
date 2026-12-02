@@ -1,0 +1,115 @@
+// String building: makes texts and binaries of 100 to 200 KB by putting parts on
+// the end, a byte, a word, a number and a thousand bytes at a time. It stresses
+// appends to what nothing else holds. Written for this suite.
+
+import scarlet/binary
+import scarlet/string
+
+const rounds = 20
+
+const letters = 100000
+
+const words = 20000
+
+const numbers = 20000
+
+const blocks = 200
+
+const block_size = 1000
+
+const bytes = 100000
+
+const frames = 10000
+
+const alphabet = ["a", "e", "i", "l", "n", "o", "r", "s", "t", "\n"]
+
+const vocabulary = ["amber", "birch", "cedar", "delta", "ember", "flint", "grove", "heath"]
+
+fn next(seed Int) Int {
+	{ seed * 1309 + 13849 } % 65536
+}
+
+fn mix(h Int, v Int) Int {
+	{ h * 31 + v } % 1000000007
+}
+
+fn spell(n Int, seed Int, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		spell(n - 1, next(seed), acc + { alphabet[seed % 10] or "" })
+	}
+}
+
+fn list(n Int, seed Int, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		list(n - 1, next(seed), acc + "," + { vocabulary[seed % 8] or "" })
+	}
+}
+
+fn count(n Int, seed Int, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		count(n - 1, next(seed), "${acc}${seed};")
+	}
+}
+
+fn paste(n Int, block String, acc String) String {
+	if n == 0 {
+		acc
+	} else {
+		paste(n - 1, block, acc + block)
+	}
+}
+
+fn encode(n Int, seed Int, acc Binary) Binary {
+	if n == 0 {
+		acc
+	} else {
+		encode(n - 1, next(seed), <<acc:binary, seed:8>>)
+	}
+}
+
+fn frame(n Int, payload Binary, acc Binary) Binary {
+	if n == 0 {
+		acc
+	} else {
+		frame(n - 1, payload, <<acc:binary, n:16, payload:binary>>)
+	}
+}
+
+// Reads every 97th byte and the length.
+fn check(b Binary, i Int, h Int) Int {
+	if i >= binary::byte_size(b) {
+		mix(h, binary::byte_size(b))
+	} else {
+		check(b, i + 97, mix(h, binary::byte_at(b, i)))
+	}
+}
+
+fn check_text(h Int, text String) Int {
+	check(binary::from_string(text), 0, h)
+}
+
+fn run(n Int, seed Int, h Int) Int {
+	if n == 0 {
+		h
+	} else {
+		block = spell(block_size, seed, "")
+		payload = binary::from_string(vocabulary[seed % 8] or "")
+		h1 = check_text(h, spell(letters, seed, ""))
+		h2 = check_text(h1, list(words, seed, ""))
+		h3 = check_text(h2, count(numbers, seed, ""))
+		h4 = check_text(h3, paste(blocks, block, ""))
+		h5 = check(encode(bytes, seed, <<>>), 0, h4)
+		h6 = check(frame(frames, payload, <<>>), 0, h5)
+		run(n - 1, next(seed), h6)
+	}
+}
+
+pub fn main() {
+	println(run(rounds, 42, 7))
+}

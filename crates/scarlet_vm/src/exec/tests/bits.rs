@@ -332,8 +332,8 @@ fn a_first_that_is_no_owner_is_not_written_to() {
 }
 
 /// A part of more than a word goes behind the first too, when that has room for it, and so
-/// does one behind a binary in a box. At the end of the arena's longest cell there is a new
-/// one.
+/// does any part behind a binary in a box, which is made longer. At the end of the arena's
+/// longest cell there is a new one.
 #[test]
 fn a_long_append_is_in_place_while_there_is_room() {
     // A cell of 560 bits has room for 640, and one of 11,200 for 12,160.
@@ -348,10 +348,11 @@ fn a_long_append_is_in_place_while_there_is_room() {
         (16_127, 1, true),
         (16_128, 1, false),
         (16_129, 63, true),
-        (16_129, 64, false),
+        (16_129, 64, true),
         (24_008, 56, true),
-        (24_000, 1, false),
-        (24_000, 20_000, false),
+        (24_000, 1, true),
+        (24_000, 20_000, true),
+        (24_000, 0, true),
     ] {
         for dst in [0, 1, 2] {
             let [a, b] = [len, part].map(|n: u64| text(n.div_ceil(8) as usize));
@@ -371,8 +372,121 @@ fn a_long_append_is_in_place_while_there_is_room() {
     }
 }
 
-/// An append that the heap has no room for has made and taken nothing. One that needs no room
-/// is still made.
+/// An append of `regs` in `dst` that takes the first, of any number.
+fn taking_many(dst: u8, regs: &[u8]) -> Ins<Reg> {
+    let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
+    append(dst, Joins::taking(&regs).expect("a few"))
+}
+
+/// Several parts go behind a binary in a box and behind no other, wherever the result goes.
+/// Those that a binary looks at are joined as they were.
+#[test]
+fn several_parts_go_behind_a_binary_in_a_box() {
+    let lit = [true, false, true];
+    for (len, in_box) in [
+        (0u64, false),
+        (3, false),
+        (4000, false),
+        (16_128, false),
+        (16_129, true),
+        (16_192, true),
+        (40_001, true),
+    ] {
+        for dst in [0, 1, 2] {
+            let mut want = first_bits(&text(len.div_ceil(8) as usize), len);
+            want.extend([lit, lit, lit].concat());
+            let body = vec![
+                constant(1, literal()),
+                constant(2, literal()),
+                taking_many(dst, &[0, 1, 2, 1]),
+                ret(dst),
+            ];
+            let made = if in_box { 1 } else { 2 };
+            over(len, audited(body), |m, got| ends_as(m, got, &want, made));
+            let looks = Joins::looking(&[r(0), r(1), r(1), r(1)]).expect("a few");
+            let body = vec![constant(1, literal()), append(2, looks), drop_of(0), ret(2)];
+            over(len, audited(body), |m, got| ends_as(m, got, &want, 2));
+        }
+    }
+}
+
+/// A binary in a box that something else holds, a slice among others, is left as it was.
+#[test]
+fn a_first_in_a_box_with_two_holders_is_not_written_to() {
+    let bits = first_bits(&text(3000), 24_000);
+    for parts in [&[0u8, 1][..], &[0, 1, 1], &[0, 3], &[0, 1, 3]] {
+        for kept in [false, true] {
+            let body = vec![
+                constant(1, literal()),
+                mv(3, 0, false),
+                taking_many(2, parts),
+                drop_of(if kept { 2 } else { 3 }),
+                ret(if kept { 3 } else { 2 }),
+            ];
+            let mut want = bits.clone();
+            for part in &parts[1..] {
+                match part {
+                    _ if kept => {}
+                    1 => want.extend([true, false, true]),
+                    _ => want.extend(&bits),
+                }
+            }
+            over(24_000, audited(body), |m, got| ends_as(m, got, &want, 2));
+        }
+        let view = Ins::Bits {
+            dst: Dst(r(3)).into(),
+            op: BitsOp::View,
+            args: Joins::looking(&[r(0), r(1), r(2)]).expect("three"),
+        };
+        let body = vec![
+            int(1, 8),
+            int(2, 16),
+            view,
+            constant(1, literal()),
+            taking_many(2, parts),
+            drop_of(3),
+            ret(2),
+        ];
+        let mut want = bits.clone();
+        for part in &parts[1..] {
+            match part {
+                1 => want.extend([true, false, true]),
+                _ => want.extend_from_slice(&bits[8..24]),
+            }
+        }
+        over(24_000, audited(body), |m, got| ends_as(m, got, &want, 3));
+    }
+}
+
+/// A part that is no binary stops the run, and the binary in a box is as it was.
+#[test]
+fn a_part_that_is_no_binary_behind_a_box_stops_the_run() {
+    let (_, [string, _, _]) = literals();
+    let string = Value::frozen(string);
+    for regs in [&[0u8, 1, 2][..], &[0, 2, 1], &[0, 2, 2, 1]] {
+        let body = vec![
+            constant(1, string),
+            constant(2, literal()),
+            taking_many(0, regs),
+            ret(0),
+        ];
+        over(24_000, body, |m, got| {
+            let stop = Stop::broken(Broken::NotBinary(string.view()));
+            assert_eq!(got.err(), Some(stop));
+            assert_eq!(m.rest.heap.made(), 1);
+            let held = m.stack.iter().find(|v| v.as_cell().is_some());
+            let held = *held.expect("the frame holds its part");
+            let b = binary::bits(&m.rest.heap, held).expect("a binary");
+            let bytes = binary::bytes(&m.rest.heap, b);
+            assert_eq!(first_bits(&bytes, b.len), first_bits(&text(3000), 24_000));
+            let cell = held.as_cell().expect("a cell");
+            assert_eq!(m.rest.heap.held_by(cell), Some(1));
+        });
+    }
+}
+
+/// An append that the heap has no room for has made and taken nothing, and has made no box
+/// longer. One that needs no room is still made.
 #[test]
 fn an_append_with_no_room_leaves_its_first() {
     let given = |len: u64| {
@@ -384,8 +498,14 @@ fn an_append_with_no_room_leaves_its_first() {
         }
     };
     for dst in [0, 1] {
-        for len in [62, 512, 16_128, 24_000] {
-            let body = vec![constant(2, literal()), taking(dst, [0, 2]), ret(dst)];
+        for (len, regs) in [
+            (62, &[0u8, 2][..]),
+            (512, &[0, 2]),
+            (16_128, &[0, 2]),
+            (24_000, &[0, 2]),
+            (24_000, &[0, 2, 2]),
+        ] {
+            let body = vec![constant(2, literal()), taking_many(dst, regs), ret(dst)];
             after_given(5, body, given(len), |m, got| {
                 assert_eq!(got.err(), Some(Stop::HeapFull));
                 assert_eq!((m.rest.heap.made(), m.rest.heap.live()), (1, 1));
