@@ -74,7 +74,7 @@ pub enum Wrong {
     JoinTwice(JoinId),
     /// A jump to it has other arguments than it takes.
     JumpArgs(JoinId),
-    /// It is taken apart as what no case says it is, or into fields it has not.
+    /// It is taken apart as what no case and not its type says it is, or into fields it has not.
     Opened(LocalId, VariantRef),
     /// It has no such part.
     NoPart(LocalId, u16),
@@ -792,7 +792,11 @@ impl<'p> Checker<'p> {
     }
 
     fn open(&mut self, cell: LocalId, variant: VariantRef, fields: &[(u16, CoreBind)]) -> R<()> {
-        let known = self.known(cell) == Some(variant);
+        let known = match self.known(cell) {
+            Some(said) => Some(said),
+            None => self.only(cell)?,
+        };
+        let known = known == Some(variant);
         let in_order = fields.is_sorted_by(|(a, _), (b, _)| a < b);
         let last = fields.last().map(|(field, _)| usize::from(*field));
         let all = self.fields(variant);
@@ -833,6 +837,19 @@ impl<'p> Checker<'p> {
             }),
             Says::OneOf(..) | Says::NoneOf(..) => None,
         })
+    }
+
+    /// The constructor that `l` is, when its type has no other.
+    fn only(&self, l: LocalId) -> R<Option<VariantRef>> {
+        let Some(ty) = self.local(l).ty else {
+            return Ok(None);
+        };
+        let of = self.program.pool.con_id(ty)?;
+        let only = of.filter(|id| self.sizes.get(id).is_some_and(|sizes| sizes.all == 1));
+        Ok(only.map(|type_id| VariantRef {
+            type_id,
+            variant_idx: 0,
+        }))
     }
 
     fn switch(

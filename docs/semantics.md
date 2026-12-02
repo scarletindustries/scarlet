@@ -106,7 +106,7 @@ A `match` on `xs[i]`, on a slice, on `array::set` or on `map::get`, or an `or` a
 
 When every variant holds `x` in the same slot, `s.x` is one read. When they don't, the compiler writes the `match` a person would, one arm per variant.
 
-**Built: a record update runs in the order written, and gives the old record up as soon as it has read it.** The base and the fields you name run in the order they are written, so `C(y: f(), ..g())` calls `f` and then `g`. The fields the update keeps are read as soon as the base has run, before any field written after it. So the old record's last use is that read, or the last field written after the base that reads it, and it is given up there and not when the new record is made. In `State(..s, v: array::put(s.v, i, x))` the read of `s.v` is the last use of `s`, so `s` is given up before the write. When nothing else holds that record, the write finds the array with one holder and changes it in place, and a `map::set` on a map the record held does the same. A base with nothing to run counts as written first, so it does not matter where its spread is written. That is a name, or a field or tuple element read off one: `..s`, `..o.inner`, `..t.0`.
+**Built: a record update runs in the order written, and gives the old record up as soon as it has read it.** The base and the fields you name run in the order they are written, so `C(y: f(), ..g())` calls `f` and then `g`. The fields the update keeps are read as soon as the base has run, before any field written after it. So the old record's last use is that read, or the last field written after the base that reads it (but for a plain read that is made earlier, below), and it is given up there and not when the new record is made. In `State(..s, v: array::put(s.v, i, x))` the read of `s.v` is the last use of `s`, so `s` is given up before the write. When nothing else holds that record, the write finds the array with one holder and changes it in place, and a `map::set` on a map the record held does the same. A base with nothing to run counts as written first, so it does not matter where its spread is written. That is a name, or a field or tuple element read off one: `..s`, `..o.inner`, `..t.0`.
 
 Where nobody can tell the difference, the compiler holds the old record until the new fields are computed and writes them into it, when nothing else holds it (`scarlet_lower/src/update.rs`). Nobody can when each field that is set holds only numbers, or a value with no fields, because then nothing that can be written in place or closed is held for longer. And nobody can when computing the new fields is a few steps however large the values are: constants, names, field reads, Float arithmetic, and constructors, tuples, arrays and choices made of those. An Int may be big, so its arithmetic is not one of them. `Held(..h, conn: None)` closes the old connection as it makes the new record.
 
@@ -114,7 +114,16 @@ A program can see the old record being given up in one case, which is when it he
 
 It is the same wherever the update is, in a branch of an `if` or `match` too.
 
-Some spellings still copy. A field written after the write that reads the base, as `count: s.count + 1` does, keeps the base until then, so put such a field before the write. A base that has to run and is written after the write, as in `State(v: array::put(s.v, i, x), ..f(s))`, runs after it, so the write finds `s` still held. Those two are the order you wrote.
+A field written after the write may read the base, as `count: s.count + 1` does. Where nobody can tell, the compiler makes that read in front of the write, with those of the fields that are kept, and gives the old record up there (`Counter::gather` in `scarlet_lower/src/rc.rs`). Nobody can when the record's type says that it holds no handle, no function and no value of a type variable, which it might be closing.
+
+It does so for a plain read of a field, wherever in the new field's value that is: in a sum, or as an argument. It moves one such read, or up to three in a function that makes no call but in tail position (a call that is inlined is none). A read of a field that is kept as well is the same read and does not count. Some spellings still copy, and there a field that reads the base belongs in front of the write:
+
+- The record's type may hold a handle, a function or a value of a type variable.
+- More reads than that stand behind the write, or the function is very long (more than 200 values).
+- The read is in a branch of an `if` or a `match`, or behind `&&` or `||`, where it may not run.
+- The record itself is handed on, as in `count: next(s)`, to a function that is not inlined.
+
+A base that has to run and is written after the write, as in `State(v: array::put(s.v, i, x), ..f(s))`, runs after it, so the write finds `s` still held. All of those are the order you wrote.
 
 The old compiler accepted any spread whose base had the same type, and the old VM read the fields by position, so `Circle(..square, r: 1)` could fill a Circle's `x` with the Square's `side`. And `s.x` was refused when the variants held `x` in different slots.
 

@@ -20,8 +20,7 @@ fn main.step(%0:t0) -> :t1
       else
         drop %2
         jump j2()
-    let %15:t1 = Field(0)(%0)
-    let %16:t1 = Field(1)(give %0)
+    open %0 10.0(0: %15:t1, 1: %16:t1)
     jump j3(%15, %16)
   let %21:t1 = c2
   let %22:t1 = IntMul(give %24, give %21)

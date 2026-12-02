@@ -644,6 +644,54 @@ fn a_record_update_is_one_beside_a_branch_and_in_one() {
     assert_eq!(updates(&f("p.n + p.m")), 1);
 }
 
+/// A field that is read behind a call is read in front of it, and the record ends there, where its
+/// type can hold no handle. A value of a type variable, a function and what the host makes may be
+/// one, however deep in the record.
+#[test]
+fn a_read_behind_a_call_is_moved_where_no_handle_can_be_closed() {
+    let first = |param: &str, record: &str| {
+        let core = f_of(&format!(
+            "import scarlet/map\nimport scarlet/net/socket\n\
+             type Deep {{\n\tNone_\n\tDeep(of Array(Deep), s Option(socket::Socket))\n}}\n\
+             type Tree {{\n\tLeaf\n\tTree(of Array(Tree), m map::Map(String, (Int, Float)))\n}}\n\
+             type P{param} {{\n\tn Int\n\to Int\n\tx {record}\n}}\n\
+             fn f(p P{param}, i Int) P{param} {{\n\
+             \tif i > 3 {{ f(p, i - 1) }} else {{ P(o: g(p.n), n: 1, x: p.x) }}\n}}\n\
+             fn g(i Int) Int {{ if i > 3 {{ g(i - 1) }} else {{ i }} }}\n\
+             pub fn main() {{ println(g(1)) }}\n"
+        ));
+        let call = core.find("= call fn#").expect("a call");
+        let quiet = core.find("open %0").is_some_and(|at| at < call);
+        let ends = ["(give %0)", "open %0"].map(|end| core.rfind(end));
+        let loud = ends.into_iter().flatten().any(|at| at > call);
+        assert_ne!(quiet, loud, "{record}:\n{core}");
+        quiet
+    };
+    let plain = [
+        "Int",
+        "String",
+        "Array(Binary)",
+        "Option(Float)",
+        "Tree",
+        "(Tree, Bool)",
+    ];
+    for record in plain {
+        assert!(first("", record), "{record}");
+    }
+    let loud = [
+        "fn(Int) Int",
+        "Option(socket::Socket)",
+        "Array(Deep)",
+        "(Int, Deep)",
+        "map::Map(Int, socket::Socket)",
+    ];
+    for record in loud {
+        assert!(!first("", record), "{record}");
+    }
+    assert!(!first("(a)", "a"));
+    assert!(!first("(a)", "Array(a)"));
+}
+
 /// A base that is only a name has nothing to run, so where its `..s` is
 /// written changes nothing: all three spellings lower to the same code.
 #[test]
@@ -671,8 +719,8 @@ fn record_update_of_a_name_lowers_the_same_wherever_the_spread_is() {
             .unwrap_or_else(|| panic!("no `{what}` in:\n{first}"))
     };
     assert!(
-        at("Field(2)") < at("Field(0)(give %0)") && at("Field(0)") < at("ArrayAppend(%"),
-        "the kept field is read first, and the record ends before the append:\n{first}"
+        first.contains("open %0 10.0(0: ") && at(", 2: ") < at("ArrayAppend(%"),
+        "the kept field is read with the array, and the record ends before the append:\n{first}"
     );
 }
 
@@ -974,7 +1022,7 @@ fn g(l L) Int {\n\
 /// How many locals of a function end in its text: the scrutinee, where it is read last, and
 /// what is read out of it, which a call is given.
 fn ends(body: &str) -> usize {
-    let given = body.matches("(give %0)").count();
+    let given = body.matches("(give %0)").count() + body.matches("open %0").count();
     given + body.matches("call fn#0(%").count()
 }
 

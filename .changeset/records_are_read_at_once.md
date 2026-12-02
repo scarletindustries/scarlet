@@ -1,0 +1,7 @@
+---
+default: patch
+---
+
+Where the fields that a function reads of a record are its last use, and they are at least half of the record's (and nine or more of one with more than eight), they are read and the record is given up by one instruction, as a `match` does it. And a plain read of a field that stands behind a write, as `n: s.n + 1` does in `State(..s, v: array::put(s.v, i, x), n: s.n + 1)`, is made in front of it, so the record is given up before the write and the array is written in place. That spelling copied the array, and no longer has to be written the other way round. One such read is moved, or up to three in a function that makes no call but in tail position. A read in a branch, and the record handed whole to a function that is not inlined, still keep it. Both are done only where the record's type can hold no handle, no function and no value of a type variable, so handles close when they did and in the order they did, and what is printed, the order things run in and where a program stops are as they were. The array in such a record of four fields is written for 316 machine instructions a turn instead of 946, and for 402 instead of 1,548 when it has 40 elements.
+
+bounce runs 21.0% fewer machine instructions, permute 18.3%, richards 9.7%, storage 7.3% and queens 0.7%. No benchmark runs more and none makes more cells. Reading half of the fields of a record that something else holds takes up to 6% more, and reading the same of one that nothing else holds 15% less. Compiling and loading takes 0.3% more.

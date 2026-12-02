@@ -39,6 +39,7 @@ use crate::immediates::Immediates;
 use crate::inline::{Cloned, Code, Host, Parts, Passes};
 use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
+use crate::quiet::Quiet;
 use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::Shape;
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
@@ -890,15 +891,10 @@ struct Finished {
 
 impl Finished {
     /// `rc` of it.
-    fn counted(
-        self,
-        pool: &ResolvedPool,
-        shapes: &Shapes,
-        calls: rc::Calls<'_>,
-    ) -> Result<LoweredFn, LinkError> {
+    fn counted(self, types: rc::Types<'_>, calls: rc::Calls<'_>) -> Result<LoweredFn, LinkError> {
         let version = calls.this.filter(|this| !this.lent.none());
         let borrows = version.map(|Version { of, lent }| Borrows { of, lent });
-        let core = rc::count(pool, shapes, &self.locals, &self.reached, self.core, calls)?;
+        let core = rc::count(types, &self.locals, &self.reached, self.core, calls)?;
         Ok(LoweredFn {
             module: self.module,
             name: self.name,
@@ -1135,7 +1131,10 @@ pub fn build_program(
         ..
     } = middle;
     let all = fns.len().max(finished.len());
-    let (fns, mut inits) = counted(typed.pool(), &shapes, all, finished, finished_tops)?;
+    let frozen = &typed.frozen;
+    let name = |id| frozen.name(id);
+    let quiet = &mut Quiet::new(&frozen.pool, frozen.defs, &name);
+    let (fns, mut inits) = counted(quiet, &shapes, all, finished, finished_tops)?;
     let mut toplevel = inits.pop().ok_or(InternalLinkError::NoEntryModule)?;
     toplevel.name = "__main__".to_string();
 
@@ -1173,7 +1172,7 @@ pub fn build_program(
 /// Every toplevel with its counts, and the first `all` functions, behind which are the versions of
 /// them that calls lend to.
 fn counted(
-    pool: &ResolvedPool,
+    quiet: &mut Quiet<'_>,
     shapes: &Shapes,
     all: usize,
     mut fns: BTreeMap<FuncIdx, Finished>,
@@ -1182,10 +1181,17 @@ fn counted(
     let no_body = |f| LinkError::from(InternalLinkError::NoBody(f));
     let cores = (0..).map(FuncIdx).take(all);
     let cores = cores.map(|f| fns.get(&f).map(|f| &f.core).ok_or(no_body(f)));
+    let pool = quiet.pool;
     let lending = &mut Lending::new(pool, cores)?;
+    let quiet = &mut |ty| Ok(quiet.is(ty)?);
     let tops = tops.into_iter().map(|top| {
         let this = None;
-        top.counted(pool, shapes, rc::Calls { lending, this })
+        let types = rc::Types {
+            pool,
+            shapes,
+            quiet,
+        };
+        top.counted(types, rc::Calls { lending, this })
     });
     let tops = tops.collect::<Result<_, LinkError>>()?;
     let mut out = TiVec::new();
@@ -1199,7 +1205,12 @@ fn counted(
         };
         let f = f.ok_or(no_body(this.of))?;
         let this = Some(this);
-        out.push(f.counted(pool, shapes, rc::Calls { lending, this })?)
+        let types = rc::Types {
+            pool,
+            shapes,
+            quiet,
+        };
+        out.push(f.counted(types, rc::Calls { lending, this })?)
             .map_err(|_| LinkError::TooMany(Table::Functions))?;
     }
     Ok((out, tops))

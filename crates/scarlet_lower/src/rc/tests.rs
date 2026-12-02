@@ -1,8 +1,8 @@
 use super::*;
 use crate::testkit::ownership::{self, Body};
 use crate::testkit::{
-    FIELDS, bind, bound, count_alone, ctor, field, func, iff, join, jump, local, probe, ret,
-    switch, switch_on, tail_call, variant,
+    FIELDS, bind, bound, count_alone, count_of, ctor, field, func, iff, join, jump, local, probe,
+    ret, switch, switch_on, tail_call, variant,
 };
 use crate::{Callee, CaptureIdx, ConstId, FuncIdx, GlobalSlot, Load};
 use scarlet_ir::TypeId;
@@ -10,6 +10,7 @@ use scarlet_ir::rty::{PrimIds, Repr};
 
 mod changes;
 mod lend;
+mod records;
 mod ways;
 
 use changes::{change, changes};
@@ -89,12 +90,18 @@ fn run(
 
 /// Type 0 is the one that the tests' constructors are of.
 fn shapes() -> Shapes {
-    Shapes::new([(TypeId(0), FIELDS.to_vec())])
+    Shapes::new((0..60).map(|id| (TypeId(id), fields(TypeId(id)))))
 }
 
 fn fields(ty: TypeId) -> Vec<usize> {
     match ty {
         TypeId(0) => FIELDS.to_vec(),
+        TypeId(50) => vec![4],
+        TypeId(51) => vec![8],
+        TypeId(52) => vec![12],
+        TypeId(53) => vec![2, 2],
+        TypeId(54) => vec![9],
+        TypeId(55) => vec![20],
         _ => Vec::new(),
     }
 }
@@ -1649,7 +1656,9 @@ fn what_is_live_around_a_join_is_found_either_way() {
         let mut cx = Counter {
             pool: p,
             shapes: &shapes,
+            quiet: &mut |_| Ok(false),
             locals: &types,
+            gathered: 0,
             reached: &BTreeSet::new(),
             calls: Calls { lending, this },
             lent: BTreeSet::new(),

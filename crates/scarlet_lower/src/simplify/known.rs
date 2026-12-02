@@ -308,10 +308,8 @@ impl<'a> Known<'a> {
         if let Some(is) = self.variant(l) {
             return Ok(is == v);
         }
-        let of = self.around.pool.con_id(ty);
-        let of = of.map_err(InternalLinkError::from)?;
-        let alone = self.around.shapes.of(v.type_id);
-        Ok(of == Some(v.type_id) && alone.is_some_and(|shape| shape.variants() == 1))
+        let only = self.around.shapes.only(self.around.pool, ty);
+        Ok(only.map_err(InternalLinkError::from)? == Some(v))
     }
 
     /// The local that has the part `at` of `l`, without it being read.

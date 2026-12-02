@@ -845,7 +845,7 @@ fn the_listing_shows_every_operand() {
 #[test]
 fn the_listing_shows_a_variant_by_its_number() {
     let src = "type P {\n\tA\n\tB(n Int, t (Int, Int))\n\tC\n}\n\
-               type Q {\n\tQ(a Int, b Int)\n}\n\
+               type Q {\n\tQ(a Int, b Int, c Int)\n}\n\
                fn f(p P) Int {\n\
                \tmatch p {\n\
                \t\tA -> 1\n\
@@ -874,7 +874,7 @@ fn the_listing_shows_a_variant_by_its_number() {
                \t\t_ -> 8\n\
                \t}\n\
                }\n\
-               pub fn main() { println(f(B(1, (2, 3))) + g(Q(1, 2)) + i(C) + j(2)) }\n";
+               pub fn main() { println(f(B(1, (2, 3))) + g(Q(1, 2, 3)) + i(C) + j(2)) }\n";
     let listing = crate::listing(&program(src)).expect("the program loads");
     let text = listing.function(0).expect("f");
     for part in [

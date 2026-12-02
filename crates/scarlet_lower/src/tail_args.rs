@@ -91,7 +91,7 @@ impl<'e> Line<'e> {
 }
 
 /// What `e` reads of the locals bound outside it.
-fn reads(e: &CoreExpr) -> BTreeSet<LocalId> {
+pub(crate) fn reads(e: &CoreExpr) -> BTreeSet<LocalId> {
     let Names { mut read, bound } = names(e);
     // Each local is bound in one place.
     read.retain(|l| !bound.contains(l));

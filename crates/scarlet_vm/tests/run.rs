@@ -1923,9 +1923,10 @@ fn a_write_keeps_every_element_counted() {
 /// name of its own before the update, or taking the record apart with a
 /// `match`. Neither does an update inside an `if` whose value is used.
 ///
-/// One spelling copies the root and the nodes down to the slot at every write,
-/// 24,920 cells with the 5,000 records. That is a rule: an argument written after
-/// the write reads `s`, so `s` has to live past the write.
+/// Nor does an argument written after the write that reads `s`, which is read in front of the
+/// write. One spelling copies the root and the nodes down to the slot at every write, 24,920 cells
+/// with the 5,000 records. There the record holds a function, which may hold a handle, so it has
+/// to live as long as it is written to.
 ///
 /// A record `main` built itself and has no more use for is the callee's once it
 /// is passed, as any other is, and its array is written in place.
@@ -1972,6 +1973,14 @@ fn a_record_update_gives_up_the_record_before_it_runs_the_new_fields() {
          fn later(s State, i Int, n Int) State {\n\
          \tif i == n { s } else { later(State(..s, v: array::put(s.v, i, i * 3), count: s.count + 1), i + 1, n) }\n\
          }\n\
+         type Held {\n\
+         \tv Array(Int)\n\
+         \tcount Int\n\
+         \tcheck fn(Int) Int\n\
+         }\n\
+         fn held(s Held, i Int, n Int) Held {\n\
+         \tif i == n { s } else { held(Held(..s, v: array::put(s.v, i, i * 3), count: s.count + 1), i + 1, n) }\n\
+         }\n\
          fn joined(s State, i Int, n Int) State {\n\
          \tif i == n {\n\
          \t\ts\n\
@@ -2002,6 +2011,12 @@ fn a_record_update_gives_up_the_record_before_it_runs_the_new_fields() {
          \tprintln(cells(named))\n\
          \tprintln(cells(later))\n\
          \tprintln(cells(joined))\n\
+         \tclose = Held(build(5000, []), 0, fn(x) { x })\n\
+         \tmade = internal::cells_made()\n\
+         \tclose = held(close, 0, 5000)\n\
+         \tmade = internal::cells_made() - made\n\
+         \tprintln(sum(close.v, 0) + close.check(close.count))\n\
+         \tprintln(made)\n\
          \tkept = State(build(5000, []), 0, 0)\n\
          \tmade = internal::cells_made()\n\
          \tdone = first(kept, 0, 5000)\n\
@@ -2010,8 +2025,52 @@ fn a_record_update_gives_up_the_record_before_it_runs_the_new_fields() {
          \tprintln(State(..done, check: 1).check)\n\
          }\n",
         "37492500\n5000\n37492500\n5000\n37492500\n5000\n37497500\n5000\n37492500\n5000\n\
-         37497500\n24920\n37492500\n5000\n5000\n37492500\n1\n",
+         37497500\n5000\n37492500\n5000\n37497500\n24920\n5000\n37492500\n1\n",
     );
+}
+
+/// What reads the record behind a write is read in front of it when it is a plain read: one, or up
+/// to three in a function that calls none but in tail position. Then the 2,000 turns make their
+/// records and no array cell. A read in a branch, the record handed whole to a function that is
+/// not inlined, and more reads than that keep the record, so each write copies.
+#[test]
+fn a_plain_read_behind_a_write_is_made_in_front_of_it() {
+    let src = |fields: &str, also: &str| {
+        format!(
+            "import scarlet/array\n\
+             import scarlet/internal\n\
+             type State {{\n\tv Array(Int)\n\ta Int\n\tb Int\n\tc Int\n\td Int\n}}\n\
+             fn build(n Int, acc Array(Int)) Array(Int) {{\n\
+             \tif n == 0 {{ acc }} else {{ build(n - 1, [..acc, 0]) }}\n}}\n\
+             fn help(s State, i Int) Int {{ if i > 1000000 {{ help(s, i - 1) }} else {{ s.a + i }} }}\n\
+             fn other(i Int) Int {{ if i > 1000000 {{ other(i - 1) }} else {{ i }} }}\n\
+             fn f(s State, i Int, n Int) State {{\n\
+             \tif i == n {{ s }} else {{ f(State(..s, v: array::put(s.v, i, i), {fields}), i + {also}, n) }}\n}}\n\
+             pub fn main() {{\n\
+             \ts = State(build(2000, []), 0, 0, 0, 0)\n\
+             \tmade = internal::cells_made()\n\
+             \ts = f(s, 0, 2000)\n\
+             \tprintln(internal::cells_made() - made)\n\
+             \tprintln(s.a + s.b + s.c + s.d)\n}}\n"
+        )
+    };
+    for (fields, also, cells, shown) in [
+        ("a: s.a + 1", "1", 2000, "2000"),
+        ("a: s.a + 1", "other(1)", 2000, "2000"),
+        ("a: s.a + 1, b: s.b + 1", "1", 2000, "4000"),
+        ("a: s.a + 1, b: s.b + 1", "other(1)", 9904, "4000"),
+        ("a: s.a + 1, b: s.b + 1, c: s.c + 1", "1", 2000, "6000"),
+        (
+            "a: s.a + 1, b: s.b + 1, c: s.c + 1, d: s.d + 1",
+            "1",
+            9904,
+            "8000",
+        ),
+        ("a: if i > 3 { s.a + 1 } else { s.b }", "1", 9904, "1996"),
+        ("a: help(s, i)", "1", 9904, "1999000"),
+    ] {
+        prints(&src(fields, also), &format!("{cells}\n{shown}\n"));
+    }
 }
 
 /// A record update never changes a record something else still holds. Here
@@ -2470,7 +2529,7 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
             "1 b [0] 1.5 1001",
         ),
         ("O(P(..made(n), a: 7), o.n + 1)", 3000, "7 b [1] 0.5 1001"),
-        ("O(P(..o.p, a: n), o.n)", 2000, "1 b [0] 0.5 0"),
+        ("O(P(..o.p, a: n), o.n)", 1000, "1 b [0] 0.5 0"),
     ] {
         prints(&src(step), &format!("{cells}\n{shown}\n"));
     }

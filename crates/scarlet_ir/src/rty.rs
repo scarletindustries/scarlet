@@ -248,6 +248,17 @@ impl ResolvedPool {
         })
     }
 
+    /// The arguments of a nominal type or the elements of a tuple, or `None` for a function
+    /// or a variable.
+    pub fn parts(&self, t: RTy) -> Result<Option<&[RTy]>, ForeignRTy> {
+        Ok(match self.node(t)? {
+            ResolvedNode::Con { args: parts, .. } | ResolvedNode::Tuple { elems: parts } => {
+                Some(self.children(t, parts)?)
+            }
+            ResolvedNode::Bound(_) | ResolvedNode::Fun { .. } => None,
+        })
+    }
+
     /// How many elements a tuple has, or `None` for a type that is no tuple.
     pub fn tuple_len(&self, t: RTy) -> Result<Option<usize>, ForeignRTy> {
         Ok(match self.node(t)? {

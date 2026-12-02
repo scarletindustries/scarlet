@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{ConstId, FuncIdx, PrimOp, ProbeOp, VariantRef};
 use scarlet_ir::intrinsic::Intrinsic;
+use scarlet_ir::rty::ForeignRTy;
 
 /// A binding introduced by a `TypedFn`'s parameter list, a `let`, or a
 /// pattern. The ids in a function are dense: `BindingId(i)` exists for every
@@ -470,6 +471,20 @@ impl Shapes {
     /// The shape of `ty`, when it is a type with constructors.
     pub(crate) fn of(&self, ty: TypeId) -> Option<&Shape> {
         self.0.get(&ty).filter(|shape| !shape.fields.is_empty())
+    }
+
+    /// The constructor that each value of type `ty` is, when it is a type with no other.
+    pub(crate) fn only(
+        &self,
+        pool: &ResolvedPool,
+        ty: RTy,
+    ) -> Result<Option<VariantRef>, ForeignRTy> {
+        let shape = pool.con_id(ty)?.and_then(|id| Some((id, self.of(id)?)));
+        let only = shape.filter(|(_, shape)| shape.variants() == 1);
+        Ok(only.map(|(type_id, _)| VariantRef {
+            type_id,
+            variant_idx: 0,
+        }))
     }
 }
 

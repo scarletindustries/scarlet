@@ -36,6 +36,7 @@ mod inline;
 pub(crate) mod lower;
 mod matching;
 pub mod program;
+mod quiet;
 pub(crate) mod rc;
 mod simplify;
 mod specialise;

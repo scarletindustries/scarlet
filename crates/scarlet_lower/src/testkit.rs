@@ -3,12 +3,13 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::borrow::Lending;
 use crate::program::InternalLinkError;
-use crate::rc::Calls;
+use crate::rc::{Calls, Types};
 use crate::typed_ir::{RTy, ResolvedPool, Shapes};
 use scarlet_ir::TypeId;
 use scarlet_ir::tivec::TiVec;
 
-/// [`rc::count`](crate::rc::count) of a function that nothing can be lent to and that lends nothing.
+/// [`rc::count`](crate::rc::count) of a function that nothing can be lent to and that lends nothing,
+/// where every value's end may be seen.
 pub(crate) fn count_alone(
     pool: &ResolvedPool,
     shapes: &Shapes,
@@ -16,13 +17,29 @@ pub(crate) fn count_alone(
     reached: &BTreeSet<JoinId>,
     f: CoreFn,
 ) -> Result<CoreFn<Counted>, InternalLinkError> {
+    let quiet = &mut |_| Ok(false);
+    let types = Types {
+        pool,
+        shapes,
+        quiet,
+    };
+    count_of(types, locals, reached, f)
+}
+
+/// The same, where `types` say what can be seen.
+pub(crate) fn count_of(
+    types: Types<'_>,
+    locals: &TiVec<LocalId, RTy>,
+    reached: &BTreeSet<JoinId>,
+    f: CoreFn,
+) -> Result<CoreFn<Counted>, InternalLinkError> {
     let none = std::iter::empty();
-    let lending = &mut Lending::new(pool, none).expect("there is room for none");
+    let lending = &mut Lending::new(types.pool, none).expect("there is room for none");
     let calls = Calls {
         lending,
         this: None,
     };
-    crate::rc::count(pool, shapes, locals, reached, f, calls)
+    crate::rc::count(types, locals, reached, f, calls)
 }
 
 #[path = "rc/tests/ownership.rs"]

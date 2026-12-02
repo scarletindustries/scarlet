@@ -12,6 +12,11 @@ const PAIR: RTy = RTy(2);
 const VAR: RTy = RTy(3);
 /// The type with constructors of three fields, of none, of two and of none.
 const T: TypeId = TypeId(7);
+/// One with a single constructor, of two fields, one with a single constructor of none, and one
+/// that the program says nothing of.
+const RECORD: RTy = RTy(4);
+const UNIT: RTy = RTy(5);
+const OTHER: RTy = RTy(6);
 
 fn program(params: &[RTy], body: Expr) -> Program {
     let mut pool = ResolvedPool::new(PrimIds::default());
@@ -19,6 +24,9 @@ fn program(params: &[RTy], body: Expr) -> Program {
     assert_eq!(pool.mk_con(TypeId(8), Repr::Word, &[]), Ok(WORD));
     assert_eq!(pool.mk_tuple(&[CELL, CELL]), Ok(PAIR));
     assert_eq!(pool.mk_bound(0), Ok(VAR));
+    assert_eq!(pool.mk_con(TypeId(9), Repr::Counted, &[]), Ok(RECORD));
+    assert_eq!(pool.mk_con(TypeId(10), Repr::Counted, &[]), Ok(UNIT));
+    assert_eq!(pool.mk_con(TypeId(11), Repr::Counted, &[]), Ok(OTHER));
     let params = params.iter().zip(0..).map(|(ty, i)| bind(i, *ty)).collect();
     let function = |params, body| LoweredFn {
         module: "m".to_string(),
@@ -37,9 +45,9 @@ fn program(params: &[RTy], body: Expr) -> Program {
         name: "V".to_string(),
         fields: (0..n).map(|i| i.to_string()).collect(),
     };
-    let names = TypeNames {
+    let names = |variants: &[usize]| TypeNames {
         name: "T".to_string(),
-        variants: [3, 0, 2, 0].map(variant).to_vec(),
+        variants: variants.iter().copied().map(variant).collect(),
     };
     let v = v(0);
     Program {
@@ -54,7 +62,12 @@ fn program(params: &[RTy], body: Expr) -> Program {
         toplevel: function(Vec::new(), CoreExpr::NoArm),
         main: None,
         globals: 0,
-        types: [(T, names)].into(),
+        types: [
+            (T, names(&[3, 0, 2, 0])),
+            (TypeId(9), names(&[2])),
+            (TypeId(10), names(&[0])),
+        ]
+        .into(),
         abi: Abi {
             some: v,
             none: v,
@@ -553,6 +566,61 @@ fn a_cell_is_taken_apart_as_what_it_is() {
     assert_eq!(wrong(&[PAIR], elem(1)), None);
     assert_eq!(wrong(&[PAIR], elem(2)), Some(Wrong::NoPart(l(0), 2)));
     assert_eq!(wrong(&[VAR], elem(2)), None);
+}
+
+/// A value whose type has one constructor is taken apart as that, with no case around it.
+#[test]
+fn a_cell_is_taken_apart_as_the_one_thing_it_can_be() {
+    let open = |ty: RTy, id: i32, variant_idx: u16, fields: &[(u16, u32)]| {
+        let variant = VariantRef {
+            type_id: TypeId(id),
+            variant_idx,
+        };
+        let names: Vec<Use> = fields.iter().map(|(_, b)| give(*b)).collect();
+        let fields = fields.iter().map(|(i, b)| (*i, bind(*b, CELL)));
+        let body = CoreExpr::Open {
+            rc: (),
+            cell: l(0),
+            variant,
+            fields: fields.collect(),
+            body: Box::new(bound(9, PAIR, tuple(&names), ret(9))),
+        };
+        (wrong(&[ty], body), Wrong::Opened(l(0), variant))
+    };
+    let fine = |(got, _): (Option<Wrong>, Wrong)| assert_eq!(got, None);
+    let refused = |(got, why): (Option<Wrong>, Wrong)| assert_eq!(got, Some(why));
+    fine(open(RECORD, 9, 0, &[(0, 1), (1, 2)]));
+    fine(open(RECORD, 9, 0, &[(1, 2)]));
+    // It has no such field, or no such constructor, or it is of another type.
+    refused(open(RECORD, 9, 0, &[(0, 1), (2, 2)]));
+    refused(open(RECORD, 9, 0, &[]));
+    refused(open(RECORD, 9, 1, &[(0, 1)]));
+    refused(open(RECORD, 7, 0, &[(0, 1)]));
+    refused(open(UNIT, 10, 0, &[(0, 1)]));
+    refused(open(OTHER, 11, 0, &[(0, 1)]));
+    refused(open(VAR, 9, 0, &[(0, 1)]));
+    refused(open(PAIR, 9, 0, &[(0, 1)]));
+    // With several constructors only a case says which it is.
+    refused(open(CELL, 7, 0, &[(0, 1)]));
+    // It ends there, and what is lent is not the frame's to take apart.
+    let record = VariantRef {
+        type_id: TypeId(9),
+        variant_idx: 0,
+    };
+    let opened = |body: Expr| CoreExpr::Open {
+        rc: (),
+        cell: l(0),
+        variant: record,
+        fields: vec![(0, bind(1, CELL))],
+        body: Box::new(body),
+    };
+    assert_eq!(
+        wrong(&[RECORD], opened(drop(&[0], ret(1)))),
+        Some(Wrong::NotOwned(l(0)))
+    );
+    let lent = lending(&[RECORD], &[0], opened(ret(1)));
+    let got = verify(&lent).err().map(|why| why.wrong);
+    assert_eq!(got, Some(Wrong::NotOwned(l(0))));
 }
 
 /// A probe takes what it keeps on a hit, in order, and a miss leaves it.

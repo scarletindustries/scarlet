@@ -18,9 +18,15 @@
 //! there. What a probe keeps it takes on a hit, and a miss leaves it.
 //!
 //! Where a run of field reads is the last use of a constructor, and the case it
-//! is in says which constructor that is, the reads and the end of it are
-//! one [`CoreExpr::Open`]. A backend then need not count a reference for each
-//! field that the cell is about to give up.
+//! is in says which constructor that is, the reads and the end of it are one
+//! [`CoreExpr::Open`]. A backend then need not count a reference for each field
+//! that the cell is about to give up. So are they when its type has no other
+//! constructor and nobody can tell when it ends.
+//!
+//! A read that is the last use of a constructor may stand behind a write that takes another
+//! field of it, as it does in `S(..s, v: set(s.v, i, x), n: s.n + 1)`. The constructor would live
+//! past the write, which then copies what it still holds. So such a read is moved up to one in
+//! front of the write ([`Counter::gather`]), when nobody can tell that the constructor ends there.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,17 +37,38 @@ use super::{
 };
 use crate::borrow::{Lending, Version};
 use crate::program::InternalLinkError;
+use crate::tail_args::reads;
 use crate::typed_ir::{RTy, ResolvedPool, Shape, Shapes};
 use scarlet_ir::rty::Repr;
 use scarlet_ir::tivec::TiVec;
 
+/// The most reads of one cell that are moved together in a function that makes no call. Each is a
+/// register that is held in the place of the cell's. One that makes calls may have any number of
+/// frames, so there only one is moved, and its frame is no wider for it.
+const GATHERED: usize = 3;
+
+/// Reads are moved in a function of at most so many locals. A frame has room for the registers
+/// that they take there.
+const LOCALS: usize = 200;
+
+/// The most fields of a cell that a backend has a short way to take apart.
+const SHORT: usize = 8;
+
+/// What the types of a program say.
+pub(crate) struct Types<'t> {
+    /// Which can be cells.
+    pub pool: &'t ResolvedPool,
+    /// Which of their constructors are.
+    pub shapes: &'t Shapes,
+    /// Whether nobody can tell when a value of one ends.
+    pub quiet: &'t mut dyn FnMut(RTy) -> Result<bool, InternalLinkError>,
+}
+
 /// State the counts of one lowered function. `locals` is the type of every local
-/// `lower` made for it, `pool` says which of those types can be cells, `shapes`
-/// which of their constructors are, and `reached` which joins are
+/// `lower` made for it, and `reached` which joins are
 /// [always reached](CoreExpr::always_reached).
 pub(crate) fn count(
-    pool: &ResolvedPool,
-    shapes: &Shapes,
+    types: Types<'_>,
     locals: &TiVec<LocalId, RTy>,
     reached: &BTreeSet<JoinId>,
     f: CoreFn,
@@ -49,10 +76,21 @@ pub(crate) fn count(
 ) -> Result<CoreFn<Counted>, InternalLinkError> {
     let lent = calls.this.map(|this| calls.lending.locals(this));
     let lent = lent.unwrap_or_default();
+    let Types {
+        pool,
+        shapes,
+        quiet,
+    } = types;
     let mut cx = Counter {
         pool,
         shapes,
+        quiet,
         locals,
+        gathered: match locals.into_iter().nth(LOCALS) {
+            Some(_) => 0,
+            None if calls_one(&f.body) => 1,
+            None => GATHERED,
+        },
         reached,
         lent,
         calls,
@@ -103,7 +141,10 @@ type Live = BTreeSet<LocalId>;
 struct Counter<'p> {
     pool: &'p ResolvedPool,
     shapes: &'p Shapes,
+    quiet: &'p mut dyn FnMut(RTy) -> Result<bool, InternalLinkError>,
     locals: &'p TiVec<LocalId, RTy>,
+    /// The most reads of one cell that are moved together.
+    gathered: usize,
     /// The joins that every way through their body comes to.
     reached: &'p BTreeSet<JoinId>,
     calls: Calls<'p>,
@@ -134,19 +175,35 @@ enum Says {
 }
 
 /// A read of a field of a cell whose constructor is known.
+#[derive(Clone, Copy)]
 struct Read {
     bind: CoreBind,
     cell: LocalId,
     variant: VariantRef,
+    /// Whether a case says that it is this constructor. Otherwise its type does.
+    by_case: bool,
     field: u16,
 }
 
 impl Read {
-    fn node(self) -> Node {
-        Node::Frame(Frame::Let {
+    fn frame(self) -> Frame {
+        Frame::Let {
             bind: self.bind,
             rhs: Atom::prim(PrimOp::Field(self.field), vec![self.cell]),
-        })
+        }
+    }
+}
+
+impl Frame {
+    /// The field of `cell` that it reads, when that is what it does.
+    fn field_of(&self, cell: LocalId) -> Option<u16> {
+        match self {
+            Frame::Let { rhs, .. } => {
+                let (field, of) = read_of(rhs)?;
+                (of == cell).then_some(field)
+            }
+            Frame::SetGlobal { .. } | Frame::Join { .. } => None,
+        }
     }
 }
 
@@ -162,10 +219,13 @@ enum Node {
 }
 
 impl Counter<'_> {
-    fn repr(&self, id: LocalId) -> Result<Repr, InternalLinkError> {
+    fn ty(&self, id: LocalId) -> Result<RTy, InternalLinkError> {
         let ty = self.locals.get(id).copied();
-        let ty = ty.ok_or(InternalLinkError::UntypedLocal(id))?;
-        Ok(self.pool.repr(ty)?)
+        ty.ok_or(InternalLinkError::UntypedLocal(id))
+    }
+
+    fn repr(&self, id: LocalId) -> Result<Repr, InternalLinkError> {
+        Ok(self.pool.repr(self.ty(id)?)?)
     }
 
     /// Whether the frame holds a reference to what `id` is.
@@ -206,9 +266,9 @@ impl Counter<'_> {
         };
         let (mut out, mut live) = self.end(end)?;
         while let Some(frame) = spine.pop() {
-            let run = match self.part_read(frame) {
-                Ok(last) => self.opens(last, &mut spine, &live)?,
-                Err(frame) => vec![Node::Frame(frame)],
+            let run = match self.part_read(&frame)? {
+                Some(last) => self.opens(last, &mut spine, &live)?,
+                None => vec![Node::Frame(frame)],
             };
             for node in run.into_iter().rev() {
                 out = self.node(node, out, &mut live)?;
@@ -422,62 +482,79 @@ impl Counter<'_> {
         Ok(passes)
     }
 
-    /// The read of a field that `frame` is, when it is one of a cell whose
-    /// constructor is known.
-    fn part_read(&self, frame: Frame) -> Result<Read, Frame> {
-        if let Frame::Let {
-            bind,
-            rhs:
-                Atom::PrimOp {
-                    op: PrimOp::Field(field),
-                    ref args,
-                },
-        } = frame
-            && let [cell] = args.as_slice()
-            && let Some(variant) = self.known.get(cell)
-        {
-            return Ok(Read {
-                bind,
-                cell: *cell,
-                variant: *variant,
-                field,
-            });
-        }
-        Err(frame)
+    /// The read of a field that `frame` is, when it is one of a cell whose constructor is known. Its
+    /// type says it only of a cell that ends quietly, because a run of reads ends its cells in
+    /// another order than the reads by themselves would.
+    fn part_read(&mut self, frame: &Frame) -> Result<Option<Read>, InternalLinkError> {
+        let Frame::Let { bind, rhs } = frame else {
+            return Ok(None);
+        };
+        let Some((field, cell)) = read_of(rhs) else {
+            return Ok(None);
+        };
+        let case = self.known.get(&cell).copied();
+        let variant = match case {
+            Some(variant) => Some(variant),
+            None => {
+                let ty = self.ty(cell)?;
+                let only = self.shapes.only(self.pool, ty)?;
+                match only {
+                    Some(variant) if (self.quiet)(ty)? => Some(variant),
+                    Some(_) | None => None,
+                }
+            }
+        };
+        Ok(variant.map(|variant| Read {
+            bind: *bind,
+            cell,
+            variant,
+            by_case: case.is_some(),
+            field,
+        }))
     }
 
     /// The run of such reads that ends in `last` and that `spine` ends in, with one
-    /// [`Node::Open`] for those of each cell that dies in it. What is live after
-    /// it is in `live`. The reads of a cell come together where its first is, which
-    /// nothing can tell, because reads are all there is in the run.
+    /// [`Node::Open`] for those of each cell that dies in it and [pays](Self::pays). What is live
+    /// after it is in `live`. The reads of a cell come together where its first is, which
+    /// nothing can tell, because reads are all there is in the run. Those that go further up are
+    /// put back there in `spine`.
     fn opens(
-        &self,
+        &mut self,
         last: Read,
         spine: &mut Vec<Frame>,
         live: &Live,
     ) -> Result<Vec<Node>, InternalLinkError> {
         let mut run = vec![last];
-        while let Some(frame) = spine.pop() {
-            match self.part_read(frame) {
-                Ok(read) => run.push(read),
-                Err(frame) => {
-                    spine.push(frame);
-                    break;
-                }
+        while let Some(frame) = spine.last()
+            && let Some(read) = self.part_read(frame)?
+        {
+            run.push(read);
+            spine.pop();
+        }
+        let mut read: BTreeMap<LocalId, BTreeSet<u16>> = BTreeMap::new();
+        for Read { cell, field, .. } in &run {
+            if !self.is_live(live, *cell) {
+                read.entry(*cell).or_default().insert(*field);
             }
+        }
+        let cells: Vec<LocalId> = read.keys().copied().collect();
+        for cell in cells {
+            self.gather(cell, &mut run, spine)?;
         }
         let mut nodes: Vec<Node> = Vec::with_capacity(run.len());
         // Where the node is that opens each cell that dies.
         let mut opened: BTreeMap<LocalId, usize> = BTreeMap::new();
-        for read in run.into_iter().rev() {
+        for line in run.into_iter().rev() {
             let Read {
                 bind,
                 cell,
                 variant,
+                by_case,
                 field,
-            } = read;
-            if self.is_live(live, cell) {
-                nodes.push(read.node());
+            } = line;
+            let dies = read.get(&cell).map(BTreeSet::len);
+            if !dies.is_some_and(|read| by_case || self.pays(variant, read)) {
+                nodes.push(Node::Frame(line.frame()));
                 continue;
             }
             let at = *opened.entry(cell).or_insert(nodes.len());
@@ -500,6 +577,145 @@ impl Counter<'_> {
             }
         }
         Ok(nodes)
+    }
+
+    /// When the reads of `cell` in `run` are the last, move them, and those in `spine` behind which
+    /// nothing else names it, to behind the first of those that they can be moved to. The cell
+    /// ends there then, and what they read is held for as long as the cell was. It is done when
+    /// the cell ends quietly and there is something to gain, and over a join only when every way
+    /// through its body comes to them.
+    fn gather(
+        &mut self,
+        cell: LocalId,
+        run: &mut Vec<Read>,
+        spine: &mut Vec<Frame>,
+    ) -> Result<(), InternalLinkError> {
+        let last: Vec<Read> = run.iter().copied().filter(|r| r.cell == cell).collect();
+        let Some((at, bodies)) = self.reach(cell, last.len(), spine) else {
+            return Ok(());
+        };
+        let ty = self.ty(cell)?;
+        if !(self.quiet)(ty)? {
+            return Ok(());
+        }
+        if self.opened(cell, &last, spine, at)? || self.written(cell, spine, at, &bodies)? {
+            run.retain(|read| read.cell != cell);
+            let (moved, rest): (Vec<Frame>, Vec<Frame>) = spine
+                .drain(at..)
+                .partition(|frame| frame.field_of(cell).is_some());
+            spine.extend(moved);
+            spine.extend(last.into_iter().rev().map(Read::frame));
+            spine.extend(rest);
+        }
+        Ok(())
+    }
+
+    /// Where in `spine` the last `n` reads of `cell` can be moved to, with those that are between:
+    /// to behind a read of it, as far up as there are few enough of them. With that what the bodies
+    /// read that they go over.
+    fn reach(&self, cell: LocalId, n: usize, spine: &[Frame]) -> Option<(usize, Vec<Live>)> {
+        let mut bodies = Vec::new();
+        let mut found = None;
+        let mut moved = n;
+        for (i, frame) in spine.iter().enumerate().rev() {
+            if moved > self.gathered {
+                break;
+            }
+            if frame.field_of(cell).is_some() {
+                found = Some((i.saturating_add(1), bodies.len()));
+                moved = moved.saturating_add(1);
+                continue;
+            }
+            let names = match frame {
+                Frame::Let { bind, rhs } => {
+                    let mut names = bind.id == cell;
+                    rhs.for_each_operand(|l| names |= l == cell);
+                    names
+                }
+                Frame::Join { id, params, body } => {
+                    let body = reads(body);
+                    let named = body.contains(&cell);
+                    bodies.push(body);
+                    named || !self.reached.contains(id) || params.iter().any(|p| p.id == cell)
+                }
+                Frame::SetGlobal { .. } => true,
+            };
+            if names {
+                break;
+            }
+        }
+        let (at, over) = found?;
+        bodies.truncate(over);
+        Some((at, bodies))
+    }
+
+    /// Whether `cell` is taken apart at `at` in `spine` when the reads `last` of it and those in
+    /// `spine` behind that are moved there.
+    fn opened(
+        &mut self,
+        cell: LocalId,
+        last: &[Read],
+        spine: &[Frame],
+        at: usize,
+    ) -> Result<bool, InternalLinkError> {
+        let mut fields: BTreeSet<u16> = last.iter().map(|read| read.field).collect();
+        let passed = spine.iter().skip(at);
+        fields.extend(passed.filter_map(|frame| frame.field_of(cell)));
+        for frame in spine.iter().take(at).rev() {
+            let Some(read) = self.part_read(frame)? else {
+                break;
+            };
+            if read.cell == cell {
+                fields.insert(read.field);
+            }
+        }
+        let opens = |read: &Read| read.by_case || self.pays(read.variant, fields.len());
+        Ok(last.iter().any(opens))
+    }
+
+    /// Whether a line of `spine` from `at` on may write to a part of `cell`, which it can do in
+    /// place when `cell` does not hold that any more. What the bodies there read is in `bodies`.
+    fn written(
+        &self,
+        cell: LocalId,
+        spine: &[Frame],
+        at: usize,
+        bodies: &[Live],
+    ) -> Result<bool, InternalLinkError> {
+        let mut parts = BTreeSet::from([cell]);
+        for (i, frame) in spine.iter().enumerate() {
+            let Frame::Let { bind, rhs } = frame else {
+                continue;
+            };
+            if i >= at && may_write(rhs, &parts) {
+                return Ok(true);
+            }
+            let of = match rhs {
+                Atom::Local(of) => Some(*of),
+                rhs => read_of(rhs).map(|(_, of)| of),
+            };
+            if of.is_some_and(|of| parts.contains(&of)) && self.writable(bind.ty)? {
+                parts.insert(bind.id);
+            }
+        }
+        Ok(bodies.iter().any(|body| !body.is_disjoint(&parts)))
+    }
+
+    /// Whether a value of type `ty` can be written to when nothing else holds it.
+    fn writable(&self, ty: RTy) -> Result<bool, InternalLinkError> {
+        let int = self.pool.con_id(ty)? == Some(self.pool.prims().int);
+        Ok(!int && self.pool.repr(ty)? == Repr::Counted)
+    }
+
+    /// Whether a cell that is `variant`, and that no case has looked at, is taken apart for so many
+    /// of its fields. Where something else holds it that is dearer than a few reads. So it is done
+    /// for half of them, and for more than [`SHORT`] of a cell that is longer than that.
+    fn pays(&self, variant: VariantRef, read: usize) -> bool {
+        let shape = self.shapes.of(variant.type_id);
+        let Some(all) = shape.and_then(|shape| shape.fields(variant.variant_idx)) else {
+            return false;
+        };
+        read.saturating_mul(2) >= all && (all <= SHORT || read > SHORT)
     }
 
     /// The body of the join `id`, whose continuation has `live` live where it
@@ -777,6 +993,79 @@ impl Counter<'_> {
         let rc = ();
         Ok(CoreExpr::Drop { rc, locals, body })
     }
+}
+
+/// The field that `rhs` reads and the cell it is of, when that is what it does.
+fn read_of(rhs: &Atom) -> Option<(u16, LocalId)> {
+    match rhs {
+        Atom::PrimOp {
+            op: PrimOp::Field(field),
+            args,
+        } => match args.as_slice() {
+            [cell] => Some((*field, *cell)),
+            _ => None,
+        },
+        Atom::PrimOp { .. }
+        | Atom::Local(_)
+        | Atom::Const(_)
+        | Atom::Load(_)
+        | Atom::Nil
+        | Atom::Bool(_)
+        | Atom::Ctor { .. }
+        | Atom::Update { .. }
+        | Atom::Intrinsic { .. }
+        | Atom::Closure { .. }
+        | Atom::Call { .. } => None,
+    }
+}
+
+/// Whether `e` calls a function and goes on behind that.
+fn calls_one(e: &CoreExpr) -> bool {
+    let mut work = vec![e];
+    while let Some(e) = work.pop() {
+        match e {
+            CoreExpr::Let {
+                rhs: Atom::Call { .. },
+                ..
+            } => return true,
+            CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
+            CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
+            CoreExpr::Switch { cases, default, .. } => {
+                work.extend(cases.arms());
+                work.extend(default.as_deref());
+            }
+            CoreExpr::If {
+                then: a, els: b, ..
+            }
+            | CoreExpr::Probe {
+                hit: a, miss: b, ..
+            } => work.extend([&**a, &**b]),
+            CoreExpr::Ret(_)
+            | CoreExpr::TailCall { .. }
+            | CoreExpr::Jump { .. }
+            | CoreExpr::NoArm => {}
+        }
+    }
+    false
+}
+
+/// Whether `rhs` may write to one of `parts`. What only stores one does not.
+fn may_write(rhs: &Atom, parts: &BTreeSet<LocalId>) -> bool {
+    let stores = match rhs {
+        Atom::PrimOp { op, .. } => matches!(op, PrimOp::MakeTuple | PrimOp::MakeArray),
+        Atom::Ctor { .. } | Atom::Closure { .. } | Atom::Local(_) => true,
+        Atom::Update { .. }
+        | Atom::Intrinsic { .. }
+        | Atom::Call { .. }
+        | Atom::Const(_)
+        | Atom::Load(_)
+        | Atom::Nil
+        | Atom::Bool(_) => false,
+    };
+    let mut keeps = false;
+    rhs.for_each_use(|l, takes| keeps |= takes == Takes::Keeps && parts.contains(&l));
+    keeps && !stores
 }
 
 /// What `e` drops and what is behind that, when it is a drop.
