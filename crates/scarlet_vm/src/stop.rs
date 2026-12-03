@@ -9,7 +9,7 @@ use scarlet_ir::core_ir::{
 use scarlet_ir::intrinsic::Intrinsic;
 
 use crate::code::Unchecked;
-use crate::frame::MAX_VALUES;
+use crate::frame::MAX_SLOTS;
 use crate::heap::{AuditFailure, AuditFault, DeadCell, Fault};
 use crate::value::View;
 
@@ -147,7 +147,7 @@ pub(crate) enum Missing {
 /// What a function may only have so much of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Limit {
-    /// It holds more than [`MAX_VALUES`] values at once.
+    /// It holds more values at once than its registers and [`MAX_SLOTS`] more.
     Values,
     /// It has more than [`MAX_PARAMS`] parameters.
     Parameters,
@@ -158,7 +158,7 @@ pub(crate) enum Limit {
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Limit::Values => write!(f, "holds more than {MAX_VALUES} values at once"),
+            Limit::Values => write!(f, "holds more than {MAX_SLOTS} values at once"),
             Limit::Parameters => write!(f, "has more than {MAX_PARAMS} parameters"),
             Limit::Arguments => write!(f, "makes a call with more than {MAX_PARAMS} arguments"),
         }

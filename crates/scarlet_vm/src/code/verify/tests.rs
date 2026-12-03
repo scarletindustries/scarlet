@@ -2,21 +2,22 @@ use std::collections::BTreeSet;
 
 use super::super::alloc::allocate;
 use super::super::ins::{
-    BlockId, Dead, DeadList, Dst, Fields, Gone, GoneList, IntTable, Lists, MaybeAnyHit, MaybeDst,
-    On, Over, PlaceList, Room, Src, Taken,
+    BlockId, Dead, DeadList, Dst, Fields, Gone, GoneList, IntTable, Leaves, Lists, MaybeAnyHit,
+    MaybeDst, On, Over, PlaceList, Room, Src, Taken,
 };
 use super::super::layout::lay_out;
 use super::super::live::settle;
 use super::super::moves::expand;
-use super::super::tests::program;
 use super::super::tests::programs::every_program;
 use super::super::tests::random::random_function;
+use super::super::tests::{program, spilled};
 use super::super::{
-    Arg, Args, Cuts, ReadsClosure, Source, Tables, Why, WhyId, add, emit, fit_core, literals, make,
+    Arg, Args, ReadsClosure, Source, Tables, Why, WhyId, add, emit, fit_core, literals, make,
 };
 use super::super::{CallArg, CallArgs, CallList, IntSrc, Uncounted};
 use super::*;
 use crate::Audit;
+use crate::frame::WINDOW;
 use scarlet_ir::core_ir::{FuncIdx, Lent, Program};
 
 impl Checked {
@@ -49,14 +50,17 @@ impl Checked {
                 (Some(a), Some(b)) => Some(State::or(&a, &b)),
                 (a, b) => a.or(b),
             };
-            let start = starts.range(..=pc).next_back().map(|(_, start)| *start);
+            let start = starts
+                .range(..=pc)
+                .next_back()
+                .map(|(_, start)| start.clone());
             // What nothing is seen to come to runs in a test that has something wrong.
-            let here = starts.get(&pc).copied().or(state);
+            let here = starts.get(&pc).cloned().or(state);
             let mut now = here.or(start).unwrap_or_default();
             maps.insert(u32::try_from(pc).expect("a short program"), now.map());
             let mut ins = code.ins[pc];
             finish(&mut ins, &mut code.lists, &now);
-            let mut jumped = now;
+            let mut jumped = now.clone();
             let mut operands = Vec::new();
             ins.operands(&code.lists, &mut |r, role| operands.push((r, role)));
             for (r, role) in &operands {
@@ -75,7 +79,9 @@ impl Checked {
             }
             ins.targets(&code.lists, &mut |Pc(to)| {
                 let to = to as usize;
-                let there = brought.get(&to).map_or(jumped, |there| there.or(&jumped));
+                let there = brought
+                    .get(&to)
+                    .map_or_else(|| jumped.clone(), |there| there.or(&jumped));
                 brought.insert(to, there);
             });
             let written = operands.iter().filter(|(_, role)| role.writes());
@@ -138,6 +144,12 @@ impl Checked {
     /// `program` with a map of what is held at each of its instructions, and none of an audit's.
     pub(crate) fn mapped(program: &Program) -> Checked {
         check(made(program), true).expect("it balances")
+    }
+
+    /// The same with each value in a slot but where it is named.
+    pub(crate) fn mapped_in_slots(program: &Program) -> Checked {
+        let made = spilled(program, (0, 2), Audit::Never).expect("it is made");
+        check(made, true).expect("it balances")
     }
 
     /// Its instructions, to change some of them.
@@ -241,12 +253,18 @@ enum Bad {
 /// `None`, and whether it went down them all. A register that nothing is known of is stale.
 fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
     let start = f.at_start();
-    let regs: Vec<Option<Makes>> = (0..=u8::MAX)
+    // The slots are behind the registers.
+    let slots = frame::slots(f.made.entry.own);
+    let mut regs: Vec<Option<Makes>> = (0..=u8::MAX)
         .map(|r| start.full.has(Reg(r)).then(|| start.kind(Reg(r))))
         .collect();
     let readable = |r: u8| start.full.has(Reg(r));
-    let live: Vec<bool> = (0..=u8::MAX).map(readable).collect();
-    let mut todo = vec![(0usize, regs, live)];
+    let mut live: Vec<bool> = (0..=u8::MAX).map(readable).collect();
+    regs.resize(WINDOW + slots, None);
+    live.resize(WINDOW + slots, false);
+    // Each register that holds what a slot lends is beside that.
+    let lent: Vec<(usize, usize)> = Vec::new();
+    let mut todo = vec![(0usize, regs, live, lent)];
     let mut steps = 0usize;
     let held = |r: Option<Makes>| matches!(r, Some(Makes::Int | Makes::Any));
     // Whether a parameter that may be `kind` may have what is `is`.
@@ -259,7 +277,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
         let params = made.params();
         params.map(|(r, kind)| (usize::from(r.0), kind)).collect()
     };
-    while let Some((mut at, mut regs, mut live)) = todo.pop() {
+    while let Some((mut at, mut regs, mut live, mut lent)) = todo.pop() {
         loop {
             steps += 1;
             if steps > most {
@@ -327,7 +345,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                         }
                     }
                 }
-                let lent = match regs[r] {
+                let right = match regs[r] {
                     Some(Makes::Lent) => match role {
                         Role::Drop | Role::End(_) => false,
                         Role::Take | Role::Pass { moved: true } => ins.moves(),
@@ -335,7 +353,11 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     },
                     is => !held(is) || !matches!(ins, Ins::FieldLent { .. }),
                 };
-                if !lent {
+                let of_slot = lent.iter().any(|(of, _)| *of == r);
+                let hands = matches!(role, Role::Take | Role::Pass { moved: true });
+                let part = matches!(ins, Ins::FieldLent { .. });
+                let lent_on = of_slot && (hands || part) && regs[r] == Some(Makes::Lent);
+                if !right || lent_on {
                     return (Some(Bad::Lent), true);
                 }
                 let no_cell = regs[r] == Some(Makes::NoCell);
@@ -354,8 +376,14 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     _ => {}
                 }
             }
+            let no_cell = |r: usize, regs: &mut Vec<Option<Makes>>| {
+                regs[r] = Some(Makes::NoCell);
+                for (_, slot) in lent.iter().filter(|(of, _)| *of == r) {
+                    regs[*slot] = Some(Makes::NoCell);
+                }
+            };
             if let Some(r) = ins.no_cell_next() {
-                regs[usize::from(r.0)] = Some(Makes::NoCell);
+                no_cell(usize::from(r.0), &mut regs);
             }
             for target in to {
                 if target == 0 {
@@ -369,7 +397,11 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     if !own.iter().all(|(r, _)| live_there[*r]) {
                         return (Some(Bad::Read), true);
                     }
-                    if !own.iter().all(|(r, kind)| takes(*kind, there[*r])) {
+                    let of_slot = |r: usize| lent.iter().any(|(of, _)| *of == r);
+                    if !own
+                        .iter()
+                        .all(|(r, kind)| takes(*kind, there[*r]) && !of_slot(*r))
+                    {
                         return (Some(Bad::Lent), true);
                     }
                     continue;
@@ -381,9 +413,9 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 | Ins::SwitchIntFar { src, .. } = &ins
                     && plain.contains(&target)
                 {
-                    regs[usize::from(src.0.0)] = Some(Makes::NoCell);
+                    no_cell(usize::from(src.0.0), &mut regs);
                 }
-                todo.push((target, regs, live_there.clone()));
+                todo.push((target, regs, live_there.clone(), lent.clone()));
             }
             match ins.callee() {
                 Some(to @ (Calls::Named(_) | Calls::Own(_))) => {
@@ -414,7 +446,11 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     if !params.iter().all(|(r, _)| live[*r]) {
                         return (Some(Bad::Read), true);
                     }
-                    if !params.iter().all(|(r, kind)| takes(*kind, regs[*r])) {
+                    let of_slot = |r: usize| lent.iter().any(|(of, _)| *of == r);
+                    if !params
+                        .iter()
+                        .all(|(r, kind)| takes(*kind, regs[*r]) && !of_slot(*r))
+                    {
                         return (Some(Bad::Lent), true);
                     }
                     let passed = |r: usize| params.iter().any(|(p, _)| *p == r);
@@ -423,6 +459,39 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     }
                 }
                 None => {}
+            }
+            let mut lender = None;
+            let mut unspilled = Makes::Any;
+            if let Ins::Spill { to, .. } = ins {
+                let to = WINDOW + usize::from(to.0);
+                match regs.get(to) {
+                    None => return (Some(Bad::Read), true),
+                    Some(is) if held(*is) => return (Some(Bad::Over), true),
+                    Some(_) => {
+                        (regs[to], live[to]) = (Some(moved[0].2), true);
+                        lent.retain(|(_, slot)| *slot != to);
+                    }
+                }
+            }
+            if let Ins::Unspill { from, leaves, .. } = ins {
+                let from = WINDOW + usize::from(from.0);
+                if live.get(from) != Some(&true) {
+                    return (Some(Bad::Read), true);
+                }
+                unspilled = regs[from].unwrap_or(Makes::NoCell);
+                if held(regs[from]) {
+                    (unspilled, lender) = match leaves {
+                        Leaves::Value => (Makes::Lent, Some(from)),
+                        Leaves::Nothing => (Makes::Any, None),
+                    };
+                    if leaves == Leaves::Nothing {
+                        (regs[from], live[from]) = (None, false);
+                        for (r, _) in lent.iter().filter(|(_, slot)| *slot == from) {
+                            (regs[*r], live[*r]) = (None, false);
+                        }
+                        lent.retain(|(_, slot)| *slot != from);
+                    }
+                }
             }
             let mut nth = 0;
             for (r, role) in &operands {
@@ -439,6 +508,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     true => moved.get(nth).map_or(Makes::Any, |(_, role, is)| {
                         is.handed_on(*role != (Role::Pass { moved: false }))
                     }),
+                    false if matches!(ins, Ins::Unspill { .. }) => unspilled,
                     false => ins.makes(),
                 };
                 let kind = room.kinds.get(nth).copied().unwrap_or(Makes::Any);
@@ -447,6 +517,8 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     false => makes.min(kind),
                 };
                 (regs[*r], live[*r]) = (Some(kind), true);
+                lent.retain(|(of, _)| of != r);
+                lent.extend(lender.map(|slot| (*r, slot)));
                 nth += 1;
             }
             // A callee writes what is past the frame.
@@ -496,23 +568,144 @@ fn every_program_is_checked() {
     );
 }
 
+/// So does every function with its values in slots.
+#[test]
+fn every_program_with_slots_is_checked() {
+    let (mut functions, mut walked, mut slots) = (0, 0, 0);
+    let mut n = 0;
+    every_program(&mut |program, what| {
+        n += 1;
+        let narrow = [(0, 2), (3, 1), (9, 4)][n % 3];
+        let made = spilled(program, narrow, Audit::Never).expect("it is made");
+        made.each(|f| {
+            let name = &f.made.entry.name;
+            assert_eq!(f.checks(), Ok(()), "{what}: {name} {narrow:?}");
+            let (bad, all) = ways(f, 3000);
+            assert_eq!(bad, None, "{what}: {name} {narrow:?}");
+            functions += 1;
+            walked += usize::from(all);
+            slots += frame::slots(f.made.entry.own);
+        });
+    });
+    assert!(
+        functions > 3000 && walked * 10 > functions * 8 && slots > 8000,
+        "{functions} {walked} {slots}"
+    );
+}
+
+/// A move to another slot or from one, of another register, or that leaves what it did not, is
+/// refused where any way finds it wrong.
+#[test]
+fn a_changed_move_of_a_slot_is_refused() {
+    let mut seen = BTreeSet::new();
+    let (mut refused, mut right) = (0, 0);
+    every_program(&mut |program, what| {
+        let mut made = spilled(program, (0, 3), Audit::Never).expect("it is made");
+        let mut work = Vec::new();
+        let mut i = 0;
+        made.each(|f| {
+            if seen.insert(f.made.entry.name.clone()) {
+                let len = f.made.body.ins.len();
+                let real = (0..len).map(|at| f.laid.real(at).expect("a place"));
+                work.push((i, real.collect::<Vec<_>>(), f.made.entry.own));
+            }
+            i += 1;
+        });
+        for (i, real, own) in work {
+            for (at, pc) in real.iter().enumerate() {
+                let was = made.code.ins[*pc];
+                for mutant in other_moves(&was, own) {
+                    made.code.ins[*pc] = mutant;
+                    match made.nth(i, |f| (f.checks().is_err(), ways(f, 600).0)) {
+                        (true, _) => refused += 1,
+                        (false, None) => right += 1,
+                        (false, Some(bad)) => {
+                            panic!("{what} {i} {at}: {was:?} {mutant:?} {bad:?}")
+                        }
+                    }
+                }
+                made.code.ins[*pc] = was;
+            }
+        }
+    });
+    assert!(refused > 10_000 && refused > 4 * right, "{refused} {right}");
+}
+
+/// `ins`, which moves a value to a slot or from one, with one thing about it changed.
+fn other_moves(ins: &Ins<Reg>, own: Room) -> Vec<Ins<Reg>> {
+    let mut all = Vec::new();
+    let near = |Slot(s): Slot| {
+        let last = u16::try_from(frame::slots(own)).expect("a few");
+        [s.wrapping_sub(1), s + 1, last, 0].map(Slot).into_iter()
+    };
+    if let Ins::Spill { own, to, src } = *ins {
+        let slots = near(to).filter(|s| *s != to);
+        all.extend(slots.map(|to| Ins::Spill { own, to, src }));
+        all.push(Ins::Spill {
+            own: Room(own.0 + 1),
+            to,
+            src,
+        });
+        let src = Taken(Reg(src.0.0 + 1));
+        all.push(Ins::Spill { own, to, src });
+        // It is not there.
+        let dst = Dst(Reg(255));
+        let value = crate::value::Value::NIL;
+        all.push(Ins::Const { dst, value });
+    }
+    if let Ins::Unspill {
+        dst,
+        own,
+        from,
+        leaves,
+    } = *ins
+    {
+        let slots = near(from).filter(|s| *s != from);
+        all.extend(slots.map(|from| Ins::Unspill {
+            dst,
+            own,
+            from,
+            leaves,
+        }));
+        let leaves_other = match leaves {
+            Leaves::Nothing => Leaves::Value,
+            Leaves::Value => Leaves::Nothing,
+        };
+        all.push(Ins::Unspill {
+            dst,
+            own,
+            from,
+            leaves: leaves_other,
+        });
+        let dst = Dst(Reg(dst.0.0 + 1));
+        all.push(Ins::Unspill {
+            dst,
+            own,
+            from,
+            leaves,
+        });
+    }
+    all
+}
+
 /// So does each function that has a literal, when that is made in pieces.
 #[test]
 fn a_function_with_its_literals_in_pieces_is_checked() {
     let mut cut = 0;
     every_program(&mut |program, what| {
         let source = &Source::new(program).expect("a whole program");
-        for cuts in Cuts::ALL {
+        for piece in [2, 5, 32] {
             let mut made = made(program);
             let mut tables = Tables::default();
             let mut funcs = made.funcs;
             for (f, i) in (&program.fns).into_iter().zip(0..) {
-                let Some(core) = literals::in_pieces(&f.core, &program.pool, cuts) else {
+                let Some(core) = literals::in_pieces(&f.core, &program.pool, piece) else {
                     continue;
                 };
                 let ints = super::super::Ints::of(f);
                 let this = FuncIdx(i);
-                if let Ok(body) = fit_core(source, &core, Some(this), ints, f.lent(), &mut tables)
+                if let Ok(body) =
+                    fit_core(source, &core, Some(this), ints, f.lent(), None, &mut tables)
                     && let Some(fitted) = funcs.get_mut(this)
                 {
                     fitted.body = body;
@@ -531,7 +724,7 @@ fn a_function_with_its_literals_in_pieces_is_checked() {
                 ..made
             };
             if let Err(why) = check(made, false) {
-                panic!("{what} cut as {cuts:?}: {why:?}");
+                panic!("{what} in pieces of {piece}: {why:?}");
             }
         }
     });
@@ -1433,7 +1626,7 @@ fn a_value_with_no_fields_is_let_go() {
             body.ins[0] = of_ins(tag);
             body.labels = vec![2];
             body.words = match word {
-                true => vec![(Label(0), VReg(1))],
+                true => vec![Label(0)],
                 false => Vec::new(),
             };
         })
@@ -1462,7 +1655,7 @@ fn a_value_with_no_fields_is_let_go() {
                 table,
             };
             body.labels = vec![1, 2, 1];
-            body.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
+            body.words = words.iter().copied().map(Label).collect();
         })
     };
     assert_eq!(switches(held, held, &[]), Ok(()));
@@ -1584,6 +1777,25 @@ fn a_program_that_is_refused_does_not_run() {
     };
     let says = "instruction 0 of f leaves a reference in r3";
     assert_eq!(why.to_string(), says);
+    let of_slots = [
+        (
+            Wrong::Unspills(Slot(7)),
+            "reads slot 7, which holds nothing",
+        ),
+        (Wrong::Spills(Slot(7)), "writes over a reference in slot 7"),
+        (Wrong::LeftSlot(Slot(7)), "leaves a reference in slot 7"),
+        (
+            Wrong::NoSlot(Slot(7)),
+            "names slot 7, which its frame has not",
+        ),
+    ];
+    for (wrong, says) in of_slots {
+        let why = Unchecked {
+            why: wrong,
+            ..why.clone()
+        };
+        assert_eq!(why.to_string(), format!("instruction 0 of f {says}"));
+    }
     assert_eq!(
         refused.err(),
         Some(Stop::broken(Broken::Unchecked(Box::new(why))))
@@ -1863,4 +2075,350 @@ fn a_map_tells_what_is_lent_apart() {
     assert_eq!(at(0), (vec![2], vec![3], vec![]));
     assert_eq!(at(1), (vec![4, 2], vec![3], vec![]));
     assert_eq!(at(2), (vec![4, 2], vec![5, 3], vec![]));
+}
+
+/// What is wrong with a function of these instructions whose frame has two slots. It is lent what
+/// is in its first parameter when `lent` says so.
+fn wrong_slots(ins: &[Ins<Reg>], lent: bool) -> Result<(), Found> {
+    let mut made = small(ins, ReadsClosure::Nothing);
+    let of = made.funcs.get_mut(FuncIdx(0)).expect("a function");
+    of.body.kinds = vec![Some(Makes::Any), Some(Makes::Any)];
+    if lent {
+        of.body.lent = Lent::NONE.with(0);
+    }
+    made.code.funcs.get_mut(FuncIdx(0)).expect("it").own = TWO_SLOTS;
+    made.nth(0, |f| f.checks())
+}
+
+const TWO_SLOTS: Room = Room(258);
+
+fn spill(to: u16, src: u8) -> Ins<Reg> {
+    Ins::Spill {
+        own: TWO_SLOTS,
+        to: Slot(to),
+        src: Taken(Reg(src)),
+    }
+}
+
+fn unspill(dst: u8, from: u16, leaves: Leaves) -> Ins<Reg> {
+    Ins::Unspill {
+        dst: Dst(Reg(dst)),
+        own: TWO_SLOTS,
+        from: Slot(from),
+        leaves,
+    }
+}
+
+fn length(dst: u8, src: u8) -> Ins<Reg> {
+    Ins::ArrayLen {
+        dst: super::super::AnyDst::fresh(Reg(dst)),
+        src: Src(Reg(src)),
+    }
+}
+
+/// A slot holds a reference as a register does: one that is put there is gone from its register,
+/// is got once, and has to be got before the frame ends or is another's.
+#[test]
+fn a_slot_balances_as_a_register_does() {
+    let (r, s) = (Reg, Slot);
+    let (nothing, value) = (Leaves::Nothing, Leaves::Value);
+    let held = |ins: &[Ins<Reg>]| wrong_slots(ins, false);
+    let there_and_back = [spill(0, 2), unspill(4, 0, nothing), give_back(4, &[3])];
+    assert_eq!(held(&there_and_back), Ok(()));
+    let gone = [spill(0, 2), give_back(3, &[2])];
+    assert_eq!(held(&gone), Err((1, Wrong::NotHeld(r(2)))));
+    let left = [spill(1, 2), give_back(3, &[])];
+    assert_eq!(held(&left), Err((1, Wrong::LeftSlot(s(1)))));
+    let jump = Ins::Jump { to: Pc(START) };
+    assert_eq!(held(&[spill(0, 2), jump]), Err((1, Wrong::Read(r(2)))));
+    let again = [spill(0, 2), constant(2, false), jump];
+    assert_eq!(held(&again), Err((2, Wrong::LeftSlot(s(0)))));
+    let nothing_there = [spill(0, 4), give_back(3, &[2])];
+    assert_eq!(held(&nothing_there), Err((0, Wrong::Read(r(4)))));
+    let over = [spill(0, 2), spill(0, 3), give_back(3, &[])];
+    assert_eq!(held(&over), Err((1, Wrong::Spills(s(0)))));
+    let empty = [unspill(4, 0, nothing), give_back(4, &[2, 3])];
+    assert_eq!(held(&empty), Err((0, Wrong::Unspills(s(0)))));
+    let twice = [
+        spill(0, 2),
+        unspill(4, 0, nothing),
+        unspill(5, 0, nothing),
+        give_back(4, &[3, 5]),
+    ];
+    assert_eq!(held(&twice), Err((2, Wrong::Unspills(s(0)))));
+    let on_top = [spill(0, 2), unspill(3, 0, nothing), give_back(3, &[])];
+    assert_eq!(held(&on_top), Err((1, Wrong::Over(r(3)))));
+    // It has two slots, and says so.
+    for ins in [spill(2, 2), unspill(4, 2, value)] {
+        let found = held(&[ins, give_back(3, &[2])]);
+        assert_eq!(found, Err((0, Wrong::NoSlot(s(2)))));
+    }
+    let mut other = spill(0, 2);
+    if let Ins::Spill { own, .. } = &mut other {
+        *own = Room(259);
+    }
+    let sized = [other, unspill(4, 0, nothing), give_back(4, &[3])];
+    assert_eq!(held(&sized), Err((0, Wrong::Frame)));
+    // What has no count is there for as long as it is wanted.
+    let plain = [
+        constant(4, false),
+        spill(0, 4),
+        unspill(4, 0, nothing),
+        unspill(5, 0, value),
+        spill(0, 3),
+        unspill(3, 0, nothing),
+        give_back(3, &[2]),
+    ];
+    assert_eq!(held(&plain), Ok(()));
+}
+
+/// What a slot lends may be looked at, shared and lent on, until the slot gives it up. It is no
+/// more: it is moved nowhere, and no part of it is lent.
+#[test]
+fn what_a_slot_lends_is_only_looked_at() {
+    let (r, s) = (Reg, Slot);
+    let (nothing, value) = (Leaves::Nothing, Leaves::Value);
+    let held = |ins: &[Ins<Reg>]| wrong_slots(ins, false);
+    let looks = [
+        spill(0, 2),
+        unspill(4, 0, value),
+        length(5, 4),
+        unspill(2, 0, nothing),
+        drop(2),
+        give_back(5, &[3]),
+    ];
+    assert_eq!(held(&looks), Ok(()));
+    let shares = [
+        spill(0, 2),
+        unspill(4, 0, value),
+        shared(5, 4),
+        unspill(2, 0, nothing),
+        give_back(5, &[2, 3]),
+    ];
+    assert_eq!(held(&shares), Ok(()));
+    let with = |ins: &[Ins<Reg>]| {
+        let mut all = vec![spill(0, 2), unspill(4, 0, value)];
+        all.extend(ins);
+        held(&all)
+    };
+    let end = [unspill(2, 0, nothing), give_back(2, &[3])];
+    assert_eq!(with(&end), Ok(()));
+    assert_eq!(
+        with(&[drop(4), end[0], end[1]]),
+        Err((2, Wrong::NotHeld(r(4))))
+    );
+    let lent = Err((2, Wrong::Lent(r(4))));
+    assert_eq!(with(&[moved(5, 4), end[0], end[1]]), lent);
+    assert_eq!(with(&[spill(1, 4), end[0], end[1]]), lent);
+    assert_eq!(with(&[give_back(4, &[3])]), lent);
+    let part = with(&[part(5, 4), end[0], end[1]]);
+    assert_eq!(part, Err((2, Wrong::NotLent(r(4)))));
+    // It is gone with the reference.
+    let late = with(&[end[0], length(5, 4), give_back(2, &[3, 5])]);
+    assert_eq!(late, Err((3, Wrong::Read(r(4)))));
+    let left = with(&[give_back(3, &[])]);
+    assert_eq!(left, Err((2, Wrong::LeftSlot(s(0)))));
+    // What is written there is no more lent.
+    let over = with(&[constant(4, false), moved(5, 4), end[0], end[1]]);
+    assert_eq!(over, Ok(()));
+    // One that the other slot lends is lent still.
+    let other = [
+        spill(0, 2),
+        spill(1, 3),
+        unspill(4, 0, value),
+        unspill(2, 1, nothing),
+        length(5, 4),
+        unspill(3, 0, nothing),
+        drop(3),
+        drop(5),
+        give_back(2, &[]),
+    ];
+    assert_eq!(held(&other), Ok(()));
+}
+
+/// What is lent to the frame goes through a slot and is lent as before.
+#[test]
+fn what_is_lent_goes_through_a_slot() {
+    let r = Reg;
+    for leaves in [Leaves::Nothing, Leaves::Value] {
+        let on = [
+            spill(0, 2),
+            unspill(2, 0, leaves),
+            part(4, 2),
+            unspill(5, 0, leaves),
+            moved(5, 5),
+            give_back(3, &[]),
+        ];
+        assert_eq!(wrong_slots(&on, true), Ok(()));
+        let given_up = [spill(0, 2), unspill(2, 0, leaves), give_back(3, &[2])];
+        let found = wrong_slots(&given_up, true);
+        assert_eq!(found, Err((2, Wrong::NotHeld(r(2)))));
+        let jump = Ins::Jump { to: Pc(START) };
+        let turn = [spill(0, 2), unspill(2, 0, leaves), jump];
+        assert_eq!(wrong_slots(&turn, true), Ok(()));
+    }
+    // What a slot lends is lent to no parameter of a frame that takes over this one.
+    let jump = Ins::Jump { to: Pc(START) };
+    let turn = [
+        spill(0, 3),
+        unspill(2, 0, Leaves::Value),
+        constant(3, false),
+        jump,
+    ];
+    assert_eq!(wrong_slots(&turn, true), Err((3, Wrong::NotLent(r(2)))));
+}
+
+/// Where two ways come together a slot is as a register: one that only one of them filled may not
+/// be got, and one that holds no cell on one of them may be.
+#[test]
+fn ways_come_together_in_slots() {
+    let s = Slot;
+    let (nothing, value) = (Leaves::Nothing, Leaves::Value);
+    let test = |to: u32| Ins::JumpIfFalse {
+        cond: Src(Reg(3)),
+        to: Pc(START + to),
+    };
+    let jump = |to: u32| Ins::Jump { to: Pc(START + to) };
+    let end = [unspill(4, 0, nothing), give_back(4, &[3])];
+    let both = [
+        test(3),
+        spill(0, 2),
+        jump(5),
+        drop(2),
+        constant(5, false),
+        end[0],
+        end[1],
+    ];
+    assert_eq!(
+        wrong_slots(&both, false),
+        Err((5, Wrong::Unspills(s(0)))),
+        "one way has nothing there"
+    );
+    let plain = [
+        test(3),
+        spill(0, 2),
+        jump(6),
+        drop(2),
+        constant(5, false),
+        spill(0, 5),
+        end[0],
+        end[1],
+    ];
+    assert_eq!(wrong_slots(&plain, false), Ok(()));
+    // What one way alone lends is not read.
+    let lent = [
+        spill(0, 2),
+        test(4),
+        unspill(4, 0, value),
+        jump(5),
+        constant(4, false),
+        length(5, 4),
+        unspill(2, 0, nothing),
+        drop(2),
+        give_back(5, &[3]),
+    ];
+    assert_eq!(
+        wrong_slots(&lent, false),
+        Err((5, Wrong::Read(Reg(4)))),
+        "it may be lent"
+    );
+}
+
+fn a_tag() -> crate::value::Tag {
+    let v = scarlet_ir::core_ir::VariantRef {
+        type_id: scarlet_ir::TypeId(1),
+        variant_idx: 1,
+    };
+    crate::value::Value::nullary(v).tag()
+}
+
+/// A test that finds no cell in what a slot lends says so of the slot, which holds nothing to give
+/// up there.
+#[test]
+fn a_slot_of_no_cell_is_let_go() {
+    let (nothing, value) = (Leaves::Nothing, Leaves::Value);
+    let test = Ins::JumpUnlessTag {
+        src: Src(Reg(4)),
+        tag: a_tag(),
+        to: Pc(START + 4),
+    };
+    let ins = [
+        spill(0, 2),
+        unspill(4, 0, value),
+        test,
+        give_back(3, &[]),
+        unspill(2, 0, nothing),
+        drop(2),
+        give_back(3, &[]),
+    ];
+    assert_eq!(wrong_slots(&ins, false), Ok(()));
+    let given_up = [ins[0], ins[1], test, give_back(3, &[]), give_back(3, &[])];
+    assert_eq!(
+        wrong_slots(&given_up, false),
+        Err((4, Wrong::LeftSlot(Slot(0))))
+    );
+}
+
+/// What was lent before the slot was written again was another value, so a test of that says nothing
+/// of the slot.
+#[test]
+fn a_slot_written_again_is_not_what_it_lent() {
+    let value = Leaves::Value;
+    let test = |reg: u8, to: u32| Ins::JumpUnlessTag {
+        src: Src(Reg(reg)),
+        tag: a_tag(),
+        to: Pc(START + to),
+    };
+    let ins = [
+        spill(0, 2),
+        unspill(4, 0, value),
+        unspill(5, 0, value),
+        test(4, 9),
+        // What the slot holds is no cell, and the other one goes there.
+        spill(0, 3),
+        test(5, 7),
+        give_back(5, &[]),
+        unspill(3, 0, Leaves::Nothing),
+        give_back(3, &[]),
+        unspill(2, 0, Leaves::Nothing),
+        drop(3),
+        give_back(2, &[]),
+    ];
+    let left = Err((6, Wrong::LeftSlot(Slot(0))));
+    assert_eq!(wrong_slots(&ins, false), left);
+    let mut made = small(&ins, ReadsClosure::Nothing);
+    let of = made.funcs.get_mut(FuncIdx(0)).expect("a function");
+    of.body.kinds = vec![Some(Makes::Any), Some(Makes::Any)];
+    made.code.funcs.get_mut(FuncIdx(0)).expect("it").own = TWO_SLOTS;
+    assert_eq!(made.nth(0, |f| ways(f, 100)), (Some(Bad::Left), true));
+}
+
+/// A map says what is in the slots.
+#[test]
+fn a_map_says_what_is_in_a_slot() {
+    let ins = [
+        spill(0, 2),
+        unspill(4, 0, Leaves::Value),
+        unspill(2, 0, Leaves::Nothing),
+        constant(4, false),
+        spill(1, 4),
+        give_back(2, &[3]),
+    ];
+    let mut made = small(&ins, ReadsClosure::Nothing);
+    made.code.funcs.get_mut(FuncIdx(0)).expect("it").own = TWO_SLOTS;
+    let mut maps = BTreeMap::new();
+    let found = made.nth(0, |f| f.check(&mut Scratch::default(), Some(&mut maps)));
+    assert_eq!(found, Ok(()));
+    let at = |at: u32| {
+        let slots = &maps[&(START + at)].slots;
+        slots
+            .full()
+            .map(|(s, kind)| (s.0, kind))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(0), []);
+    assert_eq!(at(1), [(0, Makes::Any)]);
+    assert_eq!(at(2), [(0, Makes::Any)]);
+    assert_eq!(at(3), []);
+    assert_eq!(at(5), [(1, Makes::NoCell)]);
 }

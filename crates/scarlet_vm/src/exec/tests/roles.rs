@@ -17,11 +17,9 @@ use std::cell::Cell as Switch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use scarlet_ir::core_ir::Program;
-
 use super::sig::Fake;
 use super::*;
-use crate::code::Lists;
+use crate::code::{Leaves, Lists, Slot};
 
 /// A program that is run a step at a time.
 struct Steps<'f> {
@@ -44,9 +42,10 @@ fn left_out() -> Stop {
 }
 
 impl<'f> Steps<'f> {
-    fn new(program: &Program, host: Fake<'f>) -> Steps<'f> {
-        let real: &'static Checked = Box::leak(Box::new(Checked::mapped(program)));
-        let mut blank = Checked::mapped(program);
+    /// `load` gives the program, the same each time.
+    fn new(load: &dyn Fn() -> Checked, host: Fake<'f>) -> Steps<'f> {
+        let real: &'static Checked = Box::leak(Box::new(load()));
+        let mut blank = load();
         let stops = blank.add_why(Why::Missing(Missing::Printing));
         blank.ins_mut().fill(Ins::Bad { why: stops });
         Steps {
@@ -63,8 +62,8 @@ impl<'f> Steps<'f> {
     }
 
     /// The same, with a cell that one more global holds in every stale register.
-    fn haunted(program: &Program, host: Fake<'f>) -> Steps<'f> {
-        let mut steps = Steps::new(program, host);
+    fn haunted(load: &dyn Fn() -> Checked, host: Fake<'f>) -> Steps<'f> {
+        let mut steps = Steps::new(load, host);
         let ghost = steps.heap.string(b"a ghost").expect("room");
         steps.ghost = Some(Value::cell(ghost));
         steps.globals.extend(steps.ghost);
@@ -99,11 +98,14 @@ impl<'f> Steps<'f> {
         done
     }
 
+    /// Have room for any call from `at`, and for the slots there.
+    fn make_room(&mut self, at: At) {
+        let room = at.base as usize + 2 * WINDOW + self.slots(at);
+        self.stack.resize(room, self.ghost.unwrap_or(Value::POISON));
+    }
+
     /// Run the instruction at `at`, and give where the run goes on.
     fn step(&mut self, at: At) -> Result<At, Stop> {
-        // Room for any call from here.
-        let room = at.base as usize + 2 * WINDOW;
-        self.stack.resize(room, self.ghost.unwrap_or(Value::POISON));
         self.blank.ins_mut()[at.pc] = self.real.ins[at.pc];
         let of = (
             &mut self.stack,
@@ -111,8 +113,25 @@ impl<'f> Steps<'f> {
             &mut self.env,
             &mut self.heap,
         );
+        // The loop leaves a move to a slot or from one to the machine.
+        let ins = &self.real.ins[at.pc];
         let ran = Steps::with(&self.blank, of, &mut self.host, |stack, rest| {
-            steps(stack, rest, at)
+            match steps(stack, rest, at) {
+                Ok(Pause::AtSlot { after, .. }) => {
+                    assert_eq!((after.pc, after.base), (at.pc + 1, at.base));
+                    move_slot(stack, at.base, ins)
+                        .flatten()
+                        .expect("it has room");
+                    Err(Halted::at(
+                        At {
+                            pc: after.pc + 1,
+                            base: after.base,
+                        },
+                        left_out(),
+                    ))
+                }
+                ran => ran,
+            }
         });
         self.blank.ins_mut()[at.pc] = Ins::Bad { why: self.stops };
         match ran {
@@ -135,6 +154,12 @@ impl<'f> Steps<'f> {
             Err(halted) => Err(halted.stop),
             Ok(_) => panic!("the run goes on"),
         }
+    }
+
+    /// How many slots the frame at `at` has.
+    fn slots(&self, at: At) -> usize {
+        let of = self.real.function_at(at.pc);
+        of.map_or(0, |entry| frame::slots(entry.own))
     }
 
     /// Check the heap in front of the instruction at `at`.
@@ -189,11 +214,13 @@ impl<'f> Steps<'f> {
             // The frame and the one that called it.
             let under = frame::caller(&self.stack, at.base).map_or(0, |caller| caller.base);
             let from = under as usize;
+            self.make_room(at);
             let before = self.stack[from..].to_vec();
             let next = self.step(at)?;
             seen.ops.insert(ins.op().name());
             let moved = Moved {
                 ins,
+                slots: self.slots(at),
                 lists: &self.real.lists,
                 at,
                 next,
@@ -245,6 +272,8 @@ struct Seen {
 /// An instruction that ran.
 struct Moved<'a> {
     ins: Ins<Reg>,
+    /// How many slots the frame has that it ran in.
+    slots: usize,
     lists: &'a Lists<Reg>,
     at: At,
     next: At,
@@ -269,6 +298,7 @@ impl Moved<'_> {
             assert_eq!(bits(before), bits(after), "{:?}", self.ins);
             return;
         }
+        self.check_slots(before, after);
         let jumped = !entered && self.next.pc != self.at.pc + 1;
         let mut roles: BTreeMap<usize, Vec<_>> = BTreeMap::new();
         self.ins.operands(self.lists, &mut |r, role| {
@@ -318,6 +348,31 @@ impl Moved<'_> {
             "{:?}",
             self.ins
         );
+    }
+
+    /// A slot has what was in the register that was moved there, a register has what was in the slot
+    /// that it was moved from, which has nothing then unless it lent that, and every other slot is
+    /// as it was.
+    fn check_slots(&self, before: &[Value], after: &[Value]) {
+        let start = self.at.base as usize - self.from;
+        let place = |slot: Slot| start + WINDOW + usize::from(slot.0);
+        let mut want: Vec<Value> = before.to_vec();
+        if let Ins::Spill { to, src, .. } = self.ins {
+            want[place(to)] = before[start + usize::from(src.0.0)];
+        }
+        if let Ins::Unspill {
+            dst, from, leaves, ..
+        } = self.ins
+        {
+            let was = before[place(from)];
+            assert_eq!(after[start + usize::from(dst.0.0)].bits(), was.bits());
+            if leaves == Leaves::Nothing && was.as_cell().is_some() {
+                want[place(from)] = Value::POISON;
+            }
+        }
+        let slots = start + WINDOW..start + WINDOW + self.slots;
+        let what = &self.ins;
+        assert_eq!(bits(&want[slots.clone()]), bits(&after[slots]), "{what:?}");
     }
 
     /// Nothing of the frame under the one that ended has changed, but for the register that its
@@ -699,11 +754,19 @@ fn each_instruction_does_to_its_registers_what_it_says() {
         };
         let (fails, missed) = (Switch::new(false), Switch::new(false));
         let mut ran = Vec::new();
-        for haunted in [false, true] {
+        let plain = || Checked::mapped(&program);
+        // With nothing in a register but where it is named.
+        let in_slots = || Checked::mapped_in_slots(&program);
+        for (haunted, load) in [
+            (false, &plain as &dyn Fn() -> Checked),
+            (true, &plain),
+            (false, &in_slots),
+            (true, &in_slots),
+        ] {
             let host = Fake::new(&fails, &missed);
             let mut run = match haunted {
-                true => Steps::haunted(&program, host),
-                false => Steps::new(&program, host),
+                true => Steps::haunted(load, host),
+                false => Steps::new(load, host),
             };
             let end = run.run(steps, seen);
             if let Err(stop) = &end {
@@ -725,6 +788,7 @@ fn each_instruction_does_to_its_registers_what_it_says() {
         }
         // A stale register's word changes nothing.
         assert_eq!(ran[0], ran[1], "{src}");
+        assert_eq!(ran[2], ran[3], "{src}");
         programs += 1;
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

@@ -39,6 +39,8 @@ unmarked! {
     [R: Names] R => Length, [R: Names] R => Near, [R: Names] R => Makes, [R: Names] R => NumOp,
     [R: Names] R => Intrinsic, [R: Names] R => FuncIdx, [R: Names] R => ConstId,
     [R: Names] R => GlobalSlot,
+    [R: Names] R => Slot,
+    [R: Names] R => Leaves,
 }
 
 impl<R: Names> Marked<R> for Arg<R> {

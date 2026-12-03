@@ -435,3 +435,26 @@ fn what_is_given_is_given_up_once() {
     let again = win.given(Taken(Reg(5)));
     assert_eq!(win.drop_given(heap, again), Err(DeadCell));
 }
+
+/// A frame has its window and its slots, as many as the link of its callee can say, and each slot
+/// is behind the window.
+#[test]
+fn a_frame_has_room_for_its_slots() {
+    assert_eq!(with_slots(0), Some(Room::WHOLE));
+    assert_eq!(with_slots(1), Some(Room(257)));
+    assert_eq!(with_slots(MAX_SLOTS), Some(Room(u16::MAX)));
+    assert_eq!(with_slots(MAX_SLOTS + 1), None);
+    assert_eq!(with_slots(usize::MAX), None);
+    for (own, has) in [(0, 0), (9, 0), (256, 0), (257, 1), (u16::MAX, MAX_SLOTS)] {
+        assert_eq!(slots(Room(own)), has);
+    }
+    let link = Link::new(7, Room(u16::MAX), Dst(Reg(9)));
+    assert_eq!((link.below(), link.pc()), (u32::from(u16::MAX), 7));
+    let mut stack = nil_stack(WINDOW + 20);
+    let v = Value::int(5).expect("small");
+    assert_eq!(set_slot(&mut stack, 10, Slot(9), v), Some(()));
+    assert_eq!(stack[WINDOW + 19].bits(), v.bits());
+    assert_eq!(slot(&stack, 10, Slot(9)).map(Value::bits), Some(v.bits()));
+    assert_eq!(slot(&stack, 10, Slot(10)).map(Value::bits), None);
+    assert_eq!(set_slot(&mut stack, 10, Slot(10), v), None);
+}

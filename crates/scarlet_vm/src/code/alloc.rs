@@ -24,7 +24,7 @@ use super::live::Held;
 use super::regset::RegSet;
 use super::translate::{Draft, Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit};
-use crate::frame::{CLOSURE, FIRST, LINK, WINDOW};
+use crate::frame::{self, CLOSURE, FIRST, LINK, WINDOW};
 use crate::stop::Limit;
 
 /// A function whose values have registers.
@@ -40,10 +40,12 @@ pub(super) struct Assigned {
     pub(super) params: Vec<VReg>,
     /// [`Draft::words`].
     pub(super) words: Vec<(Label, VReg)>,
+    /// [`Draft::slot_words`].
+    pub(super) slot_words: Vec<Label>,
     /// The steps that write over a value that ends straight behind them, in order, with what they
     /// write there.
     pub(super) over: Vec<(usize, VReg)>,
-    /// How many registers its frame has.
+    /// How many registers its frame has, and slots.
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
     pub(super) closure: ReadsClosure,
@@ -74,7 +76,12 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
             colour(&draft, held, &clashes, &groups, &[])?
         }
     };
+    let own = |end| match draft.slots {
+        0 => Ok(room(end)),
+        slots => frame::with_slots(slots).ok_or(TOO_MANY),
+    };
     let (regs, end) = passing(&draft, held, &clashes, &groups, plain.1).unwrap_or(plain);
+    let own = own(end)?;
     let mut assigned = Assigned {
         steps: draft.steps,
         lists: draft.lists,
@@ -83,8 +90,9 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
         kinds: draft.kinds,
         params: draft.params,
         words: draft.words,
+        slot_words: draft.slot_words,
         over: Vec::new(),
-        own: room(end),
+        own,
         closure: draft.closure,
         lent: draft.lent,
     };

@@ -1436,10 +1436,12 @@ impl Heap {
     }
 
     /// Whether `cell` is laid out as `layout` says, and has field `i`. A long
-    /// cell's layout does not say how many it has, so its constructor does.
+    /// cell's layout does not say how many it has, so its constructor does. Nothing does of a
+    /// long tuple or closure.
     pub(crate) fn has_field(&self, cell: Cell, layout: Layout, i: usize) -> bool {
         let n = self.data(cell).len();
-        let whole = || self.ctors.shape(layout.class()).map(|(fields, _)| fields) == Some(n);
+        let shape = || self.ctors.shape(layout.class());
+        let whole = || shape().is_none_or(|(fields, _)| fields == n);
         i < n && layout.is_of(self.header(cell.index())) && (!layout.is_long() || whole())
     }
 

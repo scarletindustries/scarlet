@@ -1191,6 +1191,7 @@ fn translator<'c>(
         kinds: Vec::new(),
         closes_nothing: Vec::new(),
         ints: Ints::Stay,
+        cells: Cells::Whole,
         came_by: None,
         steps: Vec::new(),
         lists: Lists::default(),
@@ -3207,4 +3208,191 @@ fn what_runs_is_what_the_compiler_is_told() {
         } += 1;
     }
     assert!(runs > 100 && stops > 30, "{runs} {stops}");
+}
+
+/// The steps of `f` in `src` with cells in pieces of two, each as its kind and the values it names,
+/// those it writes first. One that it takes has a `!`.
+fn in_twos(src: &str) -> Vec<String> {
+    let program = program(src);
+    let f = (&program.fns)
+        .into_iter()
+        .find(|f| f.name == "f")
+        .expect("f");
+    let source = Source::new(&program).expect("a whole program");
+    let d = super::translate(
+        &source,
+        &f.core,
+        Some(FuncIdx(0)),
+        Ints::Stay,
+        f.lent(),
+        Cells::InPieces(2),
+        &mut Tables::default(),
+    );
+    let d = d.expect("it loads");
+    let mut names: Vec<VReg> = Vec::new();
+    let mut lines = Vec::new();
+    for step in &d.steps {
+        let mut line = match step {
+            Step::Ins(ins) => ins.op().name().to_string(),
+            Step::End(_) => "End".to_string(),
+            Step::TailCall { .. } => "TailCall".to_string(),
+        };
+        step.operands(&d.lists, &mut |v, role| {
+            let n = names.iter().position(|of| *of == v).unwrap_or_else(|| {
+                names.push(v);
+                names.len() - 1
+            });
+            line += &format!(" {n}{}", if role.gives_away() { "!" } else { "" });
+        });
+        if let Step::Ins(Ins::UpdateWide { sets, .. }) = step {
+            let fields = sets.sets(&d.lists).iter().map(|set| set.field);
+            line += &format!(" at {:?}", fields.collect::<Vec<_>>());
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// A cell in pieces is made of `Nil`s and then filled, a few fields at a time. A value that goes to
+/// several fields is taken by the last of them.
+#[test]
+fn a_cell_is_filled_in_pieces() {
+    let tuple = in_twos(
+        "fn g(n Int) String { if n > 9 { g(n - 1) } else { \"${n}\" } }\n\
+         fn f(n Int) (String, String, Int, String, String) {\n\
+         \ta = g(n)\n\tb = g(n)\n\t(a, b, n, a, b)\n}\n\
+         pub fn main() { println(f(1)) }\n",
+    );
+    let want = [
+        "Const 3",
+        "TupleWide 4 3! 3! 3! 3! 3!",
+        "UpdateWide 5 4! 0 2 at [0, 1]",
+        "UpdateWide 6 5! 1! 0! at [2, 3]",
+        "UpdateWide 7 6! 2! at [4]",
+    ];
+    let at = tuple.iter().position(|line| line.starts_with("Const"));
+    assert_eq!(tuple[at.expect("a Nil")..][..want.len()], want, "{tuple:?}");
+    let closure = in_twos(
+        "fn f(a String, b String, c String) fn(String) String {\n\
+         \tfn(x String) if x == a { b } else { c + x }\n}\n\
+         pub fn main() { println(f(\"a\", \"b\", \"c\")(\"d\")) }\n",
+    );
+    let filled: Vec<&String> = closure.iter().filter(|l| l.contains(" at ")).collect();
+    assert_eq!(filled.len(), 2, "{closure:?}");
+    assert!(filled[0].ends_with("at [1, 2]") && filled[1].ends_with("at [3]"));
+    let record = "type R {\n\tR(a Int, b String, c Int, d String, e Int)\n}\n";
+    let made = in_twos(&format!(
+        "{record}fn f(n Int, s String) R {{ R(a: n, b: s, c: 2, d: s, e: n) }}\n\
+         pub fn main() {{ println(f(1, \"b\")) }}\n"
+    ));
+    let kinds =
+        |lines: &[String], kind: &str| lines.iter().filter(|line| line.starts_with(kind)).count();
+    assert_eq!(
+        (kinds(&made, "CtorWide"), kinds(&made, "UpdateWide")),
+        (1, 3),
+        "{made:?}"
+    );
+    // One that fits is made at once.
+    let small = in_twos(
+        "fn f(s String, n Int) (String, Int) { (s, n) }\npub fn main() { println(f(\"a\", 1)) }\n",
+    );
+    assert_eq!(kinds(&small, "Update"), 0, "{small:?}");
+}
+
+/// An update in pieces takes its base in the first, where what is set to the base is, and each
+/// goes on from the last.
+#[test]
+fn an_update_is_made_in_pieces() {
+    let program = program("pub fn main() { Nil }\n");
+    let source = Source::new(&program).expect("a whole program");
+    let mut tables = Tables::default();
+    let mut t = translator(&source, &mut tables, HashMap::new());
+    (t.values, t.kinds) = (6, vec![Some(Makes::Any); 6]);
+    t.closes_nothing = vec![false; 6];
+    t.kinds[5] = Some(Makes::NoCell);
+    let base = VReg(0);
+    let set = |field, value| Assign { field, value };
+    let (shared, moved) = (Arg::shared, Arg::moved);
+    let sets = vec![
+        set(0, shared(VReg(1))),
+        set(1, moved(VReg(1))),
+        set(2, shared(base)),
+        set(4, moved(VReg(2))),
+        set(6, shared(base)),
+        set(7, shared(base)),
+        set(8, shared(VReg(1))),
+        set(9, moved(VReg(5))),
+        set(11, moved(VReg(5))),
+    ];
+    let layout = Layout::of(Shape::TUPLE, 12);
+    let last = t
+        .set_in_pieces(Dst(VReg(3)), moved(base), layout, sets, 2)
+        .expect("room");
+    t.push(last);
+    let mut got = Vec::new();
+    for step in &t.steps {
+        let Step::Ins(Ins::UpdateWide {
+            dst, base, sets, ..
+        }) = step
+        else {
+            panic!("{step:?}");
+        };
+        let sets = sets.sets(&t.lists).iter();
+        let sets = sets.map(|set| (set.field, set.value.reg.0, set.value.moved));
+        got.push((dst.0.0, base.reg.0, base.moved, sets.collect::<Vec<_>>()));
+    }
+    let want = [
+        (
+            6,
+            0,
+            true,
+            vec![(2, 0, false), (6, 0, false), (7, 0, false)],
+        ),
+        (7, 6, true, vec![(0, 1, false), (1, 1, false)]),
+        (8, 7, true, vec![(4, 2, true), (8, 1, true)]),
+        (3, 8, true, vec![(9, 5, true), (11, 5, true)]),
+    ];
+    assert_eq!(got, want);
+}
+
+/// A cell that is taken apart in pieces is read field by field and given up, and then what nothing
+/// reads is. An array is asked for its length first, and what is found is found of one that has it.
+#[test]
+fn a_cell_is_taken_apart_in_pieces() {
+    let lines = in_twos(
+        "type R {\n\tR(a String, b String, c String, d String, e Int)\n\tN\n}\n\
+         fn f(r R) String {\n\tmatch r {\n\
+         \t\tR(a: a, b: _, c: c, d: d, e: _) -> a + c + d\n\t\tN -> \"\"\n\t}\n}\n\
+         pub fn main() { println(f(R(\"a\", \"b\", \"c\", \"d\", 1))) }\n",
+    );
+    let at = lines.iter().position(|l| l.starts_with("Field"));
+    let want = [
+        "Field 1 0",
+        "Field 2 0",
+        "Field 3 0",
+        "Field 4 0",
+        "Field 5 0",
+        "Drop 0!",
+        "Drop 2!",
+        "Drop 5!",
+    ];
+    assert_eq!(
+        lines[at.expect("a read")..][..want.len()],
+        want,
+        "{lines:?}"
+    );
+    let lines = in_twos(
+        "import scarlet/array\n\
+         fn f(xs Array(String)) String {\n\tmatch xs {\n\
+         \t\t[a, b, c, d, e, ..t] -> a + b + c + d + e + \"${array::length(t)}\"\n\
+         \t\t_ -> \"\"\n\t}\n}\n\
+         pub fn main() { println(f([\"a\"])) }\n",
+    );
+    let want = [
+        "JumpUnlessLength 0",
+        "ArraySplitWide 1 2 0",
+        "ArraySplitWide 3 4 0",
+        "ArraySplit 5 6 0!",
+    ];
+    assert_eq!(lines[..want.len()], want, "{lines:?}");
 }

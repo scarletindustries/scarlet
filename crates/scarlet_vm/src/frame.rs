@@ -12,6 +12,11 @@
 //! | 1        | the closure it runs as, when it reads that or its captures  |
 //! | 2 and up | its parameters in order, then everything else               |
 //!
+//! A function that holds more values than a window has registers for has a frame that goes on
+//! past its window. What is there are its slots ([`Slot`]), and no instruction names one but
+//! those that move a value between a slot and a register. A slot holds a reference as a register
+//! does, and the loader's check is of both.
+//!
 //! Each register that holds a value holds one reference to it, until the instruction that takes
 //! the reference, gives it up, or says that it ends where the register is written over or the
 //! frame is left. Every instruction's fields say which of these it does, and the loader checks
@@ -25,8 +30,8 @@
 //! up or reads a part of it stops, and a test or a comparison of one goes the wrong way.
 
 use crate::code::{
-    AnyDst, AnyHit, Arg, CallArg, Dead, Dst, Gone, Hit, IntSrc, Reg, RegSet, Room, Src, Taken,
-    Uncounted,
+    AnyDst, AnyHit, Arg, CallArg, Dead, Dst, Gone, Hit, IntSrc, Leaves, Reg, RegSet, Room, Slot,
+    Src, Taken, Uncounted,
 };
 use crate::heap::{DeadCell, Heap};
 use crate::value::Value;
@@ -44,8 +49,64 @@ pub(crate) const CLOSURE: Reg = Reg(1);
 /// The register of a frame's first parameter.
 pub(crate) const FIRST: Reg = Reg(2);
 
-/// The most values a frame holds at once.
+/// The most values the registers of a frame hold at once.
 pub(crate) const MAX_VALUES: usize = WINDOW - FIRST.0 as usize;
+
+/// The most slots a frame has, with its window as many as a [`Link`] has room for.
+pub(crate) const MAX_SLOTS: usize = u16::MAX as usize - WINDOW;
+
+/// How many registers and slots the frame of a function with `slots` has, or `None` for more
+/// than a frame has.
+pub(crate) fn with_slots(slots: usize) -> Option<Room> {
+    let all = slots.checked_add(WINDOW)?;
+    u16::try_from(all).ok().map(Room)
+}
+
+/// How many slots a frame of `own` has.
+pub(crate) fn slots(own: Room) -> usize {
+    own.len().saturating_sub(WINDOW)
+}
+
+/// Where `slot` of the frame at `base` is on the stack.
+fn slot_at(base: u32, Slot(slot): Slot) -> usize {
+    let window = base as usize;
+    window
+        .saturating_add(WINDOW)
+        .saturating_add(usize::from(slot))
+}
+
+/// What `slot` of the frame at `base` holds, when the stack reaches that far.
+pub(crate) fn slot(stack: &[Value], base: u32, slot: Slot) -> Option<Value> {
+    stack.get(slot_at(base, slot)).copied()
+}
+
+/// Put `v` in `slot` of the frame at `base`. `None` when the stack does not reach that far.
+pub(crate) fn set_slot(stack: &mut [Value], base: u32, slot: Slot, v: Value) -> Option<()> {
+    *stack.get_mut(slot_at(base, slot))? = v;
+    Some(())
+}
+
+/// Move the value in `src` of the frame at `base` to slot `to`.
+pub(crate) fn spill(stack: &mut [Value], base: u32, to: Slot, src: Taken<Reg>) -> Option<()> {
+    let v = window(stack, base)?.take(src);
+    set_slot(stack, base, to, v)
+}
+
+/// Give register `dst` of the frame at `base` what slot `from` holds.
+pub(crate) fn unspill(
+    stack: &mut [Value],
+    base: u32,
+    dst: Dst<Reg>,
+    from: Slot,
+    leaves: Leaves,
+) -> Option<()> {
+    let v = slot(stack, base, from)?;
+    if POISONS && leaves == Leaves::Nothing && v.as_cell().is_some() {
+        set_slot(stack, base, from, Value::POISON)?;
+    }
+    window(stack, base)?.put(dst, v);
+    Some(())
+}
 
 /// Where the result of a frame that nothing called goes.
 pub(crate) const RESULT: Reg = FIRST;

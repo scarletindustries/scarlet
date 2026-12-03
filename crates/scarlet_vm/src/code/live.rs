@@ -16,6 +16,8 @@
 //! when that register is the dropped value's and the instruction has a form that gives up what
 //! it writes over. So such a value does not keep its register from what is written there.
 
+use std::collections::BTreeSet;
+
 use super::Unfit;
 use super::ins::{Dst, Ins, Label, Lists, Makes, Role, Src, VReg};
 use super::moves::labels_by_place;
@@ -340,13 +342,21 @@ impl Walk<'_> {
     }
 
     /// Note that each value in `writes` clashes with every one that has a count and may be there,
-    /// so that it stays until the run stops. `writes` has the last step first.
+    /// so that it stays until the run stops. `writes` has the last step first. What is in a
+    /// register only around one instruction is not there behind that, and neither is a parameter
+    /// that goes to its slot where the function starts.
     fn keep_what_is_doomed(&mut self, draft: &Draft, mut writes: Vec<(usize, VReg)>) {
         let counted = |w: &VReg| match draft.kinds.get(w.0 as usize).copied().flatten() {
             Some(Makes::NoCell | Makes::Lent) => false,
             Some(Makes::Int | Makes::Any) | None => true,
         };
+        let in_slots = draft.steps.iter().map_while(|step| match step {
+            Step::Ins(Ins::Spill { src, .. }) => Some(src.0),
+            Step::Ins(_) | Step::End(_) | Step::TailCall { .. } => None,
+        });
+        let in_slots: BTreeSet<VReg> = in_slots.collect();
         let mut there: Vec<VReg> = draft.params.iter().copied().filter(counted).collect();
+        there.retain(|w| !in_slots.contains(w));
         for (at, step) in draft.steps.iter().enumerate() {
             while let Some((_, v)) = writes.pop_if(|(write, _)| *write == at) {
                 let others = there.iter().filter(|w| **w != v);
@@ -356,7 +366,7 @@ impl Walk<'_> {
                 return;
             }
             step.operands(&draft.lists, &mut |w, role| {
-                if role.writes() && counted(&w) {
+                if role.writes() && counted(&w) && w < draft.brief {
                     there.push(w);
                 }
             });
@@ -366,21 +376,25 @@ impl Walk<'_> {
 
 /// A set of values. Asking, adding and removing take no longer for a large
 /// one, and neither does going over a small one out of many values.
-struct Set {
-    items: Vec<VReg>,
+pub(super) struct Set {
+    pub(super) items: Vec<VReg>,
     /// One past where each value is in `items`, or 0.
     at: Vec<u32>,
 }
 
 impl Set {
-    fn new(values: usize) -> Set {
+    pub(super) fn new(values: usize) -> Set {
         Set {
             items: Vec::new(),
             at: vec![0; values],
         }
     }
 
-    fn add(&mut self, v: VReg) {
+    pub(super) fn has(&self, v: VReg) -> bool {
+        self.at.get(v.0 as usize).is_some_and(|at| *at != 0)
+    }
+
+    pub(super) fn add(&mut self, v: VReg) {
         if let Some(at) = self.at.get_mut(v.0 as usize)
             && *at == 0
             && let Ok(end) = u32::try_from(self.items.len())
@@ -390,7 +404,7 @@ impl Set {
         }
     }
 
-    fn remove(&mut self, v: VReg) {
+    pub(super) fn remove(&mut self, v: VReg) {
         let Some(at) = self.at.get_mut(v.0 as usize) else {
             return;
         };
@@ -408,7 +422,7 @@ impl Set {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         for v in self.items.drain(..) {
             if let Some(at) = self.at.get_mut(v.0 as usize) {
                 *at = 0;

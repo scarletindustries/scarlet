@@ -40,9 +40,10 @@ use super::ins::{
     Taken, VReg,
 };
 use super::regset::RegSet;
+use super::slots::Lending;
 use super::translate::{Step, TailTo};
 use super::{ReadsClosure, Reg, Room, Unfit, WhyId, add};
-use crate::frame::{CLOSURE, FIRST, WINDOW};
+use crate::frame::{self, CLOSURE, FIRST, WINDOW};
 use crate::stop::{Broken, Stop};
 
 /// A function's instructions, and where its values are.
@@ -56,8 +57,8 @@ pub(super) struct Body {
     /// [`Draft::kinds`](super::translate::Draft::kinds).
     pub(super) kinds: Vec<Option<Makes>>,
     pub(super) params: Vec<VReg>,
-    /// [`Draft::words`](super::translate::Draft::words).
-    pub(super) words: Vec<(Label, VReg)>,
+    /// Each label that only a switch jumps to, and only for constructors with no fields.
+    pub(super) words: Vec<Label>,
     /// How many registers its frame has.
     pub(super) own: Room,
     /// What it reads of the closure it runs as.
@@ -118,6 +119,8 @@ pub(super) fn expand(mut f: Assigned) -> Result<Body, Unfit> {
         lists.regs.truncate(had);
         made = walk(&f, lists, &mut ends, &drops)?;
     }
+    let words = f.words.iter().map(|(l, _)| *l);
+    let words = words.chain(f.slot_words.iter().copied()).collect();
     Ok(Body {
         ins: made.ins,
         lists: made.lists,
@@ -125,7 +128,7 @@ pub(super) fn expand(mut f: Assigned) -> Result<Body, Unfit> {
         regs: made.regs,
         kinds: f.kinds,
         params: f.params,
-        words: f.words,
+        words,
         own: f.own,
         closure: f.closure,
         lent: f.lent,
@@ -346,6 +349,7 @@ struct Held {
     plain: RegSet,
     /// Those of the first two with a reference that ended, the lowest first.
     ended: SmallVec<[Ended; 4]>,
+    lending: Lending,
 }
 
 /// A register with a reference that ended at a [`Step::End`].
@@ -373,6 +377,13 @@ impl Held {
         self.ints.remove(r);
         self.plain.remove(r);
         self.ended.retain(|ended| ended.reg != r);
+        self.lending.end(r);
+    }
+
+    /// What `r` holds is no cell, and so is what is in the slot that lends it.
+    fn no_cell(&mut self, r: Reg) {
+        self.lending.no_cell(r);
+        self.set(r, Makes::NoCell);
     }
 
     fn set(&mut self, r: Reg, makes: Makes) {
@@ -432,6 +443,7 @@ impl Held {
         self.cells.add_all(&other.cells);
         self.ints.add_all(&other.ints);
         self.plain.keep(&other.plain);
+        self.lending = self.lending.or(&other.lending, &mut |_| {});
     }
 }
 
@@ -453,7 +465,10 @@ struct Walk {
 
 impl Walk {
     fn new(f: &Assigned) -> Result<Walk, Unfit> {
-        let mut held = Held::default();
+        let mut held = Held {
+            lending: Lending::new(frame::slots(f.own)),
+            ..Held::default()
+        };
         for (i, v) in f.params.iter().enumerate() {
             if let Some(r) = param(i) {
                 held.set(r, kind(&f.kinds, *v)?);
@@ -604,7 +619,7 @@ impl Walk {
                 let held = match by.and_then(reg).filter(|_| is_small) {
                     Some(r) => small.get_or_insert_with(|| {
                         let mut held = jumped.clone();
-                        held.set(r, Makes::NoCell);
+                        held.no_cell(r);
                         held
                     }),
                     None => &mut jumped,
@@ -623,9 +638,23 @@ impl Walk {
         }
         // Going on from here, the value is what the test is for.
         if let Some(r) = ins.no_cell_next().and_then(reg) {
-            self.held.set(r, Makes::NoCell);
+            self.held.no_cell(r);
         }
+        let mut lender = None;
         let makes = match ins {
+            Ins::Spill { to, src, .. } => {
+                if let Some(r) = reg(src.0) {
+                    let makes = self.held.makes(r).min(kind(kinds, src.0)?);
+                    self.held.lending.spill(*to, makes);
+                }
+                Makes::NoCell
+            }
+            Ins::Unspill { from, leaves, .. } => {
+                let got = self.held.lending.unspill(*from, *leaves, &mut |_| {});
+                let got = got.ok_or(Broken::ReadBeforeWritten)?;
+                lender = got.lender;
+                got.makes
+            }
             Ins::Move { src, .. } | Ins::MoveOver { src, .. } => {
                 reg(src.reg).map_or(Makes::Any, |r| self.held.makes(r))
             }
@@ -652,7 +681,12 @@ impl Walk {
                 return;
             }
             match (reg(v), kind(kinds, v)) {
-                (Some(r), Ok(kind)) => self.held.set(r, makes.min(kind)),
+                (Some(r), Ok(kind)) => {
+                    self.held.set(r, makes.min(kind));
+                    if let Some(slot) = lender {
+                        self.held.lending.lend(r, slot);
+                    }
+                }
                 (None, Ok(_)) => {}
                 (_, Err(why)) => typed = Err(why),
             }

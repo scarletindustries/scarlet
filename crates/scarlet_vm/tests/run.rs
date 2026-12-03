@@ -1,7 +1,7 @@
 //! These tests run programs end to end. Each is compiled from Scarlet source
 //! and run by the VM, and the test checks exactly what it prints.
 
-use scarlet_core::core_ir::{Atom, CoreExpr, Counted, FuncIdx};
+use scarlet_core::core_ir::{Atom, CoreBind, CoreExpr, Counted, FuncIdx, LocalId};
 use scarlet_ir::rty::RTy;
 use scarlet_vm::{Audit, OsHost, Stop, Stopped};
 
@@ -5547,6 +5547,49 @@ fn the_listing_shows_the_order_of_a_loops_arguments() {
     }
 }
 
+/// The listing of a function that holds more than its registers says how many slots it has, what
+/// goes to one, and whether what comes from one stays there.
+#[test]
+fn the_listing_shows_slots() {
+    let n = 270;
+    let lets = each_of(n, |i| format!("\tx{i} = text(a + {i})\n")).concat();
+    let sums = each_of(n, |i| {
+        format!("\ts{} = s{i} + string::length(x{i})\n", i + 1)
+    });
+    let src = format!(
+        "import scarlet/string\n\
+         fn text(n Int) String {{ if n > 1000000 {{ text(n - 1) }} else {{ \"${{n}}\" }} }}\n\
+         fn wide(a Int) Int {{\n{lets}\ts0 = a\n{}\ts{n}\n}}\n\
+         pub fn main() {{ println(wide(2)) }}\n",
+        sums.concat()
+    );
+    let listing = scarlet_vm::listing(&compile(&src)).expect("the program loads");
+    let wide = (0..).map_while(|i| listing.function(i));
+    let wide = wide.filter(|f| f.contains(" slots"));
+    let wide = wide.collect::<Vec<_>>().concat();
+    let slots: usize = {
+        let head = wide.lines().next().expect("a line");
+        let head = head
+            .strip_prefix("; loaded: 256 registers and ")
+            .expect("its slots");
+        let slots = head
+            .strip_suffix(" slots, parameter in r2")
+            .expect("its parameter");
+        slots.parse().expect("a number")
+    };
+    assert!((10..30).contains(&slots), "{slots}");
+    let has = |from: &str, to: &str| {
+        let lines = wide.lines().map(|line| line.trim_start().split_once("  "));
+        let mut lines = lines.flatten().map(|(_, ins)| ins);
+        lines.any(|ins| ins.contains(from) && ins.ends_with(to))
+    };
+    let last = slots - 1;
+    assert!(has("Spill(s0, move r", ")"), "{wide}");
+    assert!(has(&format!("Spill(s{last}, move r"), ")"), "{wide}");
+    assert!(has(" = Unspill(s0)", "Unspill(s0)"), "{wide}");
+    assert!(has(" = Unspill(s", ", lent)"), "{wide}");
+}
+
 /// A function that needs something the VM does not run yet has no
 /// instructions, and its listing says what it is waiting for.
 #[test]
@@ -5563,9 +5606,8 @@ fn the_listing_says_why_a_function_did_not_load() {
     );
 }
 
-/// A chain of `+` is one join and holds each of its parts until the last is there. Where a
-/// function has no room for that, whatever its parts are computed from, it is joined a part
-/// at a time, as it always could be.
+/// A chain of `+` is one join and holds each of its parts until the last is there, however many
+/// those are and whatever they are computed from.
 #[test]
 fn a_chain_may_have_more_parts_than_a_frame_holds() {
     let calls = each_of(600, |i| format!("g(\"{i}\")")).join(" + ");
@@ -5614,10 +5656,9 @@ fn a_chain_may_have_more_parts_than_a_frame_holds() {
     ran.expect("a thread").join().expect("it prints that");
 }
 
-/// Such a chain is joined in as few pieces as fit: 32 parts at a time, then also up to where
-/// another join is made between two parts, and only then a part at a time. A join of names
-/// beside it is cut no finer than 32. Each join makes a cell or grows the string it goes on
-/// from.
+/// Such a chain is joined 32 parts at a time, and only where a function holds too much. Joins
+/// inside one another, and one beside many values, are each one join. Each join makes a cell or
+/// grows the string it goes on from.
 #[test]
 fn a_join_is_cut_no_finer_than_it_has_to_be() {
     let nest = |deep: usize| {
@@ -5655,14 +5696,12 @@ fn a_join_is_cut_no_finer_than_it_has_to_be() {
             ),
             2,
         ),
-        // Each nest is joined in front of the one in it and behind it, but for the last.
-        (nest(40), 79),
+        (nest(40), 40),
         (
             format!("if s == \"\" {{ {} }} else {{ {names} }}", nest(40)),
             2,
         ),
-        // There is room for one part beside what is held.
-        (held(&format!("{literals} + s")), 24),
+        (held(&format!("{literals} + s")), 1),
         (held("s + \"a\""), 1),
     ];
     for (body, cells) in cells {
@@ -5885,11 +5924,9 @@ fn each_of(n: usize, f: impl Fn(usize) -> String) -> Vec<String> {
     (0..n).map(f).collect()
 }
 
-/// A function of thousands of locals runs when few of them are held at once. One
-/// that holds more than a frame has room for loads, and stops the run when it is
-/// called and not before, naming itself.
+/// A function of thousands of locals runs, whether few of them are held at once or all.
 #[test]
-fn a_function_may_hold_254_values_at_once() {
+fn a_function_may_hold_any_number_of_values_at_once() {
     let long = each_of(4000, |i| match i {
         0 => "\tx0 = a\n\tt0 = \"${x0}\"\n".to_string(),
         i => format!(
@@ -5917,24 +5954,146 @@ fn a_function_may_hold_254_values_at_once() {
              }}\n"
         )
     };
-    prints(&holds(254), "before\n64262\n");
-    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-    let stopped = scarlet_vm::run(&compile(&holds(255)), &mut host, Audit::AtEnd);
-    let Err(Stopped {
-        stop: Stop::NotBuiltYet(what),
-        ..
-    }) = stopped
-    else {
-        panic!("{stopped:?}");
+    for n in [253, 254, 255, 256, 300, 3000] {
+        prints(&holds(n), &format!("before\n{}\n", n * (n - 1)));
+    }
+}
+
+/// `program` with the body of `main.wide`, which is `s + x` of `x = a * a` and `s = x + a`, changed
+/// to hold `n` values at once.
+fn holding(program: &mut scarlet_core::core_ir::Program, n: u32) {
+    for i in (0..).map(FuncIdx) {
+        let Some(f) = program.fns.get_mut(i) else {
+            return;
+        };
+        if f.name != "wide" {
+            continue;
+        }
+        let core = &mut f.core;
+        let CoreExpr::Let {
+            bind: x,
+            rhs: made,
+            body,
+        } = &core.body
+        else {
+            panic!("{:?}", core.body)
+        };
+        let CoreExpr::Let {
+            bind: s,
+            rhs: first,
+            body,
+        } = &**body
+        else {
+            panic!("{body:?}")
+        };
+        let CoreExpr::Let { rhs: add, body, .. } = &**body else {
+            panic!("{body:?}")
+        };
+        let of = |atom: &Atom<Counted>, locals: &[Option<u32>]| {
+            let mut atom = atom.clone();
+            let Atom::PrimOp { args, .. } = &mut atom else {
+                panic!("{atom:?}")
+            };
+            for (arg, l) in args.iter_mut().zip(locals) {
+                arg.local = l.map_or(arg.local, LocalId);
+            }
+            atom
+        };
+        let (x, s) = (*x, *s);
+        let let_ = |bind: &CoreBind, id: u32, rhs, body| CoreExpr::Let {
+            bind: CoreBind::new(LocalId(id), bind.ty),
+            rhs,
+            body: Box::new(body),
+        };
+        let mut end = (**body).clone();
+        let CoreExpr::Ret(sum) = &mut end else {
+            panic!("{end:?}")
+        };
+        sum.local = LocalId(2 * n + 1);
+        let mut all = end;
+        for i in (0..n).rev() {
+            let rhs = of(add, &[Some(n + 1 + i), Some(1 + i)]);
+            all = let_(&s, n + 2 + i, rhs, all);
+        }
+        all = let_(&s, n + 1, of(first, &[Some(1), None]), all);
+        for i in (0..n).rev() {
+            all = let_(&x, 1 + i, made.clone(), all);
+        }
+        core.body = all;
+    }
+}
+
+/// A function that holds more than a frame has room for loads, and stops the run when it is called
+/// and not before, naming itself.
+#[test]
+fn a_function_holds_no_more_than_a_frame_has_slots() {
+    let test = || {
+        let src = "fn wide(a Int) Int {\n\tx = a * a\n\ts = x + a\n\ts + x\n}\n\
+                   pub fn main() {\n\tprintln(\"before\")\n\tprintln(wide(3))\n}\n";
+        let run = |n: u32| {
+            let mut program = compile(&apart(src));
+            holding(&mut program, n);
+            let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+            let ran = scarlet_vm::run(&program, &mut host, Audit::AtEnd);
+            let out = String::from_utf8(std::mem::take(host.out())).expect("UTF-8");
+            (ran, out)
+        };
+        // Each is 9, and then there is 3.
+        assert_eq!(run(300), (Ok(()), "before\n2712\n".to_string()));
+        let (stopped, out) = run(65_600);
+        let Err(Stopped {
+            stop: Stop::NotBuiltYet(what),
+            ..
+        }) = stopped
+        else {
+            panic!("{stopped:?}");
+        };
+        let says = "main.wide, which holds more than 65279 values at once,";
+        assert_eq!(what.to_string(), says);
+        assert_eq!(out, "before\n");
     };
-    let says = "main.wide, which holds more than 254 values at once,";
-    assert_eq!(what.to_string(), says);
-    assert_eq!(std::mem::take(host.out()), b"before\n");
-    // Uncalled, it stops nothing.
-    let uncalled = holds(255).replace("println(wide(2))", "println(wide)");
-    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
-    let ran = scarlet_vm::run(&compile(&uncalled), &mut host, Audit::AtEnd);
-    assert_eq!(ran, Ok(()));
+    let room = std::thread::Builder::new().stack_size(1 << 29);
+    let ran = room.spawn(test).expect("a thread");
+    ran.join()
+        .unwrap_or_else(|why| std::panic::resume_unwind(why));
+}
+
+/// What a wide function holds is given up where the compiler says, across calls, tail calls, misses
+/// and stops, and a recursion through one leaves nothing.
+#[test]
+fn a_wide_function_gives_up_what_it_holds() {
+    let n = 270;
+    let lets = each_of(n, |i| format!("\tx{i} = made(a + {i})\n")).concat();
+    let uses = each_of(n, |i| {
+        format!("\ts{} = s{i} + string::length(x{i})\n", i + 1)
+    })
+    .concat();
+    let src = format!(
+        "import scarlet/array\nimport scarlet/string\n\
+         fn made(n Int) String {{ if n > 1000000 {{ made(n - 1) }} else {{ \"m${{n}}\" }} }}\n\
+         fn wide(a Int, xs Array(String), acc Int) Int {{\n{lets}\
+         \tif a > 3 {{ acc + string::length(x{}) }} else {{\n\
+         \tmatch xs {{\n\
+         \t\t[x, ..rest] -> {{\n\ts0 = acc + string::length(x)\n{uses}\twide(a + 1, rest, s{n})\n}}\n\
+         \t\t[] -> {{\n\ts0 = wide(a + 2, [x0, x1], acc)\n{uses}\ts{n} + string::length(x9)\n}}\n\
+         \t}}\n\t}}\n}}\n\
+         pub fn main() {{\n\
+         \tprintln(wide(0, [made(1), made(2)], 0))\n\
+         \tprintln(wide(3, [made(1)], 0))\n\
+         \tprintln(wide(9, [], 5))\n\
+         }}\n",
+        n - 1
+    );
+    let len = |i: usize| 1 + i.to_string().len();
+    let all = |a: usize| (0..n).map(|i| len(a + i)).sum::<usize>();
+    // Two turns, then one that calls itself for its first value and ends in that.
+    let nested = len(4 + n - 1);
+    let first = 2 + 2 + all(0) + all(1) + nested + all(2) + len(2 + 9);
+    let second = len(1) + all(3) + len(4 + n - 1);
+    prints(
+        &src,
+        &format!("{first}\n{second}\n{}\n", 5 + len(9 + n - 1)),
+    );
 }
 
 /// A function that would hold too many values once it is simplified is left as it was.

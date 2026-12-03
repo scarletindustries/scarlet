@@ -35,10 +35,10 @@ mod fields;
 pub(crate) use fields::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
     CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
-    HitList, Hits, How, IntSrc, IntTable, Joins, Length, Lists, LookList, Looks, MaybeAnyHit,
-    MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Pc, Place, PlaceList, Places, Reg,
-    Role, Room, Sets, Shared, Split, SplitWide, Src, Table, Taken, Uncounted, Unplaced, VReg,
-    WhyId,
+    HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList, Looks,
+    MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Pc, Place, PlaceList,
+    Places, Reg, Role, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, Uncounted,
+    Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, OwnEntry, OwnRoom, RetGives, TailGives};
 
@@ -134,7 +134,7 @@ macro_rules! instructions {
 
         impl Ins<VReg> {
             /// The instruction with everything it names in its place.
-            pub(crate) fn place(&self, at: &impl Places) -> Result<Ins<Reg>, Unplaced> {
+            pub(crate) fn place<T: Names>(&self, at: &impl Places<T>) -> Result<Ins<T>, Unplaced> {
                 Ok(match *self {
                     $(Ins::$name $({ $($field),* })? => {
                         Ins::$name $({ $($field: $field.place(at)?),* })?
@@ -459,6 +459,10 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
     /// reference.
     FieldLent { dst: Dst<R>, src: Src<R>, index: u16 },
+    /// Put the value in `src` in slot `to` of the frame. Only a function that holds more than a window does has these ([`super::spill`]).
+    Spill { own: R::Own, to: Slot, src: Taken<R> },
+    /// `dst` gets the value in slot `from`.
+    Unspill { dst: Dst<R>, own: R::Own, from: Slot, leaves: Leaves },
     /// Stop the run, because the program broke a promise the compiler makes,
     /// or reached something the VM does not run yet. `why` says which. A
     /// function that needs something not built is one of these and nothing
@@ -622,7 +626,7 @@ impl Ins<Reg> {
         None
     }
 
-    /// The size that a call has of its frame.
+    /// The size that it has of its frame.
     pub(super) fn own(&self) -> Option<Room> {
         if let Ins::Call0 { own, .. }
         | Ins::Call1 { own, .. }
@@ -636,7 +640,9 @@ impl Ins<Reg> {
         | Ins::CallSelf { own, .. }
         | Ins::CallSelfWide { own, .. }
         | Ins::CallValue { own, .. }
-        | Ins::CallValueWide { own, .. } = *self
+        | Ins::CallValueWide { own, .. }
+        | Ins::Spill { own, .. }
+        | Ins::Unspill { own, .. } = *self
         {
             return Some(own);
         }
@@ -766,7 +772,14 @@ impl<R: Names> Ins<R> {
                 | Ins::StackDepth { .. }
         ) {
             Makes::Int
-        } else if matches!(self, Ins::FieldLent { .. }) {
+        } else if matches!(
+            self,
+            Ins::FieldLent { .. }
+                | Ins::Unspill {
+                    leaves: Leaves::Value,
+                    ..
+                }
+        ) {
             Makes::Lent
         } else {
             Makes::Any
@@ -839,11 +852,15 @@ impl<R: Names> Ins<R> {
         matches!(self, Ins::Builtin { intrinsic, .. } if intrinsic.waits())
     }
 
-    /// Whether what the instruction writes is what it reads.
+    /// Whether what the instruction writes, to a register or a slot, is what it reads.
     pub(super) fn moves(&self) -> bool {
         matches!(
             self,
-            Ins::Move { .. } | Ins::MoveOver { .. } | Ins::Move2 { .. } | Ins::Move3 { .. }
+            Ins::Move { .. }
+                | Ins::MoveOver { .. }
+                | Ins::Move2 { .. }
+                | Ins::Move3 { .. }
+                | Ins::Spill { .. }
         )
     }
 

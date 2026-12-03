@@ -135,7 +135,7 @@ The old compiler accepted any spread whose base had the same type, and the old V
 
 ## Functions
 
-A function takes at most 250 parameters and a call passes at most 250 arguments. The compiler refuses a function or a lambda with more, a function type with more, a call with more, and a constructor of more than 250 fields read as a function. Building such a constructor is not a call, and is allowed. The VM cannot yet run a function that holds more than 254 values at once, counting its parameters: a run stops when one is called (step 48 of `docs/perf-plan.md`). Building a record of more than 253 fields needs that many, and so does an update of one that has to read each field it keeps. A long array, interpolation, chain of `+` on strings or binary literal does not, nor does an array literal with a spread in it.
+A function takes at most 250 parameters and a call passes at most 250 arguments. The compiler refuses a function or a lambda with more, a function type with more, a call with more, and a constructor of more than 250 fields read as a function. Building such a constructor is not a call, and is allowed. The VM runs a function that holds up to about 65,000 values at once. (A body of some 30,000 names is already too long for the compiler's own stack.) One that holds more than 254, counting its parameters, is slower, because some of them are moved to its registers and back, and takes more of the stack. Building a record of more than 253 fields needs that many, and so does an update of one that has to read each field it keeps. A long array, interpolation, chain of `+` on strings or binary literal does not, nor does an array literal with a spread in it.
 
 ## Memory
 

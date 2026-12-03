@@ -559,7 +559,7 @@ struct Shifted {
     fits: u32,
 }
 
-impl Places for Shifted {
+impl Places<Reg> for Shifted {
     fn reg(&self, r: VReg) -> Result<Reg, Unplaced> {
         let next = u8::try_from(r.0).ok().and_then(|r| r.checked_add(1));
         let fits = next.filter(|_| r.0 < self.fits);
@@ -571,7 +571,7 @@ impl Places for Shifted {
         here.ok_or(Unplaced::NoPlace)
     }
 
-    fn entry(&self, f: FuncIdx) -> Result<EntryPc, Unplaced> {
+    fn entry(&self, Callee(f): Callee) -> Result<EntryPc, Unplaced> {
         let here = (f.0 < 4).then_some(EntryPc(f.0 + 200));
         here.ok_or(Unplaced::NeedsClosure(f))
     }
@@ -582,6 +582,10 @@ impl Places for Shifted {
 
     fn own(&self) -> Room {
         Room(9)
+    }
+
+    fn ret(&self, RetGives(gone): RetGives) -> Gone {
+        gone
     }
 
     fn reg_list(&self, i: u32) -> Result<u32, Unplaced> {
@@ -617,7 +621,7 @@ impl Places for Shifted {
         Ok(i + 70)
     }
 
-    fn gone(&self, gone: crate::code::RegSet) -> Result<GoneList, Unplaced> {
+    fn gone(&self, TailGives(gone): TailGives) -> Result<GoneList, Unplaced> {
         u16::try_from(gone.len())
             .map(GoneList)
             .map_err(|_| Unplaced::NoPlace)

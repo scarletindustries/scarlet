@@ -1,4 +1,5 @@
 use super::*;
+use crate::code::PIECE;
 use crate::code::tests::{copied, program};
 use scarlet_ir::core_ir::{LoweredFn, ProbeOp, Program, verify};
 
@@ -46,17 +47,13 @@ fn made(e: &CoreExpr) -> Vec<String> {
 }
 
 fn pieces(src: &str, name: &str) -> Option<Vec<String>> {
-    cut(src, name, Cuts::Long)
-}
-
-fn cut(src: &str, name: &str, cuts: Cuts) -> Option<Vec<String>> {
-    cut_up(src, name, cuts).map(|core| made(&core.body))
+    cut_up(src, name).map(|core| made(&core.body))
 }
 
 /// The function `name` with its literals in pieces, where every count balances.
-fn cut_up(src: &str, name: &str, cuts: Cuts) -> Option<CoreFn> {
+fn cut_up(src: &str, name: &str) -> Option<CoreFn> {
     let mut program = program(src);
-    let core = in_pieces(&function(&program, name).core, &program.pool, cuts)?;
+    let core = in_pieces(&function(&program, name).core, &program.pool, PIECE)?;
     program.fns = program
         .fns
         .into_iter()
@@ -110,7 +107,7 @@ fn a_long_array_is_made_a_piece_at_a_time() {
         "ArrayAppend 5",
     ];
     assert_eq!(found, want);
-    let text = cut_up(&src, "f", Cuts::Long).expect("pieces").to_string();
+    let text = cut_up(&src, "f").expect("pieces").to_string();
     assert!(!text.contains("copy"), "{text}");
 }
 
@@ -153,7 +150,7 @@ fn what_a_piece_holds_is_given_up_with_it() {
          pub fn main() {{ println(f(1)) }}\n",
         pairs.join(", ")
     );
-    let text = |src: &str| cut_up(src, "f", Cuts::Long).expect("pieces").to_string();
+    let text = |src: &str| cut_up(src, "f").expect("pieces").to_string();
     let found = pieces(&src, "f").expect("two pieces");
     assert_eq!(count(&found, "MakeTuple 2"), 64);
     assert_eq!(count(&found, "drop"), 0, "{found:?}");
@@ -178,101 +175,6 @@ fn what_a_piece_holds_is_given_up_with_it() {
     assert!(joins.count() > 3, "{found:?}");
     let got = text(&src);
     assert_eq!(got.matches("give %0").count(), 1, "{got}");
-}
-
-/// When every join is cut, each part of one is joined to those before it as soon as it
-/// is there, and what that was joined from is given to it. A join of two is as it was, and so
-/// is an array of one piece.
-#[test]
-fn a_join_is_cut_a_part_at_a_time() {
-    let src = |body: &str| {
-        format!(
-            "fn g(n Int) String {{ if n == 0 {{ \"a\" }} else {{ if n < -9 {{ g(0) }} else {{ \"b\" }} }} }}\n\
-             fn f(n Int) Array(String) {{ [{body}] }}\n\
-             pub fn main() {{ println(f(1)) }}\n"
-        )
-    };
-    let all = |body: &str| cut(&src(body), "f", Cuts::EveryJoin);
-    assert_eq!(all("g(n) + g(2)"), None);
-    assert_eq!(all("\"${n}a\""), None);
-    let (first, next) = ("StringConcatMany 2", "StringConcatMany 2");
-    let found = all("g(n) + g(2) + g(3)").expect("two pieces");
-    assert_eq!(found, [first, next, "MakeArray 1"]);
-    let found = all("g(1) + \"${n}, ${n}\", \"${g(7)}\"").expect("pieces");
-    let want = [first, next, next, "MakeArray 2"];
-    assert_eq!(found, want);
-    assert_eq!(pieces(&src("g(n) + g(2) + g(3)"), "f"), None);
-
-    // The first two are joined before the third is computed.
-    let program = program(&src("g(n) + g(2) + g(3)"));
-    let core = in_pieces(
-        &function(&program, "f").core,
-        &program.pool,
-        Cuts::EveryJoin,
-    )
-    .expect("pieces");
-    let text = core.to_string();
-    let place = |what: &str, n: usize| text.match_indices(what).nth(n).expect("it is there").0;
-    assert!(place("StringConcatMany", 0) < place("call", 2), "{text}");
-    assert!(place("call", 1) < place("StringConcatMany", 0), "{text}");
-
-    // Long ones are cut no more than that, and arrays as they are without.
-    let many = vec!["g(n)"; 40].join(" + ");
-    let found = all(&many).expect("pieces");
-    assert_eq!((count(&found, next), count(&found, "drop")), (39, 0));
-    let ints = vec!["g(n)"; 40].join(", ");
-    let found = all(&ints).expect("two pieces");
-    assert_eq!(found[..], ["MakeArray 32", "ArrayAppend 9"]);
-}
-
-/// When nested joins are cut, one is joined up to where another is made between two of its
-/// parts, and is otherwise cut only when it is long.
-#[test]
-fn a_join_is_cut_where_another_is_made() {
-    let src = |body: &str| {
-        format!(
-            "fn g(n Int) String {{ if n == 0 {{ \"a\" }} else {{ if n < -9 {{ g(0) }} else {{ \"b\" }} }} }}\n\
-             fn h(s String) String {{ s }}\n\
-             fn f(n Int, s String) Array(String) {{ [{body}, g(n), s] }}\n\
-             pub fn main() {{ println(f(1, \"a\")) }}\n"
-        )
-    };
-    let cut = |body: &str| cut(&src(body), "f", Cuts::Nested);
-    let many = |n: usize| format!("StringConcatMany {n}");
-    let two = "StringConcat 2";
-    let wants = |body: &str, want: &[&str]| assert_eq!(cut(body).expect("pieces"), want, "{body}");
-
-    // Neither a call nor a name nor a number has a join in it.
-    assert_eq!(cut("g(n) + g(2) + s + \"a\" + g(3) + \"${n}\""), None);
-    // A join behind the parts, or in front of them, is none between them.
-    assert_eq!(cut("g(n) + g(2) + s, s + h(s + \"a\")"), None);
-    assert_eq!(cut("h(s + \"a\") + g(n) + g(2) + s"), None);
-    assert_eq!(cut("h(s + \"a\") + s + g(n) + s"), None);
-    assert_eq!(cut("h(s + \"a\") + h(s + \"b\")"), None);
-
-    let (end, three, four) = ("MakeArray 3", &*many(3), &*many(4));
-    wants(
-        "g(1) + g(2) + s + h(s + \"a\")",
-        &[three, two, &many(2), end],
-    );
-    // There is no piece of one part.
-    wants(
-        "s + h(s + \"a\") + g(1) + h(s + \"b\")",
-        &[two, three, two, &many(2), end],
-    );
-    let after = "s + \"c\" + h(s + \"a\") + g(1) + \"b\" + h(s + \"b\") + s";
-    wants(after, &[&many(2), two, four, two, three, end]);
-    // What a branch does may be a join.
-    wants(
-        "s + \"c\" + { if n == 1 { g(1) } else { s } } + s",
-        &[&many(2), three, end],
-    );
-    // One that has a name is made where it is named.
-    let named = "s + \"c\" + { x = s + \"a\"\n h(x) + g(1) }";
-    wants(named, &[&many(2), two, three, end]);
-    // Long ones are cut as they are without.
-    let long = vec!["g(n)"; 40].join(" + ");
-    wants(&long, &[&many(32), &many(9), end]);
 }
 
 /// Every local a function's straight run reads or drops has its value by then.
@@ -306,8 +208,7 @@ fn a_piece_goes_after_its_last_element() {
 /// then, once its literals are in pieces. Gives how many locals it binds.
 fn in_order(src: &str) -> usize {
     let program = program(src);
-    let core =
-        in_pieces(&function(&program, "f").core, &program.pool, Cuts::Long).expect("some pieces");
+    let core = in_pieces(&function(&program, "f").core, &program.pool, PIECE).expect("some pieces");
     let mut bound: std::collections::BTreeSet<u32> = core.params.iter().map(|p| p.id.0).collect();
     let mut e = &core.body;
     let mut lets = 0;
@@ -354,8 +255,7 @@ fn a_literal_is_cut_wherever_it_is() {
         a = ints(40)
     );
     let program = program(&src);
-    let core =
-        in_pieces(&function(&program, "f").core, &program.pool, Cuts::Long).expect("some pieces");
+    let core = in_pieces(&function(&program, "f").core, &program.pool, PIECE).expect("some pieces");
     let text = core.to_string();
     assert_eq!(text.matches("ArrayAppend(").count(), 2, "{text}");
     let mut names = Locals::default();
@@ -394,7 +294,7 @@ fn a_literal_in_the_arms_of_a_probe_is_cut() {
         body,
         ret_ty: ty,
     };
-    let text = in_pieces(&core, &pool(), Cuts::Long)
+    let text = in_pieces(&core, &pool(), PIECE)
         .expect("some pieces")
         .body
         .to_string();
@@ -438,7 +338,7 @@ fn a_piece_goes_past_a_join_that_is_always_reached() {
             },
             ret_ty: ty,
         };
-        let text = in_pieces(&core, &pool(), Cuts::Long)
+        let text = in_pieces(&core, &pool(), PIECE)
             .expect("two pieces")
             .body
             .to_string();
@@ -460,12 +360,12 @@ fn what_has_no_cells_is_not_given_up_behind_a_literal() {
          pub fn main() {{ println(f(True, \"x\")) }}\n",
         vec!["(a, b)"; 40].join(", ")
     );
-    assert!(cut_up(&src, "f", Cuts::Long).is_some());
+    assert!(cut_up(&src, "f").is_some());
     let src = format!(
         "fn f(a Bool) Array(Bool) {{ [{}, False, True] }}\n\
          pub fn main() {{ println(f(True)) }}\n",
         vec!["a"; 34].join(", ")
     );
-    let core = cut_up(&src, "f", Cuts::Long).expect("two pieces");
+    let core = cut_up(&src, "f").expect("two pieces");
     assert_eq!(count(&made(&core.body), "drop"), 0, "{core}");
 }

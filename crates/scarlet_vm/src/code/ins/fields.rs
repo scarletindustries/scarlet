@@ -123,6 +123,20 @@ impl Room {
     }
 }
 
+/// A place for a value in the running function's frame that is past its registers
+/// ([`Ins::Spill`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Slot(pub(crate) u16);
+
+/// What an [`Ins::Unspill`] leaves in its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Leaves {
+    /// Nothing that has a reference. That goes to the register.
+    Nothing,
+    /// The value. What has a reference is lent to the register until the slot gives it up.
+    Value,
+}
+
 /// What an instruction does with a register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -224,10 +238,10 @@ pub(crate) trait Part<R: Names>: Copy {
 }
 
 /// A field of an instruction on [`VReg`]s, as it is once the registers, the
-/// labels and the functions have their places.
-pub(crate) trait Place {
+/// labels and the functions have their places. Those may be other [`VReg`]s.
+pub(crate) trait Place<T: Names> {
     type Placed;
-    fn place(self, at: &impl Places) -> Result<Self::Placed, Unplaced>;
+    fn place(self, at: &impl Places<T>) -> Result<Self::Placed, Unplaced>;
 }
 
 /// Why an instruction gets no place.
@@ -240,14 +254,15 @@ pub(crate) enum Unplaced {
 }
 
 /// Where everything an instruction names ended up.
-pub(crate) trait Places {
-    fn reg(&self, r: VReg) -> Result<Reg, Unplaced>;
-    fn label(&self, l: Label) -> Result<Pc, Unplaced>;
+pub(crate) trait Places<T: Names> {
+    fn reg(&self, r: VReg) -> Result<T, Unplaced>;
+    fn label(&self, l: Label) -> Result<T::To, Unplaced>;
     /// Where a call by name to `f` goes.
-    fn entry(&self, f: FuncIdx) -> Result<EntryPc, Unplaced>;
+    fn entry(&self, f: Callee) -> Result<T::Entry, Unplaced>;
     /// Where a function's call to itself goes.
-    fn own_entry(&self) -> EntryPc;
-    fn own(&self) -> Room;
+    fn own_entry(&self) -> T::OwnEntry;
+    fn own(&self) -> T::Own;
+    fn ret(&self, gives: RetGives) -> T::Gone;
     /// Where the function's own list `i` is among the program's.
     fn reg_list(&self, i: u32) -> Result<u32, Unplaced>;
     fn arg_list(&self, i: u32) -> Result<u32, Unplaced>;
@@ -258,8 +273,8 @@ pub(crate) trait Places {
     fn table(&self, table: Table) -> Result<Table, Unplaced>;
     fn place_list(&self, i: u32) -> Result<u32, Unplaced>;
     fn split_list(&self, i: u32) -> Result<u32, Unplaced>;
-    /// The number in the program of a set of registers that a tail call gives up.
-    fn gone(&self, gone: RegSet) -> Result<GoneList, Unplaced>;
+    /// What stands for the registers that a tail call gives up.
+    fn gone(&self, gives: TailGives) -> Result<T::GoneList, Unplaced>;
 }
 
 impl Part<VReg> for Label {
@@ -280,30 +295,30 @@ impl Part<VReg> for OwnRoom {}
 impl Part<Reg> for EntryPc {}
 impl Part<Reg> for Room {}
 
-impl Place for Label {
-    type Placed = Pc;
-    fn place(self, at: &impl Places) -> Result<Pc, Unplaced> {
+impl<T: Names> Place<T> for Label {
+    type Placed = T::To;
+    fn place(self, at: &impl Places<T>) -> Result<T::To, Unplaced> {
         at.label(self)
     }
 }
 
-impl Place for Callee {
-    type Placed = EntryPc;
-    fn place(self, at: &impl Places) -> Result<EntryPc, Unplaced> {
-        at.entry(self.0)
+impl<T: Names> Place<T> for Callee {
+    type Placed = T::Entry;
+    fn place(self, at: &impl Places<T>) -> Result<T::Entry, Unplaced> {
+        at.entry(self)
     }
 }
 
-impl Place for OwnEntry {
-    type Placed = EntryPc;
-    fn place(self, at: &impl Places) -> Result<EntryPc, Unplaced> {
+impl<T: Names> Place<T> for OwnEntry {
+    type Placed = T::OwnEntry;
+    fn place(self, at: &impl Places<T>) -> Result<T::OwnEntry, Unplaced> {
         Ok(at.own_entry())
     }
 }
 
-impl Place for OwnRoom {
-    type Placed = Room;
-    fn place(self, at: &impl Places) -> Result<Room, Unplaced> {
+impl<T: Names> Place<T> for OwnRoom {
+    type Placed = T::Own;
+    fn place(self, at: &impl Places<T>) -> Result<T::Own, Unplaced> {
         Ok(at.own())
     }
 }
@@ -321,9 +336,9 @@ macro_rules! registers {
             }
         }
 
-        impl Place for $name<VReg> {
-            type Placed = $name<Reg>;
-            fn place(self, at: &impl Places) -> Result<$name<Reg>, Unplaced> {
+        impl<T: Names> Place<T> for $name<VReg> {
+            type Placed = $name<T>;
+            fn place(self, at: &impl Places<T>) -> Result<$name<T>, Unplaced> {
                 at.reg(self.0).map($name)
             }
         }
@@ -376,9 +391,9 @@ macro_rules! written {
             }
         }
 
-        impl Place for $name<VReg> {
-            type Placed = $name<Reg>;
-            fn place(self, at: &impl Places) -> Result<$name<Reg>, Unplaced> {
+        impl<T: Names> Place<T> for $name<VReg> {
+            type Placed = $name<T>;
+            fn place(self, at: &impl Places<T>) -> Result<$name<T>, Unplaced> {
                 let reg = at.reg(self.reg)?;
                 Ok($name { reg, over: self.over })
             }
@@ -418,9 +433,9 @@ impl<R: Names> Part<R> for IntSrc<R> {
     }
 }
 
-impl Place for IntSrc<VReg> {
-    type Placed = IntSrc<Reg>;
-    fn place(self, at: &impl Places) -> Result<IntSrc<Reg>, Unplaced> {
+impl<T: Names> Place<T> for IntSrc<VReg> {
+    type Placed = IntSrc<T>;
+    fn place(self, at: &impl Places<T>) -> Result<IntSrc<T>, Unplaced> {
         let reg = at.reg(self.reg)?;
         Ok(IntSrc {
             reg,
@@ -441,17 +456,17 @@ pub(crate) struct TailGives(pub(crate) RegSet);
 impl Part<VReg> for RetGives {}
 impl Part<VReg> for TailGives {}
 
-impl Place for RetGives {
-    type Placed = Gone;
-    fn place(self, _: &impl Places) -> Result<Gone, Unplaced> {
-        Ok(self.0)
+impl<T: Names> Place<T> for RetGives {
+    type Placed = T::Gone;
+    fn place(self, at: &impl Places<T>) -> Result<T::Gone, Unplaced> {
+        Ok(at.ret(self))
     }
 }
 
-impl Place for TailGives {
-    type Placed = GoneList;
-    fn place(self, at: &impl Places) -> Result<GoneList, Unplaced> {
-        at.gone(self.0)
+impl<T: Names> Place<T> for TailGives {
+    type Placed = T::GoneList;
+    fn place(self, at: &impl Places<T>) -> Result<T::GoneList, Unplaced> {
+        at.gone(self)
     }
 }
 
@@ -538,9 +553,9 @@ macro_rules! registers_of_one_role {
             }
         }
 
-        impl<const N: usize> Place for [$name<VReg>; N] {
-            type Placed = [$name<Reg>; N];
-            fn place(self, at: &impl Places) -> Result<[$name<Reg>; N], Unplaced> {
+        impl<T: Names, const N: usize> Place<T> for [$name<VReg>; N] {
+            type Placed = [$name<T>; N];
+            fn place(self, at: &impl Places<T>) -> Result<[$name<T>; N], Unplaced> {
                 place_each(self.map(|r| r.0), at).map(|regs| regs.map($name))
             }
         }
@@ -553,8 +568,11 @@ registers_of_one_role! {
 }
 
 /// Each of `regs` as the register it was given.
-fn place_each<const N: usize>(regs: [VReg; N], at: &impl Places) -> Result<[Reg; N], Unplaced> {
-    let mut placed = [Reg::UNUSED; N];
+fn place_each<T: Names, const N: usize>(
+    regs: [VReg; N],
+    at: &impl Places<T>,
+) -> Result<[T; N], Unplaced> {
+    let mut placed = [T::UNUSED; N];
     for (to, from) in placed.iter_mut().zip(regs) {
         *to = at.reg(from)?;
     }
@@ -591,9 +609,9 @@ macro_rules! written_or_none {
             }
         }
 
-        impl Place for $name<VReg> {
-            type Placed = $name<Reg>;
-            fn place(self, at: &impl Places) -> Result<$name<Reg>, Unplaced> {
+        impl<T: Names> Place<T> for $name<VReg> {
+            type Placed = $name<T>;
+            fn place(self, at: &impl Places<T>) -> Result<$name<T>, Unplaced> {
                 match self.$get() {
                     Some(reg) => reg.place(at).map($name),
                     None => Ok($name::new(None)),
@@ -635,9 +653,9 @@ impl<R: Names, const N: usize> Part<R> for Fields<R, N> {
     }
 }
 
-impl<const N: usize> Place for Fields<VReg, N> {
-    type Placed = Fields<Reg, N>;
-    fn place(self, at: &impl Places) -> Result<Fields<Reg, N>, Unplaced> {
+impl<T: Names, const N: usize> Place<T> for Fields<VReg, N> {
+    type Placed = Fields<T, N>;
+    fn place(self, at: &impl Places<T>) -> Result<Fields<T, N>, Unplaced> {
         let mut dsts = [MaybeDst::new(None); N];
         for (to, from) in dsts.iter_mut().zip(self.0) {
             *to = from.place(at)?;
@@ -672,9 +690,9 @@ impl<R: Names> Part<R> for Arg<R> {
     }
 }
 
-impl Place for Arg<VReg> {
-    type Placed = Arg<Reg>;
-    fn place(self, at: &impl Places) -> Result<Arg<Reg>, Unplaced> {
+impl<T: Names> Place<T> for Arg<VReg> {
+    type Placed = Arg<T>;
+    fn place(self, at: &impl Places<T>) -> Result<Arg<T>, Unplaced> {
         Ok(Arg {
             reg: at.reg(self.reg)?,
             moved: self.moved,
@@ -739,9 +757,9 @@ impl<R: Names> Part<R> for CallArg<R> {
     }
 }
 
-impl Place for CallArg<VReg> {
-    type Placed = CallArg<Reg>;
-    fn place(self, at: &impl Places) -> Result<CallArg<Reg>, Unplaced> {
+impl<T: Names> Place<T> for CallArg<VReg> {
+    type Placed = CallArg<T>;
+    fn place(self, at: &impl Places<T>) -> Result<CallArg<T>, Unplaced> {
         let reg = at.reg(self.reg)?;
         let how = self.how;
         Ok(CallArg { reg, how })
@@ -765,9 +783,9 @@ impl<R: Names> Part<R> for Uncounted<R> {
     }
 }
 
-impl Place for Uncounted<VReg> {
-    type Placed = Uncounted<Reg>;
-    fn place(self, at: &impl Places) -> Result<Uncounted<Reg>, Unplaced> {
+impl<T: Names> Place<T> for Uncounted<VReg> {
+    type Placed = Uncounted<T>;
+    fn place(self, at: &impl Places<T>) -> Result<Uncounted<T>, Unplaced> {
         let reg = at.reg(self.reg)?;
         let lent = self.lent;
         Ok(Uncounted { reg, lent })
@@ -840,10 +858,10 @@ impl<R: Names> Part<R> for CallArgs<R> {
     }
 }
 
-impl Place for CallArgs<VReg> {
-    type Placed = CallArgs<Reg>;
-    fn place(self, at: &impl Places) -> Result<CallArgs<Reg>, Unplaced> {
-        let mut regs = [Reg::UNUSED; MOST_ARGS];
+impl<T: Names> Place<T> for CallArgs<VReg> {
+    type Placed = CallArgs<T>;
+    fn place(self, at: &impl Places<T>) -> Result<CallArgs<T>, Unplaced> {
+        let mut regs = [T::UNUSED; MOST_ARGS];
         for (to, from) in regs.iter_mut().zip(self.args()) {
             *to = at.reg(from.reg)?;
         }
@@ -873,9 +891,9 @@ impl<R: Names> Part<R> for CallList {
     }
 }
 
-impl Place for CallList {
+impl<T: Names> Place<T> for CallList {
     type Placed = CallList;
-    fn place(self, at: &impl Places) -> Result<CallList, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<CallList, Unplaced> {
         at.call_list(self.0).map(CallList)
     }
 }
@@ -923,8 +941,8 @@ impl<R, const N: usize> Few<R, N> {
 }
 
 impl<const N: usize> Few<VReg, N> {
-    fn place(self, at: &impl Places) -> Result<Few<Reg, N>, Unplaced> {
-        self.placed(Reg::UNUSED, |r| at.reg(r))
+    fn place<T: Names>(self, at: &impl Places<T>) -> Result<Few<T, N>, Unplaced> {
+        self.placed(T::UNUSED, |r| at.reg(r))
     }
 }
 
@@ -947,9 +965,9 @@ macro_rules! lists {
             }
         }
 
-        impl Place for $list {
+        impl<T: Names> Place<T> for $list {
             type Placed = $list;
-            fn place(self, at: &impl Places) -> Result<$list, Unplaced> {
+            fn place(self, at: &impl Places<T>) -> Result<$list, Unplaced> {
                 at.reg_list(self.0).map($list)
             }
         }
@@ -993,9 +1011,9 @@ macro_rules! several {
             }
         }
 
-        impl<const N: usize> Place for $few<VReg, N> {
-            type Placed = $few<Reg, N>;
-            fn place(self, at: &impl Places) -> Result<$few<Reg, N>, Unplaced> {
+        impl<T: Names, const N: usize> Place<T> for $few<VReg, N> {
+            type Placed = $few<T, N>;
+            fn place(self, at: &impl Places<T>) -> Result<$few<T, N>, Unplaced> {
                 self.0.place(at).map($few)
             }
         }
@@ -1070,9 +1088,9 @@ impl<R: Names, const N: usize> Part<R> for Args<R, N> {
     }
 }
 
-impl<const N: usize> Place for Args<VReg, N> {
-    type Placed = Args<Reg, N>;
-    fn place(self, at: &impl Places) -> Result<Args<Reg, N>, Unplaced> {
+impl<T: Names, const N: usize> Place<T> for Args<VReg, N> {
+    type Placed = Args<T, N>;
+    fn place(self, at: &impl Places<T>) -> Result<Args<T, N>, Unplaced> {
         Ok(Args {
             regs: self.regs.place(at)?,
             moved: self.moved,
@@ -1140,9 +1158,9 @@ impl<R: Names, const N: usize> Part<R> for Joins<R, N> {
     }
 }
 
-impl<const N: usize> Place for Joins<VReg, N> {
-    type Placed = Joins<Reg, N>;
-    fn place(self, at: &impl Places) -> Result<Joins<Reg, N>, Unplaced> {
+impl<T: Names, const N: usize> Place<T> for Joins<VReg, N> {
+    type Placed = Joins<T, N>;
+    fn place(self, at: &impl Places<T>) -> Result<Joins<T, N>, Unplaced> {
         Ok(Joins {
             regs: self.regs.place(at)?,
             first: self.first,
@@ -1239,9 +1257,9 @@ impl<R: Names, const N: usize> Part<R> for Sets<R, N> {
     }
 }
 
-impl<const N: usize> Place for Sets<VReg, N> {
-    type Placed = Sets<Reg, N>;
-    fn place(self, at: &impl Places) -> Result<Sets<Reg, N>, Unplaced> {
+impl<T: Names, const N: usize> Place<T> for Sets<VReg, N> {
+    type Placed = Sets<T, N>;
+    fn place(self, at: &impl Places<T>) -> Result<Sets<T, N>, Unplaced> {
         Ok(Sets {
             base: at.reg(self.base)?,
             moved: self.moved,
@@ -1299,9 +1317,9 @@ impl<R: Names> Part<R> for ArgList {
     }
 }
 
-impl Place for ArgList {
+impl<T: Names> Place<T> for ArgList {
     type Placed = ArgList;
-    fn place(self, at: &impl Places) -> Result<ArgList, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<ArgList, Unplaced> {
         at.arg_list(self.0).map(ArgList)
     }
 }
@@ -1325,9 +1343,9 @@ impl<R: Names> Part<R> for DstList {
     }
 }
 
-impl Place for DstList {
+impl<T: Names> Place<T> for DstList {
     type Placed = DstList;
-    fn place(self, at: &impl Places) -> Result<DstList, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<DstList, Unplaced> {
         at.dst_list(self.0).map(DstList)
     }
 }
@@ -1365,9 +1383,9 @@ impl<R: Names, const N: usize> Part<R> for Hits<R, N> {
     }
 }
 
-impl<const N: usize> Place for Hits<VReg, N> {
-    type Placed = Hits<Reg, N>;
-    fn place(self, at: &impl Places) -> Result<Hits<Reg, N>, Unplaced> {
+impl<T: Names, const N: usize> Place<T> for Hits<VReg, N> {
+    type Placed = Hits<T, N>;
+    fn place(self, at: &impl Places<T>) -> Result<Hits<T, N>, Unplaced> {
         Ok(Hits {
             elements: self
                 .elements
@@ -1466,9 +1484,9 @@ impl<R: Names> Part<R> for HitList {
     }
 }
 
-impl Place for HitList {
+impl<T: Names> Place<T> for HitList {
     type Placed = HitList;
-    fn place(self, at: &impl Places) -> Result<HitList, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<HitList, Unplaced> {
         at.split_list(self.0).map(HitList)
     }
 }
@@ -1499,9 +1517,9 @@ impl<R: Names> Part<R> for AssignList {
     }
 }
 
-impl Place for AssignList {
+impl<T: Names> Place<T> for AssignList {
     type Placed = AssignList;
-    fn place(self, at: &impl Places) -> Result<AssignList, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<AssignList, Unplaced> {
         at.set_list(self.0).map(AssignList)
     }
 }
@@ -1546,9 +1564,9 @@ impl<R: Names> Part<R> for Table {
     }
 }
 
-impl Place for Table {
+impl<T: Names> Place<T> for Table {
     type Placed = Table;
-    fn place(self, at: &impl Places) -> Result<Table, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<Table, Unplaced> {
         at.table(self)
     }
 }
@@ -1584,9 +1602,9 @@ impl<R: Names> Part<R> for IntTable {
     }
 }
 
-impl Place for IntTable {
+impl<T: Names> Place<T> for IntTable {
     type Placed = IntTable;
-    fn place(self, at: &impl Places) -> Result<IntTable, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<IntTable, Unplaced> {
         let table = at.table(self.table)?;
         Ok(IntTable { table, ..self })
     }
@@ -1609,9 +1627,9 @@ impl<R: Names> Part<R> for PlaceList {
     }
 }
 
-impl Place for PlaceList {
+impl<T: Names> Place<T> for PlaceList {
     type Placed = PlaceList;
-    fn place(self, at: &impl Places) -> Result<PlaceList, Unplaced> {
+    fn place(self, at: &impl Places<T>) -> Result<PlaceList, Unplaced> {
         at.place_list(self.0).map(PlaceList)
     }
 }
@@ -1707,9 +1725,9 @@ macro_rules! plain {
     ($($ty:ty),* $(,)?) => {$(
         impl<R: Names> Part<R> for $ty {}
 
-        impl Place for $ty {
+        impl<T: Names> Place<T> for $ty {
             type Placed = $ty;
-            fn place(self, _: &impl Places) -> Result<$ty, Unplaced> {
+            fn place(self, _: &impl Places<T>) -> Result<$ty, Unplaced> {
                 Ok(self)
             }
         }
@@ -1719,4 +1737,5 @@ macro_rules! plain {
 plain! {
     Newline, u16, u32, i64, f64, Value, SmallInt, Float, Tag, Ctor, Layout, Lit, WhyId,
     BlockId, BitsOp, End, Length, Near, Makes, NumOp, Intrinsic, FuncIdx, ConstId, GlobalSlot,
+    Slot, Leaves,
 }

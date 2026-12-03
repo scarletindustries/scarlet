@@ -2396,3 +2396,38 @@ fn a_box_that_cannot_be_longer_is_as_it_was() {
         Ok(())
     );
 }
+
+/// A tuple and a closure are laid out as any cell of fields. A long one has the fields that it has,
+/// and a constructor's long cell those that its type says.
+#[test]
+fn a_tuple_and_a_closure_are_laid_out_as_constructors_are() {
+    for n in [2, 9, 253, 254, 300] {
+        let v = VariantRef {
+            type_id: TypeId(1),
+            variant_idx: 1,
+        };
+        let (mut heap, ctors) = Heap::knowing(&[(v, n)]);
+        let ctor = ctors[0];
+        let nils = vec![Value::NIL; n];
+        let cells = [
+            (heap.tuple(&nils), Layout::of(Shape::TUPLE, n)),
+            (
+                heap.closure(FuncIdx(3), &nils),
+                Layout::of(Shape::closure(FuncIdx(3)), n + 1),
+            ),
+            (heap.ctor(ctor, &nils), Layout::new(ctor, n)),
+        ];
+        let cells = cells.map(|(cell, layout)| (cell.expect("room"), layout));
+        for (i, (cell, _)) in cells.iter().enumerate() {
+            for (j, (_, layout)) in cells.iter().enumerate() {
+                let last = n - 1 + usize::from(i == 1);
+                let is = heap.has_field(*cell, *layout, last);
+                assert_eq!(is, i == j, "{n} {i} {j}");
+                assert!(!heap.has_field(*cell, *layout, last + 1), "{n} {i} {j}");
+            }
+        }
+        // A long constructor of another number of fields is another.
+        let other = heap.ctor(ctor, &vec![Value::NIL; n + 1]).expect("room");
+        assert!(!heap.has_field(other, Layout::new(ctor, n), 0), "{n}");
+    }
+}

@@ -21,7 +21,7 @@
 //! instruction: what it takes to make it depends on where its arguments are
 //! ([`super::moves`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
@@ -44,7 +44,7 @@ use super::{
     built,
 };
 use crate::array::End;
-use crate::heap::{Ctor, Layout};
+use crate::heap::{Ctor, Layout, Shape};
 use crate::ops::{Arith, Compare, NumOp, Order};
 use crate::stop::{Arity, Broken, Limit, Missing};
 use crate::value::{Float, SmallInt, Value};
@@ -119,7 +119,7 @@ pub(super) struct Draft {
     pub(super) values: u32,
     pub(super) params: Vec<VReg>,
     /// Each label that only a switch jumps to, and only for constructors with no
-    /// fields, with the value it is on. That holds no cell there.
+    /// fields, with the value it is on, where that is in a register. It holds no cell there.
     pub(super) words: Vec<(Label, VReg)>,
     /// What each value may be by its type, by the value's number, and nothing that has a count
     /// when it is a constant. A number that no value has says nothing.
@@ -134,6 +134,13 @@ pub(super) struct Draft {
     /// The misses of its probes that have the steps of a join or of another miss
     /// behind them.
     pub(super) misses: Vec<Miss>,
+    /// How many slots its frame has.
+    pub(super) slots: usize,
+    /// The same labels where the value is in a slot.
+    pub(super) slot_words: Vec<Label>,
+    /// The first value that is in a register only around one instruction, for which it comes
+    /// out of a slot or goes to one ([`super::spill`]).
+    pub(super) brief: VReg,
 }
 
 /// What becomes of an Int that ends where no instruction has a bit for it.
@@ -157,6 +164,15 @@ impl Ints {
     }
 }
 
+/// How a cell of many fields is made and taken apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cells {
+    /// By one instruction.
+    Whole,
+    /// So many fields at a time, so that no instruction needs a register for each.
+    InPieces(usize),
+}
+
 /// The steps of a probe's miss. Nothing but the probe goes to them.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Miss {
@@ -173,6 +189,7 @@ pub(super) fn translate<'c, 'p>(
     this: Option<FuncIdx>,
     ints: Ints,
     lent: Lent,
+    cells: Cells,
     tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
     let survey = survey(core);
@@ -193,6 +210,7 @@ pub(super) fn translate<'c, 'p>(
         source,
         this,
         ints,
+        cells,
         tables,
         values,
         kinds,
@@ -230,6 +248,9 @@ pub(super) fn translate<'c, 'p>(
         closure: t.closure,
         lent,
         misses: t.misses,
+        slots: 0,
+        slot_words: Vec::new(),
+        brief: VReg(t.values),
     })
 }
 
@@ -282,6 +303,7 @@ struct Translator<'c, 'p> {
     source: &'c Source<'p>,
     this: Option<FuncIdx>,
     ints: Ints,
+    cells: Cells,
     tables: &'c mut Tables<'p>,
     /// [`Draft::values`].
     values: u32,
@@ -817,15 +839,114 @@ impl<'c, 'p> Translator<'c, 'p> {
 
     /// `x` in a register of its own, for an instruction that takes it.
     fn handed(&mut self, x: Use) -> Result<Taken<VReg>, Unfit> {
-        let own = VReg(self.values);
-        self.values = own.0.checked_add(1).ok_or(Unfit::TooMany(Limit::Values))?;
-        self.kinds.push(Some(Makes::Any));
-        self.closes_nothing.push(false);
+        let own = self.fresh(Makes::Any)?;
         self.push(Ins::Move {
             dst: Dst(own),
             src: self.arg(x),
         });
         Ok(Taken(own))
+    }
+
+    /// A value that is no local of the function's.
+    fn fresh(&mut self, kind: Makes) -> Result<VReg, Unfit> {
+        let own = VReg(self.values);
+        self.values = own.0.checked_add(1).ok_or(Unfit::TooMany(Limit::Values))?;
+        self.kinds.push(Some(kind));
+        self.closes_nothing.push(false);
+        Ok(own)
+    }
+
+    /// How many of its `n` fields or elements each piece has, of what is made or taken apart in
+    /// pieces.
+    fn piece(&self, n: usize) -> Option<usize> {
+        match self.cells {
+            Cells::InPieces(piece) if n > piece => Some(piece),
+            Cells::InPieces(_) | Cells::Whole => None,
+        }
+    }
+
+    /// The last instruction that makes a cell of `shape` with `fields` in pieces, behind the
+    /// others. The cell is made of `Nil`s first, and nothing else holds it while they are written
+    /// over.
+    fn filled<const N: usize>(
+        &mut self,
+        dst: Dst<VReg>,
+        shape: Shape<N>,
+        fields: &[Arg<VReg>],
+        piece: usize,
+        make: impl FnOnce(Dst<VReg>, ArgList) -> Ins<VReg>,
+    ) -> Result<Ins<VReg>, Unfit> {
+        let nil = self.fresh(Makes::NoCell)?;
+        let (value, cell) = (Value::NIL, self.fresh(Makes::Any)?);
+        let of = Dst(nil);
+        self.push(Ins::Const { dst: of, value });
+        let nils = self.arg_list(vec![Arg::moved(nil); fields.len()])?;
+        self.push(make(Dst(cell), nils));
+        let mut sets = Vec::with_capacity(fields.len());
+        for (at, value) in fields.iter().enumerate() {
+            let field = u16::try_from(at.saturating_add(N));
+            let field = field.map_err(|_| Unfit::TooMany(Limit::Values))?;
+            sets.push(Assign {
+                field,
+                value: *value,
+            });
+        }
+        let layout = Layout::of(shape, fields.len().saturating_add(N));
+        self.set_in_pieces(dst, Arg::moved(cell), layout, sets, piece)
+    }
+
+    /// The last instruction that sets `sets` of `base` a few at a time, behind the others.
+    fn set_in_pieces(
+        &mut self,
+        dst: Dst<VReg>,
+        mut base: Arg<VReg>,
+        layout: Layout,
+        mut sets: Vec<Assign<VReg>>,
+        piece: usize,
+    ) -> Result<Ins<VReg>, Unfit> {
+        // What is set to the base is set while that is there. The others stay in order.
+        let of = base.reg;
+        sets.sort_by_key(|set| set.value.reg != of);
+        // The last that names a value takes it, when one does.
+        let mut takes = BTreeSet::new();
+        for set in &sets {
+            if set.value.moved {
+                takes.insert(set.value.reg);
+            }
+        }
+        let first = sets.partition_point(|set| set.value.reg == of);
+        for set in sets.iter_mut().rev() {
+            let value = &mut set.value;
+            let uncounted = self.kinds.get(value.reg.0 as usize) == Some(&Some(Makes::NoCell));
+            value.moved = uncounted || takes.remove(&value.reg);
+        }
+        let rest = sets.split_off(first.max(piece).min(sets.len()));
+        let mut pieces: Vec<Box<[Assign<VReg>]>> = vec![sets.into()];
+        pieces.extend(rest.chunks(piece).map(Box::from));
+        let last = pieces.pop().unwrap_or_default();
+        for sets in pieces {
+            let next = self.fresh(Makes::Any)?;
+            let sets = self.in_order(sets)?;
+            self.push(Ins::UpdateWide {
+                dst: Dst(next),
+                base,
+                layout,
+                sets,
+            });
+            base = Arg::moved(next);
+        }
+        let sets = self.in_order(last)?;
+        Ok(Ins::UpdateWide {
+            dst,
+            base,
+            layout,
+            sets,
+        })
+    }
+
+    fn in_order(&mut self, mut sets: Box<[Assign<VReg>]>) -> Result<AssignList, Unfit> {
+        sets.sort_unstable_by_key(|set| set.field);
+        add(&mut self.lists.sets, sets).map(AssignList)
     }
 
     /// Whether `l` may be a cell of the heap that the frame gives up where it ends.
@@ -994,10 +1115,10 @@ impl<'c, 'p> Translator<'c, 'p> {
     fn split(
         &mut self,
         xs: Use,
-        split: Split,
+        mut split: Split,
         elements: &[Option<CoreBind>],
         tail: Option<VReg>,
-        miss: Label,
+        mut miss: Label,
     ) -> Result<Ins<VReg>, Unfit> {
         let (src_of, tail) = (src(xs), MaybeHit::new(tail));
         let src = self.arg(xs);
@@ -1006,7 +1127,13 @@ impl<'c, 'p> Translator<'c, 'p> {
         let used = elements.iter().rposition(Option::is_some);
         let used = used.map_or(0, |last| last.saturating_add(1));
         let elements = elements.iter().take(used).map(hit);
-        let elements: Box<[MaybeHit<VReg>]> = elements.collect();
+        let mut elements: Box<[MaybeHit<VReg>]> = elements.collect();
+        if let Some(piece) = self.piece(elements.len()) {
+            let left = self.first_elements(src_of, split, &elements, piece, miss)?;
+            (split, elements) = (left.split, left.elements);
+            // It has the length by now.
+            miss = self.no_arm()?;
+        }
         if elements.is_empty() && tail.hit().is_none() {
             return Ok(Ins::JumpUnlessLength {
                 src: src_of,
@@ -1031,6 +1158,49 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
+    /// Find the first of `elements` in pieces, and go on at `miss` where the array has another
+    /// length. Gives those that are left.
+    fn first_elements(
+        &mut self,
+        src: Src<VReg>,
+        split: Split,
+        elements: &[MaybeHit<VReg>],
+        piece: usize,
+        miss: Label,
+    ) -> Result<SplitWide<VReg>, Unfit> {
+        let Split { length, mut from } = split;
+        self.push(Ins::JumpUnlessLength {
+            src,
+            length,
+            to: miss,
+        });
+        let odd = || Unfit::TooLong;
+        let mut left = elements;
+        while let Some((some, more)) = left.split_at_checked(piece)
+            && !more.is_empty()
+        {
+            let wide = SplitWide {
+                split: Split { length, from },
+                elements: some.into(),
+            };
+            let elements = add(&mut self.lists.splits, wide).map(HitList)?;
+            let miss = self.no_arm()?;
+            self.push(Ins::ArraySplitWide {
+                elements,
+                tail: MaybeHit::new(None),
+                src: Arg::shared(src.0),
+                miss,
+            });
+            let found = u32::try_from(some.len()).map_err(|_| odd())?;
+            from = from.checked_add(found).ok_or_else(odd)?;
+            left = more;
+        }
+        Ok(SplitWide {
+            split: Split { length, from },
+            elements: left.into(),
+        })
+    }
+
     /// Take the `variant` in `cell` apart, each of `fields` to its local. Any other
     /// field goes nowhere.
     fn open(
@@ -1051,6 +1221,9 @@ impl<'c, 'p> Translator<'c, 'p> {
             let dst = dsts.get_mut(usize::from(*field)).ok_or_else(odd)?;
             *dst = MaybeDst::new(Some(of(bind.id)));
         }
+        if self.piece(fields.len()).is_some() {
+            return self.open_in_pieces(of(cell), &dsts);
+        }
         let src = Taken(of(cell));
         // The form with as many fields.
         macro_rules! one_of {
@@ -1070,6 +1243,29 @@ impl<'c, 'p> Translator<'c, 'p> {
             },
         };
         self.push(open);
+        Ok(())
+    }
+
+    /// Read each field of `cell` to its register in `dsts` and give `cell` up. Those that nothing
+    /// reads end behind it, in order, as the one instruction gives them up.
+    fn open_in_pieces(&mut self, cell: VReg, dsts: &[MaybeDst<VReg>]) -> Result<(), Unfit> {
+        let mut unread = Vec::new();
+        for (index, dst) in (0..=u16::MAX).zip(dsts) {
+            let dst = match dst.dst() {
+                Some(dst) => *dst,
+                None => {
+                    let dst = self.fresh(Makes::Any)?;
+                    unread.push(dst);
+                    Dst(dst)
+                }
+            };
+            let src = Src(cell);
+            self.push(Ins::Field { dst, src, index });
+        }
+        for of in std::iter::once(cell).chain(unread) {
+            let reg = Dead(of);
+            self.push(Ins::Drop { reg });
+        }
         Ok(())
     }
 
@@ -1418,6 +1614,18 @@ impl<'c, 'p> Translator<'c, 'p> {
             Atom::Closure { func_idx, captures } if captures.is_empty() => {
                 constant(Value::func(*func_idx))
             }
+            Atom::Closure { func_idx, captures }
+                if let Some(piece) = self.piece(captures.len()) =>
+            {
+                let func = *func_idx;
+                let captures: Vec<Arg<VReg>> = captures.iter().map(|x| self.arg(*x)).collect();
+                let make = |dst, captures| Ins::ClosureWide {
+                    dst,
+                    func,
+                    captures,
+                };
+                self.filled(dst, Shape::closure(func), &captures, piece, make)?
+            }
             Atom::Closure { func_idx, captures } => {
                 let func = *func_idx;
                 match self.args(captures)? {
@@ -1525,6 +1733,10 @@ impl<'c, 'p> Translator<'c, 'p> {
         ctor: Ctor,
         fields: Vec<Arg<VReg>>,
     ) -> Result<Ins<VReg>, Unfit> {
+        if let Some(piece) = self.piece(fields.len()) {
+            let make = |dst, fields| Ins::CtorWide { dst, ctor, fields };
+            return self.filled(dst, Shape::ctor(ctor), &fields, piece, make);
+        }
         Ok(match Args::new(&fields) {
             Some(fields) => Ins::Ctor { dst, ctor, fields },
             None => Ins::CtorWide {
@@ -1557,6 +1769,9 @@ impl<'c, 'p> Translator<'c, 'p> {
         });
         let sets: Box<[_]> = sets.collect();
         let (base, layout) = (self.arg(base), Layout::new(ctor, fields));
+        if let Some(piece) = self.piece(sets.len()) {
+            return self.set_in_pieces(dst, base, layout, sets.into_vec(), piece);
+        }
         // The form with as many fields.
         macro_rules! one_of {
             ($($name:ident)*) => {
@@ -1782,6 +1997,11 @@ impl<'c, 'p> Translator<'c, 'p> {
                 let (a, b) = two()?;
                 let [a, b] = [self.handed(a)?, self.handed(b)?];
                 Ok(Ins::ArrayJoin { dst, a, b })
+            }
+            PrimOp::MakeTuple if let Some(piece) = self.piece(args.len()) => {
+                let elements: Vec<Arg<VReg>> = args.iter().map(|x| self.arg(*x)).collect();
+                let make = |dst, elements| Ins::TupleWide { dst, elements };
+                self.filled(dst, Shape::TUPLE, &elements, piece, make)
             }
             PrimOp::MakeTuple => Ok(match self.args(args)? {
                 Fit::Inline(elements) => Ins::Tuple { dst, elements },

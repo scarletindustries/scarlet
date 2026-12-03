@@ -101,7 +101,7 @@ impl Ctor {
     }
 }
 
-/// What the header of a constructor's cell says, but for its count: its class,
+/// What the header of a cell that has fields says, but for its count: its class,
 /// how many words it takes and how many of them are values. A long cell's says
 /// the class alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +110,12 @@ pub(crate) struct Layout(u32);
 impl Layout {
     /// The layout of a `ctor` of `fields` fields.
     pub(crate) fn new(ctor: Ctor, fields: usize) -> Layout {
-        let make = Shape::ctor(ctor).make();
+        Layout::of(Shape::ctor(ctor), fields)
+    }
+
+    /// The layout of a cell of `shape` whose values, its first among them, are `fields`.
+    pub(crate) fn of<const N: usize>(shape: Shape<N>, fields: usize) -> Layout {
+        let make = shape.make();
         let header = if fields < ARENA_CELL_WORDS {
             make.header(fields)
         } else {

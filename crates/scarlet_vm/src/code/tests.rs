@@ -10,6 +10,7 @@ use scarlet_ir::core_ir::{Const, LocalId, Use, VariantRef};
 mod ended;
 mod mutants;
 pub(super) mod programs;
+pub(super) mod ran;
 pub(super) mod random;
 mod stated;
 
@@ -95,6 +96,77 @@ pub(super) fn load_counted(program: &Program, audit: Audit) -> Result<CountedCod
     Ok(CountedCode { code, blocks })
 }
 
+impl Checked {
+    /// [`load`], with no more than `room` of each function's values in registers at once, and its
+    /// cells in pieces of `piece` fields. What it makes is checked.
+    pub(crate) fn spilled(
+        program: &Program,
+        narrow: (usize, usize),
+        audit: Audit,
+    ) -> Result<Checked, Stop> {
+        verify::check(
+            spilled(program, narrow, audit)?,
+            audit == Audit::EachInstruction,
+        )
+    }
+}
+
+/// What [`Checked::spilled`] checks.
+pub(super) fn spilled(
+    program: &Program,
+    (room, piece): (usize, usize),
+    audit: Audit,
+) -> Result<Made, Stop> {
+    let source = &Source::new(program)?;
+    let mut tables = Tables::default();
+    let mut fitted = |f: &LoweredFn, this| {
+        let narrow = Some(Narrow { room, piece });
+        let ints = Ints::of(f);
+        let body = fit_core(source, &f.core, this, ints, f.lent(), narrow, &mut tables);
+        let name = format!("{}.{}", f.module, f.name);
+        let params = f.core.params.len();
+        match body {
+            Ok(body) => Fitted::new(name, params, body),
+            Err(Unfit::Missing(what)) => {
+                let why = tables.why(Why::Missing(what)).expect("room for one more");
+                Fitted::bad(name, params, f.lent(), why)
+            }
+            Err(why) => panic!("{name}: {why:?}"),
+        }
+    };
+    let (mut funcs, mut names) = (TiVec::new(), TiVec::new());
+    for f in &program.fns {
+        let this = funcs.next_idx().expect("room for one more");
+        funcs.push(fitted(f, Some(this))).expect("room");
+        names.push(f.name.clone()).expect("room");
+    }
+    let tops = program.inits.iter().chain([&program.toplevel]);
+    let toplevels: Vec<Fitted> = tops.map(|f| fitted(f, None)).collect();
+    let placed = emit::emit(&funcs, &toplevels, emit::Extra { count: None, audit })?;
+    let empty = Empty::new(&mut tables.frozen).expect("room");
+    let code = Code {
+        ins: placed.ins,
+        lists: placed.lists,
+        frozen: tables.frozen.finish(),
+        whys: tables.whys,
+        funcs: placed.funcs,
+        toplevels: placed.toplevels,
+        main: program.main,
+        globals: program.globals,
+        types: program.types.clone(),
+        ctors: source.ctors.clone(),
+        names,
+        abi: source.abi,
+        empty,
+    };
+    Ok(Made {
+        code,
+        funcs,
+        toplevels,
+        laid: placed.laid,
+    })
+}
+
 /// [`translate::translate`] of a function that is no clone.
 pub(super) fn translate<'c, 'p>(
     source: &'c Source<'p>,
@@ -102,7 +174,8 @@ pub(super) fn translate<'c, 'p>(
     this: Option<FuncIdx>,
     tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
-    translate::translate(source, core, this, Ints::Stay, Lent::NONE, tables)
+    let (ints, cells) = (Ints::Stay, Cells::Whole);
+    translate::translate(source, core, this, ints, Lent::NONE, cells, tables)
 }
 
 /// Each of `regs`, shared.
@@ -167,6 +240,9 @@ pub(super) fn draft(
         closure: ReadsClosure::Nothing,
         lent: Lent::NONE,
         misses: Vec::new(),
+        slots: 0,
+        slot_words: Vec::new(),
+        brief: VReg(values),
     }
 }
 
@@ -190,20 +266,24 @@ pub(super) fn same_step(step: &Step) -> Step {
     }
 }
 
+fn copy_lists(lists: &Lists<VReg>) -> Lists<VReg> {
+    Lists {
+        regs: lists.regs.clone(),
+        args: lists.args.clone(),
+        calls: lists.calls.clone(),
+        dsts: lists.dsts.clone(),
+        sets: lists.sets.clone(),
+        tables: lists.tables.clone(),
+        places: lists.places.clone(),
+        splits: lists.splits.clone(),
+        gone: lists.gone.clone(),
+    }
+}
+
 pub(super) fn copy_of(d: &Draft) -> Draft {
     Draft {
         steps: d.steps.iter().map(same_step).collect(),
-        lists: Lists {
-            regs: d.lists.regs.clone(),
-            args: d.lists.args.clone(),
-            calls: d.lists.calls.clone(),
-            dsts: d.lists.dsts.clone(),
-            sets: d.lists.sets.clone(),
-            tables: d.lists.tables.clone(),
-            places: d.lists.places.clone(),
-            splits: d.lists.splits.clone(),
-            gone: d.lists.gone.clone(),
-        },
+        lists: copy_lists(&d.lists),
         labels: d.labels.clone(),
         values: d.values,
         params: d.params.clone(),
@@ -213,6 +293,9 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
         closure: d.closure,
         lent: d.lent,
         misses: d.misses.clone(),
+        slots: d.slots,
+        slot_words: d.slot_words.clone(),
+        brief: d.brief,
     }
 }
 
@@ -738,6 +821,13 @@ impl Ins<Reg> {
     }
 
     /// Whether the instruction ends the frame, or makes it another function's.
+    pub(crate) fn goes_to(&self, lists: &Lists<Reg>) -> Vec<usize> {
+        targets(self, lists)
+            .into_iter()
+            .map(|Pc(to)| to as usize)
+            .collect()
+    }
+
     pub(crate) fn ends_frame(&self) -> bool {
         self.leaves_frame()
     }
@@ -748,4 +838,105 @@ impl Default for GoneList {
     fn default() -> GoneList {
         GoneList(u16::MAX)
     }
+}
+
+/// What a try that held too much gave is not there when another fits.
+#[test]
+fn only_the_try_that_fits_says_why_it_stops() {
+    let names: String = (0..300).map(|i| format!("\tv{i} = a + {i}\n")).collect();
+    let sums = (0..300).map(|i| format!("\ts{} = s{i} + v{i}\n", i + 1));
+    let mut program = program(&format!(
+        "fn wide(a Int) Int {{\n{names}\ts0 = 0\n{}\tif a > 3 {{ s300 }} else {{ a }}\n}}\n\
+         pub fn main() {{ println(wide(4)) }}\n",
+        sums.collect::<String>()
+    ));
+    let fns = std::mem::take(&mut program.fns);
+    program.fns = fns
+        .into_iter()
+        .map(|mut f| {
+            let mut e = &mut f.core.body;
+            while let CoreExpr::Let { body, .. } | CoreExpr::Drop { body, .. } = e {
+                e = body;
+            }
+            if let CoreExpr::If { els, .. } = e {
+                **els = CoreExpr::NoArm;
+            }
+            f
+        })
+        .collect();
+    let code = load(&program, Audit::Never).expect("it loads");
+    let ops = |op: Op| code.ins.iter().filter(|ins| ins.op() == op).count();
+    assert!(ops(Op::Spill) > 0);
+    assert_eq!((ops(Op::Bad), code.whys.len()), (1, 1));
+}
+
+/// What is made on a way that stops has a register that nothing has had before. So with 254 values
+/// in registers a function may not fit, and with 128 it does, or with none.
+#[test]
+fn a_function_is_tried_with_fewer_values_in_registers() {
+    for (more, fits_128) in [(40, true), (140, false)] {
+        let slots = |room: usize| {
+            let (program, wide) = with_a_way_that_stops(more);
+            let source = &Source::new(&program).expect("a whole program");
+            let f = program.fns.get(wide).expect("it is there");
+            let mut tables = Tables::default();
+            let narrow = Some(Narrow { room, piece: PIECE });
+            let (ints, lent) = (Ints::of(f), f.lent());
+            let body = fit_core(source, &f.core, Some(wide), ints, lent, narrow, &mut tables);
+            body.map(|body| crate::frame::slots(body.own))
+        };
+        let many = Err(Unfit::TooMany(Limit::Values));
+        assert_eq!(slots(MAX_VALUES), many);
+        assert_eq!(slots(128).is_ok(), fits_128);
+        let has = slots(128).or_else(|_| slots(0)).expect("it fits");
+        assert!((100..200).contains(&has) == fits_128, "{has}");
+        let (program, _) = with_a_way_that_stops(more);
+        let extra = emit::Extra {
+            count: None,
+            audit: Audit::Never,
+        };
+        let made = make(&program, &|_, _, _| Ok(()), extra).expect("it is made");
+        let code = verify::check(made, false).expect("it balances");
+        assert_eq!(crate::frame::slots(named(&code, ".wide").own), has);
+    }
+}
+
+/// A program with a function that holds 270 values, and on a way that stops makes `more`.
+fn with_a_way_that_stops(more: usize) -> (Program, FuncIdx) {
+    let n = 270;
+    let lets = (0..n).map(|i| format!("x{i} = a * {i}\n"));
+    let sums = (0..n).map(|i| format!("s{} = s{i} + x{i}\n", i + 1));
+    let makes = (0..more).map(|i| format!("y{i} = a * {i}\n"));
+    let adds = (0..more).map(|i| format!("t{} = t{i} + y{i}\n", i + 1));
+    let src = format!(
+        "fn wide(a Int) Int {{\n{}if a == 7 {{\n{}t0 = x0\n{}t{more}\n}} else {{\n\
+         s0 = a\n{}s{n}\n}}\n}}\n\
+         pub fn main() {{ println(wide(2)) }}\n",
+        lets.collect::<String>(),
+        makes.collect::<String>(),
+        adds.collect::<String>(),
+        sums.collect::<String>(),
+    );
+    let mut program = program(&src);
+    let wide = (0..).map(FuncIdx).find(|i| {
+        let f = program.fns.get(*i).expect("it is there");
+        f.name == "wide"
+    });
+    let wide = wide.expect("it is there");
+    fn end(mut e: &mut CoreExpr) -> &mut CoreExpr {
+        while let CoreExpr::Let { .. } | CoreExpr::Drop { .. } = e {
+            let (CoreExpr::Let { body, .. } | CoreExpr::Drop { body, .. }) = e else {
+                unreachable!("it is one of these")
+            };
+            e = body;
+        }
+        e
+    }
+    // The way for 7 never comes to its end.
+    let f = program.fns.get_mut(wide).expect("it is there");
+    let CoreExpr::If { then, .. } = end(&mut f.core.body) else {
+        panic!("it has two ways")
+    };
+    *end(then) = CoreExpr::NoArm;
+    (program, wide)
 }

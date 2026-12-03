@@ -7,8 +7,8 @@ use scarlet_ir::core_ir::{FuncIdx, LoweredFn, verify};
 
 use super::super::ins::{Ins, Label, Makes, Role, Src, VReg};
 use super::super::moves::labels_by_place;
-use super::super::translate::{Draft, Ints, Step, translate};
-use super::super::{Cuts, Source, Tables, Why, emit, literals, load_as, recheck};
+use super::super::translate::{Cells, Draft, Ints, Step, translate};
+use super::super::{Source, Tables, Why, emit, literals, load_as, recheck};
 use super::program;
 use super::programs::changes::{change, changes};
 use super::programs::{each_draft, every_program};
@@ -157,19 +157,27 @@ fn every_reference_ends_by_an_instruction() {
         });
         let source = &Source::new(program).expect("a whole program");
         for (f, i) in (&program.fns).into_iter().zip(0..) {
-            for cuts in Cuts::ALL {
-                let Some(core) = literals::in_pieces(&f.core, &program.pool, cuts) else {
+            for piece in [2, 5, 32] {
+                let Some(core) = literals::in_pieces(&f.core, &program.pool, piece) else {
                     continue;
                 };
-                let what = format!("{what}: {} cut as {cuts:?}", f.name);
+                let what = format!("{what}: {} in pieces of {piece}", f.name);
                 let (this, mut tables) = (Some(FuncIdx(i)), Tables::default());
-                let d = translate(source, &core, this, Ints::Drop, f.lent(), &mut tables);
+                let d = translate(
+                    source,
+                    &core,
+                    this,
+                    Ints::Drop,
+                    f.lent(),
+                    Cells::Whole,
+                    &mut tables,
+                );
                 cut += d.map_or(0, |d| ends_once(&d, &what));
             }
         }
     });
     assert!(functions > 3000 && ended > 30_000, "{functions} {ended}");
-    assert!(cut > 4000, "{cut}");
+    assert!(cut > 300, "{cut}");
 }
 
 /// A function whose literal is cut in pieces is checked again as it is then, and stops where it

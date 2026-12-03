@@ -27,7 +27,8 @@
 //!
 //! A function's registers are numbered in a byte, and one that needs more than
 //! there are is taken through again with its long literals made a piece at a
-//! time, and then with more and more of its joins of strings ([`literals`]).
+//! time ([`literals`]). One that still does is taken through with its long cells in pieces, and
+//! with some of its values in slots ([`spill`]).
 //!
 //! The VM is being built one feature at a time. A function that uses
 //! something not built yet still loads, as one instruction that says what it
@@ -41,6 +42,7 @@ use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
 
 use crate::Audit;
+use crate::frame::MAX_VALUES;
 use crate::frozen::{Freezing, Frozen, NotFrozen};
 use crate::heap::Ctors;
 use crate::show::Types;
@@ -57,6 +59,8 @@ mod literals;
 mod live;
 mod moves;
 mod regset;
+mod slots;
+mod spill;
 mod translate;
 mod verify;
 
@@ -64,17 +68,16 @@ pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
     CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
-    HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Length, Lists, LookList, Looks, Makes,
-    MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Pc, PlaceList, Reg, Room, Sets,
-    Shared, Split, SplitWide, Src, Table, Taken, Uncounted, WhyId,
+    HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList, Looks,
+    Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Pc, PlaceList, Reg, Room,
+    Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, Uncounted, WhyId,
 };
 pub(crate) use regset::RegSet;
 pub(crate) use verify::{Checked, Unchecked};
 
 use forms::Forms;
-use literals::Cuts;
 use moves::{Body, Fitted};
-use translate::Ints;
+use translate::{Cells, Ints};
 
 // Core IR as it is loaded: with every count stated.
 type Arms<K> = core_ir::Arms<K, CoreExpr>;
@@ -395,23 +398,34 @@ fn fit<'p>(
     let whys = tables.whys.len();
     let ints = Ints::of(f);
     let lent = f.lent();
-    let mut fitted = fit_core(source, &f.core, this, ints, lent, tables);
+    let mut fitted = fit_core(source, &f.core, this, ints, lent, None, tables);
+    let holds_much = |fitted: &Result<Body, Unfit>| {
+        fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
+    };
+    let mut pieces = None;
     // A literal is built a piece at a time only here, so that a function with room
     // for its literals makes each at once.
-    for cuts in Cuts::ALL {
-        if fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
-            && let Some(core) = literals::in_pieces(&f.core, &source.program.pool, cuts)
-        {
-            // Nothing names what the last try gave. Its literals are this one's too.
+    if holds_much(&fitted)
+        && let Some(core) = literals::in_pieces(&f.core, &source.program.pool, PIECE)
+    {
+        // Nothing names what the last try gave. Its literals are this one's too.
+        tables.whys.truncate(whys);
+        let body = match this {
+            Some(_) => core_ir::Body::Function,
+            None => core_ir::Body::Toplevel,
+        };
+        fitted = match recheck(f, body, &core) {
+            Ok(()) => fit_core(source, &core, this, ints, lent, None, tables),
+            Err(why) => Err(Broken::Unverified(Box::new(why)).into()),
+        };
+        pieces = Some(core);
+    }
+    let core = pieces.as_ref().unwrap_or(&f.core);
+    for room in ROOMS {
+        if holds_much(&fitted) {
             tables.whys.truncate(whys);
-            let body = match this {
-                Some(_) => core_ir::Body::Function,
-                None => core_ir::Body::Toplevel,
-            };
-            fitted = match recheck(f, body, &core) {
-                Ok(()) => fit_core(source, &core, this, ints, lent, tables),
-                Err(why) => Err(Broken::Unverified(Box::new(why)).into()),
-            };
+            let narrow = Some(Narrow { room, piece: PIECE });
+            fitted = fit_core(source, core, this, ints, lent, narrow, tables);
         }
     }
     let why = match fitted {
@@ -428,18 +442,44 @@ fn fit<'p>(
     Ok(Fitted::bad(name, f.core.params.len(), lent, why))
 }
 
+/// How many elements of a literal, or fields of a cell, an instruction names when it is made or
+/// taken apart in pieces. It is what one leaf of an array holds.
+const PIECE: usize = 32;
+
+/// How a function is taken through that has more values at once than registers.
+#[derive(Clone, Copy)]
+struct Narrow {
+    /// How many of its values are to be in registers at once, but for an instruction that names
+    /// more. The others are in slots.
+    room: usize,
+    /// How many fields each piece of a long cell has: [`PIECE`], or fewer in a test, so that a
+    /// small cell is made in pieces there.
+    piece: usize,
+}
+
+/// How much is tried. The first may not be few enough, because what is made on a way that stops
+/// has a register that nothing had before. With the last each value has one only next to where it
+/// is named, and then there are enough.
+const ROOMS: [usize; 3] = [MAX_VALUES, 128, 0];
+
+/// [`fit`] of `core`.
 fn fit_core<'p>(
     source: &Source<'p>,
     core: &CoreFn,
     this: Option<FuncIdx>,
     ints: Ints,
     lent: Lent,
+    narrow: Option<Narrow>,
     tables: &mut Tables<'p>,
 ) -> Result<Body, Unfit> {
     if core.params.len() > MAX_PARAMS {
         return Err(Unfit::TooMany(Limit::Parameters));
     }
-    let mut draft = translate::translate(source, core, this, ints, lent, tables)?;
+    let cells = narrow.map_or(Cells::Whole, |narrow| Cells::InPieces(narrow.piece));
+    let mut draft = translate::translate(source, core, this, ints, lent, cells, tables)?;
+    if let Some(Narrow { room, .. }) = narrow {
+        draft = spill::spill(draft, room)?;
+    }
     let misses = std::mem::take(&mut draft.misses);
     let held = live::settle(&mut draft)?;
     let body = moves::expand(alloc::allocate(draft, &held)?)?;

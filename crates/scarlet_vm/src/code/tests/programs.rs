@@ -5,8 +5,8 @@ use scarlet_ir::core_ir::{FuncIdx, LoweredFn, Program, verify};
 
 use super::super::ins::{Makes, Role, VReg};
 use super::super::live::settle;
-use super::super::translate::{Draft, Ints, Step, translate};
-use super::super::{Atom, CoreExpr, CoreFn, Cuts, Source, Tables, literals};
+use super::super::translate::{Cells, Draft, Ints, Step, translate};
+use super::super::{Atom, CoreExpr, CoreFn, PIECE, Source, Tables, literals};
 use super::mutants::{emptied, put};
 use super::{SHAPES, program};
 
@@ -33,13 +33,29 @@ pub(super) fn each_draft(
         let what = format!("{what}: {}.{}", f.module, f.name);
         let mut tables = Tables::default();
         let ints = ints(f);
-        let Ok(d) = translate(source, &f.core, this, ints, f.lent(), &mut tables) else {
+        let Ok(d) = translate(
+            source,
+            &f.core,
+            this,
+            ints,
+            f.lent(),
+            Cells::Whole,
+            &mut tables,
+        ) else {
             return;
         };
         if !check(d, &what) {
-            let pieces = literals::in_pieces(&f.core, &program.pool, Cuts::Long);
+            let pieces = literals::in_pieces(&f.core, &program.pool, PIECE);
             let core = pieces.unwrap_or_else(|| panic!("{what} does not fit"));
-            let d = translate(source, &core, this, ints, f.lent(), &mut tables);
+            let d = translate(
+                source,
+                &core,
+                this,
+                ints,
+                f.lent(),
+                Cells::Whole,
+                &mut tables,
+            );
             assert!(check(d.expect("it loads"), &what), "{what} does not fit");
         }
         checked += 1;
@@ -184,9 +200,9 @@ fn every_program_gives_up_each_value_once() {
             check(&f.core, &what);
             functions += 1;
             joins += f.core.to_string().matches("join j").count();
-            for (cuts, times) in Cuts::ALL.into_iter().zip(&mut cut) {
-                if let Some(cut_up) = literals::in_pieces(&f.core, pool, cuts) {
-                    let what = format!("{what} cut as {cuts:?}");
+            for (piece, times) in [32, 5, 2].into_iter().zip(&mut cut) {
+                if let Some(cut_up) = literals::in_pieces(&f.core, pool, piece) {
+                    let what = format!("{what} in pieces of {piece}");
                     check(&cut_up, &what);
                     put(&mut holds, at, cut_up);
                     verify(&holds).unwrap_or_else(|why| panic!("{what}: {why}"));

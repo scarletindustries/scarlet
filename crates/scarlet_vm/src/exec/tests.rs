@@ -24,6 +24,7 @@ mod maps;
 mod probes;
 mod roles;
 mod sig;
+mod spills;
 mod texts;
 mod traces;
 mod update;
@@ -4121,9 +4122,12 @@ fn a_recursion_is_right_at_every_instruction() {
 /// does when the system has no memory to give is not tested here.
 #[test]
 fn a_stack_past_its_limit_is_full() {
+    // The longest frame above the last that has room starts at a number of 32 bits.
+    let last = u32::try_from(MAX_STACK - WINDOW).expect("32 bits");
+    assert!(last.checked_add(u32::from(u16::MAX)).is_some());
     on_a_machine(|m| {
         let len = m.stack.len();
-        for base in [u32::MAX, u32::MAX - 254] {
+        for base in [u32::MAX, u32::MAX - 254, last + 1] {
             assert_eq!(m.grow(base), Err(Stop::StackFull), "{base}");
         }
         assert_eq!(m.stack.len(), len);

@@ -207,9 +207,9 @@ pub(crate) struct Machine<'c, 'h> {
 }
 
 /// How many registers a stack may have, which is 32 GiB of them. Where a frame
-/// starts is a number of 32 bits. A callee starts no more than a window above
-/// its caller, whose window is on the stack, so that number is exact for it too.
-const MAX_STACK: usize = u32::MAX as usize;
+/// starts is a number of 32 bits. A callee starts no more than the longest frame
+/// above its caller, so that number is exact for it too.
+const MAX_STACK: usize = u32::MAX as usize - u16::MAX as usize;
 
 /// An instruction, and the frame it is to run in.
 #[derive(Clone, Copy)]
@@ -226,6 +226,9 @@ enum Pause {
     /// a callee that starts `own` registers above it. It has done nothing yet,
     /// so it can run again.
     NeedStack { after: At, own: Room },
+    /// The instruction in front of `after` moves a value to a slot of its frame, which is `own`
+    /// long, or from one. The loop does neither.
+    AtSlot { after: At, own: Room },
 }
 
 /// What [`Machine::grow`] did to the stack.
@@ -367,8 +370,29 @@ impl<'c, 'h> Machine<'c, 'h> {
                         base: after.base,
                     };
                 }
+                Pause::AtSlot { after, own } => {
+                    let next = self.move_slots(after, own);
+                    at = next.map_err(|halted| self.stopped(halted))?;
+                }
             }
         }
+    }
+
+    /// Do the slot move in front of `after`, in a frame of `own`, and those straight behind it.
+    /// Gives where the run goes on.
+    fn move_slots(&mut self, after: At, own: Room) -> Result<At, Halted> {
+        let base = after.base;
+        let grown = self.grow(base.wrapping_add(own.below()));
+        grown.map_err(|stop| Halted::at(after, stop))?;
+        let mut pc = after.pc.wrapping_sub(1);
+        let code = self.rest.code;
+        while let Some(ins) = code.ins.get(pc)
+            && let Some(moved) = move_slot(&mut self.stack, base, ins)
+        {
+            moved.ok_or_else(lost_window)?;
+            pc = pc.wrapping_add(1);
+        }
+        Ok(At { pc, base })
     }
 
     /// Make the stack long enough for a window at `base`, and a little longer
@@ -1671,6 +1695,8 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             Ins::JumpUnlessFloatGeK { a, k, ref to } => {
                 jump!(win, rest, pc, to, float_holds_k(a, k), Order::Ge);
             }
+            // `Machine::move_slots` does these.
+            Ins::Spill { own, .. } | Ins::Unspill { own, .. } => return slot(pc, base, own),
             // The frame is ending, so the result's register gives its
             // reference up instead of sharing it.
             Ins::RetClosure { src, ref gone } => {
@@ -1820,6 +1846,32 @@ fn rewrite_up_to<const N: usize>(
     let mut values = [Value::UNSET; N];
     let values = pass_few(win.lend(), rest, args.iter().copied(), &mut values)?;
     Ok(win.rewrite(&mut rest.heap, gone, values, closure)?)
+}
+
+/// Leave the loop in front of `pc`, for the move to a slot or from one that is there. Few functions
+/// have any, so the loop keeps nothing ready for it.
+#[cold]
+#[inline(never)]
+fn slot(pc: usize, base: u32, own: Room) -> Result<Pause, Halted> {
+    Ok(Pause::AtSlot {
+        after: At { pc, base },
+        own,
+    })
+}
+
+/// Do `ins` in the frame at `base`, when it moves a value to a slot or from one. `Some(None)` is for
+/// a stack that does not reach that far.
+fn move_slot(stack: &mut [Value], base: u32, ins: &Ins<Reg>) -> Option<Option<()>> {
+    if let Ins::Spill { to, src, .. } = *ins {
+        return Some(frame::spill(stack, base, to, src));
+    }
+    if let Ins::Unspill {
+        dst, from, leaves, ..
+    } = *ins
+    {
+        return Some(frame::unspill(stack, base, dst, from, leaves));
+    }
+    None
 }
 
 /// How many frames there are, the one at `base` the last. Only a built-in for
@@ -3664,12 +3716,18 @@ fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<
     let mut own = Room::WHOLE;
     let (mut roots, mut lent) = (Vec::new(), Vec::new());
     let map_at = |pc: usize| {
-        let map = rest.code.map_at(pc).copied();
+        let map = rest.code.map_at(pc);
         map.ok_or_else(|| Stop::broken(Broken::NoMap { at: pc }))
     };
     let map = map_at(pc)?;
     let mut win = window(stack, base).ok_or_else(lost_window)?;
     win.poison(&map.held.with(&map.plain).with(&map.lent));
+    for slot in map.slots.stale() {
+        // A frame that has not moved anything to a slot yet may end past the end of the stack.
+        if frame::set_slot(stack, base, slot, Value::POISON).is_none() {
+            break;
+        }
+    }
     loop {
         let start = base as usize;
         let frame = stack.get(start..start.saturating_add(own.len()));
@@ -3682,6 +3740,17 @@ fn check_running(stack: &mut [Value], rest: &Rest<'_, '_>, after: At) -> Result<
                 lent.push(*v);
             } else if map.plain.has(Reg(r)) && v.as_cell().is_some() {
                 return Err(Stop::broken(Broken::HeldApart(v.view())));
+            }
+        }
+        for (slot, has) in map.slots.full() {
+            let v = frame::slot(stack, base, slot).ok_or_else(lost_window)?;
+            match has {
+                Makes::Int | Makes::Any => roots.push(v),
+                Makes::Lent => lent.push(v),
+                Makes::NoCell if v.as_cell().is_some() => {
+                    return Err(Stop::broken(Broken::HeldApart(v.view())));
+                }
+                Makes::NoCell => {}
             }
         }
         if base == 0 {

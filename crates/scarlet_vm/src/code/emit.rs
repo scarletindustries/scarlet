@@ -12,8 +12,8 @@ use scarlet_ir::core_ir::FuncIdx;
 use scarlet_ir::tivec::TiVec;
 
 use super::ins::{
-    Assign, GoneList, Ins, Label, Lists, Makes, Places, SplitWide, Src, Table, TailGives, Taken,
-    Unplaced, VReg,
+    Assign, Callee, Gone, GoneList, Ins, Label, Lists, Makes, Place, Places, RetGives, SplitWide,
+    Src, Table, TailGives, Taken, Unplaced, VReg,
 };
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
@@ -268,17 +268,17 @@ impl Out<'_, '_> {
             self.lists.regs.push(regs.map_err(stop)?);
         }
         for list in &body.lists.args {
-            let args = list.iter().map(|a| super::ins::Place::place(*a, &at));
+            let args = list.iter().map(|a| Place::place(*a, &at));
             let args: Result<Box<[_]>, _> = args.collect();
             self.lists.args.push(args.map_err(stop)?);
         }
         for list in &body.lists.calls {
-            let args = list.iter().map(|a| super::ins::Place::place(*a, &at));
+            let args = list.iter().map(|a| Place::place(*a, &at));
             let args: Result<Box<[_]>, _> = args.collect();
             self.lists.calls.push(args.map_err(stop)?);
         }
         for list in &body.lists.dsts {
-            let dsts = list.iter().map(|d| super::ins::Place::place(*d, &at));
+            let dsts = list.iter().map(|d| Place::place(*d, &at));
             let dsts: Result<Box<[_]>, _> = dsts.collect();
             self.lists.dsts.push(dsts.map_err(stop)?);
         }
@@ -286,7 +286,7 @@ impl Out<'_, '_> {
             let sets = list.iter().map(|s| {
                 Ok(Assign {
                     field: s.field,
-                    value: super::ins::Place::place(s.value, &at)?,
+                    value: Place::place(s.value, &at)?,
                 })
             });
             let sets: Result<Box<[_]>, _> = sets.collect();
@@ -302,7 +302,7 @@ impl Out<'_, '_> {
         }
         for list in &body.lists.splits {
             let elements = list.elements.iter();
-            let elements = elements.map(|hit| super::ins::Place::place(*hit, &at));
+            let elements = elements.map(|hit| Place::place(*hit, &at));
             let elements: Result<Box<[_]>, _> = elements.collect();
             self.lists.splits.push(SplitWide {
                 split: list.split,
@@ -414,7 +414,7 @@ struct At<'a> {
     splits: u32,
 }
 
-impl Places for At<'_> {
+impl Places<Reg> for At<'_> {
     fn reg(&self, r: VReg) -> Result<Reg, Unplaced> {
         let reg = self.body.regs.get(r.0 as usize).copied().flatten();
         reg.ok_or(Unplaced::NoPlace)
@@ -426,7 +426,7 @@ impl Places for At<'_> {
         place.copied().map(Pc).ok_or(Unplaced::NoPlace)
     }
 
-    fn entry(&self, f: FuncIdx) -> Result<EntryPc, Unplaced> {
+    fn entry(&self, Callee(f): Callee) -> Result<EntryPc, Unplaced> {
         let (Some(callee), Some(plan)) = (self.funcs.get(f), self.plans.get(f)) else {
             return Err(Unplaced::NoPlace);
         };
@@ -443,6 +443,10 @@ impl Places for At<'_> {
 
     fn own(&self) -> Room {
         self.body.own
+    }
+
+    fn ret(&self, RetGives(gone): RetGives) -> Gone {
+        gone
     }
 
     fn reg_list(&self, i: u32) -> Result<u32, Unplaced> {
@@ -480,7 +484,7 @@ impl Places for At<'_> {
         list(self.body.lists.places.get(i as usize), self.places, i)
     }
 
-    fn gone(&self, gone: RegSet) -> Result<GoneList, Unplaced> {
+    fn gone(&self, TailGives(gone): TailGives) -> Result<GoneList, Unplaced> {
         self.gone.get(&gone).copied().ok_or(Unplaced::NoPlace)
     }
 

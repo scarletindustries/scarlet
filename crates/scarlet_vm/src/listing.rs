@@ -7,7 +7,8 @@
 //! gives up the register's reference instead of adding one. One written `end r3` is looked at
 //! and given up then, `end r3 if on` when the run goes on at the next instruction and
 //! `end r3 if not` when it jumps. A register written `over r3` gives up what it holds when it
-//! is written, and `drop r3` is one that a return or a tail call gives up. `_` is a field of a
+//! is written, and `drop r3` is one that a return or a tail call gives up. `s3` is a place of
+//! the frame past its registers, and `lent` is what stays there. `_` is a field of a
 //! cell or a piece of an array that goes to no register. A length is `3` for three
 //! elements and `3..` for three or more. A constructor is its type and
 //! its variant, `10.0`, and a test of one is the variant alone, because the test
@@ -29,11 +30,11 @@ use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
     CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit, HitList, Hits,
-    How, IntSrc, IntTable, Joins, Length, LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit,
-    Near, Newline, On, Over, Pc, PlaceList, Room, Sets, Shared, Split, Src, Table, Taken,
-    Uncounted, Why, WhyId,
+    How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks, Makes, MaybeAnyHit, MaybeDst,
+    MaybeHit, Near, Newline, On, Over, Pc, PlaceList, Room, Sets, Shared, Slot, Split, Src, Table,
+    Taken, Uncounted, Why, WhyId,
 };
-use crate::frame::FIRST;
+use crate::frame::{self, FIRST};
 use crate::frozen::{Lit, LitKind};
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
@@ -88,8 +89,12 @@ fn function(code: &Code, entry: &Entry) -> String {
 }
 
 fn write_body(out: &mut String, code: &Code, entry: &Entry, body: &[Ins<Reg>]) -> fmt::Result {
-    let (regs, params) = (entry.own.len(), entry.params);
+    let (slots, params) = (frame::slots(entry.own), entry.params);
+    let regs = entry.own.len().saturating_sub(slots);
     write!(out, "; loaded: {regs} registers")?;
+    if slots > 0 {
+        write!(out, " and {slots} slots")?;
+    }
     if let Some(last) = params.checked_sub(1) {
         let s = if last == 0 { "" } else { "s" };
         write!(out, ", parameter{s} in {FIRST}")?;
@@ -684,3 +689,18 @@ macro_rules! debugged {
 }
 
 debugged!(BitsOp, End, Intrinsic, Makes);
+
+impl Show for Slot {
+    fn show(self, line: &mut Line<'_>) {
+        line.part(format_args!("s{}", self.0));
+    }
+}
+
+impl Show for Leaves {
+    fn show(self, line: &mut Line<'_>) {
+        match self {
+            Leaves::Nothing => {}
+            Leaves::Value => line.part("lent"),
+        }
+    }
+}

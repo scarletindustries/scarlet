@@ -31,11 +31,12 @@ use scarlet_ir::tivec::Idx;
 
 use super::alloc::param;
 use super::emit::Laid;
-use super::ins::{Calls, EntryPc, Ins, Label, Makes, Pc, Reg, Role, VReg};
+use super::ins::{Calls, EntryPc, Ins, Label, Makes, Pc, Reg, Role, Slot, VReg};
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
+use super::slots::{Holds, Lending, Slots, Unspilled};
 use super::{Code, Entry, Made};
-use crate::frame::{CLOSURE, LINK};
+use crate::frame::{self, CLOSURE, LINK};
 use crate::stop::{Broken, Stop};
 
 /// A loaded program whose instructions balance. Only [`check`] makes one, and nothing else runs.
@@ -44,8 +45,8 @@ pub(crate) struct Checked {
     maps: Box<[(u32, Map)]>,
 }
 
-/// What the registers of a frame are at an instruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the registers and the slots of a frame are at an instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Map {
     /// Those that hold a reference, or what is no cell.
     pub(crate) held: RegSet,
@@ -53,6 +54,7 @@ pub(crate) struct Map {
     pub(crate) plain: RegSet,
     /// Those that hold what is lent to the frame. The others are stale.
     pub(crate) lent: RegSet,
+    pub(crate) slots: Slots,
 }
 
 impl std::ops::Deref for Checked {
@@ -97,6 +99,10 @@ impl fmt::Display for Unchecked {
             Wrong::NoPlace(r) => write!(f, "names {r}, which is no place for a value"),
             Wrong::Lent(r) => write!(f, "hands on {r}, which is only lent"),
             Wrong::NotLent(r) => write!(f, "lends {r} on as if it was lent"),
+            Wrong::Unspills(Slot(s)) => write!(f, "reads slot {s}, which holds nothing"),
+            Wrong::Spills(Slot(s)) => write!(f, "writes over a reference in slot {s}"),
+            Wrong::LeftSlot(Slot(s)) => write!(f, "leaves a reference in slot {s}"),
+            Wrong::NoSlot(Slot(s)) => write!(f, "names slot {s}, which its frame has not"),
             Wrong::Closure => f.write_str("needs the closure that its frame runs as"),
             Wrong::Callee => f.write_str("calls what cannot be called by name"),
             Wrong::Arity => f.write_str("passes the wrong number of arguments"),
@@ -131,6 +137,14 @@ pub(crate) enum Wrong {
     Lent(Reg),
     /// It lends on, or reads a lent part of, what the frame holds or what may be stale.
     NotLent(Reg),
+    /// It reads a slot that holds nothing to read.
+    Unspills(Slot),
+    /// It writes over a reference in a slot.
+    Spills(Slot),
+    /// It ends the frame, or goes back to its start, with a reference in a slot.
+    LeftSlot(Slot),
+    /// It names a slot that the frame does not have.
+    NoSlot(Slot),
     /// It needs the closure that the frame runs as, and that keeps none, or the other way round.
     Closure,
     /// It calls no function's start, or one that only a function value runs.
@@ -180,8 +194,9 @@ pub(super) fn check(made: Made, maps: bool) -> Result<Checked, Stop> {
     Ok(Checked { code, maps })
 }
 
-/// What the registers of a frame hold. One that is in none of these is stale.
-#[derive(Clone, Copy, Default)]
+/// What the registers and the slots of a frame hold. A register that is in none of these is
+/// stale.
+#[derive(Clone, Default)]
 struct State {
     /// Those that hold something an instruction may read.
     full: RegSet,
@@ -197,6 +212,8 @@ struct State {
     clear: RegSet,
     /// Those that hold a reference that has to be given up or a stale word.
     torn: RegSet,
+    /// Nothing is read of what a slot lends once the slot has given it up.
+    lending: Lending,
 }
 
 impl State {
@@ -216,6 +233,7 @@ impl State {
             held: self.held(),
             plain: self.plain(),
             lent: self.lent,
+            slots: self.lending.slots(),
         }
     }
 
@@ -241,6 +259,7 @@ impl State {
         self.left.remove(r);
         self.clear.remove(r);
         self.torn.remove(r);
+        self.lending.end(r);
     }
 
     /// `r` holds no cell, and nothing may read it.
@@ -249,8 +268,9 @@ impl State {
         self.clear.add(r);
     }
 
-    /// What `r` holds is no cell.
+    /// What `r` holds is no cell, and so is what is in the slot that lends it.
     fn no_cell(&mut self, r: Reg) {
+        self.lending.no_cell(r);
         match self.full.has(r) {
             true => self.fill(r, Makes::NoCell),
             false => self.clear(r),
@@ -274,7 +294,8 @@ impl State {
         let held_here = self.any.with(&self.int).within(&other.lent);
         let held_there = other.any.with(&other.int).within(&self.lent);
         let full = self.full.within(&other.full);
-        let full = full.without(&held_here).without(&held_there);
+        let mut full = full.without(&held_here).without(&held_there);
+        let lending = self.lending.or(&other.lending, &mut |r| full.remove(r));
         let any = self.any.with(&other.any).within(&full);
         let int = self.int.with(&other.int).within(&full).without(&any);
         let held = self.held().with(&other.held()).without(&full);
@@ -290,6 +311,7 @@ impl State {
             left: held.within(&sure),
             clear: self.plain().within(&other.plain()).without(&full),
             torn,
+            lending,
         }
     }
 }
@@ -398,12 +420,12 @@ impl Function<'_> {
             if let Some(maps) = maps.as_deref_mut() {
                 let pcs = self.laid.pcs(at);
                 let map = state.map();
-                maps.extend(pcs.map(|pc| (pc, map)));
+                maps.extend(pcs.map(|pc| (pc, map.clone())));
             }
             let jumped = self.step(at, &ins, &mut state, room, maps.as_deref_mut())?;
             let targets = std::mem::take(&mut room.targets);
             for target in &targets {
-                let mut there = jumped.unwrap_or(state);
+                let mut there = jumped.as_ref().unwrap_or(&state).clone();
                 if let Ins::JumpUnlessTag { src, .. }
                 | Ins::Switch { src, .. }
                 | Ins::SwitchInt { src, .. }
@@ -483,7 +505,10 @@ impl Function<'_> {
     }
 
     fn at_start(&self) -> State {
-        let mut state = State::default();
+        let mut state = State {
+            lending: Lending::new(frame::slots(self.made.entry.own)),
+            ..State::default()
+        };
         if self.made.entry.closure.keeps() {
             state.fill(CLOSURE, Makes::Any);
         }
@@ -496,7 +521,7 @@ impl Function<'_> {
     fn goes_back(&self, at: usize, state: &State) -> Result<(), Found> {
         let mut left = self.passes(at, state, &self.made)?;
         left.remove(CLOSURE);
-        self.none_left(at, left)
+        self.none_left(at, left, state)
     }
 
     /// The registers that hold something beside what is passed to `to`, whose parameters hold
@@ -515,15 +540,21 @@ impl Function<'_> {
                 | (Makes::Int | Makes::Any, Makes::NoCell | Makes::Int | Makes::Any)
                 | (Makes::NoCell, _) => {}
             }
+            // The slot is to hold nothing when the frame is another's.
+            if state.lending.lender(r).is_some() {
+                return Err((at, Wrong::NotLent(r)));
+            }
             left.remove(r);
         }
         Ok(left)
     }
 
-    fn none_left(&self, at: usize, mut left: RegSet) -> Result<(), Found> {
-        match left.take_highest() {
-            Some(r) => Err((at, Wrong::Left(r))),
-            None => Ok(()),
+    /// Whether the registers in `left` are none, and no slot holds a reference.
+    fn none_left(&self, at: usize, mut left: RegSet, state: &State) -> Result<(), Found> {
+        match (left.take_highest(), state.lending.left()) {
+            (Some(r), _) => Err((at, Wrong::Left(r))),
+            (None, Some(slot)) => Err((at, Wrong::LeftSlot(slot))),
+            (None, None) => Ok(()),
         }
     }
 
@@ -560,7 +591,8 @@ impl Function<'_> {
             room.passed
                 .extend(read.map(|(r, role)| (*r, *role, state.kind(*r))));
         }
-        let mut jumped = (!room.targets.is_empty()).then_some(*state);
+        let mut jumped = (!room.targets.is_empty()).then(|| state.clone());
+        self.spills(at, ins, state)?;
         let (ends, own) = (ins.leaves_frame(), RegSet::first(self.made.entry.own.len()));
         for (r, role) in operands.iter().copied() {
             self.place(at, r, role)?;
@@ -578,7 +610,7 @@ impl Function<'_> {
                     }
                 }
             }
-            self.lends(at, ins, r, role, state.kind(r))?;
+            self.lends(at, ins, r, role, state)?;
             match role {
                 // An Int that ends leaves no cell behind.
                 Role::End(on) => {
@@ -607,9 +639,50 @@ impl Function<'_> {
         self.calls(at, ins, state, room, maps)?;
         self.writes(at, ins, state, room)?;
         if ins.leaves_frame() {
-            self.none_left(at, state.held().with(&state.torn))?;
+            self.none_left(at, state.held().with(&state.torn), state)?;
         }
         Ok(jumped)
+    }
+
+    /// Whether `ins` may write the slot that it writes. It holds what the register did then.
+    fn spills(&self, at: usize, ins: &Ins<Reg>, state: &mut State) -> Result<(), Found> {
+        let Ins::Spill { to, src, .. } = *ins else {
+            return Ok(());
+        };
+        match self.slot(at, to, state)? {
+            Some(Holds::Counted | Holds::Torn) => Err((at, Wrong::Spills(to))),
+            Some(Holds::NoCell | Holds::Lent) | None => {
+                let kind = state.kind(src.0);
+                state.lending.spill(to, kind);
+                Ok(())
+            }
+        }
+    }
+
+    /// What `slot` holds, when the frame has it.
+    fn slot(&self, at: usize, slot: Slot, state: &State) -> Result<Option<Holds>, Found> {
+        match usize::from(slot.0) < frame::slots(self.made.entry.own) {
+            true => Ok(state.lending.get(slot)),
+            false => Err((at, Wrong::NoSlot(slot))),
+        }
+    }
+
+    /// What `ins` gets out of a slot, when it reads one.
+    fn unspills(
+        &self,
+        at: usize,
+        ins: &Ins<Reg>,
+        state: &mut State,
+    ) -> Result<Option<Unspilled>, Found> {
+        let Ins::Unspill { from, leaves, .. } = *ins else {
+            return Ok(None);
+        };
+        self.slot(at, from, state)?;
+        let mut gone = Vec::new();
+        let lending = &mut state.lending;
+        let got = lending.unspill(from, leaves, &mut |r| gone.push(r));
+        gone.into_iter().for_each(|r| state.stale(r));
+        got.map(Some).ok_or((at, Wrong::Unspills(from)))
     }
 
     /// Whether `ins` makes a value of no function that something is lent to. Whoever calls a value
@@ -633,7 +706,7 @@ impl Function<'_> {
     fn note_words(&self, room: &mut Scratch) {
         room.words.clear();
         room.words.resize(self.made.body.labels.len(), false);
-        for (Label(l), _) in &self.made.body.words {
+        for Label(l) in &self.made.body.words {
             if let Some(word) = room.words.get_mut(*l as usize) {
                 *word = true;
             }
@@ -744,7 +817,7 @@ impl Function<'_> {
             Some(Calls::Enters(to)) => {
                 let to = self.named(to).ok_or((at, Wrong::Callee))?;
                 let left = self.passes(at, state, &to)?;
-                return self.none_left(at, left);
+                return self.none_left(at, left, state);
             }
             None => return Ok(()),
         };
@@ -769,21 +842,25 @@ impl Function<'_> {
         Ok(())
     }
 
-    /// Whether `ins`, which does `role` with `r`, may do that with what it holds, which is
-    /// `kind`. What is lent may be looked at, lent on and shared. Only a move may take it. A part
-    /// that is lent is read of nothing else.
+    /// Whether `ins`, which does `role` with `r`, may do that with what it holds. What is lent may
+    /// be looked at, lent on and shared. Only a move may take it, and only where it is not a slot
+    /// that lends it. A part that is lent is read of nothing else.
     fn lends(
         &self,
         at: usize,
         ins: &Ins<Reg>,
         r: Reg,
         role: Role,
-        kind: Makes,
+        state: &State,
     ) -> Result<(), Found> {
         let lent_part = matches!(ins, Ins::FieldLent { .. });
-        let wrong = match (kind, role) {
+        let of_slot = state.lending.lender(r).is_some();
+        if lent_part && of_slot {
+            return Err((at, Wrong::NotLent(r)));
+        }
+        let wrong = match (state.kind(r), role) {
             (Makes::Lent, Role::End(_) | Role::Drop) => true,
-            (Makes::Lent, Role::Take | Role::Pass { moved: true }) => !ins.moves(),
+            (Makes::Lent, Role::Take | Role::Pass { moved: true }) => of_slot || !ins.moves(),
             (Makes::Lent, Role::Look | Role::Share | Role::Pass { moved: false }) => false,
             (Makes::Lent, Role::Write { .. } | Role::WriteOnHit { .. }) => false,
             (Makes::Int | Makes::Any, _) if lent_part => return Err((at, Wrong::NotLent(r))),
@@ -813,7 +890,8 @@ impl Function<'_> {
     ) -> Result<(), Found> {
         self.written_kinds(at, &mut room.kinds);
         let mut written = RegSet::default();
-        let makes = ins.makes();
+        let slot = self.unspills(at, ins, state)?;
+        let makes = slot.as_ref().map_or(ins.makes(), |slot| slot.makes);
         let writes = room.operands.iter().filter_map(|(r, role)| match role {
             Role::Write { over } | Role::WriteOnHit { over } => Some((*r, *over)),
             Role::Look | Role::End(_) | Role::Share => None,
@@ -843,6 +921,9 @@ impl Function<'_> {
                 (Makes::Int | Makes::Any, kind) => makes.min(kind),
             };
             state.fill(r, kind);
+            if let Some(lender) = slot.as_ref().and_then(|slot| slot.lender) {
+                state.lending.lend(r, lender);
+            }
         }
         Ok(())
     }
@@ -866,7 +947,7 @@ impl Function<'_> {
 fn come(room: &mut Scratch, to: usize, state: &State) {
     let here = match room.brought.remove(&to) {
         Some(here) => here.or(state),
-        None => *state,
+        None => state.clone(),
     };
     room.brought.insert(to, here);
     if let Some(ways) = room.to_come.get_mut(to) {
