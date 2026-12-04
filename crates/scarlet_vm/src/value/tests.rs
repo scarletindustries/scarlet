@@ -139,6 +139,14 @@ fn finite_lets_in_every_float_and_nothing_else() {
     for v in tagged() {
         assert!(Value::finite(f64::from_bits(v.bits())).is_none(), "{v:?}");
     }
+    // Every sign and exponent there is.
+    for top in 0..=u64::from(u16::MAX) {
+        for low in [0, 1, PAYLOAD] {
+            let x = f64::from_bits(top << 48 | low);
+            let got = Value::finite(x).map(Value::bits);
+            assert_eq!(got, x.is_finite().then_some(x.to_bits()), "{x:e}");
+        }
+    }
     // What this machine's own divide gives for an answer that is none.
     let zero = std::hint::black_box(0.0_f64);
     assert!(Value::finite(zero / zero).is_none());

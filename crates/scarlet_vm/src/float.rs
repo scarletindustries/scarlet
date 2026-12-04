@@ -93,13 +93,6 @@ pub(crate) fn read(v: Value) -> Result<f64, BadProgram> {
     }
 }
 
-/// Whether `x op y` holds, for a comparison with an operand that is no Float.
-#[cold]
-#[inline(never)]
-pub(crate) fn slow_compare(op: Order, x: Value, y: Value) -> Result<bool, BadProgram> {
-    Ok(compare(op, read(x)?, read(y)?))
-}
-
 /// The powers of ten that a Float is exactly.
 const POWERS: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,

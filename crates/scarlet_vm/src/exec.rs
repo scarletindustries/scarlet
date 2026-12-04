@@ -42,7 +42,7 @@ use crate::map;
 use crate::ops::{Arith, Compare, Order};
 use crate::stop::{BadProgram, Broken, Missing, Stopped, Trace, fault};
 use crate::text::{self, Behind, Sole};
-use crate::value::{Value, View};
+use crate::value::{Float, Value, View};
 use crate::word::to_usize;
 use crate::{Audit, Stop};
 
@@ -139,50 +139,45 @@ macro_rules! int_holds_k {
 
 macro_rules! float {
     ($win:ident, $dst:ident, $a:ident, $b:ident, $op:expr) => {{
-        let (x, y) = ($win.look($a), $win.look($b));
-        match float::fast($op, x, y) {
+        match float::fast($op, $win.look($a), $win.look($b)) {
             Some(v) => $win.put(*$dst, v),
-            None => float_slow($win.lend(), $dst, $op, x, y)?,
+            None => float_slow($win.lend(), $dst, $op, $a.into(), $b.into())?,
         }
     }};
 }
 
 macro_rules! float_k {
     ($win:ident, $dst:ident, $a:ident, $k:ident, $op:expr) => {{
-        let x = $win.look($a);
-        match float::fast($op, x, $k.value()) {
+        match float::fast($op, $win.look($a), $k.value()) {
             Some(v) => $win.put(*$dst, v),
-            None => float_slow($win.lend(), $dst, $op, x, $k.value())?,
+            None => float_slow($win.lend(), $dst, $op, $a.into(), $k.into())?,
         }
     }};
 }
 
 macro_rules! float_k_first {
     ($win:ident, $dst:ident, $k:ident, $a:ident, $op:expr) => {{
-        let y = $win.look($a);
-        match float::fast($op, $k.value(), y) {
+        match float::fast($op, $k.value(), $win.look($a)) {
             Some(v) => $win.put(*$dst, v),
-            None => float_slow($win.lend(), $dst, $op, $k.value(), y)?,
+            None => float_slow($win.lend(), $dst, $op, $k.into(), $a.into())?,
         }
     }};
 }
 
 macro_rules! float_holds {
     ($win:ident, $rest:ident, $a:ident, $b:ident, $op:expr) => {{
-        let (x, y) = ($win.look($a), $win.look($b));
-        match float::fast_compare($op, x, y) {
+        match float::fast_compare($op, $win.look($a), $win.look($b)) {
             Some(holds) => holds,
-            None => float::slow_compare($op, x, y)?,
+            None => float_compare_slow($win.lend(), $op, $a.into(), $b.into())?,
         }
     }};
 }
 
 macro_rules! float_holds_k {
     ($win:ident, $rest:ident, $a:ident, $k:ident, $op:expr) => {{
-        let x = $win.look($a);
-        match float::fast_compare($op, x, $k.value()) {
+        match float::fast_compare($op, $win.look($a), $k.value()) {
             Some(holds) => holds,
-            None => float::slow_compare($op, x, $k.value())?,
+            None => float_compare_slow($win.lend(), $op, $a.into(), $k.into())?,
         }
     }};
 }
@@ -819,13 +814,10 @@ fn steps_in<'c>(
             Ins::FloatGeK { ref dst, a, k } => {
                 store_bool!(win, rest, dst, float_holds_k(a, k), Order::Ge);
             }
-            Ins::FloatNeg { ref dst, a } => {
-                let x = win.look(a);
-                match float::fast_neg(x) {
-                    Some(v) => win.put(*dst, v),
-                    None => float_neg_slow(win.lend(), dst, x)?,
-                }
-            }
+            Ins::FloatNeg { ref dst, a } => match float::fast_neg(win.look(a)) {
+                Some(v) => win.put(*dst, v),
+                None => float_neg_slow(win.lend(), dst, a)?,
+            },
             Ins::FloatFromInt { ref dst, ref a } => {
                 let x = win.look_int(a);
                 match x.small_int() {
@@ -1310,7 +1302,8 @@ fn steps_in<'c>(
                 }
             }
             Ins::JumpUnlessFloat { src, x, ref to } => {
-                if !matches!(win.look(src).view(), View::Float(f) if f == x) {
+                // What is no Float is a NaN here.
+                if win.look(src).unchecked_float() != x {
                     pc = to.index();
                 }
             }
@@ -3782,6 +3775,37 @@ fn answer(
     Ok(())
 }
 
+/// An operand of a Float instruction. What is out of line reads a register again, so that the loop
+/// has what is there only in a machine register for Floats.
+#[derive(Clone, Copy)]
+enum FloatIn {
+    Reg(Src<Reg>),
+    K(f64),
+}
+
+impl From<Src<Reg>> for FloatIn {
+    #[inline(always)]
+    fn from(r: Src<Reg>) -> FloatIn {
+        FloatIn::Reg(r)
+    }
+}
+
+impl From<Float> for FloatIn {
+    #[inline(always)]
+    fn from(k: Float) -> FloatIn {
+        FloatIn::K(k.get())
+    }
+}
+
+impl FloatIn {
+    fn read(self, win: &Window<'_>) -> Result<f64, BadProgram> {
+        match self {
+            FloatIn::Reg(r) => float::read(win.look(r)),
+            FloatIn::K(k) => Ok(k),
+        }
+    }
+}
+
 /// `x op y` into `dst`, for a Float instruction whose plain answer is no
 /// Float: an operand is none, or the answer is none or too large.
 #[cold]
@@ -3790,10 +3814,10 @@ fn float_slow(
     mut win: Window<'_>,
     dst: &Dst<Reg>,
     op: Arith,
-    x: Value,
-    y: Value,
+    x: FloatIn,
+    y: FloatIn,
 ) -> Result<(), BadProgram> {
-    let v = float::op(op, float::read(x)?, float::read(y)?);
+    let v = float::op(op, x.read(&win)?, y.read(&win)?);
     win.put(*dst, v);
     Ok(())
 }
@@ -3801,10 +3825,22 @@ fn float_slow(
 /// `-x` into `dst`. Minus a Float is always one, so `x` is not.
 #[cold]
 #[inline(never)]
-fn float_neg_slow(mut win: Window<'_>, dst: &Dst<Reg>, x: Value) -> Result<(), BadProgram> {
-    let v = Value::float(-float::read(x)?);
+fn float_neg_slow(mut win: Window<'_>, dst: &Dst<Reg>, x: Src<Reg>) -> Result<(), BadProgram> {
+    let v = Value::float(-float::read(win.look(x))?);
     win.put(*dst, v);
     Ok(())
+}
+
+/// Whether `x op y` holds, for a comparison with an operand that is no Float.
+#[cold]
+#[inline(never)]
+fn float_compare_slow(
+    win: Window<'_>,
+    op: Order,
+    x: FloatIn,
+    y: FloatIn,
+) -> Result<bool, BadProgram> {
+    Ok(float::compare(op, x.read(&win)?, y.read(&win)?))
 }
 
 /// The Float nearest `x`, which is no small Int, into `dst`.

@@ -3648,6 +3648,29 @@ fn float_instructions_are_right_at_every_edge() {
     });
 }
 
+/// A `match` on a Float goes on where the two are equal, so a zero of either sign fits the other.
+/// What is no Float fits none.
+#[test]
+fn a_float_is_matched_by_what_is_equal() {
+    on_a_machine(|m| {
+        for x in edge_floats() {
+            let (src, to) = (Src(r(0)), pc(3));
+            let body = falls_through(Ins::JumpUnlessFloat { src, x, to });
+            for y in edge_floats() {
+                let got = call(m, body, &[Value::float(y), Value::NIL]);
+                is(m, got, &truth(x == y), &|| format!("{y:e} for {x:e}"));
+            }
+            for v in one_of_each_kind(&mut m.rest.heap) {
+                if !matches!(v.view(), View::Float(_)) {
+                    let got = call(m, body, &[v, Value::NIL]).map(Value::bits);
+                    assert_eq!(got, Ok(Value::bool(false).bits()), "{v:?} for {x:e}");
+                }
+            }
+            assert_eq!(m.rest.heap.live(), 0);
+        }
+    });
+}
+
 #[test]
 fn an_int_of_any_size_becomes_a_float() {
     on_a_machine(|m| {

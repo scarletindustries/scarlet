@@ -118,19 +118,24 @@ impl SmallInt {
     }
 }
 
-/// A value that is a Float.
+/// A Float that the program spells, which is neither a NaN nor infinite.
 #[derive(Clone, Copy)]
-pub(crate) struct Float(Value);
+pub(crate) struct Float(f64);
 
 impl Float {
     /// `x`, as [`Value::float`] makes a Float of it.
     pub(crate) fn new(x: f64) -> Float {
-        Float(Value::float(x))
+        Float(Value::float(x).unchecked_float())
+    }
+
+    #[inline]
+    pub(crate) fn get(self) -> f64 {
+        self.0
     }
 
     #[inline]
     pub(crate) fn value(self) -> Value {
-        self.0
+        Value(self.0.to_bits())
     }
 }
 
@@ -214,8 +219,14 @@ impl Value {
     /// `x` as a Float, or `None` when it is NaN or infinite, which no Float
     /// is (`docs/semantics.md`). So no Float's word is a tagged one.
     #[inline]
+    #[expect(
+        clippy::eq_op,
+        reason = "a number minus itself is 0, and a NaN or an infinity minus itself is a NaN"
+    )]
     pub(crate) fn finite(x: f64) -> Option<Value> {
-        x.is_finite().then_some(Value(x.to_bits()))
+        // `is_finite` looks at the number's bits, and has to fetch them from where it was worked
+        // out.
+        (x - x == 0.0).then_some(Value(x.to_bits()))
     }
 
     /// `x` as a Float, for an answer that has to be one. An answer too large
@@ -382,7 +393,7 @@ impl fmt::Debug for SmallInt {
 
 impl fmt::Debug for Float {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        self.value().fmt(f)
     }
 }
 

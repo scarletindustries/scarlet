@@ -92,6 +92,11 @@ Carried on:
 
 **It did not pay if** mandelbrot gains less than 5%.
 
+**What happened.** It is built, and the geomean of the 23 rows moved by a factor of 0.988, where 0.991 was expected: mandelbrot gains 13.7%, nbody 7.2% and spectral_norm 3.0%. binary_trees and cfold gain 1.0%, which is where the compiler put other arms. A Float operation is 18 machine instructions where it was 22, one with a constant 17 where it was 21, and a comparison with its jump 1 or 2 less. Cycles gain more than instructions do, because a word no longer goes from one kind of register to the other and back: all five steps of this group together take mandelbrot from 3,086M to 1,986M.
+
+- A constant was still loaded into an integer register, because it was held as a value. It is held as an `f64` now, which is 1 of the 4 that an operation with a constant gains.
+- The comparisons and `FloatNeg` read their operands again out of line too, and a `match` on a Float compares with no look at what kind of word it has.
+
 ### Step 4. Compare words in `JumpIfFalse` and `Not`
 
 **Build.** Both arms call `view()`, which tells every kind of value apart. Compare the word with `False` and `True`, and send anything else to a cold function that words the error.
