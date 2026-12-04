@@ -69,8 +69,9 @@ pub(crate) use ins::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
     CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
     HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList, Looks,
-    Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Pc, PlaceList, Reg, Room,
-    Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, Uncounted, WhyId,
+    Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Parts, Pc, PlaceList, Reg,
+    Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, TakenList, Takens, Uncounted,
+    WhyId,
 };
 pub(crate) use regset::RegSet;
 pub(crate) use verify::{Checked, Unchecked};
@@ -188,6 +189,8 @@ pub(crate) struct Entry {
     /// How many arguments it takes. They arrive in the registers from
     /// [`FIRST`](crate::frame::FIRST) on.
     pub(crate) params: usize,
+    /// How many values it gives back: one, or the parts of a tuple ([`Ins::RetParts`]).
+    pub(crate) results: usize,
     /// How many registers a frame for it has.
     pub(crate) own: Room,
     /// What it reads of the closure it runs as.
@@ -428,8 +431,9 @@ fn fit<'p>(
             fitted = fit_core(source, core, this, ints, lent, narrow, tables);
         }
     }
+    let (params, results) = (f.core.params.len(), f.core.results.count());
     let why = match fitted {
-        Ok(body) => return Ok(Fitted::new(name, f.core.params.len(), body)),
+        Ok(body) => return Ok(Fitted::new(name, params, results, body)),
         Err(Unfit::Missing(what)) => Why::Missing(what),
         Err(Unfit::Broken(why)) => Why::Broken(why),
         Err(Unfit::TooMany(of)) => Why::Missing(Missing::TooMany {
@@ -439,7 +443,7 @@ fn fit<'p>(
         Err(Unfit::TooLong) => return Err(Stop::ProgramTooLong),
     };
     let why = tables.why(why).map_err(|_| Stop::ProgramTooLong)?;
-    Ok(Fitted::bad(name, f.core.params.len(), lent, why))
+    Ok(Fitted::bad(name, params, results, lent, why))
 }
 
 /// How many elements of a literal, or fields of a cell, an instruction names when it is made or

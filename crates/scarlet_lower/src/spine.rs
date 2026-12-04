@@ -10,6 +10,11 @@ pub(crate) enum Frame {
         bind: CoreBind,
         rhs: Atom,
     },
+    LetParts {
+        binds: Vec<CoreBind>,
+        callee: Callee,
+        args: Vec<LocalId>,
+    },
     SetGlobal {
         slot: GlobalSlot,
         value: LocalId,
@@ -29,6 +34,16 @@ impl Frame {
             Frame::Let { bind, rhs } => CoreExpr::Let {
                 bind,
                 rhs,
+                body: rest,
+            },
+            Frame::LetParts {
+                binds,
+                callee,
+                args,
+            } => CoreExpr::LetParts {
+                binds,
+                callee,
+                args,
                 body: rest,
             },
             Frame::SetGlobal { slot, value } => CoreExpr::SetGlobal {
@@ -55,6 +70,7 @@ impl Frame {
 /// What a spine ends in.
 pub(crate) enum End {
     Ret(LocalId),
+    RetParts(Vec<LocalId>),
     TailCall {
         callee: Callee,
         args: Vec<LocalId>,
@@ -87,6 +103,7 @@ impl End {
     pub(crate) fn expr(self) -> CoreExpr {
         match self {
             End::Ret(value) => CoreExpr::Ret(value),
+            End::RetParts(values) => CoreExpr::RetParts(values),
             End::TailCall { callee, args } => CoreExpr::TailCall { callee, args },
             End::Jump { to, args } => CoreExpr::Jump { to, args },
             End::If { cond, then, els } => CoreExpr::If { cond, then, els },
@@ -122,6 +139,19 @@ impl End {
 pub(crate) fn peel(e: CoreExpr) -> Result<(Frame, CoreExpr), End> {
     match e {
         CoreExpr::Let { bind, rhs, body } => Ok((Frame::Let { bind, rhs }, *body)),
+        CoreExpr::LetParts {
+            binds,
+            callee,
+            args,
+            body,
+        } => Ok((
+            Frame::LetParts {
+                binds,
+                callee,
+                args,
+            },
+            *body,
+        )),
         CoreExpr::SetGlobal { slot, value, body } => Ok((Frame::SetGlobal { slot, value }, *body)),
         CoreExpr::Join {
             id,
@@ -130,6 +160,7 @@ pub(crate) fn peel(e: CoreExpr) -> Result<(Frame, CoreExpr), End> {
             body,
         } => Ok((Frame::Join { id, params, body }, *cont)),
         CoreExpr::Ret(value) => Err(End::Ret(value)),
+        CoreExpr::RetParts(values) => Err(End::RetParts(values)),
         CoreExpr::TailCall { callee, args } => Err(End::TailCall { callee, args }),
         CoreExpr::Jump { to, args } => Err(End::Jump { to, args }),
         CoreExpr::If { cond, then, els } => Err(End::If { cond, then, els }),

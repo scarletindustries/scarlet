@@ -92,7 +92,7 @@ impl Immediates {
                     self.expr(body);
                     cont
                 }
-                CoreExpr::SetGlobal { body, .. } => body,
+                CoreExpr::SetGlobal { body, .. } | CoreExpr::LetParts { body, .. } => body,
                 CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Switch {
                     scrut,
@@ -122,6 +122,7 @@ impl Immediates {
                     b
                 }
                 CoreExpr::Ret(_)
+                | CoreExpr::RetParts(_)
                 | CoreExpr::TailCall { .. }
                 | CoreExpr::Jump { .. }
                 | CoreExpr::NoArm => return,

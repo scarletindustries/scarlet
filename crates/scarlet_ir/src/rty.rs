@@ -267,6 +267,14 @@ impl ResolvedPool {
         })
     }
 
+    /// The elements of a tuple, or `None` for a type that is no tuple.
+    pub fn tuple_elems(&self, t: RTy) -> Result<Option<&[RTy]>, ForeignRTy> {
+        Ok(match self.node(t)? {
+            ResolvedNode::Tuple { elems } => Some(self.children(t, elems)?),
+            ResolvedNode::Con { .. } | ResolvedNode::Bound(_) | ResolvedNode::Fun { .. } => None,
+        })
+    }
+
     /// The variable that `t` is, when it is one.
     pub fn var(&self, t: RTy) -> Result<Option<u32>, ForeignRTy> {
         Ok(match self.node(t)? {

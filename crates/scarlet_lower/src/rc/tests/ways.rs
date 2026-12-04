@@ -200,6 +200,16 @@ impl<'p> Ways<'p> {
                     }
                     e = body;
                 }
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
+                    body,
+                } => {
+                    self.call(&mut at, callee, args)?;
+                    binds.iter().for_each(|b| self.bind(&mut at, b));
+                    e = body;
+                }
                 CoreExpr::SetGlobal { value, body, .. } => {
                     pass(&mut at, *value, Takes::Keeps)?;
                     e = body;
@@ -290,6 +300,12 @@ impl<'p> Ways<'p> {
                 }
                 CoreExpr::Ret(x) => {
                     pass(&mut at, *x, Takes::Keeps)?;
+                    return nothing_left(&at, |_| true);
+                }
+                CoreExpr::RetParts(xs) => {
+                    for x in xs {
+                        pass(&mut at, *x, Takes::Keeps)?;
+                    }
                     return nothing_left(&at, |_| true);
                 }
                 CoreExpr::TailCall { callee, args } => {

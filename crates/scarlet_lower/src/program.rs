@@ -43,7 +43,7 @@ use crate::quiet::Quiet;
 use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::Shape;
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, inline, lower, rc, simplify, tail_args};
+use crate::{immediates, inline, lower, rc, simplify, tail_args, unbox};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -173,6 +173,10 @@ pub enum InternalLinkError {
     SelfCopied,
     /// A toplevel was put in the place of a call.
     ToplevelCopied,
+    /// A pass that runs before functions give back parts met a body that does.
+    PartsTooSoon,
+    /// A worker returns this, which is no tuple that it builds.
+    NotParts(LocalId),
     /// A body reads a binding where no binding of it is in scope.
     UnboundBinding(BindingId),
     /// A body names a binding past the end of its function's binder table.
@@ -274,6 +278,8 @@ impl fmt::Display for InternalLinkError {
             E::NoCapture(i) => write!(f, "capture {} of a closure that has no such", i.0),
             E::SelfCopied => write!(f, "a body that calls itself, in the place of a call"),
             E::ToplevelCopied => write!(f, "a toplevel, in the place of a call"),
+            E::PartsTooSoon => write!(f, "a body that gives back parts, before any is made"),
+            E::NotParts(l) => write!(f, "a worker returns {l}, which is no tuple that it builds"),
             E::UnboundBinding(b) => write!(f, "{b} is read where it isn't bound"),
             E::BindingOutOfRange(b) => {
                 write!(f, "{b} is past the end of its function's binder table")
@@ -1126,11 +1132,12 @@ pub fn build_program(
     };
     inline::each(parts, lowered, &mut middle)?;
     let Middle {
-        finished,
-        finished_tops,
+        mut finished,
+        mut finished_tops,
         ..
     } = middle;
     let all = fns.len().max(finished.len());
+    let all = workers(&typed.frozen.pool, &mut finished, &mut finished_tops, all)?;
     let frozen = &typed.frozen;
     let name = |id| frozen.name(id);
     let quiet = &mut Quiet::new(&frozen.pool, frozen.defs, &name);
@@ -1167,6 +1174,46 @@ pub fn build_program(
         abi,
         pool,
     })
+}
+
+/// `fns`, of which there are `all`, and `tops`, with a worker behind them for each function that
+/// [`unbox`] gives one, and every call that takes a tuple apart going to the worker. Gives how
+/// many functions there are then.
+fn workers(
+    pool: &ResolvedPool,
+    fns: &mut BTreeMap<FuncIdx, Finished>,
+    tops: &mut [Finished],
+    all: usize,
+) -> Result<usize, LinkError> {
+    let plan = {
+        let bodies = fns.iter().map(|(at, f)| (*at, &f.core)).collect();
+        let top_bodies: Vec<&CoreFn> = tops.iter().map(|top| &top.core).collect();
+        unbox::Plan::new(pool, &bodies, &top_bodies, all)?
+    };
+    let mut made = Vec::new();
+    for (f, at) in plan.workers() {
+        let own = fns.get(&f).ok_or(InternalLinkError::NoBody(f))?;
+        let mut locals = own.locals.clone();
+        let core = plan.worker(pool, f, &own.core, &mut locals)?;
+        let worker = Finished {
+            core,
+            locals,
+            ..own.clone()
+        };
+        made.push((at, worker));
+    }
+    for (f, own) in fns.iter_mut() {
+        let within = unbox::In::Own(*f);
+        plan.calls(pool, &mut own.core.body, &mut own.locals, within)?;
+    }
+    for top in tops.iter_mut() {
+        plan.calls(pool, &mut top.core.body, &mut top.locals, unbox::In::Top)?;
+    }
+    let all = all.saturating_add(made.len());
+    for (at, worker) in made {
+        fns.insert(at, worker);
+    }
+    Ok(all)
 }
 
 /// Every toplevel with its counts, and the first `all` functions, behind which are the versions of

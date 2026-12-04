@@ -36,9 +36,9 @@ pub(crate) use fields::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
     CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
     HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList, Looks,
-    MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Pc, Place, PlaceList,
-    Places, Reg, Role, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, Uncounted,
-    Unplaced, VReg, WhyId,
+    MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Parts, Pc, Place,
+    PlaceList, Places, Reg, Role, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken,
+    TakenList, Takens, Uncounted, Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, OwnEntry, OwnRoom, RetGives, TailGives};
 
@@ -321,6 +321,10 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     },
     Call { dst: Dst<R>, own: R::Own, to: R::Entry, args: CallArgs<R> },
     CallWide { dst: Dst<R>, own: R::Own, to: R::Entry, args: CallList },
+    /// A call by name to a function that gives back the parts of a tuple, each to its one of
+    /// `dsts`. A part that has none there is given up ([`Ins::RetParts`]).
+    CallParts { dsts: Parts<R, 4>, own: R::Own, to: R::Entry, args: CallList },
+    CallPartsWide { dsts: DstList, own: R::Own, to: R::Entry, args: CallList },
     /// A call to the function running now, as the same closure. One that keeps
     /// no closure is called by name.
     CallSelf { dst: Dst<R>, own: R::Own, to: R::OwnEntry, args: Args<R, 6> },
@@ -343,6 +347,10 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// [`Ins::Ret`], for a function that keeps the closure it runs as, which is
     /// given up after the rest.
     RetClosure { src: Taken<R>, gone: R::Gone } => ends,
+    /// The values in `srcs`, for the [`Ins::CallParts`] in front of the instruction that the frame
+    /// returns to, which says where each goes. The registers in `gone` are given up first.
+    RetParts { srcs: Takens<R, 4>, gone: R::Gone } => ends,
+    RetPartsWide { srcs: TakenList, gone: R::Gone } => ends,
     Jump { to: R::To } => ends,
     /// Go on as the function at `to`, in this frame. Its arguments are in its
     /// parameters, and no other register holds a reference. It is how a tail call to
@@ -613,7 +621,9 @@ impl Ins<Reg> {
         | Ins::Call2Share { to, .. }
         | Ins::Call3Share { to, .. }
         | Ins::Call { to, .. }
-        | Ins::CallWide { to, .. } = *self
+        | Ins::CallWide { to, .. }
+        | Ins::CallParts { to, .. }
+        | Ins::CallPartsWide { to, .. } = *self
         {
             return Some(Calls::Named(to));
         }
@@ -637,6 +647,8 @@ impl Ins<Reg> {
         | Ins::Call3Share { own, .. }
         | Ins::Call { own, .. }
         | Ins::CallWide { own, .. }
+        | Ins::CallParts { own, .. }
+        | Ins::CallPartsWide { own, .. }
         | Ins::CallSelf { own, .. }
         | Ins::CallSelfWide { own, .. }
         | Ins::CallValue { own, .. }
@@ -793,6 +805,8 @@ impl<R: Names> Ins<R> {
             self,
             Ins::Ret { .. }
                 | Ins::RetClosure { .. }
+                | Ins::RetParts { .. }
+                | Ins::RetPartsWide { .. }
                 | Ins::TailCallValue { .. }
                 | Ins::TailCallValueWide { .. }
         )
@@ -820,6 +834,8 @@ impl<R: Names> Ins<R> {
                 | Ins::Call3Share { .. }
                 | Ins::Call { .. }
                 | Ins::CallWide { .. }
+                | Ins::CallParts { .. }
+                | Ins::CallPartsWide { .. }
                 | Ins::CallSelf { .. }
                 | Ins::CallSelfWide { .. }
                 | Ins::CallValue { .. }
@@ -837,7 +853,9 @@ impl<R: Names> Ins<R> {
         | Ins::Call2Share { .. }
         | Ins::Call3Share { .. }
         | Ins::Call { .. }
-        | Ins::CallWide { .. } = self
+        | Ins::CallWide { .. }
+        | Ins::CallParts { .. }
+        | Ins::CallPartsWide { .. } = self
         {
             self.operands(lists, &mut |_, role| {
                 lent = lent.saturating_add(u64::from(role == Role::Look));

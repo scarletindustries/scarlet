@@ -144,6 +144,12 @@ impl Turns {
                     uses.line(rhs);
                     work.push(body);
                 }
+                CoreExpr::LetParts {
+                    callee, args, body, ..
+                } => {
+                    uses.call(*callee, args, true);
+                    work.push(body);
+                }
                 CoreExpr::SetGlobal { value, body, .. } => {
                     uses.other(*value);
                     work.push(body);
@@ -170,6 +176,7 @@ impl Turns {
                     work.extend([&**hit, &**miss]);
                 }
                 CoreExpr::Ret(value) => uses.other(*value),
+                CoreExpr::RetParts(values) => values.iter().for_each(|l| uses.other(*l)),
                 CoreExpr::TailCall { callee, args } => uses.call(*callee, args, false),
                 CoreExpr::Jump { args, .. } => args.iter().for_each(|l| uses.other(*l)),
                 CoreExpr::NoArm => {}
@@ -305,6 +312,14 @@ pub(crate) fn pays(of: &Of<'_>, this: FuncIdx, with: &[(usize, Shape)]) -> bool 
                 work.push(Way::Through(body, left));
                 continue;
             }
+            CoreExpr::LetParts { callee, body, .. } => {
+                let left = match is_self(*callee, this) {
+                    true => left.saturating_sub(more),
+                    false => left,
+                };
+                work.push(Way::Through(body, left));
+                continue;
+            }
             CoreExpr::SetGlobal { body, .. } => {
                 work.push(Way::Through(body, left));
                 continue;
@@ -334,7 +349,7 @@ pub(crate) fn pays(of: &Of<'_>, this: FuncIdx, with: &[(usize, Shape)]) -> bool 
                 continue;
             }
             CoreExpr::TailCall { callee, .. } if is_lambda(*callee) => left.saturating_add(CALL),
-            CoreExpr::TailCall { .. } | CoreExpr::Ret(_) => left,
+            CoreExpr::TailCall { .. } | CoreExpr::Ret(_) | CoreExpr::RetParts(_) => left,
             CoreExpr::NoArm => continue,
         };
         if left < 0 {
@@ -547,6 +562,9 @@ impl Cloning<'_, '_> {
         while let Some(e) = work.pop() {
             match e {
                 CoreExpr::Let { bind, .. } => ty(&mut bind.ty)?,
+                CoreExpr::LetParts { binds, .. } => {
+                    binds.iter_mut().try_for_each(|b| ty(&mut b.ty))?
+                }
                 CoreExpr::Join { params, .. } => {
                     params.iter_mut().try_for_each(|p| ty(&mut p.ty))?;
                 }
@@ -560,6 +578,7 @@ impl Cloning<'_, '_> {
                 | CoreExpr::NoArm
                 | CoreExpr::If { .. }
                 | CoreExpr::Ret(_)
+                | CoreExpr::RetParts(_)
                 | CoreExpr::TailCall { .. }
                 | CoreExpr::Jump { .. } => {}
             }
@@ -657,7 +676,8 @@ fn turn(body: &mut CoreExpr, this: FuncIdx, places: &BTreeMap<usize, Vec<LocalId
             rhs: Atom::Call { callee, args },
             ..
         }
-        | CoreExpr::TailCall { callee, args } = e
+        | CoreExpr::TailCall { callee, args }
+        | CoreExpr::LetParts { callee, args, .. } = e
         {
             own(callee, args);
         }
@@ -668,7 +688,9 @@ fn turn(body: &mut CoreExpr, this: FuncIdx, places: &BTreeMap<usize, Vec<LocalId
 /// Put what is in `e` in `work`.
 fn inner<'e>(e: &'e mut CoreExpr, work: &mut Vec<&'e mut CoreExpr>) {
     match e {
-        CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
+        CoreExpr::Let { body, .. }
+        | CoreExpr::LetParts { body, .. }
+        | CoreExpr::SetGlobal { body, .. } => work.push(body),
         CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
         CoreExpr::Join { cont, body, .. } => work.extend([&mut **cont, &mut **body]),
         CoreExpr::Switch { cases, default, .. } => {
@@ -681,7 +703,11 @@ fn inner<'e>(e: &'e mut CoreExpr, work: &mut Vec<&'e mut CoreExpr>) {
         | CoreExpr::Probe {
             hit: a, miss: b, ..
         } => work.extend([&mut **a, &mut **b]),
-        CoreExpr::NoArm | CoreExpr::Ret(_) | CoreExpr::TailCall { .. } | CoreExpr::Jump { .. } => {}
+        CoreExpr::NoArm
+        | CoreExpr::Ret(_)
+        | CoreExpr::RetParts(_)
+        | CoreExpr::TailCall { .. }
+        | CoreExpr::Jump { .. } => {}
     }
 }
 
@@ -693,6 +719,12 @@ pub(crate) fn binds(f: &CoreFn, locals: &[LocalId]) -> bool {
         match e {
             CoreExpr::Let { bind, body, .. } => {
                 if locals.contains(&bind.id) {
+                    return true;
+                }
+                work.push(body);
+            }
+            CoreExpr::LetParts { binds, body, .. } => {
+                if binds.iter().any(|b| locals.contains(&b.id)) {
                     return true;
                 }
                 work.push(body);
@@ -712,6 +744,7 @@ pub(crate) fn binds(f: &CoreFn, locals: &[LocalId]) -> bool {
             } => work.extend([&**a, &**b]),
             CoreExpr::NoArm
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => {}
         }

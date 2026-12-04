@@ -132,6 +132,12 @@ impl<'f> Walk<'_, 'f> {
                     self.line(bind, rhs)?;
                     self.work.push(body);
                 }
+                CoreExpr::LetParts {
+                    callee, args, body, ..
+                } => {
+                    self.call(*callee, args);
+                    self.work.push(body);
+                }
                 CoreExpr::SetGlobal { value, body, .. } => {
                     self.out.keep(*value);
                     self.work.push(body);
@@ -171,6 +177,7 @@ impl<'f> Walk<'_, 'f> {
                 CoreExpr::Ret(x) => {
                     self.out.keep(*x);
                 }
+                CoreExpr::RetParts(xs) => xs.iter().for_each(|x| self.out.keep(*x)),
                 CoreExpr::TailCall { callee, args } => self.call(*callee, args),
                 CoreExpr::Jump { args, .. } => args.iter().for_each(|x| self.out.keep(*x)),
             }

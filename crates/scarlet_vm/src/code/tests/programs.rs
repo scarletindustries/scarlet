@@ -1,7 +1,7 @@
 //! Every function of the programs in the repository, for the tests of the
 //! passes, and a test of the functions themselves.
 
-use scarlet_ir::core_ir::{FuncIdx, LoweredFn, Program, verify};
+use scarlet_ir::core_ir::{FuncIdx, LoweredFn, Program, Results, verify};
 
 use super::super::ins::{Makes, Role, VReg};
 use super::super::live::settle;
@@ -123,6 +123,7 @@ fn made_of(e: &CoreExpr) -> Vec<FuncIdx> {
                 work.push(body);
             }
             CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::Drop { body, .. }
             | CoreExpr::Open { body, .. } => work.push(body),
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
@@ -138,6 +139,7 @@ fn made_of(e: &CoreExpr) -> Vec<FuncIdx> {
             } => work.extend([&**a, &**b]),
             CoreExpr::NoArm
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => {}
         }
@@ -155,6 +157,15 @@ fn no_closure_is_of_a_clone() {
         let versions = all.iter().filter(|f| f.borrows.is_some()).count();
         let (all, last) = all.split_at(all.len() - versions);
         assert!(last.iter().all(|f| f.borrows.is_some()), "{what}");
+        let workers = all
+            .iter()
+            .filter(|f| f.core.results != Results::One)
+            .count();
+        let (all, last) = all.split_at(all.len() - workers);
+        assert!(
+            last.iter().all(|f| f.core.results != Results::One),
+            "{what}"
+        );
         let of_program = all.iter().filter(|f| f.clone_of.is_some()).count();
         let (_, last) = all.split_at(all.len() - of_program);
         assert!(last.iter().all(|f| f.clone_of.is_some()), "{what}");

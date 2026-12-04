@@ -37,7 +37,8 @@ use super::ins::{
     AnyDst, Arg, ArgList, Args, Assign, AssignList, BitsOp, CallArg, CallArgs, CallList, Dead, Dst,
     DstList, Fields, Hit, HitList, Hits, Ins, IntSrc, IntTable, Joins, Label, Length, Lists,
     LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnEntry, OwnRoom,
-    PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table, TailGives, Taken, VReg,
+    Parts, PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table, TailGives, Taken,
+    TakenList, Takens, VReg,
 };
 use super::{
     Arms, Atom, Callee, Cases, CoreExpr, CoreFn, ReadsClosure, Source, Tables, Unfit, Why, add,
@@ -473,6 +474,68 @@ impl<'c, 'p> Translator<'c, 'p> {
         add(&mut self.lists.regs, regs.into())
     }
 
+    /// The call of `callee`, which gives back the parts of a tuple, that puts each in its one of
+    /// `binds`. A part that nothing reads has no register, and the return gives it up.
+    fn call_parts(
+        &mut self,
+        binds: &[CoreBind],
+        callee: &Callee,
+        args: &[Use],
+    ) -> Result<Ins<VReg>, Unfit> {
+        let func = match self.calls(callee, args.len())? {
+            Calls::Func(func) => func,
+            Calls::Own(this) if !self.closure.keeps() => this,
+            Calls::Own(_) | Calls::Value(_) => return self.broken(Broken::Results),
+            Calls::Bad(bad) => return Ok(bad),
+        };
+        let dsts: Vec<MaybeDst<VReg>> = binds
+            .iter()
+            .map(|b| {
+                let read = self.reads.get(&b.id).is_some_and(|n| *n > 0);
+                MaybeDst::new(read.then_some(of(b.id)))
+            })
+            .collect();
+        let args: Vec<CallArg<VReg>> = args.iter().map(|x| self.call_arg(*x)).collect();
+        let args = add(&mut self.lists.calls, args.into()).map(CallList)?;
+        let (own, to) = (OwnRoom, super::ins::Callee(func));
+        Ok(match Parts::new(&dsts) {
+            Some(dsts) => Ins::CallParts {
+                dsts,
+                own,
+                to,
+                args,
+            },
+            None => Ins::CallPartsWide {
+                dsts: add(&mut self.lists.dsts, dsts.into()).map(DstList)?,
+                own,
+                to,
+                args,
+            },
+        })
+    }
+
+    /// The return of the parts in `values`. Each is taken from a register of its own.
+    fn ret_parts(&mut self, values: &[Use]) -> Result<Ins<VReg>, Unfit> {
+        if self.closure.keeps() {
+            return self.broken(Broken::Results);
+        }
+        let mut srcs = Vec::with_capacity(values.len());
+        for x in values {
+            srcs.push(match x.pass {
+                Pass::Give if !self.is_lent(*x) => of(x.local),
+                Pass::Give | Pass::Copy | Pass::Lend | Pass::Part => self.handed(*x)?.0,
+            });
+        }
+        let gone = RetGives::default();
+        Ok(match Takens::new(&srcs) {
+            Some(srcs) => Ins::RetParts { srcs, gone },
+            None => Ins::RetPartsWide {
+                srcs: self.reg_list(&srcs).map(TakenList)?,
+                gone,
+            },
+        })
+    }
+
     /// What a call of `func` with `got` arguments is instead, when the program
     /// has no such function or it takes another number of them.
     fn bad_call(&mut self, func: FuncIdx, got: usize) -> Result<Option<Ins<VReg>>, Unfit> {
@@ -673,6 +736,23 @@ impl<'c, 'p> Translator<'c, 'p> {
                     self.give_up_all(&given);
                     e = body;
                 }
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
+                    body,
+                } => {
+                    let from = self.steps.len();
+                    let call = self.call_parts(binds, callee, args)?;
+                    self.push(call);
+                    let mut given = Vec::new();
+                    let passed = callee.operand().into_iter().chain(args.iter().copied());
+                    passed.for_each(|x| given.extend(self.ends(x)));
+                    self.left(from, &mut given);
+                    given.retain(|l| !self.end_here(*l));
+                    self.give_up_all(&given);
+                    e = body;
+                }
                 CoreExpr::SetGlobal { slot, value, body } => {
                     let src = self.arg(*value);
                     self.push(Ins::SetGlobal { slot: *slot, src });
@@ -801,6 +881,11 @@ impl<'c, 'p> Translator<'c, 'p> {
                     } else {
                         Ins::Ret { src, gone }
                     });
+                    return Ok(());
+                }
+                CoreExpr::RetParts(values) => {
+                    let ret = self.ret_parts(values)?;
+                    self.push(ret);
                     return Ok(());
                 }
                 CoreExpr::TailCall { callee, args } => {
@@ -2285,6 +2370,17 @@ fn survey(f: &CoreFn) -> Survey<'_> {
                 out.atom(rhs);
                 stack.push(body);
             }
+            CoreExpr::LetParts {
+                binds,
+                callee,
+                args,
+                body,
+            } => {
+                binds.iter().for_each(|b| out.bind(b));
+                let all = callee.operand().into_iter().chain(args.iter().copied());
+                all.for_each(|x| out.read(x.local));
+                stack.push(body);
+            }
             CoreExpr::SetGlobal { value, body, .. } => {
                 out.read(value.local);
                 stack.push(body);
@@ -2335,6 +2431,7 @@ fn survey(f: &CoreFn) -> Survey<'_> {
                 stack.push(els);
             }
             CoreExpr::Ret(value) => out.read(value.local),
+            CoreExpr::RetParts(values) => values.iter().for_each(|x| out.read(x.local)),
             CoreExpr::TailCall { callee, args } => {
                 let all = callee.operand().into_iter().chain(args.iter().copied());
                 all.for_each(|x| out.read(x.local));

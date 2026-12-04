@@ -17,6 +17,11 @@ const T: TypeId = TypeId(7);
 const RECORD: RTy = RTy(4);
 const UNIT: RTy = RTy(5);
 const OTHER: RTy = RTy(6);
+/// A tuple of a cell and a word, and one of nine cells.
+const MIXED: RTy = RTy(7);
+const NINE: RTy = RTy(8);
+/// A tuple of one cell.
+const SINGLE: RTy = RTy(9);
 
 fn program(params: &[RTy], body: Expr) -> Program {
     let mut pool = ResolvedPool::new(PrimIds::default());
@@ -27,6 +32,9 @@ fn program(params: &[RTy], body: Expr) -> Program {
     assert_eq!(pool.mk_con(TypeId(9), Repr::Counted, &[]), Ok(RECORD));
     assert_eq!(pool.mk_con(TypeId(10), Repr::Counted, &[]), Ok(UNIT));
     assert_eq!(pool.mk_con(TypeId(11), Repr::Counted, &[]), Ok(OTHER));
+    assert_eq!(pool.mk_tuple(&[CELL, WORD]), Ok(MIXED));
+    assert_eq!(pool.mk_tuple(&[CELL; 9]), Ok(NINE));
+    assert_eq!(pool.mk_tuple(&[CELL]), Ok(SINGLE));
     let params = params.iter().zip(0..).map(|(ty, i)| bind(i, *ty)).collect();
     let function = |params, body| LoweredFn {
         module: "m".to_string(),
@@ -35,6 +43,7 @@ fn program(params: &[RTy], body: Expr) -> Program {
             params,
             body,
             ret_ty: CELL,
+            results: Results::One,
         },
         simplified: Simplified::default(),
         holds: BTreeSet::new(),
@@ -1181,4 +1190,182 @@ fn a_set_of_lent_parameters_has_the_first_64() {
     assert_eq!((some.count(), some.without(63)), (2, Lent::NONE.with(0)));
     assert!(some.within(all) && !all.within(some) && Lent::NONE.within(some));
     assert!(some.has(63) && !some.has(62));
+}
+
+/// A program whose second function gives back the parts of a pair of cells, and whose first is
+/// `body` over `params`.
+fn with_worker(params: &[RTy], body: Expr) -> Program {
+    let mut p = program(params, body);
+    let worker = p.fns.get_mut(FuncIdx(1)).expect("it is there");
+    worker.core.ret_ty = PAIR;
+    worker.core.results = Results::Parts(vec![CELL, CELL]);
+    worker.core.body = CoreExpr::RetParts(vec![give(0), give(1)]);
+    p
+}
+
+fn parts(binds: &[(u32, RTy)], callee: Callee<Counted>, args: &[Use], body: Expr) -> Expr {
+    CoreExpr::LetParts {
+        binds: binds.iter().map(|(id, ty)| bind(*id, *ty)).collect(),
+        callee,
+        args: args.to_vec(),
+        body: Box::new(body),
+    }
+}
+
+/// A call takes back as many values as its callee gives, and as the frame holds each.
+#[test]
+fn a_call_takes_back_what_its_callee_gives() {
+    let worker = Callee::Known(FuncIdx(1));
+    let of = |body| {
+        verify(&with_worker(&[CELL, CELL], body))
+            .err()
+            .map(|why| why.wrong)
+    };
+    let two = |callee| {
+        parts(
+            &[(2, CELL), (3, CELL)],
+            callee,
+            &[copy(0), copy(1)],
+            drop(&[0, 1, 3], ret(2)),
+        )
+    };
+    assert_eq!(of(two(worker)), None);
+    let one = bound(2, CELL, call(&[copy(0), copy(1)]), drop(&[0, 1], ret(2)));
+    assert_eq!(of(one), Some(Wrong::Results(worker)));
+    let three = parts(
+        &[(2, CELL), (3, CELL), (4, CELL)],
+        worker,
+        &[copy(0), copy(1)],
+        drop(&[0, 1, 3, 4], ret(2)),
+    );
+    assert_eq!(of(three), Some(Wrong::Results(worker)));
+    let other_kind = parts(
+        &[(2, CELL), (3, WORD)],
+        worker,
+        &[copy(0), copy(1)],
+        drop(&[0, 1], ret(2)),
+    );
+    assert_eq!(of(other_kind), Some(Wrong::Results(worker)));
+    let value = Callee::Local(copy(0));
+    assert_eq!(of(two(value)), Some(Wrong::Results(value)));
+    // A function that gives one value has no parts to take.
+    let one_value = program(&[CELL, CELL], two(worker));
+    let why = verify(&one_value).err().map(|why| why.wrong);
+    assert_eq!(why, Some(Wrong::Results(worker)));
+    let goes_on = CoreExpr::TailCall {
+        callee: worker,
+        args: vec![give(0), give(1)],
+    };
+    assert_eq!(of(goes_on), Some(Wrong::Results(worker)));
+    let closure = Atom::Closure {
+        func_idx: FuncIdx(1),
+        captures: Vec::new(),
+    };
+    let made = bound(2, CELL, closure, drop(&[0, 1], ret(2)));
+    assert_eq!(of(made), Some(Wrong::Worker(FuncIdx(1))));
+}
+
+/// A function that gives back parts returns each, and only it does, from a tuple that has them.
+#[test]
+fn a_function_gives_back_what_it_says() {
+    let of = |ret_ty, results, body| {
+        let mut p = with_worker(&[CELL, CELL], body);
+        let first = p.fns.get_mut(FuncIdx(0)).expect("it is there");
+        first.core.ret_ty = ret_ty;
+        first.core.results = results;
+        verify(&p).err().map(|why| why.wrong)
+    };
+    let pair = || Results::Parts(vec![CELL, CELL]);
+    let back = |xs: &[Use]| CoreExpr::RetParts(xs.to_vec());
+    assert_eq!(of(PAIR, pair(), back(&[give(0), give(1)])), None);
+    assert_eq!(of(PAIR, pair(), back(&[give(1), give(0)])), None);
+    assert_eq!(
+        of(PAIR, pair(), back(&[copy(0), give(0)])),
+        Some(Wrong::Left(l(1)))
+    );
+    assert_eq!(
+        of(PAIR, pair(), back(&[lend(0), give(1)])),
+        Some(Wrong::Marked(lend(0), Takes::Keeps))
+    );
+    assert_eq!(of(PAIR, pair(), drop(&[1], ret(0))), Some(Wrong::Returns));
+    assert_eq!(
+        of(PAIR, pair(), back(&[give(0), give(1), give(0)])),
+        Some(Wrong::Returns)
+    );
+    assert_eq!(
+        of(CELL, Results::One, back(&[give(0), give(1)])),
+        Some(Wrong::Returns)
+    );
+    // The parts are those of the tuple it would build, and there are few enough.
+    let mixed = Results::Parts(vec![CELL, WORD]);
+    assert_eq!(
+        of(PAIR, mixed.clone(), back(&[give(0), give(1)])),
+        Some(Wrong::Returns)
+    );
+    // Each part it gives back is held as the kind it says.
+    assert_eq!(
+        of(MIXED, mixed.clone(), back(&[give(0), give(1)])),
+        Some(Wrong::Returns)
+    );
+    let mut p = with_worker(&[CELL, WORD], back(&[give(0), give(1)]));
+    let first = p.fns.get_mut(FuncIdx(0)).expect("it is there");
+    first.core.ret_ty = MIXED;
+    first.core.results = mixed;
+    assert_eq!(verify(&p).err().map(|why| why.wrong), None);
+    let nine = Results::Parts(vec![CELL; 9]);
+    let all: Vec<Use> = (0..9).map(give).collect();
+    let mut p = with_worker(&[CELL; 9], back(&all));
+    let first = p.fns.get_mut(FuncIdx(0)).expect("it is there");
+    first.core.ret_ty = NINE;
+    first.core.results = nine;
+    assert_eq!(verify(&p).err().map(|why| why.wrong), Some(Wrong::Returns));
+    let one = Results::Parts(vec![CELL]);
+    assert_eq!(
+        of(SINGLE, one, drop(&[1], back(&[give(0)]))),
+        Some(Wrong::Returns)
+    );
+    // A worker goes on as a worker, and as no function that gives one value.
+    let worker = Callee::Known(FuncIdx(1));
+    let goes_on = |callee| CoreExpr::TailCall {
+        callee,
+        args: vec![give(0), give(1)],
+    };
+    assert_eq!(of(PAIR, pair(), goes_on(worker)), None);
+    assert_eq!(of(PAIR, pair(), goes_on(Callee::Self_)), None);
+    let value = Callee::Local(give(0));
+    let by_value = CoreExpr::TailCall {
+        callee: value,
+        args: vec![give(1)],
+    };
+    assert_eq!(of(PAIR, pair(), by_value), Some(Wrong::Results(value)));
+    // A toplevel gives one value.
+    let mut top = program(&[], CoreExpr::NoArm);
+    top.toplevel.core.ret_ty = PAIR;
+    top.toplevel.core.results = pair();
+    let why = verify(&top).expect_err("it is refused");
+    assert_eq!(why.wrong, Wrong::Returns);
+}
+
+/// What runs in the place of a function gives back what it does, and so does a version of one.
+#[test]
+fn what_runs_in_the_place_of_a_worker_gives_back_the_same() {
+    let p = with_worker(&[CELL, CELL], drop(&[0, 1], CoreExpr::NoArm));
+    let verified = verify(&p).expect("it is right");
+    let worker = p.fns.get(FuncIdx(1)).expect("it is there");
+    let mut other = worker.core.clone();
+    assert_eq!(verified.in_place_of(worker, Body::Function, &other), Ok(()));
+    other.results = Results::Parts(vec![CELL, WORD]);
+    let why = verified.in_place_of(worker, Body::Function, &other);
+    assert_eq!(why.map_err(|why| why.wrong), Err(Wrong::Returns));
+    other.results = Results::One;
+    other.body = drop(&[0, 1], CoreExpr::NoArm);
+    let why = verified.in_place_of(worker, Body::Function, &other);
+    assert_eq!(why.map_err(|why| why.wrong), Err(Wrong::Returns));
+    let mut p = lending(&[CELL, CELL], &[0], ret(1));
+    let version = p.fns.get_mut(FuncIdx(3)).expect("it is there");
+    version.core.ret_ty = PAIR;
+    version.core.results = Results::Parts(vec![CELL, CELL]);
+    version.core.body = CoreExpr::RetParts(vec![lend(0), give(1)]);
+    let why = verify(&p).err().map(|why| why.wrong);
+    assert_eq!(why, Some(Wrong::Version(FuncIdx(0))));
 }

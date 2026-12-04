@@ -429,6 +429,7 @@ fn core_fn_header_and_body() {
         params: vec![bind(0, RTy(1)), bind(1, RTy(1))],
         body: CoreExpr::Ret(give(1)),
         ret_ty: RTy(3),
+        results: Results::One,
     };
     assert_eq!(
         f.to_string(),

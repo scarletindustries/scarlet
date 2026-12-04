@@ -66,6 +66,7 @@ pub(crate) fn stub(params: usize, ty: RTy) -> LoweredFn {
         params: ids.map(|id| CoreBind::new(id, ty)).collect(),
         body: CoreExpr::NoArm,
         ret_ty: ty,
+        results: crate::Results::One,
     })
 }
 
@@ -172,6 +173,7 @@ pub(crate) fn each(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
         f(e);
         match e {
             CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::SetGlobal { body, .. }
             | CoreExpr::Drop { body, .. }
             | CoreExpr::Open { body, .. } => work.push(body),
@@ -188,6 +190,7 @@ pub(crate) fn each(e: &mut Expr, f: &mut impl FnMut(&mut Expr)) {
             } => work.extend([&mut **a, &mut **b]),
             CoreExpr::NoArm
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => {}
         }

@@ -110,6 +110,9 @@ newtype_index!(
 /// a byte, and the arguments arrive in the first of them.
 pub const MAX_PARAMS: usize = 250;
 
+/// The most parts that a function gives back by themselves ([`Results::Parts`]).
+pub const MAX_PARTS: usize = 8;
+
 /// A typed local binding. Its [`RTy`] indexes the program's `ResolvedPool`,
 /// which can't hold an unsolved inference variable, so what it says of a value
 /// is never a guess.
@@ -832,6 +835,14 @@ pub enum CoreExpr<S: Stage = Raw> {
         rhs: Atom<S>,
         body: Box<CoreExpr<S>>,
     },
+    /// Call `callee`, which gives back the parts of a tuple by themselves ([`Results::Parts`]),
+    /// and bind each of them, in order.
+    LetParts {
+        binds: Vec<CoreBind>,
+        callee: Callee<S>,
+        args: Vec<S::Use>,
+        body: Box<CoreExpr<S>>,
+    },
     /// Put `value` in a module-level slot. It is only in a toplevel, and there is
     /// one for each slot.
     SetGlobal {
@@ -896,6 +907,8 @@ pub enum CoreExpr<S: Stage = Raw> {
     },
     /// Return this from the function.
     Ret(S::Use),
+    /// Give these back from a function whose results are parts, in order.
+    RetParts(Vec<S::Use>),
     /// Call this with the frame, and return what it returns.
     TailCall {
         callee: Callee<S>,
@@ -921,7 +934,9 @@ impl<S: Stage> CoreExpr<S> {
                     work.push(cont);
                     work.push(body);
                 }
-                CoreExpr::SetGlobal { body, .. } | CoreExpr::Drop { body, .. } => work.push(body),
+                CoreExpr::SetGlobal { body, .. }
+                | CoreExpr::Drop { body, .. }
+                | CoreExpr::LetParts { body, .. } => work.push(body),
                 CoreExpr::Open { variant, body, .. } => {
                     f(*variant);
                     work.push(body);
@@ -948,6 +963,7 @@ impl<S: Stage> CoreExpr<S> {
                     work.push(b);
                 }
                 CoreExpr::Ret(_)
+                | CoreExpr::RetParts(_)
                 | CoreExpr::TailCall { .. }
                 | CoreExpr::Jump { .. }
                 | CoreExpr::NoArm => {}
@@ -983,6 +999,7 @@ impl Exits {
         let end = loop {
             match e {
                 CoreExpr::Let { body, .. }
+                | CoreExpr::LetParts { body, .. }
                 | CoreExpr::SetGlobal { body, .. }
                 | CoreExpr::Drop { body, .. }
                 | CoreExpr::Open { body, .. } => e = body,
@@ -1012,7 +1029,7 @@ impl Exits {
                     let a = self.outermost(a, depth);
                     break a.min(self.outermost(b, depth));
                 }
-                CoreExpr::Ret(_) | CoreExpr::TailCall { .. } => break 0,
+                CoreExpr::Ret(_) | CoreExpr::RetParts(_) | CoreExpr::TailCall { .. } => break 0,
                 CoreExpr::NoArm => break u32::MAX,
                 CoreExpr::Jump { to, .. } => break self.depths.get(to).copied().unwrap_or(0),
             }
@@ -1027,6 +1044,28 @@ pub struct CoreFn<S: Stage = Raw> {
     pub params: Vec<CoreBind>,
     pub body: CoreExpr<S>,
     pub ret_ty: RTy,
+    pub results: Results,
+}
+
+/// What a function gives back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Results {
+    /// One value, of its `ret_ty`.
+    One,
+    /// The parts of the tuple that its `ret_ty` is, each by itself, which are of these types. Such
+    /// a function is the worker of another, which builds the tuple for every caller that a call
+    /// by name to the worker does not reach.
+    Parts(Vec<RTy>),
+}
+
+impl Results {
+    /// How many values it is.
+    pub fn count(&self) -> usize {
+        match self {
+            Results::One => 1,
+            Results::Parts(parts) => parts.len(),
+        }
+    }
 }
 
 /// One body ready for a backend, with every count in it stated.
@@ -1129,7 +1168,8 @@ pub struct CloneOf {
 #[derive(Debug, Clone)]
 pub struct Program {
     /// Every function, indexed by [`FuncIdx`]: declared ones, lambdas, the
-    /// eta wrappers elaboration minted, and last the clones.
+    /// eta wrappers elaboration minted, the clones, the workers of functions that build a
+    /// tuple ([`Results::Parts`]), and last the versions that calls lend to.
     pub fns: TiVec<FuncIdx, LoweredFn>,
     pub consts: Vec<Const>,
     /// Each imported module's top level. A module comes after everything it
@@ -1288,6 +1328,19 @@ impl<S: Stage> fmt::Display for Indented<'_, S> {
                     writeln!(f, "let {bind} = {rhs}")?;
                     cur = body;
                 }
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
+                    body,
+                } => {
+                    f.write_str("let (")?;
+                    write_list(f, binds)?;
+                    write!(f, ") = call {callee}(")?;
+                    write_list(f, &kept(args))?;
+                    writeln!(f, ")")?;
+                    cur = body;
+                }
                 CoreExpr::SetGlobal { slot, value, body } => {
                     let value = Shown(*value, Takes::Keeps);
                     writeln!(f, "set global{} = {value}", slot.0)?;
@@ -1314,6 +1367,11 @@ impl<S: Stage> fmt::Display for Indented<'_, S> {
                 }
                 CoreExpr::Ret(value) => {
                     return writeln!(f, "ret {}", Shown(*value, Takes::Keeps));
+                }
+                CoreExpr::RetParts(values) => {
+                    f.write_str("ret (")?;
+                    write_list(f, &kept(values))?;
+                    return writeln!(f, ")");
                 }
                 CoreExpr::TailCall { callee, args } => {
                     write!(f, "tail call {callee}(")?;
@@ -1441,7 +1499,13 @@ fn write_fn<S: Stage>(
 ) -> fmt::Result {
     write!(f, "{head}(")?;
     write_list(f, &core.params)?;
-    writeln!(f, ") -> :{}", core.ret_ty)?;
+    match &core.results {
+        Results::One => writeln!(f, ") -> :{}", core.ret_ty)?,
+        Results::Parts(parts) => {
+            let parts: Vec<String> = parts.iter().map(|ty| format!(":{ty}")).collect();
+            writeln!(f, ") -> ({})", parts.join(", "))?;
+        }
+    }
     write!(f, "{}", Indented(&core.body, 1))
 }
 

@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use super::super::alloc::allocate;
 use super::super::ins::{
-    BlockId, Dead, DeadList, Dst, Fields, Gone, GoneList, IntTable, Leaves, Lists, MaybeAnyHit,
-    MaybeDst, On, Over, PlaceList, Room, Src, Taken,
+    BlockId, Dead, DeadList, Dst, DstList, Fields, Gone, GoneList, IntTable, Leaves, Lists,
+    MaybeAnyHit, MaybeDst, On, Over, Parts, PlaceList, Room, Src, Taken, TakenList, Takens,
 };
 use super::super::layout::lay_out;
 use super::super::live::settle;
@@ -735,7 +735,7 @@ fn a_function_with_its_literals_in_pieces_is_checked() {
 fn alone(body: Body) -> Made {
     let mut made = made(&program("pub fn main() {\n\tNil\n}\n"));
     let params = body.params.len();
-    let fitted = Fitted::new("f".to_string(), params, body);
+    let fitted = Fitted::new("f".to_string(), params, 1, body);
     made.funcs = std::iter::once(fitted).collect();
     made.toplevels = Vec::new();
     let placed = emit::emit(&made.funcs, &[], extra(Audit::Never)).expect("it is placed");
@@ -1174,7 +1174,7 @@ fn a_changed_instruction_is_refused() {
 /// A function of two parameters, of which the first may be a big Int and the second any cell. Its
 /// frame has six registers, and what it writes may be anything.
 fn small(ins: &[Ins<Reg>], closure: ReadsClosure) -> Made {
-    let mut body = Fitted::bad("f".to_string(), 2, Lent::NONE, super::super::WhyId(0)).body;
+    let mut body = Fitted::bad("f".to_string(), 2, 1, Lent::NONE, super::super::WhyId(0)).body;
     body.ins = vec![
         Ins::Bad {
             why: super::super::WhyId(0)
@@ -2421,4 +2421,179 @@ fn a_map_says_what_is_in_a_slot() {
     assert_eq!(at(2), [(0, Makes::Any)]);
     assert_eq!(at(3), []);
     assert_eq!(at(5), [(1, Makes::NoCell)]);
+}
+
+/// What is wrong with a function of these instructions that gives back `results` values.
+fn wrong_giving(results: usize, ins: &[Ins<Reg>]) -> Result<(), Found> {
+    let mut made = small(ins, ReadsClosure::Nothing);
+    let entry = made.code.funcs.get_mut(FuncIdx(0)).expect("a function");
+    entry.results = results;
+    made.nth(0, |f| f.checks())
+}
+
+/// A call of itself, the function, that takes back a part in each of `dsts`.
+fn call_parts(lists: &mut Lists<Reg>, dsts: &[u8]) -> Ins<Reg> {
+    let args = vec![CallArg::takes(Reg(2)), CallArg::takes(Reg(3))];
+    let at = u32::try_from(lists.calls.len()).expect("few");
+    lists.calls.push(args.into());
+    let args = CallList(at);
+    let dsts: Vec<MaybeDst<Reg>> = dsts.iter().map(|r| MaybeDst::new(Some(Reg(*r)))).collect();
+    let (own, to) = (Room(6), EntryPc(START));
+    match Parts::new(&dsts) {
+        Some(dsts) => Ins::CallParts {
+            dsts,
+            own,
+            to,
+            args,
+        },
+        None => {
+            let at = u32::try_from(lists.dsts.len()).expect("few");
+            lists.dsts.push(dsts.into());
+            Ins::CallPartsWide {
+                dsts: DstList(at),
+                own,
+                to,
+                args,
+            }
+        }
+    }
+}
+
+/// The return of the parts in `srcs`, which gives up nothing else.
+fn give_back_parts(lists: &mut Lists<Reg>, srcs: &[u8]) -> Ins<Reg> {
+    let regs: Vec<Reg> = srcs.iter().copied().map(Reg).collect();
+    let gone = Gone::default();
+    match Takens::new(&regs) {
+        Some(srcs) => Ins::RetParts { srcs, gone },
+        None => {
+            let at = u32::try_from(lists.regs.len()).expect("few");
+            lists.regs.push(regs.into());
+            Ins::RetPartsWide {
+                srcs: TakenList(at),
+                gone,
+            }
+        }
+    }
+}
+
+/// A call takes back what its callee gives, and a return gives back what its function does: one
+/// value, or as many parts as it says.
+#[test]
+fn a_call_and_a_return_agree_on_what_is_given_back() {
+    let mut lists = Lists::default();
+    let two = call_parts(&mut lists, &[4, 5]);
+    let three = call_parts(&mut lists, &[4, 5, 3]);
+    let back_two = give_back_parts(&mut lists, &[4, 5]);
+    let back_three = give_back_parts(&mut lists, &[4, 5, 3]);
+    let with = |results: usize, ins: &[Ins<Reg>]| {
+        let mut made = small(ins, ReadsClosure::Nothing);
+        made.code.lists = Lists {
+            calls: lists.calls.clone(),
+            dsts: lists.dsts.clone(),
+            regs: lists.regs.clone(),
+            ..Lists::default()
+        };
+        let entry = made.code.funcs.get_mut(FuncIdx(0)).expect("a function");
+        entry.results = results;
+        made.nth(0, |f| f.checks())
+    };
+    assert_eq!(with(2, &[two, back_two]), Ok(()));
+    assert_eq!(with(3, &[three, back_three]), Ok(()));
+    assert_eq!(with(1, &[two, back_two]), Err((0, Wrong::Results)));
+    assert_eq!(with(2, &[three, back_three]), Err((0, Wrong::Results)));
+    assert_eq!(with(3, &[two, back_two]), Err((0, Wrong::Results)));
+    // A call of one value of a function that gives parts, and the other way round.
+    assert_eq!(
+        with(2, &[call(2, 6, START), back_two]),
+        Err((0, Wrong::Results))
+    );
+    let made = [constant(4, false), drop(2), drop(3), constant(5, false)];
+    let then = |back| [made[0], made[1], made[2], made[3], back];
+    assert_eq!(with(2, &then(back_two)), Ok(()));
+    assert_eq!(with(1, &then(back_two)), Err((4, Wrong::Results)));
+    let keeps = [constant(4, false), drop(2), constant(5, false), back_three];
+    assert_eq!(with(3, &keeps), Ok(()));
+    assert_eq!(with(2, &keeps), Err((3, Wrong::Results)));
+    assert_eq!(with(2, &then(give_back(4, &[]))), Err((4, Wrong::Results)));
+    assert_eq!(with(1, &then(give_back(4, &[]))), Ok(()));
+    // One part is no parts.
+    let mut few = Lists::default();
+    let one = call_parts(&mut few, &[4]);
+    let mut made = small(&[one, give_back(4, &[])], ReadsClosure::Nothing);
+    made.code.lists = few;
+    assert_eq!(made.nth(0, |f| f.checks()), Err((0, Wrong::Results)));
+    // Nor are more parts than a return has room for.
+    let mut wide = Lists::default();
+    wide.calls
+        .push(vec![CallArg::takes(Reg(2)), CallArg::takes(Reg(3))].into());
+    let unread = [Some(4), Some(5)].into_iter().chain([None; 7]);
+    let unread: Vec<MaybeDst<Reg>> = unread.map(|r| MaybeDst::new(r.map(Reg))).collect();
+    wide.dsts.push(unread.into());
+    let nine = Ins::CallPartsWide {
+        dsts: DstList(0),
+        own: Room(6),
+        to: EntryPc(START),
+        args: CallList(0),
+    };
+    let back_nine = give_back_parts(&mut wide, &[4, 5, 4, 5, 4, 5, 4, 5, 4]);
+    let mut made = small(&[nine, back_nine], ReadsClosure::Nothing);
+    made.code.lists = wide;
+    let entry = made.code.funcs.get_mut(FuncIdx(0)).expect("a function");
+    entry.results = 9;
+    assert_eq!(made.nth(0, |f| f.checks()), Err((0, Wrong::Results)));
+    // A tail call of a function value goes on as what gives one value.
+    let by_value = Ins::TailCallValue {
+        callee: Arg::moved(Reg(3)),
+        args: Args::new(&[Arg::moved(Reg(2))]).expect("one"),
+        gone: GoneList::default(),
+    };
+    assert_eq!(with(1, &[by_value]), Ok(()));
+    assert_eq!(with(2, &[by_value]), Err((0, Wrong::Results)));
+    // Nor is a function value made of one that gives parts.
+    let value = crate::value::Value::func(FuncIdx(0));
+    let made = Ins::Const {
+        dst: Dst(Reg(4)),
+        value,
+    };
+    assert_eq!(wrong_giving(1, &[made, give_back(4, &[2, 3])]), Ok(()));
+    assert_eq!(
+        wrong_giving(2, &[made, give_back(4, &[2, 3])]),
+        Err((0, Wrong::Callee))
+    );
+}
+
+/// A worker goes on only as a function that gives back as much, and a part that nothing reads has
+/// no register.
+#[test]
+fn a_worker_goes_on_as_what_gives_back_as_much() {
+    let src = "fn g(n Int) (Int, Float) { if n == 0 { (1, 2.5) } else { g(n - 1) } }\n\
+        fn f(n Int) (Int, Float) { if n > 100 { f(n - 1) } else { g(n) } }\n\
+        pub fn main() {\n\
+        \t(a, _) = f(3)\n\
+        \t(b, c) = g(2)\n\
+        \tprintln(\"${a} ${b} ${c}\")\n\
+        }\n";
+    let mut made = made(&program(src));
+    let worker = |made: &Made, name: &str| {
+        let all = (&made.code.funcs).into_iter().enumerate();
+        let mut it = all.filter(|(_, e)| e.name == name && e.results == 2);
+        it.next().map(|(i, _)| i).expect("a worker")
+    };
+    let f = worker(&made, "main.f");
+    assert_eq!(made.nth(f, |f| f.checks()), Ok(()));
+    let unread = made.code.ins.iter().any(|ins| {
+        matches!(ins, Ins::CallParts { dsts, .. } if dsts.dsts().iter().any(|d| d.dst().is_none()))
+    });
+    assert!(unread, "a part that nothing reads has a register");
+    let enters = |made: &Made| made.nth(f, |f| f.checks());
+    let entry = made
+        .code
+        .funcs
+        .get_mut(FuncIdx(u32::try_from(f).expect("few")));
+    entry.expect("it is there").results = 3;
+    let at = made.nth(f, |func| {
+        let mut all = 0..func.made.body.ins.len();
+        all.find(|at| matches!(func.ins(*at), Ok(Ins::Enter { .. })))
+    });
+    assert_eq!(enters(&made), Err((at.expect("an enter"), Wrong::Results)));
 }

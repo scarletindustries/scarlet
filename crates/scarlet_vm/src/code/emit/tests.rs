@@ -232,7 +232,12 @@ fn a_call_holds_where_its_callee_starts() {
         fn value(f fn(Int) Int, n Int) Int { if n == 0 { f(n) } else { f(n) + 1 } }\n\
         fn wide(f fn(Int, Int, Int, Int, Int, Int, Int) Int, n Int) Int {\n\
         \tif n == 0 { f(n, 1, 2, 3, 4, 5, 6) } else { f(1, 2, 3, 4, 5, 6, n) + 1 }\n}\n\
+        fn pair(n Int) (Int, Int) { if n == 0 { (n, 1) } else { pair(n - 1) } }\n\
+        fn five(n Int) (Int, Int, Int, Int, Int) { if n == 0 { (n, 1, 2, 3, 4) } else { five(n - 1) } }\n\
         pub fn main() {\n\
+        \t(p, q) = pair(2)\n\
+        \t(r, s, t, u, v) = five(2)\n\
+        \tprintln(p + q + r + s + t + u + v)\n\
         \tk = none()\n\
         \tsmall = fn(n) { if n == 0 { k } else { small(n - 1) + 1 } }\n\
         \tlong = fn(a, b, c, d, e, f, g) {\n\
@@ -254,7 +259,9 @@ fn a_call_holds_where_its_callee_starts() {
                 | Ins::Call2Share { to, own, .. }
                 | Ins::Call3Share { to, own, .. }
                 | Ins::Call { to, own, .. }
-                | Ins::CallWide { to, own, .. } => Some((own, Some((to, true)))),
+                | Ins::CallWide { to, own, .. }
+                | Ins::CallParts { to, own, .. }
+                | Ins::CallPartsWide { to, own, .. } => Some((own, Some((to, true)))),
                 Ins::CallSelf { to, own, .. } | Ins::CallSelfWide { to, own, .. } => {
                     Some((own, Some((to, false))))
                 }
@@ -264,7 +271,10 @@ fn a_call_holds_where_its_callee_starts() {
                     kinds.insert(ins.op().name());
                     None
                 }
-                Ins::Ret { .. } | Ins::RetClosure { .. } => {
+                Ins::Ret { .. }
+                | Ins::RetClosure { .. }
+                | Ins::RetParts { .. }
+                | Ins::RetPartsWide { .. } => {
                     kinds.insert(ins.op().name());
                     None
                 }
@@ -320,7 +330,7 @@ fn fitted(ins: Vec<Ins<VReg>>, regs: Vec<Option<Reg>>) -> Fitted {
         closure: ReadsClosure::Nothing,
         lent: Lent::NONE,
     };
-    Fitted::new("f".to_string(), 1, body)
+    Fitted::new("f".to_string(), 1, 1, body)
 }
 
 fn ran(funcs: Vec<Fitted>) -> Result<Placed, Stop> {

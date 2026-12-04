@@ -107,6 +107,17 @@ impl<'f> Steps<'f> {
     /// Run the instruction at `at`, and give where the run goes on.
     fn step(&mut self, at: At) -> Result<At, Stop> {
         self.blank.ins_mut()[at.pc] = self.real.ins[at.pc];
+        // A return of parts reads where they go in the call it returns to.
+        let returns = matches!(
+            self.real.ins[at.pc],
+            Ins::RetParts { .. } | Ins::RetPartsWide { .. }
+        );
+        let call = returns
+            .then(|| frame::caller(&self.stack, at.base))
+            .flatten();
+        if let Some(call) = &call {
+            self.blank.ins_mut()[call.pc] = self.real.ins[call.pc];
+        }
         let of = (
             &mut self.stack,
             &mut self.globals,
@@ -117,15 +128,21 @@ impl<'f> Steps<'f> {
         let ins = &self.real.ins[at.pc];
         let ran = Steps::with(&self.blank, of, &mut self.host, |stack, rest| {
             match steps(stack, rest, at) {
-                Ok(Pause::AtSlot { after, .. }) => {
+                Ok(Pause::Aside { after, own }) => {
                     assert_eq!((after.pc, after.base), (at.pc + 1, at.base));
-                    move_slot(stack, at.base, ins)
-                        .flatten()
-                        .expect("it has room");
+                    let next = match parts_aside(stack, rest, after, own) {
+                        Some(next) => next?,
+                        None => {
+                            move_slot(stack, at.base, ins)
+                                .flatten()
+                                .expect("it has room");
+                            after
+                        }
+                    };
                     Err(Halted::at(
                         At {
-                            pc: after.pc + 1,
-                            base: after.base,
+                            pc: next.pc + 1,
+                            base: next.base,
                         },
                         left_out(),
                     ))
@@ -134,6 +151,9 @@ impl<'f> Steps<'f> {
             }
         });
         self.blank.ins_mut()[at.pc] = Ins::Bad { why: self.stops };
+        if let Some(call) = call {
+            self.blank.ins_mut()[call.pc] = Ins::Bad { why: self.stops };
+        }
         match ran {
             Err(Halted {
                 stop,
@@ -218,8 +238,11 @@ impl<'f> Steps<'f> {
             let before = self.stack[from..].to_vec();
             let next = self.step(at)?;
             seen.ops.insert(ins.op().name());
+            // A return of parts writes where the call in front of where it goes on says.
+            let call = self.real.ins[next.pc.saturating_sub(1)];
             let moved = Moved {
                 ins,
+                call,
                 slots: self.slots(at),
                 lists: &self.real.lists,
                 at,
@@ -272,6 +295,8 @@ struct Seen {
 /// An instruction that ran.
 struct Moved<'a> {
     ins: Ins<Reg>,
+    /// The instruction in front of where the run went on.
+    call: Ins<Reg>,
     /// How many slots the frame has that it ran in.
     slots: usize,
     lists: &'a Lists<Reg>,
@@ -386,8 +411,17 @@ impl Moved<'_> {
         }
         let mut stack = before.to_vec();
         let win = window(&mut stack, self.at.base - self.from as u32);
-        let to = usize::from(win.expect("a window").link().dst().0.0);
-        for at in (0..start).filter(|at| !returned || *at != to) {
+        let mut to = vec![usize::from(win.expect("a window").link().dst().0.0)];
+        if matches!(self.ins, Ins::RetParts { .. } | Ins::RetPartsWide { .. }) {
+            let mut written = Vec::new();
+            self.call.operands(self.lists, &mut |r, role| {
+                if role.writes() {
+                    written.push(usize::from(r.0));
+                }
+            });
+            to = written;
+        }
+        for at in (0..start).filter(|at| !returned || !to.contains(at)) {
             assert_eq!(before[at].bits(), after[at].bits(), "{:?} {at}", self.ins);
         }
     }
@@ -561,6 +595,23 @@ fn tuples(s String) String {
 	}
 }
 
+fn spread(s String, n Int) (String, Int, Int, Int, Int) {
+	if n == 0 {
+		(s, n, n + 1, n + 2, n + 3)
+	} else {
+		spread(s, n - 1)
+	}
+}
+
+fn spread_tests(s String) String {
+	if 1 == 2 {
+		never(spread_tests)
+	} else {
+		t = spread(s, 3)
+		t.0 + "${t.1 + t.2 + t.3 + t.4}"
+	}
+}
+
 fn bits(n Int) Binary {
 	if 1 == 2 {
 		never(bits)
@@ -723,6 +774,7 @@ pub fn main() {
 	println(far(70000) + far(3))
 	println(long([s, s]) + long([s, s, s, s, s, s, s]))
 	println(tuples(s))
+	println(spread_tests(s))
 	println(bits(7))
 	println(sets(Wide(1, s, s, s, 2), Long(1, 2, 3, 4, 5, 6, 7, 8, s, 9, 1, 2, 3, 4), s))
 	println(turns(s, s + "a", s + "b", 5))

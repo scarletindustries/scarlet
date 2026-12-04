@@ -113,6 +113,14 @@ impl Outline {
                     }
                     work.push((body, depth, halves));
                 }
+                CoreExpr::LetParts {
+                    callee, args, body, ..
+                } => {
+                    out.callee(*callee, halves);
+                    out.calls_param |= callee.local().is_some_and(is_param);
+                    out.hand(*callee, args, &closures, param);
+                    work.push((body, depth, halves));
+                }
                 CoreExpr::SetGlobal { body, .. } => work.push((body, depth, halves)),
                 CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Join { cont, body, .. } => {
@@ -141,7 +149,7 @@ impl Outline {
                     out.calls_param |= callee.local().is_some_and(is_param);
                     called.extend(callee.local());
                 }
-                CoreExpr::Ret(_) | CoreExpr::Jump { .. } => {}
+                CoreExpr::Ret(_) | CoreExpr::RetParts(_) | CoreExpr::Jump { .. } => {}
                 CoreExpr::NoArm => node = 0,
             }
             out.size.nodes = out.size.nodes.saturating_add(node);
@@ -247,6 +255,12 @@ impl Reads {
                     }
                     work.push(body);
                 }
+                CoreExpr::LetParts {
+                    callee, args, body, ..
+                } => {
+                    callee.local().iter().chain(args).for_each(|l| read(*l));
+                    work.push(body);
+                }
                 CoreExpr::SetGlobal { value, body, .. } => {
                     read(*value);
                     work.push(body);
@@ -273,6 +287,7 @@ impl Reads {
                     work.extend([&**hit, &**miss]);
                 }
                 CoreExpr::Ret(value) => read(*value),
+                CoreExpr::RetParts(values) => values.iter().for_each(|l| read(*l)),
                 CoreExpr::TailCall { callee, args } => {
                     callee.local().iter().chain(args).for_each(|l| read(*l));
                 }

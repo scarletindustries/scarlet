@@ -127,6 +127,7 @@ pub(super) fn emit(
             pc: EntryPc(position(plan.start)?),
             end: Pc(position(plan.end)?),
             params: f.params,
+            results: f.results,
             own: f.body.own,
             closure: f.body.closure,
         })

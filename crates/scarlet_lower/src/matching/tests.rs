@@ -514,6 +514,7 @@ fn nodes(e: &CoreExpr) -> usize {
         n += 1;
         match e {
             CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::SetGlobal { body, .. }
             | CoreExpr::Drop { body, .. }
             | CoreExpr::Open { body, .. } => work.push(body),
@@ -529,6 +530,7 @@ fn nodes(e: &CoreExpr) -> usize {
                 work.extend(default.as_deref());
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}

@@ -704,6 +704,7 @@ fn function(params: u32, body: CoreExpr) -> CoreFn {
         params: (0..params).map(bind).collect(),
         body,
         ret_ty: RTy(0),
+        results: scarlet_ir::core_ir::Results::One,
     }
 }
 
@@ -895,6 +896,7 @@ fn a_constant_kept_in_a_global_is_stored() {
                 body: Box::new(rest),
             },
             ret_ty: program.toplevel.core.ret_ty,
+            results: scarlet_ir::core_ir::Results::One,
         };
         let mut with = program.clone();
         with.toplevel.core = core;
@@ -3195,6 +3197,7 @@ fn what_runs_is_what_the_compiler_is_told() {
             params,
             body: call,
             ret_ty: RTy(0),
+            results: scarlet_ir::core_ir::Results::One,
         };
         let got = translated(&core);
         assert_eq!(got.is_ok(), intrinsic.runs(), "{key}: {got:?}");

@@ -301,6 +301,9 @@ pub(crate) enum Broken {
         got: usize,
         want: usize,
     },
+    /// A call takes back other values than its callee gives: the parts of a tuple from what
+    /// gives one value, or the other way round.
+    Results,
     IntOperation(View),
     FloatOperation(View),
     /// A constructor's cell that is none of the program's constructors.
@@ -528,6 +531,7 @@ impl fmt::Display for BadProgram {
             Broken::CallArity { func, got, want } => {
                 write!(f, "{func} called with {got} arguments, not {want}")
             }
+            Broken::Results => f.write_str("a call that takes back other values than it gives"),
             Broken::IntOperation(v) => write!(f, "an Int operation on {v:?}"),
             Broken::FloatOperation(v) => write!(f, "a Float operation on {v:?}"),
             Broken::CtorCell => f.write_str("a constructor cell of no constructor"),

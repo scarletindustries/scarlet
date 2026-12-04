@@ -83,6 +83,7 @@ pub(crate) fn func(params: Vec<CoreBind>, body: CoreExpr, ret_ty: RTy) -> CoreFn
         params,
         body,
         ret_ty,
+        results: Results::One,
     }
 }
 

@@ -50,7 +50,9 @@ fn drops(e: &Expr) -> Vec<LocalId> {
                 out.extend(locals);
                 work.push(body);
             }
-            CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
+            CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
+            | CoreExpr::SetGlobal { body, .. } => work.push(body),
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
             CoreExpr::If {
                 then: a, els: b, ..
@@ -64,6 +66,7 @@ fn drops(e: &Expr) -> Vec<LocalId> {
                 work.extend(default.as_deref());
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}
@@ -157,6 +160,10 @@ fn types_of(f: &CoreFn) -> TiVec<LocalId, RTy> {
                 all.extend(params);
                 work.extend([&**cont, &**body]);
             }
+            CoreExpr::LetParts { binds, body, .. } => {
+                all.extend(binds);
+                work.push(body);
+            }
             CoreExpr::SetGlobal { body, .. } => work.push(body),
             CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::If { then, els, .. } => work.extend([&**then, &**els]),
@@ -171,6 +178,7 @@ fn types_of(f: &CoreFn) -> TiVec<LocalId, RTy> {
                 work.extend(default.as_deref());
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}
@@ -1193,6 +1201,10 @@ fn drops_are_early(mut e: &Expr, starts: Option<Live>) -> bool {
                 may = Some(Live::from([bind.id]));
                 e = body;
             }
+            CoreExpr::LetParts { binds, body, .. } => {
+                may = Some(binds.iter().map(|b| b.id).collect());
+                e = body;
+            }
             CoreExpr::SetGlobal { body, .. } => {
                 may = Some(Live::new());
                 e = body;
@@ -1245,6 +1257,7 @@ fn drops_are_early(mut e: &Expr, starts: Option<Live>) -> bool {
                 });
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => return true,
@@ -1275,7 +1288,9 @@ fn take_unread(e: &mut CoreExpr) -> bool {
             any = true;
         }
         match e {
-            CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
+            CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
+            | CoreExpr::SetGlobal { body, .. } => work.push(body),
             CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { id, cont, body, .. } => {
                 if never.contains(id) {
@@ -1294,6 +1309,7 @@ fn take_unread(e: &mut CoreExpr) -> bool {
                 work.extend(default.as_deref_mut());
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}
@@ -1324,6 +1340,13 @@ fn all_read(e: &CoreExpr) -> (Live, BTreeSet<JoinId>) {
                 rhs.for_each_operand(|l| {
                     read.insert(l);
                 });
+                work.push(body);
+            }
+            CoreExpr::LetParts {
+                callee, args, body, ..
+            } => {
+                read.extend(callee.local());
+                read.extend(args);
                 work.push(body);
             }
             CoreExpr::SetGlobal { value, body, .. } => {
@@ -1357,6 +1380,7 @@ fn all_read(e: &CoreExpr) -> (Live, BTreeSet<JoinId>) {
             CoreExpr::Ret(value) => {
                 read.insert(*value);
             }
+            CoreExpr::RetParts(values) => read.extend(values),
             CoreExpr::TailCall { callee, args } => {
                 read.extend(callee.local());
                 read.extend(args);
@@ -1402,7 +1426,9 @@ fn runs(e: &CoreExpr) -> Runs {
             e = body;
         }
         match e {
-            CoreExpr::SetGlobal { body, .. } | CoreExpr::Let { body, .. } => work.push(body),
+            CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::LetParts { body, .. }
+            | CoreExpr::Let { body, .. } => work.push(body),
             CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
             CoreExpr::If {
@@ -1416,6 +1442,7 @@ fn runs(e: &CoreExpr) -> Runs {
                 work.extend(default.as_deref());
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}
@@ -1453,7 +1480,9 @@ fn opens_stand_where_they_read(e: &Expr, runs: &Runs) -> bool {
                 over.extend(runs.in_front.get(&bind.id));
                 work.push(body);
             }
-            CoreExpr::SetGlobal { body, .. } | CoreExpr::Drop { body, .. } => work.push(body),
+            CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::LetParts { body, .. }
+            | CoreExpr::Drop { body, .. } => work.push(body),
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
             CoreExpr::If {
                 then: a, els: b, ..
@@ -1466,6 +1495,7 @@ fn opens_stand_where_they_read(e: &Expr, runs: &Runs) -> bool {
                 work.extend(default.as_deref());
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}
@@ -1487,6 +1517,16 @@ fn needed(e: &Expr) -> Option<Live> {
                 rhs.for_each_operand(|l| {
                     named.insert(l);
                 });
+                work.push(body);
+            }
+            CoreExpr::LetParts {
+                binds,
+                callee,
+                args,
+                body,
+            } => {
+                bound.extend(binds.iter().map(|b| b.id));
+                named.extend(callee.operand().iter().chain(args).map(|x| x.local));
                 work.push(body);
             }
             CoreExpr::SetGlobal { value, body, .. } => {
@@ -1543,6 +1583,7 @@ fn needed(e: &Expr) -> Option<Live> {
             CoreExpr::Ret(value) => {
                 named.insert(value.local);
             }
+            CoreExpr::RetParts(values) => named.extend(values.iter().map(|x| x.local)),
             CoreExpr::TailCall { callee, args } => {
                 named.extend(callee.operand().iter().chain(args).map(|x| x.local));
             }

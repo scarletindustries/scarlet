@@ -18,11 +18,12 @@
 //! If a count is wrong all the same, the instruction that takes or gives up
 //! a reference to a cell already freed stops the run with `Broken::DeadCell`.
 
-use scarlet_ir::core_ir::{GlobalSlot, MAX_PARAMS};
+use scarlet_ir::core_ir::{GlobalSlot, MAX_PARAMS, MAX_PARTS};
 
 use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
 use crate::bigint;
 use crate::binary;
+use crate::code::CallArg;
 use crate::code::{
     AnyDst, AnyHit, Arg, AssignList, BitsOp, CallArgs, CallList, Checked, Code, CountedCode, Dead,
     Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeAnyHit,
@@ -31,7 +32,9 @@ use crate::code::{
 use crate::counts::Counts;
 use crate::eq;
 use crate::float;
-use crate::frame::{self, CLOSURE, FIRST, Given, Link, POISONS, RESULT, WINDOW, Window, window};
+use crate::frame::{
+    self, CLOSURE, FIRST, Given, LINK, Link, POISONS, RESULT, WINDOW, Window, window,
+};
 use crate::heap::{Cell, Ctor, DeadCell, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape};
 use crate::host::Host;
 use crate::int;
@@ -226,9 +229,10 @@ enum Pause {
     /// a callee that starts `own` registers above it. It has done nothing yet,
     /// so it can run again.
     NeedStack { after: At, own: Room },
-    /// The instruction in front of `after` moves a value to a slot of its frame, which is `own`
-    /// long, or from one. The loop does neither.
-    AtSlot { after: At, own: Room },
+    /// The instruction in front of `after` is one that the loop leaves to the machine: one that
+    /// moves a value to a slot of its frame, which is `own` long, or from one, or one that calls
+    /// or returns from a function that gives back parts.
+    Aside { after: At, own: Room },
 }
 
 /// What [`Machine::grow`] did to the stack.
@@ -370,11 +374,26 @@ impl<'c, 'h> Machine<'c, 'h> {
                         base: after.base,
                     };
                 }
-                Pause::AtSlot { after, own } => {
-                    let next = self.move_slots(after, own);
+                Pause::Aside { after, own } => {
+                    let next = self.aside(after, own);
                     at = next.map_err(|halted| self.stopped(halted))?;
                 }
             }
+        }
+    }
+
+    /// Do the instruction in front of `after`, in a frame of `own`, that the loop left. Gives where
+    /// the run goes on.
+    fn aside(&mut self, after: At, own: Room) -> Result<At, Halted> {
+        let ins = self.rest.code.ins.get(after.pc.wrapping_sub(1));
+        if let Some(Ins::CallPartsWide { .. }) = ins {
+            let grown = self.grow(after.base.wrapping_add(own.below()));
+            grown.map_err(|stop| Halted::at(after, stop))?;
+        }
+        let (stack, rest) = (self.stack.as_mut_slice(), &mut self.rest);
+        match parts_aside(stack, rest, after, own) {
+            Some(next) => next,
+            None => self.move_slots(after, own),
         }
     }
 
@@ -1695,8 +1714,45 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             Ins::JumpUnlessFloatGeK { a, k, ref to } => {
                 jump!(win, rest, pc, to, float_holds_k(a, k), Order::Ge);
             }
-            // `Machine::move_slots` does these.
-            Ins::Spill { own, .. } | Ins::Unspill { own, .. } => return slot(pc, base, own),
+            // `Machine::aside` does these.
+            Ins::Spill { own, .. } | Ins::Unspill { own, .. } | Ins::CallPartsWide { own, .. } => {
+                return aside(pc, base, own);
+            }
+            Ins::RetPartsWide { .. } => return aside(pc, base, Room::WHOLE),
+            // The return finds where each part goes in the call, so the link names no register.
+            Ins::CallParts {
+                own, ref to, args, ..
+            } => {
+                let up = room!(own);
+                pass_each(stack, rest, base, up, args)?;
+                open!(up, own, Dst(LINK));
+                pc = to.index();
+            }
+            // The caller's registers are below the frame that ends, so each part goes straight
+            // down.
+            Ins::RetParts { ref srcs, ref gone } => {
+                leave!(gone);
+                let link = win.link();
+                let from = base;
+                base = base.wrapping_sub(link.below());
+                pc = link.pc();
+                let parts = ins.get(pc.wrapping_sub(1));
+                let Some(Ins::CallParts { dsts, .. }) = parts else {
+                    return Err(BadProgram::from(Broken::Results).into());
+                };
+                let (srcs, dsts) = (srcs.regs(), dsts.dsts());
+                if dsts.len() != srcs.len() {
+                    return Err(BadProgram::from(Broken::Results).into());
+                }
+                for (src, dst) in srcs.iter().zip(dsts) {
+                    let v = frame::take_from(stack, from, Taken(*src)).ok_or_else(lost_window)?;
+                    match dst.dst() {
+                        Some(dst) => frame::put_in(stack, base, *dst, v).ok_or_else(lost_window)?,
+                        None => let_go_part(&mut rest.heap, v)?,
+                    }
+                }
+                win = window(stack, base).ok_or_else(lost_window)?;
+            }
             // The frame is ending, so the result's register gives its
             // reference up instead of sharing it.
             Ins::RetClosure { src, ref gone } => {
@@ -1720,6 +1776,128 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             }
         }
     }
+}
+
+/// Do the wide call or return of parts in front of `after`, in a frame of `own`, that the loop
+/// left, where the stack has room for a callee. `None` when it is neither.
+fn parts_aside(
+    stack: &mut [Value],
+    rest: &mut Rest<'_, '_>,
+    after: At,
+    own: Room,
+) -> Option<Result<At, Halted>> {
+    let ins = rest.code.ins.get(after.pc.wrapping_sub(1))?;
+    if let Ins::CallPartsWide { to, args, .. } = *ins {
+        let up = after.base.wrapping_add(own.below());
+        let link = Link::new(after.pc, own, Dst(LINK));
+        let called = call_parts(stack, rest, after.base, up, link, args);
+        let next = At {
+            pc: to.index(),
+            base: up,
+        };
+        return Some(called.map(|()| next).map_err(Halted::from));
+    }
+    if let Ins::RetPartsWide { srcs, gone } = *ins {
+        let srcs = srcs.regs(rest.lists());
+        return Some(give_back(stack, rest, after.base, srcs, gone));
+    }
+    None
+}
+
+/// Start the frame at `up`, which returns where `link` says, with what `args` pass from the frame
+/// at `base`. The return finds where each part goes in the call, so the link names no register.
+fn call_parts(
+    stack: &mut [Value],
+    rest: &mut Rest<'_, '_>,
+    base: u32,
+    up: u32,
+    link: Link,
+    args: CallList,
+) -> Result<(), BadProgram> {
+    let mut values = UNSET;
+    let win = window(stack, base).ok_or_else(lost_window)?;
+    match pass_listed(win, rest, args.args(rest.lists()), &mut values)? {
+        Some(values) => {
+            let mut win = window(stack, up).ok_or_else(lost_window)?;
+            win.start(link);
+            win.receive(values);
+        }
+        None => {
+            pass_each(stack, rest, base, up, args)?;
+            window(stack, up).ok_or_else(lost_window)?.start(link);
+        }
+    }
+    Ok(())
+}
+
+/// End the frame at `base`, which gives back the parts in `srcs` and gives up the registers in
+/// `gone`. Each part goes where the [`Ins::CallPartsWide`] in front of the instruction that the
+/// frame returns to says, and one that has no register there is given up. Gives where the run goes
+/// on.
+fn give_back(
+    stack: &mut [Value],
+    rest: &mut Rest<'_, '_>,
+    base: u32,
+    srcs: &[Reg],
+    gone: Gone,
+) -> Result<At, Halted> {
+    if srcs.len() > MAX_PARTS {
+        return Err(BadProgram::from(Broken::Results).into());
+    }
+    let mut win = window(stack, base).ok_or_else(lost_window)?;
+    win.leave(&mut rest.heap, gone)?;
+    let mut values = [Value::UNSET; MAX_PARTS];
+    for (v, src) in values.iter_mut().zip(srcs) {
+        *v = win.take(Taken(*src));
+    }
+    let link = win.link();
+    let base = base.wrapping_sub(link.below());
+    let pc = link.pc();
+    let lists = rest.lists();
+    let call = rest.code.ins.get(pc.wrapping_sub(1));
+    let Some(Ins::CallPartsWide { dsts, .. }) = call else {
+        return Err(BadProgram::from(Broken::Results).into());
+    };
+    let dsts = dsts.dsts(lists);
+    if srcs.len() != dsts.len() {
+        return Err(BadProgram::from(Broken::Results).into());
+    }
+    let mut win = window(stack, base).ok_or_else(lost_window)?;
+    for (dst, v) in dsts.iter().zip(values) {
+        match dst.dst() {
+            Some(dst) => win.put(*dst, v),
+            None => let_go_part(&mut rest.heap, v)?,
+        }
+    }
+    Ok(At { pc, base })
+}
+
+/// Give up a part that a call takes back and nothing reads.
+#[cold]
+#[inline(never)]
+fn let_go_part(heap: &mut Heap, v: Value) -> Result<(), DeadCell> {
+    match v.as_cell() {
+        Some(cell) => unless(heap.release_apart(cell).is_err()),
+        None => Ok(()),
+    }
+}
+
+/// Put what `args` pass at the start of `values`, and give that much of it, when there is room
+/// there.
+#[inline(always)]
+fn pass_listed<'v, const N: usize>(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    args: &[CallArg<Reg>],
+    values: &'v mut [Value; N],
+) -> Result<Option<&'v [Value]>, DeadCell> {
+    if args.len() > N {
+        return Ok(None);
+    }
+    for (slot, a) in values.iter_mut().zip(args) {
+        *slot = win.pass_to(&mut rest.heap, *a)?;
+    }
+    Ok(values.get(..args.len()))
 }
 
 /// What a return gives up behind the first.
@@ -1852,8 +2030,8 @@ fn rewrite_up_to<const N: usize>(
 /// have any, so the loop keeps nothing ready for it.
 #[cold]
 #[inline(never)]
-fn slot(pc: usize, base: u32, own: Room) -> Result<Pause, Halted> {
-    Ok(Pause::AtSlot {
+fn aside(pc: usize, base: u32, own: Room) -> Result<Pause, Halted> {
+    Ok(Pause::Aside {
         after: At { pc, base },
         own,
     })

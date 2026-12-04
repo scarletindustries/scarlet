@@ -22,7 +22,7 @@ use scarlet_ir::core_ir::{
 };
 use scarlet_ir::rty::{RTy, Repr, ResolvedPool};
 
-use super::{Atom, CoreExpr, CoreFn};
+use super::{Atom, Callee, CoreExpr, CoreFn};
 
 /// `f` with every literal of more than one piece made in pieces, or `None`
 /// when it has none. `pool` is what its types are of.
@@ -42,6 +42,7 @@ pub(super) fn in_pieces(f: &CoreFn, pool: &ResolvedPool, piece: usize) -> Option
         params: f.params.clone(),
         body,
         ret_ty: f.ret_ty,
+        results: f.results.clone(),
     })
 }
 
@@ -152,6 +153,17 @@ impl Locals {
                     self.atom(rhs);
                     todo.push(body);
                 }
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
+                    body,
+                } => {
+                    binds.iter().for_each(|b| self.bind(b));
+                    let all = callee.operand().into_iter().chain(args.iter().copied());
+                    all.for_each(|x| self.read(x.local));
+                    todo.push(body);
+                }
                 CoreExpr::SetGlobal { value, body, .. } => {
                     self.read(value.local);
                     todo.push(body);
@@ -199,6 +211,7 @@ impl Locals {
                     todo.extend([&**then, &**els]);
                 }
                 CoreExpr::Ret(value) => self.read(value.local),
+                CoreExpr::RetParts(values) => values.iter().for_each(|x| self.read(x.local)),
                 CoreExpr::TailCall { callee, args } => {
                     let all = callee.operand().into_iter().chain(args.iter().copied());
                     all.for_each(|x| self.read(x.local));
@@ -212,6 +225,7 @@ impl Locals {
 /// One node of a spine.
 enum Step {
     Let(CoreBind, Atom),
+    LetParts(Vec<CoreBind>, Callee, Vec<Use>),
     SetGlobal(GlobalSlot, Use),
     Join(JoinId, Vec<CoreBind>, CoreExpr),
     Drop(Vec<LocalId>),
@@ -226,6 +240,12 @@ impl Step {
             Step::Let(bind, rhs) => CoreExpr::Let {
                 bind,
                 rhs,
+                body: rest,
+            },
+            Step::LetParts(binds, callee, args) => CoreExpr::LetParts {
+                binds,
+                callee,
+                args,
                 body: rest,
             },
             Step::SetGlobal(slot, value) => CoreExpr::SetGlobal {
@@ -258,6 +278,7 @@ impl Step {
     fn binds(&self) -> Vec<LocalId> {
         match self {
             Step::Let(bind, _) => vec![bind.id],
+            Step::LetParts(binds, ..) => binds.iter().map(|b| b.id).collect(),
             Step::Join(_, params, _) => params.iter().map(|b| b.id).collect(),
             Step::Open(_, _, fields) => fields.iter().map(|(_, b)| b.id).collect(),
             Step::SetGlobal(..) | Step::Drop(_) => Vec::new(),
@@ -308,6 +329,12 @@ impl Cut<'_> {
             let parts = matches!(e, CoreExpr::Join { id, .. } if !self.reached.contains(id));
             let (step, rest) = match e {
                 CoreExpr::Let { bind, rhs, body } => (Step::Let(*bind, rhs.clone()), body),
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
+                    body,
+                } => (Step::LetParts(binds.clone(), *callee, args.clone()), body),
                 CoreExpr::SetGlobal { slot, value, body } => (Step::SetGlobal(*slot, *value), body),
                 CoreExpr::Join {
                     id,
@@ -362,6 +389,7 @@ impl Cut<'_> {
                     };
                 }
                 CoreExpr::Ret(_)
+                | CoreExpr::RetParts(_)
                 | CoreExpr::TailCall { .. }
                 | CoreExpr::Jump { .. }
                 | CoreExpr::NoArm => break e.clone(),

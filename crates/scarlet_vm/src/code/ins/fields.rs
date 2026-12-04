@@ -1024,6 +1024,41 @@ macro_rules! several {
 several! {
     /// Registers the instruction only looks at.
     Looks LookList Role::Look;
+    /// Registers taken from, in order.
+    Takens TakenList Role::Take;
+}
+
+/// The registers that up to `N` parts go to, in order, each of which may be none
+/// ([`Ins::CallParts`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Parts<R, const N: usize>(Few<MaybeDst<R>, N>);
+
+impl<R: Names, const N: usize> Parts<R, N> {
+    /// `of`, or `None` when there is no room for it here.
+    pub(crate) fn new(of: &[MaybeDst<R>]) -> Option<Self> {
+        Few::new(of, MaybeDst::new(None)).map(Parts)
+    }
+}
+
+impl<R, const N: usize> Parts<R, N> {
+    #[inline(always)]
+    pub(crate) fn dsts(&self) -> &[MaybeDst<R>] {
+        self.0.regs()
+    }
+}
+
+impl<R: Names, const N: usize> Part<R> for Parts<R, N> {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        self.dsts().iter().for_each(|dst| dst.operands(lists, f));
+    }
+}
+
+impl<T: Names, const N: usize> Place<T> for Parts<VReg, N> {
+    type Placed = Parts<T, N>;
+    fn place(self, at: &impl Places<T>) -> Result<Parts<T, N>, Unplaced> {
+        let placed = self.0.placed(MaybeDst::new(None), |dst| dst.place(at))?;
+        Ok(Parts(placed))
+    }
 }
 
 /// Up to `N` [`Arg`]s, held in the instruction.

@@ -17,6 +17,7 @@ pub struct CoreFn<S: Stage> {
     pub params: Vec<CoreBind>,
     pub body: CoreExpr<S>,
     pub ret_ty: RTy,
+    pub results: Results,             // One, or Parts(types) for a worker
 }
 
 pub struct CoreBind {
@@ -33,6 +34,7 @@ pub enum Pass { Lend, Give, Copy, Part }
 
 pub enum CoreExpr<S: Stage> {
     Let { bind: CoreBind, rhs: Atom<S>, body: Box<Self> },
+    LetParts { binds: Vec<CoreBind>, callee: Callee<S>, args: Vec<S::Use>, body: Box<Self> },
     SetGlobal { slot: GlobalSlot, value: S::Use, body: Box<Self> },
     Join { id: JoinId, params: Vec<CoreBind>, cont: Box<Self>, body: Box<Self> },
     Drop { rc: S::Rc, locals: Vec<LocalId>, body: Box<Self> },
@@ -43,6 +45,7 @@ pub enum CoreExpr<S: Stage> {
     Probe { op: ProbeOp, args: Vec<S::Use>, binds: Vec<Option<CoreBind>>,
             hit: Box<Self>, miss: Box<Self> },
     Ret(S::Use),
+    RetParts(Vec<S::Use>),
     TailCall { callee: Callee<S>, args: Vec<S::Use> },
     Jump { to: JoinId, args: Vec<S::Use> },
     NoArm,
@@ -133,7 +136,7 @@ probe ArrayUncons(%0)
 
 `CoreExpr::always_reached` gives the joins that every way through their body comes to. A value's join is one, unless a branch stops the run everywhere. What comes before such a join can be moved past it, and what is live after it is live all through its body.
 
-The end of a spine is a `Ret` of a local, a `TailCall`, a `Jump` or a branch, so a constructor in tail position is a `Let` like any other. `SetGlobal` puts a value in a module-level slot, only in a toplevel and once for each slot. The slot has a reference of its own. Each local is bound in one place and each join declared in one.
+The end of a spine is a `Ret` of a local, a `RetParts`, a `TailCall`, a `Jump` or a branch, so a constructor in tail position is a `Let` like any other. `SetGlobal` puts a value in a module-level slot, only in a toplevel and once for each slot. The slot has a reference of its own. Each local is bound in one place and each join declared in one.
 
 Every operand names a local, every intermediate value is bound by a `Let`, and every bind has a type. A type is an `RTy`, an index into `Program::pool`, and `ResolvedPool::repr` says whether its values can be heap cells (`Repr`): a Float and a type whose constructors have no fields are a `Word`, and every other type is `Counted`. The compiler gives each named type its `Repr` when it gives it a `TypeId`, so no type in the pool is without one. A function's name travels next to it on `LoweredFn`, not on `CoreFn`.
 
@@ -145,11 +148,18 @@ The plan also gave each bind a `region` (frame, process or immortal) for mode in
 2. **`immediates::rewrite`** turns the prelude's `True`, `False` and `Nil` constructors into `Atom::Bool` and `Atom::Nil`, and a `match` on a Bool into an `If`. This pass wasn't in the plan.
 3. **`simplify`** (`crates/scarlet_lower/src/simplify.rs`) takes out of one function what it need not do ("Simplifying" below), puts other functions in the places of calls of them ("Inlining" below), and makes a copy of a function that calls itself for a lambda that it is handed ("Clones" below). Every function is lowered before the first is simplified.
 4. **`tail_args::schedule`** computes the arguments of each tail call in the order that lets each take the place of the parameter it replaces. It moves only constants and Int and Float operations. This pass wasn't in the plan.
-5. **`rc::count`** (`crates/scarlet_lower/src/rc.rs`) states every count, and turns a raw body into a counted one ("Counts" below). It is what is left of Perceus, which the plan had here under that name.
-6. **`verify`** (`crates/scarlet_ir/src/core_ir/verify.rs`) checks the counts of the whole program where it is loaded, whoever made it, and the VM takes nothing else ("Counts" below).
-7. **The VM** loads the result and turns each function into register instructions once, when the program loads. The plan had an `emit` step to stack bytecode here instead.
+5. **`unbox`** (`crates/scarlet_lower/src/unbox.rs`) gives some functions that build a tuple a worker ("Parts" below). This pass wasn't in the plan.
+6. **`rc::count`** (`crates/scarlet_lower/src/rc.rs`) states every count, and turns a raw body into a counted one ("Counts" below). It is what is left of Perceus, which the plan had here under that name.
+7. **`verify`** (`crates/scarlet_ir/src/core_ir/verify.rs`) checks the counts of the whole program where it is loaded, whoever made it, and the VM takes nothing else ("Counts" below).
+8. **The VM** loads the result and turns each function into register instructions once, when the program loads. The plan had an `emit` step to stack bytecode here instead.
 
 Later passes can slot in between `lower` and the backend: mode inference to set regions, and so on.
+
+## Parts
+
+A function gives back one value (`Results::One`) or the parts of a tuple by themselves (`Results::Parts`, of two to `MAX_PARTS`, which is eight). One of the second kind is a worker. `unbox` makes one for a function whose every way out returns a tuple that it builds, returns what a call of a function with a worker gives, or goes on as itself or as another such function, and that reads no closure. A tuple that it returns is read by nothing else there but reads of its parts, or a caller that keeps the tuple whole would build it again. It makes it only where some call takes the tuple apart, that is where nothing reads what the call gave but reads of its fields, or where the worker of another goes on as it, and only when the caller holds each part as the same kind (`Repr`) as the worker does. The worker is a copy of the function's body with each such return a `RetParts` of the tuple's parts, each call whose value is returned a `LetParts` of the other's worker, and each tail call going to the other's worker. The function keeps its index and its own body, so a closure, a call through a value, a call that keeps the tuple whole and a tail call from a function with no worker cost what they did. A call that takes the tuple apart, in any body, is a `LetParts` of the worker, and each read of a field of the tuple is the part. In a worker a call of itself is `LetParts` with `Callee::Self_`; in the function's own body it names the worker.
+
+A `LetParts` binds each part as the frame's own, as a `Let` of a call binds its value, and a `RetParts` keeps each of its operands, as a `Ret` keeps its one. The checker refuses a call that takes back other values than its callee gives, as one value or as so many parts of each `Repr`, a return of other values than the function gives, a tail call between functions that give back different things, a closure of a worker, parts whose kinds (`Repr`) and number are not those of the function's `ret_ty`, and a `RetParts` operand of another kind than its part.
 
 ## Counts
 

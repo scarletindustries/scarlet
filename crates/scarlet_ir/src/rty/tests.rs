@@ -1,15 +1,9 @@
 use super::*;
 
 impl ResolvedPool {
-    fn tuple_elems(&self, t: RTy) -> Result<&[RTy], ForeignRTy> {
-        match self.node(t)? {
-            ResolvedNode::Tuple { elems } => self.children(t, elems),
-            ResolvedNode::Bound(_) | ResolvedNode::Con { .. } | ResolvedNode::Fun { .. } => Ok(&[]),
-        }
-    }
-
     fn tuple_elem(&self, t: RTy, i: usize) -> Result<Option<RTy>, ForeignRTy> {
-        Ok(self.tuple_elems(t)?.get(i).copied())
+        let elems = self.tuple_elems(t)?.unwrap_or_default();
+        Ok(elems.get(i).copied())
     }
 }
 
@@ -81,8 +75,9 @@ fn children_slices_do_not_alias() {
     let str_ = p.mk_con(TypeId(3), Repr::Counted, &[]).unwrap();
     let a = p.mk_tuple(&[int, str_]).unwrap();
     let b = p.mk_tuple(&[str_, int]).unwrap();
-    assert_eq!(p.tuple_elems(a).unwrap(), &[int, str_]);
-    assert_eq!(p.tuple_elems(b).unwrap(), &[str_, int]);
+    assert_eq!(p.tuple_elems(a).unwrap(), Some(&[int, str_][..]));
+    assert_eq!(p.tuple_elems(b).unwrap(), Some(&[str_, int][..]));
+    assert_eq!(p.tuple_elems(int).unwrap(), None);
     assert_eq!(p.tuple_elem(a, 1).unwrap(), Some(str_));
     assert_eq!(p.tuple_elem(a, 2).unwrap(), None);
     assert!(matches!(p.node(a).unwrap(), ResolvedNode::Tuple { elems } if elems.len == 2));

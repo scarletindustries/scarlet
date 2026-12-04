@@ -22,6 +22,15 @@ fn each_stated(e: &mut CoreExpr<Counted>, f: &mut impl FnMut(Stated<'_>)) {
                 });
                 work.push(body);
             }
+            CoreExpr::LetParts {
+                callee, args, body, ..
+            } => {
+                if let Callee::Local(x) = callee {
+                    f(Stated::Use(x));
+                }
+                args.iter_mut().for_each(|x| f(Stated::Use(x)));
+                work.push(body);
+            }
             CoreExpr::SetGlobal { value, body, .. } => {
                 f(Stated::Use(value));
                 work.push(body);
@@ -53,6 +62,7 @@ fn each_stated(e: &mut CoreExpr<Counted>, f: &mut impl FnMut(Stated<'_>)) {
             }
             CoreExpr::NoArm => {}
             CoreExpr::Ret(x) => f(Stated::Use(x)),
+            CoreExpr::RetParts(xs) => xs.iter_mut().for_each(|x| f(Stated::Use(x))),
             CoreExpr::TailCall { callee, args } => {
                 let mut one = |x: &mut Use| f(Stated::Use(x));
                 if let Callee::Local(x) = callee {

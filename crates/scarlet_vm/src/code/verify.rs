@@ -27,6 +27,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use scarlet_ir::core_ir::MAX_PARTS;
 use scarlet_ir::tivec::Idx;
 
 use super::alloc::param;
@@ -106,6 +107,7 @@ impl fmt::Display for Unchecked {
             Wrong::Closure => f.write_str("needs the closure that its frame runs as"),
             Wrong::Callee => f.write_str("calls what cannot be called by name"),
             Wrong::Arity => f.write_str("passes the wrong number of arguments"),
+            Wrong::Results => f.write_str("gives or takes back other values than the other end"),
             Wrong::Frame => f.write_str("has the size of another frame"),
             Wrong::Target => f.write_str("goes on where its function has no instruction"),
             Wrong::Loop => f.write_str("is come to only from itself"),
@@ -151,6 +153,9 @@ pub(crate) enum Wrong {
     Callee,
     /// It passes as many arguments as the callee does not take.
     Arity,
+    /// It takes back other values than its callee gives, or gives back other values than its
+    /// function does: one, or the parts of a tuple and as many.
+    Results,
     /// It has a frame's size that is not its own.
     Frame,
     /// It goes on where there is no instruction of the function.
@@ -636,6 +641,7 @@ impl Function<'_> {
             state.no_cell(r);
         }
         self.frame(at, ins)?;
+        self.results(at, ins)?;
         self.calls(at, ins, state, room, maps)?;
         self.writes(at, ins, state, room)?;
         if ins.leaves_frame() {
@@ -696,7 +702,7 @@ impl Function<'_> {
             func = value.as_func();
         }
         let made = func.and_then(|func| self.named.get(func.index()));
-        match made.is_some_and(|made| !made.body.lent.none()) {
+        match made.is_some_and(|made| !made.body.lent.none() || made.entry.results != 1) {
             true => Err((at, Wrong::Callee)),
             false => Ok(()),
         }
@@ -772,6 +778,29 @@ impl Function<'_> {
         Ok(())
     }
 
+    /// Whether what `ins` gives back is what the function does. A function value gives one.
+    fn results(&self, at: usize, ins: &Ins<Reg>) -> Result<(), Found> {
+        let own = self.made.entry.results;
+        let gives_one = matches!(
+            ins,
+            Ins::Ret { .. }
+                | Ins::RetClosure { .. }
+                | Ins::TailCallValue { .. }
+                | Ins::TailCallValueWide { .. }
+        );
+        let fits = if let Ins::RetParts { srcs, .. } = *ins {
+            parts(srcs.regs().len()) == Some(own)
+        } else if let Ins::RetPartsWide { srcs, .. } = *ins {
+            parts(srcs.regs(&self.code.lists).len()) == Some(own)
+        } else {
+            !gives_one || own == 1
+        };
+        match fits {
+            true => Ok(()),
+            false => Err((at, Wrong::Results)),
+        }
+    }
+
     /// Whether the size that `ins` has of the frame is its size.
     fn frame(&self, at: usize, ins: &Ins<Reg>) -> Result<(), Found> {
         let own = self.made.entry.own;
@@ -816,12 +845,26 @@ impl Function<'_> {
             Some(Calls::Named(to)) => self.named(to),
             Some(Calls::Enters(to)) => {
                 let to = self.named(to).ok_or((at, Wrong::Callee))?;
+                if to.entry.results != self.made.entry.results {
+                    return Err((at, Wrong::Results));
+                }
                 let left = self.passes(at, state, &to)?;
                 return self.none_left(at, left, state);
             }
             None => return Ok(()),
         };
         let to = to.ok_or((at, Wrong::Callee))?;
+        // Any other call takes back one.
+        let takes = if let Ins::CallParts { dsts, .. } = *ins {
+            parts(dsts.dsts().len())
+        } else if let Ins::CallPartsWide { dsts, .. } = *ins {
+            parts(dsts.dsts(&self.code.lists).len())
+        } else {
+            Some(1)
+        };
+        if takes != Some(to.entry.results) {
+            return Err((at, Wrong::Results));
+        }
         if room.passed.len() != to.entry.params {
             return Err((at, Wrong::Arity));
         }
@@ -941,6 +984,11 @@ impl Function<'_> {
             });
         }
     }
+}
+
+/// How many parts `n` values are: none for fewer than two or more than [`MAX_PARTS`].
+fn parts(n: usize) -> Option<usize> {
+    (2..=MAX_PARTS).contains(&n).then_some(n)
 }
 
 /// Bring `state` to instruction `to`.

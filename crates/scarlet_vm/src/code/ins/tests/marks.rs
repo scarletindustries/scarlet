@@ -28,6 +28,8 @@ unmarked! {
     [R: Names, const N: usize] R => Joins<R, N>, [R: Names, const N: usize] R => Hits<R, N>,
     [R: Names] R => MaybeHit<R>, [R: Names] R => DstList, [R: Names] R => DeadList,
     [R: Names] R => LookList, [R: Names] R => HitList, [R: Names] R => PlaceList,
+    [R: Names, const N: usize] R => Parts<R, N>, [R: Names, const N: usize] R => Takens<R, N>,
+    [R: Names] R => TakenList,
     [R: Names] R => Table, [R: Names] R => IntTable,
     [] VReg => Label, [] VReg => Callee, [] VReg => OwnEntry, [] VReg => OwnRoom,
     [] VReg => RetGives, [] VReg => TailGives,

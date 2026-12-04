@@ -69,6 +69,20 @@ fn spans(f: &CoreFn, mut named: impl FnMut(FuncIdx, usize)) -> Spans {
                 }
                 work.push(body);
             }
+            CoreExpr::LetParts {
+                binds,
+                callee,
+                args,
+                body,
+            } => {
+                callee.local().into_iter().for_each(|f| spans.read(f));
+                args.iter().for_each(|l| spans.read(*l));
+                binds.iter().for_each(|b| spans.bind(b.id));
+                if let Callee::Known(f) = callee {
+                    named(*f, spans.at);
+                }
+                work.push(body);
+            }
             CoreExpr::SetGlobal { value, body, .. } => {
                 spans.read(*value);
                 work.push(body);
@@ -107,6 +121,7 @@ fn spans(f: &CoreFn, mut named: impl FnMut(FuncIdx, usize)) -> Spans {
             }
             CoreExpr::NoArm => {}
             CoreExpr::Ret(value) => spans.read(*value),
+            CoreExpr::RetParts(values) => values.iter().for_each(|l| spans.read(*l)),
             CoreExpr::TailCall { callee, args } => {
                 callee.local().into_iter().for_each(|f| spans.read(f));
                 args.iter().for_each(|l| spans.read(*l));

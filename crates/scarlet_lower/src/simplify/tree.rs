@@ -133,6 +133,9 @@ impl Block {
                     apart.boxes.open(cont)
                 }
                 CoreExpr::Ret(value) => break End::Ret(value),
+                CoreExpr::LetParts { .. } | CoreExpr::RetParts(_) => {
+                    return Err(InternalLinkError::PartsTooSoon.into());
+                }
                 CoreExpr::TailCall { callee, args } => break End::TailCall { callee, args },
                 CoreExpr::Jump { to, args } => {
                     apart.jump(to, args.len())?;

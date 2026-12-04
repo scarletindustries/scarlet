@@ -394,13 +394,13 @@ impl Rewrite {
         let names = Names {
             named,
             detour,
-            list: Cell::new(None),
+            lists: Cell::new([None; 2]),
         };
         let lost = |_| Unfit::Broken(Broken::NoPlace);
         Ok(match step {
             Step::Ins(ins) => {
                 let ins = ins.place(&names).map_err(lost)?;
-                if let Some(list) = names.list.take() {
+                for list in names.lists.take().into_iter().flatten() {
                     names.rename(list, &mut self.draft.lists).map_err(lost)?;
                 }
                 Step::Ins(ins)
@@ -414,7 +414,7 @@ impl Rewrite {
     }
 }
 
-/// A list that an instruction has its operands in. Nothing else has it.
+/// A list that an instruction has operands in. Nothing else has it.
 #[derive(Clone, Copy)]
 enum Listed {
     Regs(u32),
@@ -430,8 +430,8 @@ struct Names<'n> {
     named: &'n [Named],
     /// Where it goes instead of to the first.
     detour: Option<(Label, Label)>,
-    /// The list that it names.
-    list: Cell<Option<Listed>>,
+    /// The lists that it names. A call that gives back parts has two.
+    lists: Cell<[Option<Listed>; 2]>,
 }
 
 impl Names<'_> {
@@ -442,7 +442,10 @@ impl Names<'_> {
     }
 
     fn lists(&self, i: u32, list: Listed) -> Result<u32, Unplaced> {
-        self.list.set(Some(list));
+        let mut all = self.lists.get();
+        let free = all.iter_mut().find(|of| of.is_none());
+        *free.ok_or(Unplaced::NoPlace)? = Some(list);
+        self.lists.set(all);
         Ok(i)
     }
 

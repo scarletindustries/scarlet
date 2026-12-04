@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use scarlet_ir::core_ir::{
-    Atom, CoreBind, CoreExpr, CoreFn, Counted, JoinId, LocalId, PrimOp, Use,
+    Atom, CoreBind, CoreExpr, CoreFn, Counted, JoinId, LocalId, PrimOp, Results, Use,
 };
 use scarlet_ir::rty::{Prim, RTy, Repr, ResolvedPool};
 
@@ -21,6 +21,7 @@ fn each_reached<'e>(e: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
         f(e);
         match e {
             CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::SetGlobal { body, .. }
             | CoreExpr::Drop { body, .. }
             | CoreExpr::Open { body, .. } => work.push(body),
@@ -39,7 +40,10 @@ fn each_reached<'e>(e: &'e Expr, f: &mut impl FnMut(&'e Expr)) {
                 hit: a, miss: b, ..
             } => work.extend([&**a, &**b]),
             CoreExpr::Jump { to, .. } => work.extend(conts.remove(to)),
-            CoreExpr::NoArm | CoreExpr::Ret(_) | CoreExpr::TailCall { .. } => {}
+            CoreExpr::NoArm
+            | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
+            | CoreExpr::TailCall { .. } => {}
         }
     }
 }
@@ -54,6 +58,7 @@ pub(crate) fn types(pool: &ResolvedPool, f: &CoreFn<Counted>) -> Result<(), Stri
     f.params.iter().for_each(|p| walk.bind(p));
     each_reached(&f.body, &mut |e| match e {
         CoreExpr::Let { bind, .. } => walk.bind(bind),
+        CoreExpr::LetParts { binds, .. } => binds.iter().for_each(|b| walk.bind(b)),
         CoreExpr::Join { id, params, .. } => {
             params.iter().for_each(|p| walk.bind(p));
             walk.joins
@@ -67,9 +72,14 @@ pub(crate) fn types(pool: &ResolvedPool, f: &CoreFn<Counted>) -> Result<(), Stri
         | CoreExpr::If { .. }
         | CoreExpr::NoArm
         | CoreExpr::Ret(_)
+        | CoreExpr::RetParts(_)
         | CoreExpr::TailCall { .. }
         | CoreExpr::Jump { .. } => {}
     });
+    let parts = match &f.results {
+        Results::One => Vec::new(),
+        Results::Parts(parts) => parts.clone(),
+    };
     let mut wrong = Ok(());
     each_reached(&f.body, &mut |e| {
         let fits = match e {
@@ -81,8 +91,22 @@ pub(crate) fn types(pool: &ResolvedPool, f: &CoreFn<Counted>) -> Result<(), Stri
                     value.local
                 )),
             },
+            CoreExpr::RetParts(values) if values.len() == parts.len() => {
+                let wrong = values
+                    .iter()
+                    .zip(&parts)
+                    .find(|(x, ty)| !walk.stands_for(x.local, **ty));
+                match wrong {
+                    None => Ok(()),
+                    Some((x, _)) => {
+                        Err(format!("{} is given back and is of another type", x.local))
+                    }
+                }
+            }
+            CoreExpr::RetParts(_) => Err("other parts are given back than there are".to_string()),
             CoreExpr::Jump { to, args } => walk.jump(*to, args),
             CoreExpr::SetGlobal { .. }
+            | CoreExpr::LetParts { .. }
             | CoreExpr::Join { .. }
             | CoreExpr::Drop { .. }
             | CoreExpr::Open { .. }

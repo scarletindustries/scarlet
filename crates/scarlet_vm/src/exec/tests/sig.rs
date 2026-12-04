@@ -805,6 +805,7 @@ fn function(case: &Case, types: &Types, stop: FuncIdx) -> CoreFn<Counted> {
         params,
         body,
         ret_ty: types.var,
+        results: scarlet_ir::core_ir::Results::One,
     }
 }
 
@@ -891,6 +892,7 @@ fn every_operation_does_to_its_operands_what_the_table_says() {
         params: vec![CoreBind::new(LocalId(0), types.var)],
         body: CoreExpr::NoArm,
         ret_ty: types.var,
+        results: scarlet_ir::core_ir::Results::One,
     };
     program
         .fns

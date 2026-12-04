@@ -72,17 +72,30 @@ pub(super) struct Fitted {
     pub(super) name: String,
     /// How many arguments it takes.
     pub(super) params: usize,
+    /// How many values it gives back.
+    pub(super) results: usize,
     pub(super) body: Body,
 }
 
 impl Fitted {
-    pub(super) fn new(name: String, params: usize, body: Body) -> Fitted {
-        Fitted { name, params, body }
+    pub(super) fn new(name: String, params: usize, results: usize, body: Body) -> Fitted {
+        Fitted {
+            name,
+            params,
+            results,
+            body,
+        }
     }
 
     /// A function that stops with `why` when it is called. Its arguments still
     /// arrive in its registers.
-    pub(super) fn bad(name: String, params: usize, lent: Lent, why: WhyId) -> Fitted {
+    pub(super) fn bad(
+        name: String,
+        params: usize,
+        results: usize,
+        lent: Lent,
+        why: WhyId,
+    ) -> Fitted {
         let body = Body {
             ins: vec![Ins::Bad { why }],
             lists: Lists::default(),
@@ -95,7 +108,12 @@ impl Fitted {
             closure: ReadsClosure::Nothing,
             lent,
         };
-        Fitted { name, params, body }
+        Fitted {
+            name,
+            params,
+            results,
+            body,
+        }
     }
 
     /// The stop for a call by name to this function, which needs a closure.
@@ -901,7 +919,11 @@ impl Out {
         mut gone: RegSet,
         closure: ReadsClosure,
     ) -> Result<(), Unfit> {
-        if let Ins::Ret { gone: of, .. } | Ins::RetClosure { gone: of, .. } = ins {
+        if let Ins::Ret { gone: of, .. }
+        | Ins::RetClosure { gone: of, .. }
+        | Ins::RetParts { gone: of, .. }
+        | Ins::RetPartsWide { gone: of, .. } = ins
+        {
             *of = RetGives(Gone::of(&mut gone));
             return self.give_up_all(gone);
         }

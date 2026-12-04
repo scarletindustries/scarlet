@@ -31,8 +31,8 @@ use crate::code::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
     CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit, HitList, Hits,
     How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks, Makes, MaybeAnyHit, MaybeDst,
-    MaybeHit, Near, Newline, On, Over, Pc, PlaceList, Room, Sets, Shared, Slot, Split, Src, Table,
-    Taken, Uncounted, Why, WhyId,
+    MaybeHit, Near, Newline, On, Over, Parts, Pc, PlaceList, Room, Sets, Shared, Slot, Split, Src,
+    Table, Taken, TakenList, Takens, Uncounted, Why, WhyId,
 };
 use crate::frame::{self, FIRST};
 use crate::frozen::{Lit, LitKind};
@@ -501,6 +501,27 @@ impl Show for DeadList {
     fn show(self, line: &mut Line<'_>) {
         let code = line.code;
         self.regs(&code.lists).iter().for_each(|r| line.part(r));
+    }
+}
+
+impl<const N: usize> Show for Parts<Reg, N> {
+    fn show(self, line: &mut Line<'_>) {
+        self.dsts().iter().for_each(|dst| dst.show(line));
+    }
+}
+
+impl<const N: usize> Show for Takens<Reg, N> {
+    fn show(self, line: &mut Line<'_>) {
+        self.regs().iter().for_each(|r| Taken(*r).show(line));
+    }
+}
+
+impl Show for TakenList {
+    fn show(self, line: &mut Line<'_>) {
+        let code = line.code;
+        self.regs(&code.lists)
+            .iter()
+            .for_each(|r| Taken(*r).show(line));
     }
 }
 

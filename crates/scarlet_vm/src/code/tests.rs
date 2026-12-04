@@ -124,12 +124,12 @@ pub(super) fn spilled(
         let ints = Ints::of(f);
         let body = fit_core(source, &f.core, this, ints, f.lent(), narrow, &mut tables);
         let name = format!("{}.{}", f.module, f.name);
-        let params = f.core.params.len();
+        let (params, results) = (f.core.params.len(), f.core.results.count());
         match body {
-            Ok(body) => Fitted::new(name, params, body),
+            Ok(body) => Fitted::new(name, params, results, body),
             Err(Unfit::Missing(what)) => {
                 let why = tables.why(Why::Missing(what)).expect("room for one more");
-                Fitted::bad(name, params, f.lent(), why)
+                Fitted::bad(name, params, results, f.lent(), why)
             }
             Err(why) => panic!("{name}: {why:?}"),
         }

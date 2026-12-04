@@ -108,6 +108,28 @@ pub(crate) fn unspill(
     Some(())
 }
 
+/// Take what `src` of the frame at `base` holds, for a frame below it. `None` when the stack does
+/// not reach that far.
+#[inline(always)]
+pub(crate) fn take_from(stack: &mut [Value], base: u32, src: Taken<Reg>) -> Option<Value> {
+    let at = (base as usize).checked_add(usize::from(src.0.0))?;
+    let held = stack.get_mut(at)?;
+    let v = *held;
+    if POISONS && v.as_cell().is_some() {
+        *held = Value::POISON;
+    }
+    Some(v)
+}
+
+/// Put `v` in `dst` of the frame at `base`, as [`Window::put`] does. `None` when the stack does
+/// not reach that far.
+#[inline(always)]
+pub(crate) fn put_in(stack: &mut [Value], base: u32, dst: Dst<Reg>, v: Value) -> Option<()> {
+    let at = (base as usize).checked_add(usize::from(dst.0.0))?;
+    *stack.get_mut(at)? = v;
+    Some(())
+}
+
 /// Where the result of a frame that nothing called goes.
 pub(crate) const RESULT: Reg = FIRST;
 

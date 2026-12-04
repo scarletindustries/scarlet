@@ -4,7 +4,8 @@
 //! turns each module's typed tree into typed IR, `lower` turns typed IR into
 //! Core IR, with what `matching` makes of each `match`, `immediates` turns `Bool`
 //! and `Nil` constructors into plain values, `simplify` takes out what need not be done,
-//! `tail_args` puts the arguments of tail calls in order, and `rc` states every count.
+//! `tail_args` puts the arguments of tail calls in order, `unbox` has a function that builds a tuple
+//! give back its parts by themselves, and `rc` states every count.
 //!
 //! Core IR is the typed ANF between typed IR and a backend. ANF (A-normal
 //! form) gives every intermediate value a name, so each operation only takes
@@ -44,6 +45,7 @@ mod spine;
 mod tail_args;
 mod translate;
 pub mod typed_ir;
+mod unbox;
 mod update;
 
 pub use scarlet_ir::core_ir::*;

@@ -246,7 +246,10 @@ pub(in super::super) fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result
         let mut jumping = Vec::new();
         // What a frame's end gives up has no number here, but a register.
         let gone: Vec<Reg> = match ins {
-            Ins::Ret { gone, .. } | Ins::RetClosure { gone, .. } => gone.0.regs().collect(),
+            Ins::Ret { gone, .. }
+            | Ins::RetClosure { gone, .. }
+            | Ins::RetParts { gone, .. }
+            | Ins::RetPartsWide { gone, .. } => gone.0.regs().collect(),
             Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } => {
                 gone.0.highest_first().collect()
             }

@@ -78,7 +78,9 @@ fn order_of(mut e: &CoreExpr) -> Vec<u32> {
                 out.extend(params.iter().map(|p| p.id.0));
                 e = cont;
             }
-            CoreExpr::SetGlobal { body, .. } | CoreExpr::Drop { body, .. } => e = body,
+            CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::LetParts { body, .. }
+            | CoreExpr::Drop { body, .. } => e = body,
             CoreExpr::Open { fields, body, .. } => {
                 out.extend(fields.iter().map(|(_, b)| b.id.0));
                 e = body;
@@ -88,6 +90,7 @@ fn order_of(mut e: &CoreExpr) -> Vec<u32> {
             | CoreExpr::Switch { .. }
             | CoreExpr::NoArm
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => return out,
         }

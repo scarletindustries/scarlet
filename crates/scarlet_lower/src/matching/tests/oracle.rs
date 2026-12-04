@@ -410,6 +410,9 @@ impl Machine<'_> {
     ) -> Next {
         loop {
             match e {
+                CoreExpr::LetParts { .. } | CoreExpr::RetParts(_) => {
+                    unreachable!("a match is lowered to no parts")
+                }
                 CoreExpr::Let { bind, rhs, body } => {
                     let v = self.atom(rhs, env, calls);
                     assert!(env.insert(bind.id, v).is_none(), "{} again", bind.id);

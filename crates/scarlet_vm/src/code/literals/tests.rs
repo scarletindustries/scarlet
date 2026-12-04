@@ -31,9 +31,11 @@ fn made(e: &CoreExpr) -> Vec<String> {
                 e = body;
             }
             CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::Open { body, .. }
             | CoreExpr::Join { cont: body, .. } => e = body,
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::If { .. }
             | CoreExpr::Probe { .. }
@@ -225,7 +227,16 @@ fn in_order(src: &str) -> usize {
                 assert!(there, "{locals:?} dropped");
                 e = body;
             }
-            CoreExpr::Ret(_) | CoreExpr::TailCall { .. } => break,
+            CoreExpr::LetParts {
+                binds, args, body, ..
+            } => {
+                assert!(args.iter().all(|x| bound.contains(&x.local.0)));
+                binds
+                    .iter()
+                    .for_each(|b| assert!(bound.insert(b.id.0), "{b} is bound once"));
+                e = body;
+            }
+            CoreExpr::Ret(_) | CoreExpr::RetParts(_) | CoreExpr::TailCall { .. } => break,
             CoreExpr::SetGlobal { .. }
             | CoreExpr::Join { .. }
             | CoreExpr::If { .. }
@@ -293,6 +304,7 @@ fn a_literal_in_the_arms_of_a_probe_is_cut() {
         params: vec![CoreBind::new(local(0), ty), CoreBind::new(local(1), ty)],
         body,
         ret_ty: ty,
+        results: scarlet_ir::core_ir::Results::One,
     };
     let text = in_pieces(&core, &pool(), PIECE)
         .expect("some pieces")
@@ -337,6 +349,7 @@ fn a_piece_goes_past_a_join_that_is_always_reached() {
                 body: Box::new(body),
             },
             ret_ty: ty,
+            results: scarlet_ir::core_ir::Results::One,
         };
         let text = in_pieces(&core, &pool(), PIECE)
             .expect("two pieces")

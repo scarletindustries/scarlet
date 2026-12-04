@@ -41,6 +41,7 @@
 use super::spine::Frame;
 use super::{
     Atom, Callee, Const, ConstId, CoreBind, CoreExpr, CoreFn, JoinId, Load, LocalId, PrimOp,
+    Results,
 };
 use crate::matching::Allowance;
 use crate::program::{InternalLinkError, LinkError, PreludeCtors, Table};
@@ -111,6 +112,7 @@ pub(crate) fn lower_fn(around: Around<'_>, f: &TypedFn) -> R<Lowered> {
             params,
             body,
             ret_ty: f.ret,
+            results: Results::One,
         },
         locals: lo.tys,
         joins: lo.joins,

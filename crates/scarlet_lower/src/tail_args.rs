@@ -116,6 +116,17 @@ fn names(e: &CoreExpr) -> Names {
                 });
                 work.push(body);
             }
+            CoreExpr::LetParts {
+                binds,
+                callee,
+                args,
+                body,
+            } => {
+                bound.extend(binds.iter().map(|b| b.id));
+                read.extend(callee.local());
+                read.extend(args);
+                work.push(body);
+            }
             CoreExpr::SetGlobal { value, body, .. } => {
                 read.insert(*value);
                 work.push(body);
@@ -158,6 +169,7 @@ fn names(e: &CoreExpr) -> Names {
             CoreExpr::Ret(value) => {
                 read.insert(*value);
             }
+            CoreExpr::RetParts(values) => read.extend(values),
             CoreExpr::TailCall { callee, args } => {
                 read.extend(callee.local());
                 read.extend(args);
@@ -173,6 +185,7 @@ fn after(mut e: &mut CoreExpr, n: usize) -> &mut CoreExpr {
     for _ in 0..n {
         e = match e {
             CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::SetGlobal { body, .. }
             | CoreExpr::Join { cont: body, .. } => body,
             CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
@@ -181,6 +194,7 @@ fn after(mut e: &mut CoreExpr, n: usize) -> &mut CoreExpr {
             | CoreExpr::If { .. }
             | CoreExpr::Probe { .. }
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => e,
         };
@@ -201,12 +215,14 @@ impl Scheduler<'_> {
             } if self.reached.contains(id) => Some((Line::Join { params, body }, cont)),
             CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
             CoreExpr::SetGlobal { .. }
+            | CoreExpr::LetParts { .. }
             | CoreExpr::Join { .. }
             | CoreExpr::Switch { .. }
             | CoreExpr::NoArm
             | CoreExpr::If { .. }
             | CoreExpr::Probe { .. }
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => None,
         }
@@ -238,7 +254,7 @@ impl Scheduler<'_> {
                     self.expr(body)?;
                     cont
                 }
-                CoreExpr::SetGlobal { body, .. } => body,
+                CoreExpr::SetGlobal { body, .. } | CoreExpr::LetParts { body, .. } => body,
                 CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Switch { cases, default, .. } => {
                     for arm in cases.arms_mut() {
@@ -261,6 +277,7 @@ impl Scheduler<'_> {
                 }
                 CoreExpr::Let { .. }
                 | CoreExpr::Ret(_)
+                | CoreExpr::RetParts(_)
                 | CoreExpr::TailCall { .. }
                 | CoreExpr::Jump { .. }
                 | CoreExpr::NoArm => return Ok(()),

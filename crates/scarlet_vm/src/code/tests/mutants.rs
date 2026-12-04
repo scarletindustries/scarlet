@@ -65,6 +65,15 @@ impl<'p> Find<'p> {
                     }
                     work.push((body, at));
                 }
+                CoreExpr::LetParts {
+                    callee, args, body, ..
+                } => {
+                    let n = callee.operand().into_iter().count() + args.len();
+                    if self.pass(n) {
+                        return at;
+                    }
+                    work.push((body, at));
+                }
                 CoreExpr::SetGlobal { body, .. } | CoreExpr::Drop { body, .. } => {
                     if self.pass(1) {
                         return at;
@@ -102,7 +111,7 @@ impl<'p> Find<'p> {
                     work.extend([(&**hit, at.clone()), (&**miss, at)]);
                 }
                 CoreExpr::NoArm => {}
-                CoreExpr::Ret(_) => {
+                CoreExpr::Ret(_) | CoreExpr::RetParts(_) => {
                     if self.pass(1) {
                         return at;
                     }
@@ -172,6 +181,10 @@ fn why(program: &Program, f: &CoreFn, at: usize, l: LocalId) -> Option<Why> {
                 types.insert(bind.id, bind.ty);
                 work.push(body);
             }
+            CoreExpr::LetParts { binds, body, .. } => {
+                types.extend(binds.iter().map(|b| (b.id, b.ty)));
+                work.push(body);
+            }
             CoreExpr::SetGlobal { body, .. } | CoreExpr::Drop { body, .. } => work.push(body),
             CoreExpr::Open { fields, body, .. } => {
                 types.extend(fields.iter().map(|(_, b)| (b.id, b.ty)));
@@ -197,7 +210,10 @@ fn why(program: &Program, f: &CoreFn, at: usize, l: LocalId) -> Option<Why> {
             CoreExpr::Jump { to, .. } => {
                 jumped.insert(*to);
             }
-            CoreExpr::NoArm | CoreExpr::Ret(_) | CoreExpr::TailCall { .. } => {}
+            CoreExpr::NoArm
+            | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
+            | CoreExpr::TailCall { .. } => {}
         }
     }
     let ty = types.get(&l).expect("it is bound");

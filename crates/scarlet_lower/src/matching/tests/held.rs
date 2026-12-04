@@ -33,6 +33,9 @@ type Joins = BTreeMap<JoinId, Live>;
 fn live(e: &CoreExpr, joins: &Joins) -> Live {
     let mut out = Live::new();
     match e {
+        CoreExpr::LetParts { .. } | CoreExpr::RetParts(_) => {
+            unreachable!("a match is lowered to no parts")
+        }
         CoreExpr::Let { bind, rhs, body } => {
             out = live(body, joins);
             out.remove(&bind.id);
@@ -173,6 +176,9 @@ fn reads(e: &CoreExpr, xs: LocalId, joins: &BTreeMap<JoinId, Reads>) -> Reads {
     let mut joins = joins.clone();
     loop {
         match e {
+            CoreExpr::LetParts { .. } | CoreExpr::RetParts(_) => {
+                unreachable!("a match is lowered to no parts")
+            }
             CoreExpr::Let { rhs, body, .. } => {
                 let mut any = false;
                 rhs.for_each_operand(|l| any |= l == xs);
@@ -265,6 +271,9 @@ fn goes_on(f: u32, given: LocalId, mut e: &CoreExpr) -> Option<(&CoreExpr, &Core
 
 fn walk(e: &CoreExpr, at: &mut At, conts: &BTreeMap<JoinId, (CoreExpr, Joins)>, out: &mut Wrong) {
     match e {
+        CoreExpr::LetParts { .. } | CoreExpr::RetParts(_) => {
+            unreachable!("a match is lowered to no parts")
+        }
         CoreExpr::Let { bind, rhs, body } => {
             if let Atom::Call {
                 callee: Callee::Known(FuncIdx(f)),

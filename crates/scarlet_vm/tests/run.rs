@@ -583,8 +583,8 @@ fn a_join_never_changes_a_string_that_something_else_holds() {
          turn: ab1xxxxx 1 5\n\
          full: ab1xxxxxx 2 5\n\
          named: ab2 ab2! ab2? 4 0\n\
-         turns: ,ab3,ab3x,ab3xxab3xxx 11 0\n\
-         record: ab4 ab4! 5 0\n\
+         turns: ,ab3,ab3x,ab3xxab3xxx 9 0\n\
+         record: ab4 ab4! 4 0\n\
          taken apart: ab5! 2 1\n\
          closure: ab6 ab6! 4 0\n\
          key: ab7 ab7! 1 4 0\n\
@@ -702,8 +702,8 @@ fn an_append_never_changes_a_binary_that_something_else_holds() {
          full: <<0, 1, 9, 9, 9, 9, 9, 9, 9>> 3\n\
          bits: <<32, 64, 129, 2, 4, 1:size(5)>> 2\n\
          named: <<0, 2>> <<0, 2, 9>> <<0, 2, 7>> 7\n\
-         turns: [<<0, 3>>, <<0, 3, 3>>, <<0, 3, 3, 2>>] <<0, 3, 3, 2, 1>> 12\n\
-         record: <<0, 4>> <<0, 4, 9>> 7\n\
+         turns: [<<0, 3>>, <<0, 3, 3>>, <<0, 3, 3, 2>>] <<0, 3, 3, 2, 1>> 11\n\
+         record: <<0, 4>> <<0, 4, 9>> 6\n\
          taken apart: <<0, 5, 9>> 3\n\
          closure: <<0, 6>> <<0, 6, 9>> 6\n\
          key: <<0, 7>> <<0, 7, 9>> 1 7\n\
@@ -5158,6 +5158,7 @@ fn without_drops(e: &mut CoreExpr<Counted>) -> usize {
         }
         match e {
             CoreExpr::Let { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::SetGlobal { body, .. }
             | CoreExpr::Drop { body, .. }
             | CoreExpr::Open { body, .. } => work.push(body),
@@ -5174,6 +5175,7 @@ fn without_drops(e: &mut CoreExpr<Counted>) -> usize {
             } => work.extend([&mut **a, &mut **b]),
             CoreExpr::NoArm
             | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. } => {}
         }
@@ -6747,4 +6749,82 @@ fn a_string_or_binary_too_long_for_the_arena_reads_the_same() {
         "2010\n2020\nFalse\nTrue\n14030\nTrue\nFalse\n1001\n200050\n24\nSome(1)\nSome(2)\nNone\n\
          10000\n106\n20000\n5000\n106\nOk(abcdefghij)\n",
     );
+}
+
+/// A function that builds a tuple gives back its parts in registers to a call that goes on behind
+/// it, of two parts and of more, and builds the tuple for a call through a value, a tail call and a
+/// read of the whole. A loop that takes the parts apart makes no tuple.
+#[test]
+fn a_function_that_builds_a_tuple_gives_back_its_parts() {
+    let src = "\
+         import scarlet/array\n\
+         import scarlet/internal\n\
+         \n\
+         type Body {\n\
+         \tBody(x Float, v Float)\n\
+         }\n\
+         \n\
+         fn pull(b Body, others Array(Body)) (Body, Array(Body)) {\n\
+         \tmatch others {\n\
+         \t\t[] -> (b, [])\n\
+         \t\t[o, ..rest] -> {\n\
+         \t\t\tmoved = Body(..b, v: b.v + o.x)\n\
+         \t\t\tother = Body(..o, v: o.v - b.x)\n\
+         \t\t\t(done, others_done) = pull(moved, rest)\n\
+         \t\t\t(done, [other, ..others_done])\n\
+         \t\t}\n\
+         \t}\n\
+         }\n\
+         \n\
+         fn wide(n Int, s String) (Int, String, Float, Int, String) {\n\
+         \tif n == 0 {\n\
+         \t\t(n, s, 1.5, n + 1, s + \"!\")\n\
+         \t} else {\n\
+         \t\twide(n - 1, s + \"x\")\n\
+         \t}\n\
+         }\n\
+         \n\
+         fn pair(n Int) (Int, String) {\n\
+         \tif n == 0 {\n\
+         \t\t(1, \"one\")\n\
+         \t} else {\n\
+         \t\tpair(n - 1)\n\
+         \t}\n\
+         }\n\
+         \n\
+         fn turned(n Int) (Int, String) {\n\
+         \tpair(n)\n\
+         }\n\
+         \n\
+         fn sum(n Int, total Int) Int {\n\
+         \tif n == 0 {\n\
+         \t\ttotal\n\
+         \t} else {\n\
+         \t\t(a, _) = pair(n)\n\
+         \t\tsum(n - 1, total + a)\n\
+         \t}\n\
+         }\n\
+         \n\
+         pub fn main() {\n\
+         \t(b, rest) = pull(Body(x: 1.0, v: 0.0), [Body(x: 2.0, v: 0.0), Body(x: 3.0, v: 0.0)])\n\
+         \tprintln(\"${b.v} ${array::length(rest)}\")\n\
+         \t(a, s, f, c, t) = wide(3, \"w\")\n\
+         \tprintln(\"${a} ${s} ${f} ${c} ${t}\")\n\
+         \twhole = pair(2)\n\
+         \t(x, y) = whole\n\
+         \tprintln(\"${x} ${y}\")\n\
+         \tg = turned\n\
+         \t(u, w) = g(4)\n\
+         \tprintln(\"${u} ${w}\")\n\
+         \tmade = internal::cells_made()\n\
+         \ttotal = sum(100, 0)\n\
+         \tprintln(\"${total} ${internal::cells_made() - made}\")\n\
+         }\n";
+    let want = "5.0 2\n0 wxxx 1.5 1 wxxx!\n1 one\n1 one\n100 0\n";
+    prints_by(
+        src,
+        want,
+        &["CallParts", "RetParts", "CallPartsWide", "RetPartsWide"],
+    );
+    prints_audited(src, want);
 }

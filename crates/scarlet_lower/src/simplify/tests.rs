@@ -36,6 +36,7 @@ fn walks(
             params,
             body,
             ret_ty,
+            results: crate::Results::One,
         };
         each(&core, simplifier.cx.locals);
         if !more {
@@ -259,6 +260,7 @@ fn lowered(core: CoreFn) -> Lowered {
                 work.push(body);
             }
             CoreExpr::SetGlobal { body, .. }
+            | CoreExpr::LetParts { body, .. }
             | CoreExpr::Drop { body, .. }
             | CoreExpr::Open { body, .. } => work.push(body),
             CoreExpr::Join {
@@ -285,6 +287,7 @@ fn lowered(core: CoreFn) -> Lowered {
                 work.extend([&**hit, &**miss]);
             }
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}
@@ -2226,5 +2229,29 @@ fn the_arms_of_a_probe_know_what_is_in_front() {
     for (first, reads) in [(true, 1), (false, 2)] {
         let got = simple(&params, asked(first), ANY);
         assert_eq!(got.core.body.to_string().matches("Field(").count(), reads);
+    }
+}
+
+/// Workers are made once every body is final, so the simplifier refuses a body that calls one or
+/// gives back parts.
+#[test]
+fn a_body_with_parts_is_refused() {
+    let (pool, shapes, mut consts) = (pool(), shapes(), consts());
+    let call_parts = CoreExpr::LetParts {
+        binds: vec![bind(1, INT), bind(2, INT)],
+        callee: Callee::Known(FuncIdx(0)),
+        args: vec![local(0)],
+        body: Box::new(ret(1)),
+    };
+    let give_back = CoreExpr::RetParts(vec![local(0), local(0)]);
+    for body in [call_parts, give_back] {
+        let around = Around {
+            pool: &pool,
+            shapes: &shapes,
+        };
+        let mut f = lowered(func(vec![bind(0, INT)], body, INT));
+        let got = simplify(around, &mut consts, &mut f, Body::Function, None);
+        let too_soon = LinkError::from(InternalLinkError::PartsTooSoon);
+        assert_eq!(got.err(), Some(too_soon));
     }
 }

@@ -103,6 +103,7 @@ pub(crate) fn count(
         params,
         body,
         ret_ty,
+        results,
     } = f;
     let (body, live) = cx.expr(body)?;
     // The frame owns its parameters but for those that are lent to it. One of them that nothing
@@ -113,6 +114,7 @@ pub(crate) fn count(
         params,
         body,
         ret_ty,
+        results,
     })
 }
 
@@ -202,7 +204,7 @@ impl Frame {
                 let (field, of) = read_of(rhs)?;
                 (of == cell).then_some(field)
             }
-            Frame::SetGlobal { .. } | Frame::Join { .. } => None,
+            Frame::LetParts { .. } | Frame::SetGlobal { .. } | Frame::Join { .. } => None,
         }
     }
 }
@@ -288,6 +290,26 @@ impl Counter<'_> {
                 CoreExpr::Let {
                     bind,
                     rhs,
+                    body: Box::new(out),
+                }
+            }
+            Node::Frame(Frame::LetParts {
+                binds,
+                callee,
+                args,
+            }) => {
+                let mut dead = Vec::new();
+                for b in &binds {
+                    if !live.remove(&b.id) {
+                        dead.push(b.id);
+                    }
+                }
+                let out = self.drops(dead, out)?;
+                let (callee, args) = self.call(callee, args, live, Place::Line)?;
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
                     body: Box::new(out),
                 }
             }
@@ -632,6 +654,14 @@ impl Counter<'_> {
                     rhs.for_each_operand(|l| names |= l == cell);
                     names
                 }
+                Frame::LetParts {
+                    binds,
+                    callee,
+                    args,
+                } => {
+                    let bound = binds.iter().any(|b| b.id == cell);
+                    bound || args.contains(&cell) || callee.local() == Some(cell)
+                }
                 Frame::Join { id, params, body } => {
                     let body = reads(body);
                     let named = body.contains(&cell);
@@ -684,6 +714,13 @@ impl Counter<'_> {
     ) -> Result<bool, InternalLinkError> {
         let mut parts = BTreeSet::from([cell]);
         for (i, frame) in spine.iter().enumerate() {
+            // A call may write to what it is given, when nothing else holds that.
+            if let Frame::LetParts { callee, args, .. } = frame {
+                let given = callee.local().iter().chain(args).any(|l| parts.contains(l));
+                if i >= at && given {
+                    return Ok(true);
+                }
+            }
             let Frame::Let { bind, rhs } = frame else {
                 continue;
             };
@@ -750,6 +787,11 @@ impl Counter<'_> {
                 let mut live = Live::new();
                 self.read(&mut live, value);
                 Ok((CoreExpr::Ret(Use::give(value)), live))
+            }
+            End::RetParts(values) => {
+                let mut live = Live::new();
+                let values = self.passed(&values, &mut live)?;
+                Ok((CoreExpr::RetParts(values), live))
             }
             End::TailCall { callee, args } => {
                 let mut live = Live::new();
@@ -1027,7 +1069,8 @@ fn calls_one(e: &CoreExpr) -> bool {
             CoreExpr::Let {
                 rhs: Atom::Call { .. },
                 ..
-            } => return true,
+            }
+            | CoreExpr::LetParts { .. } => return true,
             CoreExpr::Let { body, .. } | CoreExpr::SetGlobal { body, .. } => work.push(body),
             CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
             CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
@@ -1042,6 +1085,7 @@ fn calls_one(e: &CoreExpr) -> bool {
                 hit: a, miss: b, ..
             } => work.extend([&**a, &**b]),
             CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
             | CoreExpr::TailCall { .. }
             | CoreExpr::Jump { .. }
             | CoreExpr::NoArm => {}

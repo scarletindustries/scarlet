@@ -3,8 +3,8 @@ use crate::OsHost;
 use crate::bigint;
 use crate::code::{
     Args, CallArg, CallArgs, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeAnyHit,
-    MaybeHit, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Table, Uncounted, Why,
-    WhyId,
+    MaybeHit, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Table, Takens,
+    Uncounted, Why, WhyId,
 };
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
@@ -990,6 +990,7 @@ fn code_of(
         pc: EntryPc(START),
         end: Pc(u32::try_from(ins.len()).expect("a short function")),
         params,
+        results: 1,
         own: Room(values + 2),
         closure: reads,
     };
@@ -5840,4 +5841,103 @@ fn an_audit_finds_what_is_lent_and_held_by_nothing() {
     let fault = Stop::broken(Broken::Audit(AuditFault::Lent { to }));
     let gone = check_running(&mut m.stack, &m.rest, here);
     assert_eq!(gone, Err(fault));
+}
+
+/// A return of parts puts each where the call in front of where the run goes on says, and gives
+/// up one that has no place there. One that goes on behind anything else stops the run.
+#[test]
+fn a_return_of_parts_goes_where_its_call_says() {
+    let seven = Value::int(7).expect("small");
+    let srcs = Takens::new(&[r(0), r(1)]).expect("two");
+    let back = Ins::RetParts {
+        srcs,
+        gone: crate::code::Gone::default(),
+    };
+    let dsts = Parts::new(&[MaybeDst::new(None), MaybeDst::new(Some(r(1)))]).expect("two");
+    let body = vec![
+        Ins::CallParts {
+            dsts,
+            own: Room(6),
+            to: EntryPc(START + 2),
+            args: CallList(0),
+        },
+        ret(1),
+        Ins::Const {
+            dst: Dst(r(1)),
+            value: seven,
+        },
+        back,
+    ];
+    let run = |body| {
+        let code = function_that(ReadsClosure::Nothing, 1, 4, body);
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let mut m = Machine::new(code, &mut host);
+        let cell = m.rest.heap.string(b"a part").expect("room");
+        let got = m.calls(&code.toplevels[0], &[Value::cell(cell)]);
+        (got.map(|v| v.bits()), m.rest.heap.live())
+    };
+    assert_eq!(run(body), (Ok(seven.bits()), 0));
+    let (got, _) = run(vec![back]);
+    assert_eq!(got, Err(Stop::broken(Broken::Results)));
+}
+
+/// A return of parts to a call that takes back another number of them stops the run.
+#[test]
+fn a_return_of_other_parts_than_its_call_takes_stops() {
+    let srcs = Takens::new(&[r(0), r(1)]).expect("two");
+    let back = Ins::RetParts {
+        srcs,
+        gone: crate::code::Gone::default(),
+    };
+    let three = [Some(r(1)), Some(r(2)), Some(r(3))].map(MaybeDst::new);
+    let body = vec![
+        Ins::CallParts {
+            dsts: Parts::new(&three).expect("three"),
+            own: Room(6),
+            to: EntryPc(START + 2),
+            args: CallList(0),
+        },
+        ret(1),
+        Ins::Const {
+            dst: Dst(r(1)),
+            value: Value::NIL,
+        },
+        back,
+    ];
+    let code = function_that(ReadsClosure::Nothing, 1, 4, body);
+    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+    let mut m = Machine::new(code, &mut host);
+    let got = m.calls(&code.toplevels[0], &[Value::NIL]);
+    assert_eq!(got.map(|v| v.bits()), Err(Stop::broken(Broken::Results)));
+}
+
+/// A wide return of more parts than a return has room for stops the run, though its call takes as
+/// many.
+#[test]
+fn a_return_of_more_parts_than_there_is_room_for_stops() {
+    let nine: Vec<Reg> = (0..9).map(r).collect();
+    let lists = Lists {
+        calls: vec![Box::new([CallArg::takes(r(0))])],
+        dsts: vec![nine.iter().map(|x| MaybeDst::new(Some(*x))).collect()],
+        regs: vec![nine.into()],
+        ..Lists::default()
+    };
+    let body = vec![
+        Ins::CallPartsWide {
+            dsts: crate::code::DstList(0),
+            own: Room(12),
+            to: EntryPc(START + 2),
+            args: CallList(0),
+        },
+        ret(1),
+        Ins::RetPartsWide {
+            srcs: crate::code::TakenList(0),
+            gone: crate::code::Gone::default(),
+        },
+    ];
+    let code = function_of(ReadsClosure::Nothing, 1, 12, body, lists, ctors().0);
+    let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+    let mut m = Machine::new(code, &mut host);
+    let got = m.calls(&code.toplevels[0], &[Value::NIL]);
+    assert_eq!(got.map(|v| v.bits()), Err(Stop::broken(Broken::Results)));
 }

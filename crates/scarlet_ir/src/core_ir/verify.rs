@@ -17,7 +17,8 @@ use std::fmt;
 
 use super::{
     Arms, Atom, Borrows, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, GlobalSlot,
-    JoinId, Lent, Load, LocalId, LoweredFn, Pass, PrimOp, ProbeOp, Program, Takes, Use, VariantRef,
+    JoinId, Lent, Load, LocalId, LoweredFn, MAX_PARTS, Pass, PrimOp, ProbeOp, Program, Results,
+    Takes, Use, VariantRef,
 };
 use crate::TypeId;
 use crate::rty::{ForeignRTy, RTy, Repr};
@@ -84,6 +85,13 @@ pub enum Wrong {
     Probe(ProbeOp),
     /// There is no such function, or it takes another number of arguments.
     Call(Callee<Counted>),
+    /// A call of it takes back other values than it gives: one where it gives the parts of a
+    /// tuple, or parts of other kinds or another number of them.
+    Results(Callee<Counted>),
+    /// A return gives back other values than the function does.
+    Returns,
+    /// A closure is of a function that gives back parts, which only a call by name takes.
+    Worker(FuncIdx),
     /// A closure is of no function.
     NoFunction(FuncIdx),
     /// A closure is of a function that something is lent to.
@@ -150,6 +158,14 @@ impl fmt::Display for Wrong {
             Wrong::Cases(l) => write!(f, "a switch on {l} has the wrong cases"),
             Wrong::Probe(op) => write!(f, "a probe {op:?} is of other operands"),
             Wrong::Call(callee) => write!(f, "a call of {callee} cannot be right"),
+            Wrong::Results(callee) => {
+                write!(
+                    f,
+                    "a call of {callee} takes back other values than it gives"
+                )
+            }
+            Wrong::Returns => f.write_str("it gives back other values than it says"),
+            Wrong::Worker(func) => write!(f, "{func} gives back parts, and is made a closure"),
             Wrong::NoFunction(func) => write!(f, "there is no {func}"),
             Wrong::LentTo(func) => write!(f, "{func} can only be called by name"),
             Wrong::NotLent(l) => write!(f, "{l} is not lent, and a part of it is"),
@@ -295,6 +311,14 @@ enum Enter<'p> {
     },
 }
 
+/// What a function gives back, as the frame that takes it holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gives {
+    One,
+    /// A part of each of these kinds.
+    Parts(Vec<Repr>),
+}
+
 /// How many variants of a type there are, and how many of those have fields.
 #[derive(Clone, Copy)]
 struct Sizes {
@@ -321,6 +345,8 @@ struct Checker<'p> {
     todo: Vec<Todo<'p>>,
     /// How many parameters the function has, when it may call itself.
     own_params: Option<usize>,
+    /// What it gives back.
+    own_results: Gives,
     /// The parameters that are lent to it.
     lent: Lent,
     body: Body,
@@ -352,6 +378,7 @@ impl<'p> Checker<'p> {
             gone: Vec::new(),
             todo: Vec::new(),
             own_params: None,
+            own_results: Gives::One,
             lent: Lent::NONE,
             body: Body::Function,
         }
@@ -370,11 +397,48 @@ impl<'p> Checker<'p> {
             Body::Toplevel => None,
         };
         self.lent = f.lent();
-        let checked = self.version(f).and_then(|()| self.core(core));
+        let checked = self.results(f, core).and_then(|()| self.version(f));
+        let checked = checked.and_then(|()| self.core(core));
         checked.map_err(|wrong| OwnershipError {
             module: f.module.clone(),
             name: f.name.clone(),
             wrong,
+        })
+    }
+
+    /// Whether `core`, which runs as `f`, gives back what `f` does, and parts only of a tuple that
+    /// has as many and of no more than there may be.
+    fn results(&mut self, f: &LoweredFn, core: &CoreFn<Counted>) -> R<()> {
+        let pool = &self.program.pool;
+        self.own_results = self.gives(&core.results)?;
+        let elems = pool.tuple_elems(core.ret_ty)?.unwrap_or_default();
+        let fits = match &core.results {
+            Results::One => true,
+            Results::Parts(parts) => {
+                let mut same = parts.len() == elems.len();
+                for (part, elem) in parts.iter().zip(elems) {
+                    same &= pool.repr(*part)? == pool.repr(*elem)?;
+                }
+                same && (2..=MAX_PARTS).contains(&parts.len()) && self.body == Body::Function
+            }
+        };
+        match fits && core.results == f.core.results {
+            true => Ok(()),
+            false => Err(Wrong::Returns),
+        }
+    }
+
+    /// What a function that gives back `results` gives.
+    fn gives(&self, results: &Results) -> R<Gives> {
+        Ok(match results {
+            Results::One => Gives::One,
+            Results::Parts(parts) => {
+                let mut reprs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    reprs.push(self.program.pool.repr(*part)?);
+                }
+                Gives::Parts(reprs)
+            }
         })
     }
 
@@ -385,7 +449,11 @@ impl<'p> Checker<'p> {
         };
         let params = f.core.params.len();
         let there = self.program.fns.get(of);
-        let fits = there.is_some_and(|of| of.borrows.is_none() && of.core.params.len() == params);
+        let fits = there.is_some_and(|of| {
+            of.borrows.is_none()
+                && of.core.params.len() == params
+                && of.core.results == f.core.results
+        });
         let all = (0..params).fold(Lent::NONE, Lent::with);
         match fits && !lent.none() && lent.within(all) {
             true => Ok(()),
@@ -591,6 +659,24 @@ impl<'p> Checker<'p> {
                     }
                     e = body;
                 }
+                CoreExpr::LetParts {
+                    binds,
+                    callee,
+                    args,
+                    body,
+                } => {
+                    let lent = self.callee(*callee, args.len())?;
+                    let mut reprs = Vec::with_capacity(binds.len());
+                    for b in binds {
+                        reprs.push(self.program.pool.repr(b.ty)?);
+                    }
+                    if self.results_of(*callee)? != Gives::Parts(reprs) {
+                        return Err(Wrong::Results(*callee));
+                    }
+                    self.pass_all(args, lent)?;
+                    binds.iter().try_for_each(|b| self.bind(b))?;
+                    e = body;
+                }
                 CoreExpr::SetGlobal { slot, value, body } => {
                     if self.body != Body::Toplevel || !self.slots.insert(*slot) {
                         return Err(Wrong::Global(*slot));
@@ -670,11 +756,35 @@ impl<'p> Checker<'p> {
                     return Ok(());
                 }
                 CoreExpr::Ret(x) => {
+                    if self.own_results != Gives::One {
+                        return Err(Wrong::Returns);
+                    }
                     self.pass(*x, Takes::Keeps)?;
+                    return self.nothing_left(0);
+                }
+                CoreExpr::RetParts(xs) => {
+                    let Gives::Parts(reprs) = &self.own_results else {
+                        return Err(Wrong::Returns);
+                    };
+                    if reprs.len() != xs.len() {
+                        return Err(Wrong::Returns);
+                    }
+                    // Each part is held as the kind that a caller takes it back as.
+                    for (x, repr) in xs.iter().zip(reprs) {
+                        let local = self.locals.get(index(x.local));
+                        let ty = local.and_then(|l| l.ty).ok_or(Wrong::OutOfScope(x.local))?;
+                        if self.program.pool.repr(ty)? != *repr {
+                            return Err(Wrong::Returns);
+                        }
+                    }
+                    xs.iter().try_for_each(|x| self.pass(*x, Takes::Keeps))?;
                     return self.nothing_left(0);
                 }
                 CoreExpr::TailCall { callee, args } => {
                     let lent = self.callee(*callee, args.len())?;
+                    if self.results_of(*callee)? != self.own_results {
+                        return Err(Wrong::Results(*callee));
+                    }
                     if let Some(f) = callee.operand() {
                         self.pass(f, Takes::Keeps)?;
                     }
@@ -701,6 +811,9 @@ impl<'p> Checker<'p> {
         match rhs {
             Atom::Call { callee, args } => {
                 let lent = self.callee(*callee, args.len())?;
+                if self.results_of(*callee)? != Gives::One {
+                    return Err(Wrong::Results(*callee));
+                }
                 if let Some(f) = callee.operand() {
                     self.pass(f, Takes::Keeps)?;
                 }
@@ -711,6 +824,9 @@ impl<'p> Checker<'p> {
                 let there = there.ok_or(Wrong::NoFunction(*func_idx))?;
                 if !there.lent().none() {
                     return Err(Wrong::LentTo(*func_idx));
+                }
+                if there.core.results != Results::One {
+                    return Err(Wrong::Worker(*func_idx));
                 }
             }
             Atom::PrimOp { op, args } => self.part(*op, args)?,
@@ -788,6 +904,18 @@ impl<'p> Checker<'p> {
             Ok(lent)
         } else {
             Err(Wrong::Call(callee))
+        }
+    }
+
+    /// What `callee` gives back. A function value gives one value.
+    fn results_of(&self, callee: Callee<Counted>) -> R<Gives> {
+        match callee {
+            Callee::Known(f) => match self.program.fns.get(f) {
+                Some(f) => self.gives(&f.core.results),
+                None => Err(Wrong::Call(callee)),
+            },
+            Callee::Self_ => Ok(self.own_results.clone()),
+            Callee::Local(_) => Ok(Gives::One),
         }
     }
 

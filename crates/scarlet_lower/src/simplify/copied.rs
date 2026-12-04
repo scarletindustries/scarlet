@@ -161,6 +161,9 @@ impl Copy<'_, '_> {
                 }
                 CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
                 CoreExpr::Ret(value) => break self.gives(&Atom::Local(*value), &mut lines)?,
+                CoreExpr::LetParts { .. } | CoreExpr::RetParts(_) => {
+                    return Err(InternalLinkError::PartsTooSoon.into());
+                }
                 CoreExpr::TailCall { callee, args } => match self.to {
                     None => {
                         break self.tail_call(*callee, args)?;

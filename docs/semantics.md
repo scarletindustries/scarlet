@@ -143,6 +143,7 @@ A function takes at most 250 parameters and a call passes at most 250 arguments.
 
 - The compiler says where each value ends (`scarlet_lower/src/rc.rs`), and a program runs only when a checker has found that each ends once on every way (`docs/vm-design.md`, "Memory").
 - Values are immutable and closures copy what they capture, so values cannot form cycles. That lets reference counting free everything with no cycle collector.
+- A handle, such as a listener or a connection, is closed where the last value that holds it ends. Two that end at the same point, such as the return of a function, close in no promised order, and that order may change from one version of the compiler to the next.
 
 A per-process copying GC was added in `a6bc2aa` (2026-06-02) and replaced by reference counting in `7cf43d7` (2026-06-19), because it was hard to reason about.
 
