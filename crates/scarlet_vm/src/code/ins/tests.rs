@@ -474,26 +474,15 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
 /// number at its end, and one that shares any of them stays as it is.
 #[test]
 fn a_call_that_shares_nothing_has_a_form_of_its_own() {
-    let (dst, own, to) = (Dst(VReg(3)), OwnRoom, Callee(FuncIdx(1)));
+    let (back, to) = (OwnBack(VReg(3)), Callee(FuncIdx(1)));
     let each = [CallArg::shares, CallArg::takes, CallArg::lends];
     for ways in 0..27 {
         let [a, b, c] = [(10, 1), (11, 3), (12, 9)].map(|(reg, by)| each[ways / by % 3](VReg(reg)));
         let shares = [a, b, c].map(|a| a.how == How::Shares);
         let calls: [(Ins<VReg>, usize, Op); 3] = [
-            (Ins::Call1Share { dst, own, to, a }, 1, Op::Call1),
-            (Ins::Call2Share { dst, own, to, a, b }, 2, Op::Call2),
-            (
-                Ins::Call3Share {
-                    dst,
-                    own,
-                    to,
-                    a,
-                    b,
-                    c,
-                },
-                3,
-                Op::Call3,
-            ),
+            (Ins::Call1Share { back, to, a }, 1, Op::Call1),
+            (Ins::Call2Share { back, to, a, b }, 2, Op::Call2),
+            (Ins::Call3Share { back, to, a, b, c }, 3, Op::Call3),
         ];
         for (call, n, form) in calls {
             let taking = call.taking();
@@ -595,6 +584,10 @@ impl Places<Reg> for Shifted {
 
     fn own(&self) -> Room {
         Room(9)
+    }
+
+    fn back(&self, dst: Reg) -> Back {
+        Back::new(self.own(), Dst(dst))
     }
 
     fn ret(&self, RetGives(gone): RetGives) -> Gone {

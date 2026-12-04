@@ -14,6 +14,7 @@ use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
 use crate::value::{Float, SmallInt, Tag, Value};
+use crate::word::{low_byte, low_u16};
 
 /// A register, which is a place in the running function's frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub(crate) trait Names: Copy + PartialEq + fmt::Debug {
     type OwnEntry: Part<Self> + fmt::Debug;
     /// How many registers the running function has.
     type Own: Part<Self> + fmt::Debug;
+    /// Where the result of a call goes, with how many registers the running function has.
+    type Back: Part<Self> + fmt::Debug;
     /// What a return gives up.
     type Gone: Part<Self> + fmt::Debug;
     /// What a tail call of a function value gives up.
@@ -50,6 +53,7 @@ impl Names for VReg {
     type Entry = Callee;
     type OwnEntry = OwnEntry;
     type Own = OwnRoom;
+    type Back = OwnBack;
     type Gone = RetGives;
     type GoneList = TailGives;
     const UNUSED: VReg = VReg(0);
@@ -61,6 +65,7 @@ impl Names for Reg {
     type Entry = EntryPc;
     type OwnEntry = EntryPc;
     type Own = Room;
+    type Back = Back;
     type Gone = Gone;
     type GoneList = GoneList;
     const UNUSED: Reg = Reg(0);
@@ -103,6 +108,10 @@ pub(crate) struct OwnEntry;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OwnRoom;
 
+/// The value that a call makes, before it has a register.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OwnBack(pub(crate) VReg);
+
 /// How many registers a frame has, the two that are for its link and its
 /// closure among them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +129,53 @@ impl Room {
 
     pub(crate) fn len(self) -> usize {
         usize::from(self.0)
+    }
+}
+
+/// The register that the result of a call goes to, and how many registers the frame that calls
+/// has, as a [`Link`](crate::frame::Link) has them. So all that a call puts in is where it returns
+/// to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Back(u32);
+
+impl Back {
+    const OWN: u32 = 16;
+
+    #[inline(always)]
+    pub(crate) fn new(own: Room, Dst(dst): Dst<Reg>) -> Back {
+        Back(u32::from(own.0) << Back::OWN | u32::from(dst.0))
+    }
+
+    #[inline(always)]
+    pub(crate) fn dst(self) -> Dst<Reg> {
+        Dst(Reg(low_byte(self.0.into())))
+    }
+
+    pub(crate) fn own(self) -> Room {
+        Room(low_u16(u64::from(self.0 >> Back::OWN)))
+    }
+
+    /// [`Room::below`] of the frame.
+    #[inline(always)]
+    pub(crate) fn below(self) -> u32 {
+        self.0 >> Back::OWN
+    }
+
+    #[inline(always)]
+    pub(crate) fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// What [`Self::bits`] gave.
+    #[inline(always)]
+    pub(crate) fn from_bits(bits: u32) -> Back {
+        Back(bits)
+    }
+}
+
+impl fmt::Debug for Back {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (self.own(), self.dst()).fmt(f)
     }
 }
 
@@ -262,6 +318,8 @@ pub(crate) trait Places<T: Names> {
     /// Where a function's call to itself goes.
     fn own_entry(&self) -> T::OwnEntry;
     fn own(&self) -> T::Own;
+    /// Where the result of a call goes, for one that has it in `dst`.
+    fn back(&self, dst: T) -> T::Back;
     fn ret(&self, gives: RetGives) -> T::Gone;
     /// Where the function's own list `i` is among the program's.
     fn reg_list(&self, i: u32) -> Result<u32, Unplaced>;
@@ -295,6 +353,18 @@ impl Part<VReg> for OwnRoom {}
 impl Part<Reg> for EntryPc {}
 impl Part<Reg> for Room {}
 
+impl Part<VReg> for OwnBack {
+    fn operands(self, lists: &Lists<VReg>, f: &mut impl FnMut(VReg, Role)) {
+        Dst(self.0).operands(lists, f);
+    }
+}
+
+impl Part<Reg> for Back {
+    fn operands(self, lists: &Lists<Reg>, f: &mut impl FnMut(Reg, Role)) {
+        self.dst().operands(lists, f);
+    }
+}
+
 impl<T: Names> Place<T> for Label {
     type Placed = T::To;
     fn place(self, at: &impl Places<T>) -> Result<T::To, Unplaced> {
@@ -320,6 +390,13 @@ impl<T: Names> Place<T> for OwnRoom {
     type Placed = T::Own;
     fn place(self, at: &impl Places<T>) -> Result<T::Own, Unplaced> {
         Ok(at.own())
+    }
+}
+
+impl<T: Names> Place<T> for OwnBack {
+    type Placed = T::Back;
+    fn place(self, at: &impl Places<T>) -> Result<T::Back, Unplaced> {
+        at.reg(self.0).map(|dst| at.back(dst))
     }
 }
 

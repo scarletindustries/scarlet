@@ -137,6 +137,12 @@ The compiler's return names no registers to give up, so `code/translate.rs` make
 
 **It did not pay if** fib gains less than 1%.
 
+**What happened.** It is built in another form, and the geomean moved by a factor of 0.992, where 0.995 was expected: fib gains 4.2%, tak 3.1%, binary_trees 2.5%, cfold 2.3%, deriv 2.1%. `Call0` is 19 where it was 22, `Call1` 23 (25), `Call2` 24 (28), `Call3` 28 (30), and those that share an argument 3 or 4 less. `Ret` is 20 (21).
+
+- **The instruction holds half of the link and not all of it.** A whole link takes 8 bytes of the 16, and then `Call2` and `Call3` have no room to say how each argument is passed but in the link's free bits, so that one field of an instruction would say what another is. The instruction holds the half that says which register the result goes to and how big the frame is (`Back`), in 4 bytes. The call adds the place that it returns to, which is one machine instruction. So the fields' types still say what an instruction does with each register, and nothing that reads them changed.
+- **The place is in the top half of the link now,** and the size of the frame at the top of the lower half. So a return takes its caller's start from the link in one instruction. A link has to look like a Float, so the loader takes no program of more than 2,146,435,072 instructions, which would be 32 GiB of them.
+- `Call`, of four to six arguments, has no room for a `Back`, and puts it together as it did.
+
 ### Step 7. Work out an Int sum once
 
 **Build.** `Known::key` in `scarlet_lower/src/simplify/known.rs` lists what is not done twice, and leaves Int arithmetic out. Add `IntAdd`, `IntSub`, `IntMul`, `IntDiv`, `IntRem` and `IntNeg`.

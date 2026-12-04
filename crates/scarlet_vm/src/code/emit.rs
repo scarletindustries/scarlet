@@ -12,14 +12,14 @@ use scarlet_ir::core_ir::FuncIdx;
 use scarlet_ir::tivec::TiVec;
 
 use super::ins::{
-    Assign, Callee, Gone, GoneList, Ins, Label, Lists, Makes, Place, Places, RetGives, SplitWide,
-    Src, Table, TailGives, Taken, Unplaced, VReg,
+    Assign, Back, Callee, Dst, Gone, GoneList, Ins, Label, Lists, Makes, Place, Places, RetGives,
+    SplitWide, Src, Table, TailGives, Taken, Unplaced, VReg,
 };
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
 use super::{Block, BlockId, Entry, EntryPc, Pc, Reg, Room};
 use crate::Audit;
-use crate::frame::RESULT;
+use crate::frame::{Link, RESULT};
 use crate::stop::{Broken, Stop};
 
 /// The instructions a load puts in that the program does not have.
@@ -151,7 +151,8 @@ pub(super) fn emit(
 
 /// `at` as an instruction's place, when a place can name one so far on.
 fn position(at: usize) -> Result<u32, Stop> {
-    u32::try_from(at).map_err(|_| Stop::ProgramTooLong)
+    let place = u32::try_from(at).ok().filter(|at| *at < Link::PLACES);
+    place.ok_or(Stop::ProgramTooLong)
 }
 
 /// Where one function's instructions go.
@@ -444,6 +445,10 @@ impl Places<Reg> for At<'_> {
 
     fn own(&self) -> Room {
         self.body.own
+    }
+
+    fn back(&self, dst: Reg) -> Back {
+        Back::new(self.own(), Dst(dst))
     }
 
     fn ret(&self, RetGives(gone): RetGives) -> Gone {

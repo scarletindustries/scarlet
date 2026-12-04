@@ -30,12 +30,12 @@
 //! up or reads a part of it stops, and a test or a comparison of one goes the wrong way.
 
 use crate::code::{
-    AnyDst, AnyHit, Arg, CallArg, Dead, Dst, Gone, Hit, IntSrc, Leaves, Reg, RegSet, Room, Slot,
-    Src, Taken, Uncounted,
+    AnyDst, AnyHit, Arg, Back, CallArg, Dead, Dst, Gone, Hit, IntSrc, Leaves, Reg, RegSet, Room,
+    Slot, Src, Taken, Uncounted,
 };
 use crate::heap::{DeadCell, Heap};
 use crate::value::Value;
-use crate::word::{low_u16, low_u32};
+use crate::word::{high_u32, low_u32};
 
 /// How many registers an instruction can name.
 pub(crate) const WINDOW: usize = 256;
@@ -133,45 +133,48 @@ pub(crate) fn put_in(stack: &mut [Value], base: u32, dst: Dst<Reg>, v: Value) ->
 /// Where the result of a frame that nothing called goes.
 pub(crate) const RESULT: Reg = FIRST;
 
-/// Where a frame returns to, in one word: the instruction it goes on at, how
-/// far below it its caller starts, and the caller's register for the result.
+/// Where a frame returns to, in one word: the instruction it goes on at, and the [`Back`] of the
+/// call, which is the caller's register for the result and how far below it its caller starts.
 ///
-/// The word is a Float to anything that asks what it holds.
+/// The word is a Float to anything that asks what it holds, because no program has more places
+/// than [`Link::PLACES`].
 #[derive(Clone, Copy)]
 pub(crate) struct Link(u64);
 
 impl Link {
-    const BELOW: u32 = 32;
-    const DST: u32 = 48;
+    const PC: u32 = 32;
 
-    /// The link of a frame that returns to instruction `pc` of a frame that
-    /// has `own` registers. The loader gives every instruction a number of 32
-    /// bits (`code::emit`), so the three have a part of the word each.
+    /// How many instructions a link can name the place of.
+    pub(crate) const PLACES: u32 = 0x7FF0_0000;
+
+    /// The link of a frame that returns to instruction `pc`.
     #[inline(always)]
-    pub(crate) fn new(pc: usize, own: Room, dst: Dst<Reg>) -> Link {
-        let below = u64::from(own.0) << Link::BELOW;
-        let dst = u64::from(dst.0.0) << Link::DST;
-        Link(pc as u64 | below | dst)
+    pub(crate) fn new(pc: usize, back: Back) -> Link {
+        Link((pc as u64) << Link::PC | u64::from(back.bits()))
     }
 
     /// The instruction the frame returns to.
     #[inline(always)]
     pub(crate) fn pc(self) -> usize {
-        low_u32(self.0) as usize
+        high_u32(self.0) as usize
+    }
+
+    #[inline(always)]
+    fn back(self) -> Back {
+        Back::from_bits(low_u32(self.0))
     }
 
     /// How far below the frame its caller starts, which is 0 for a frame
     /// nothing called.
     #[inline(always)]
     pub(crate) fn below(self) -> u32 {
-        u32::from(low_u16(self.0 >> Link::BELOW))
+        self.back().below()
     }
 
     /// The caller's register for the result.
     #[inline(always)]
     pub(crate) fn dst(self) -> Dst<Reg> {
-        let [dst, _] = low_u16(self.0 >> Link::DST).to_le_bytes();
-        Dst(Reg(dst))
+        self.back().dst()
     }
 }
 
@@ -204,7 +207,7 @@ pub(crate) fn caller(stack: &[Value], base: u32) -> Option<Caller> {
     Some(Caller {
         pc: link.pc().checked_sub(1)?,
         base,
-        own: Room(low_u16(link.0 >> Link::BELOW)),
+        own: link.back().own(),
     })
 }
 

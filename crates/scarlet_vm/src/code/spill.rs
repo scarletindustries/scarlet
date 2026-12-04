@@ -20,8 +20,8 @@ use std::collections::BinaryHeap;
 use super::Unfit;
 use super::add;
 use super::ins::{
-    Assign, Callee, Dst, Ins, Label, Leaves, Lists, Makes, OwnEntry, OwnRoom, Place, Places,
-    RetGives, Role, Slot, SplitWide, Table, TailGives, Taken, Unplaced, VReg,
+    Assign, Callee, Dst, Ins, Label, Leaves, Lists, Makes, OwnBack, OwnEntry, OwnRoom, Place,
+    Places, RetGives, Role, Slot, SplitWide, Table, TailGives, Taken, Unplaced, VReg,
 };
 use super::moves::labels_by_place;
 use super::translate::{Draft, Step};
@@ -512,6 +512,10 @@ impl Places<VReg> for Names<'_> {
 
     fn own(&self) -> OwnRoom {
         OwnRoom
+    }
+
+    fn back(&self, dst: VReg) -> OwnBack {
+        OwnBack(dst)
     }
 
     fn ret(&self, gives: RetGives) -> RetGives {

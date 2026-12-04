@@ -795,8 +795,7 @@ fn a_share_of_a_freed_cell_stops_the_instruction() {
             args: CallArgs::new(&[CallArg::shares(r(0))]).expect("room for one"),
         },
         Ins::Call1Share {
-            dst: Dst(r(1)),
-            own: Room(4),
+            back: Back::new(Room(4), Dst(r(1))),
             to: EntryPc(START),
             a: CallArg::shares(r(0)),
         },
@@ -1725,7 +1724,7 @@ fn several_moves(dsts: &[u8], srcs: &[u8], cells: bool) {
             false => Value::int(n).expect("small"),
         })
         .collect();
-    let at = started(&mut m, Link::new(0, Room(0), Dst(RESULT)));
+    let at = started(&mut m, Link::new(0, Back::new(Room(0), Dst(RESULT))));
     let mut win = window(&mut m.stack, 0).expect("a window");
     win.receive(&values);
     move_all_in(&mut m, code, at);
@@ -1867,6 +1866,7 @@ fn a_list_of_registers_is_given_up() {
 #[test]
 fn what_an_instruction_takes_leaves_its_register() {
     let (dst, own, to) = (Dst(r(5)), Room(40), EntryPc(START));
+    let back = Back::new(own, dst);
     let (whole, value, n) = (Arg::moved(r(0)), Arg::moved(r(2)), Src(r(1)));
     let (some, args) = (crate::code::ArgList(1), crate::code::ArgList(0));
     let [a, b, c] = [r(0), r(2), r(3)].map(Uncounted::takes);
@@ -1986,19 +1986,11 @@ fn what_an_instruction_takes_leaves_its_register() {
             map: Arg::shared(r(0)),
             key: n.into(),
         },
-        Ins::Call1 { dst, own, to, a },
-        Ins::Call2 { dst, own, to, a, b },
-        Ins::Call3 {
-            dst,
-            own,
-            to,
-            a,
-            b,
-            c,
-        },
+        Ins::Call1 { back, to, a },
+        Ins::Call2 { back, to, a, b },
+        Ins::Call3 { back, to, a, b, c },
         Ins::Call1Share {
-            dst,
-            own,
+            back,
             to,
             a: CallArg::takes(whole.reg),
         },
@@ -2024,15 +2016,8 @@ fn what_an_instruction_takes_leaves_its_register() {
         });
         let args = three;
         let mut calls = [
-            Ins::Call2Share { dst, own, to, a, b },
-            Ins::Call3Share {
-                dst,
-                own,
-                to,
-                a,
-                b,
-                c,
-            },
+            Ins::Call2Share { back, to, a, b },
+            Ins::Call3Share { back, to, a, b, c },
             Ins::Call {
                 own,
                 to,
@@ -2179,7 +2164,7 @@ fn a_tail_call_with_too_many_arguments_stops() {
             registers[usize::from(r(0).0)] = Value::int(8).expect("small");
             registers[usize::from(r(1).0)] = Value::func(FuncIdx(0));
             m.rest.runs(code);
-            let at = started(m, Link::new(0, Room(0), Dst(RESULT)));
+            let at = started(m, Link::new(0, Back::new(Room(0), Dst(RESULT))));
             m.stack[2..WINDOW].copy_from_slice(&registers[2..]);
             let got = m.goes_on(at).map(Value::bits);
             let want = if stops {
@@ -3227,7 +3212,7 @@ fn a_run_that_leaves_the_code_stops() {
         assert_eq!(stopped, Err(Stop::broken(Broken::RanPastEnd { func })));
     });
     on_a_machine(|m| {
-        let at = started(m, Link::new(0, Room(9), Dst(RESULT)));
+        let at = started(m, Link::new(0, Back::new(Room(9), Dst(RESULT))));
         let got = m.goes_on(at).map(|v| v.bits());
         assert_eq!(got, Err(Stop::broken(Broken::NoWindow)));
     });
@@ -3240,7 +3225,7 @@ fn a_run_that_leaves_the_code_stops() {
     ] {
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
         let mut m = Machine::new(code, &mut host);
-        let at = started(&mut m, Link::new(0, Room(below), Dst(RESULT)));
+        let at = started(&mut m, Link::new(0, Back::new(Room(below), Dst(RESULT))));
         assert_eq!(m.goes_on(at).map(|v| v.bits()), want, "{below}");
     }
 }
@@ -4718,7 +4703,7 @@ fn hold(m: &mut Machine<'_, '_>, regs: &[Reg], cells: bool) -> Vec<Value> {
 /// it stopped with.
 fn run_with(m: &mut Machine<'_, '_>, code: &'static Checked, registers: &[Value]) -> Stop {
     m.rest.runs(code);
-    let at = started(m, Link::new(0, Room(0), Dst(RESULT)));
+    let at = started(m, Link::new(0, Back::new(Room(0), Dst(RESULT))));
     let held = usize::from(FIRST.0)..WINDOW;
     m.stack[held.clone()].copy_from_slice(&registers[held]);
     let stop = match m.go_on(at) {
@@ -5564,7 +5549,7 @@ fn a_freed_cell_that_is_given_up_stops_the_instruction_at_its_end() {
 
 /// [`all_given_up`], of what `registers` hold, when nothing ran.
 fn all_given_up_of(m: &mut Machine<'_, '_>, registers: &[Value]) {
-    started(m, Link::new(0, Room(0), Dst(RESULT)));
+    started(m, Link::new(0, Back::new(Room(0), Dst(RESULT))));
     let held = usize::from(FIRST.0)..WINDOW;
     m.stack[held.clone()].copy_from_slice(&registers[held]);
     all_given_up(m);
@@ -5700,9 +5685,13 @@ fn an_audit_goes_by_the_maps() {
     let start = |m: &mut Machine<'_, '_>, base: u32, link| {
         window(&mut m.stack, base).expect("a window").start(link);
     };
-    start(&mut m, 0, Link::new(0, Room(0), Dst(RESULT)));
+    start(&mut m, 0, Link::new(0, Back::new(Room(0), Dst(RESULT))));
     let up = f.own.below();
-    start(&mut m, up, Link::new(call + 1, f.own, Dst(RESULT)));
+    start(
+        &mut m,
+        up,
+        Link::new(call + 1, Back::new(f.own, Dst(RESULT))),
+    );
     let here = At {
         pc: g.pc.index() + 1,
         base: up,
@@ -5760,7 +5749,7 @@ fn an_audit_goes_by_the_maps() {
         "{holders} {plain} {stale}"
     );
     // A link to an instruction that has no map is told apart from a frame that is not there.
-    start(&mut m, up, Link::new(1, f.own, Dst(RESULT)));
+    start(&mut m, up, Link::new(1, Back::new(f.own, Dst(RESULT))));
     let no_map = Err(Stop::broken(Broken::NoMap { at: 0 }));
     fill(&mut m);
     assert_eq!(check_running(&mut m.stack, &m.rest, here), no_map);

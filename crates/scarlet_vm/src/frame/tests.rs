@@ -18,12 +18,15 @@ fn tuple(heap: &mut Heap) -> Cell {
 /// other two are, and its word is never a cell's.
 #[test]
 fn a_link_holds_three_things_and_is_no_cell() {
-    let ends = [0, 1, 255, u32::MAX as usize - 1, u32::MAX as usize];
+    let last = Link::PLACES as usize - 1;
+    let ends = [0, 1, 255, last - 1, last];
     for pc in ends {
-        for own in [0u16, 2, 3, 255, 256] {
+        for own in [0u16, 2, 3, 255, 256, u16::MAX] {
             for dst in [0u8, 2, 127, 128, 255] {
-                let link = Link::new(pc, Room(own), Dst(Reg(dst)));
-                assert_eq!(link.pc(), pc);
+                let back = Back::new(Room(own), Dst(Reg(dst)));
+                assert_eq!((back.own(), back.dst()), (Room(own), Dst(Reg(dst))));
+                let link = Link::new(pc, back);
+                assert_eq!((link.pc(), link.back()), (pc, back));
                 assert_eq!(link.below(), u32::from(own));
                 assert_eq!(link.dst(), Dst(Reg(dst)));
                 let word = Value::from_bits(link.0);
@@ -39,16 +42,16 @@ fn a_link_holds_three_things_and_is_no_cell() {
 fn a_frame_knows_the_call_that_made_it() {
     let mut stack = nil_stack(WINDOW * 2);
     let mut win = window(&mut stack, 0).expect("a window");
-    win.start(Link::new(0, Room(0), Dst(Reg(2))));
+    win.start(Link::new(0, Back::new(Room(0), Dst(Reg(2)))));
     let mut win = window(&mut stack, 7).expect("a window");
-    win.start(Link::new(41, Room(7), Dst(Reg(2))));
+    win.start(Link::new(41, Back::new(Room(7), Dst(Reg(2)))));
     let caller = super::caller(&stack, 7).expect("one");
     assert_eq!((caller.pc, caller.base, caller.own), (40, 0, Room(7)));
     assert!(super::caller(&stack, 0).is_none());
     assert!(super::caller(&stack, 9000).is_none());
     // A frame that says it is longer than what is below it.
     let mut win = window(&mut stack, 7).expect("a window");
-    win.start(Link::new(41, Room(8), Dst(Reg(2))));
+    win.start(Link::new(41, Back::new(Room(8), Dst(Reg(2)))));
     assert!(super::caller(&stack, 7).is_none());
 }
 
@@ -233,7 +236,7 @@ fn a_value_is_handed_on_in_two_parts() {
 fn filled(stack: &mut [Value], heap: &mut Heap, own: u16) -> Vec<Cell> {
     let cells: Vec<Cell> = (1..own).map(|_| tuple(heap)).collect();
     let mut win = window(stack, 0).expect("a window");
-    win.start(Link::new(7, Room(9), Dst(Reg(4))));
+    win.start(Link::new(7, Back::new(Room(9), Dst(Reg(4)))));
     win.run_as(Value::cell(cells[0]));
     let rest: Vec<Value> = cells[1..].iter().copied().map(Value::cell).collect();
     win.receive(&rest);
@@ -399,13 +402,13 @@ fn the_depth_is_how_many_links_there_are_to_the_bottom() {
     let frames = [(0, 0u16), (4, 4), (4 + 256, 256), (260 + 3, 3)];
     for (i, (base, below)) in frames.into_iter().enumerate() {
         let mut win = window(&mut stack, base).expect("a window");
-        win.start(Link::new(1, Room(below), Dst(Reg(2))));
+        win.start(Link::new(1, Back::new(Room(below), Dst(Reg(2)))));
         assert_eq!(depth(&stack, base), Some(i + 1));
     }
     for (base, below) in [(4, 9), (4, 0), (4, 256), (0, 4)] {
         let was = stack[base as usize];
         let mut win = window(&mut stack, base).expect("a window");
-        win.start(Link::new(1, Room(below), Dst(Reg(2))));
+        win.start(Link::new(1, Back::new(Room(below), Dst(Reg(2)))));
         assert_eq!(depth(&stack, 263), None, "{base} {below}");
         stack[base as usize] = was;
     }
@@ -448,7 +451,7 @@ fn a_frame_has_room_for_its_slots() {
     for (own, has) in [(0, 0), (9, 0), (256, 0), (257, 1), (u16::MAX, MAX_SLOTS)] {
         assert_eq!(slots(Room(own)), has);
     }
-    let link = Link::new(7, Room(u16::MAX), Dst(Reg(9)));
+    let link = Link::new(7, Back::new(Room(u16::MAX), Dst(Reg(9))));
     assert_eq!((link.below(), link.pc()), (u32::from(u16::MAX), 7));
     let mut stack = nil_stack(WINDOW + 20);
     let v = Value::int(5).expect("small");

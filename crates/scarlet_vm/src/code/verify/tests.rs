@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::super::alloc::allocate;
 use super::super::ins::{
-    BlockId, Dead, DeadList, Dst, DstList, Fields, Gone, GoneList, IntTable, Leaves, Lists,
+    Back, BlockId, Dead, DeadList, Dst, DstList, Fields, Gone, GoneList, IntTable, Leaves, Lists,
     MaybeAnyHit, MaybeDst, On, Over, Parts, PlaceList, Room, Src, Taken, TakenList, Takens,
 };
 use super::super::layout::lay_out;
@@ -977,13 +977,13 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
             }));
             out.push(Ins::Field { dst, src, index });
         }
-        Ins::Call1Share { dst, own, to, a } => {
-            let of = |a| Ins::Call1Share { dst, own, to, a };
+        Ins::Call1Share { back, to, a } => {
+            let of = |a| Ins::Call1Share { back, to, a };
             out.extend(others(a.reg).map(|reg| of(CallArg { reg, ..a })));
         }
-        Ins::Call2Share { dst, own, to, a, b } => {
+        Ins::Call2Share { back, to, a, b } => {
             let b = CallArg { reg: a.reg, ..b };
-            out.push(Ins::Call2Share { dst, own, to, a, b });
+            out.push(Ins::Call2Share { back, to, a, b });
         }
         Ins::Ret { src } => out.extend(others(src.0).map(|reg| Ins::Ret { src: Taken(reg) })),
         Ins::RetDrop { src, gone } => {
@@ -993,10 +993,9 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
             }));
             out.push(Ins::Ret { src });
         }
-        Ins::Call1 { dst, own, to, a } => {
+        Ins::Call1 { back, to, a } => {
             out.extend(others(a.reg).map(|reg| Ins::Call1 {
-                dst,
-                own,
+                back,
                 to,
                 a: Uncounted { reg, ..a },
             }));
@@ -1026,31 +1025,20 @@ fn passed_otherwise(ins: &Ins<Reg>, lists: &mut Lists<Reg>) -> Vec<Ins<Reg>> {
         true => CallArg::lends(a.reg),
         false => CallArg::takes(a.reg),
     };
-    let (dst, own, to, args) = match *ins {
-        Ins::Call1 { dst, own, to, a } => (dst, own, to, vec![uncounted(a)]),
-        Ins::Call2 { dst, own, to, a, b } => (dst, own, to, [a, b].map(uncounted).to_vec()),
-        Ins::Call3 {
-            dst,
-            own,
-            to,
-            a,
-            b,
-            c,
-        } => (dst, own, to, [a, b, c].map(uncounted).to_vec()),
-        Ins::Call1Share { dst, own, to, a } => (dst, own, to, vec![a]),
-        Ins::Call2Share { dst, own, to, a, b } => (dst, own, to, vec![a, b]),
-        Ins::Call3Share {
-            dst,
-            own,
-            to,
-            a,
-            b,
-            c,
-        } => (dst, own, to, vec![a, b, c]),
-        Ins::Call { dst, own, to, args } => (dst, own, to, args.iter().collect()),
-        Ins::CallWide { dst, own, to, args } => (dst, own, to, args.args(lists).to_vec()),
+    let (back, to, args) = match *ins {
+        Ins::Call1 { back, to, a } => (back, to, vec![uncounted(a)]),
+        Ins::Call2 { back, to, a, b } => (back, to, [a, b].map(uncounted).to_vec()),
+        Ins::Call3 { back, to, a, b, c } => (back, to, [a, b, c].map(uncounted).to_vec()),
+        Ins::Call1Share { back, to, a } => (back, to, vec![a]),
+        Ins::Call2Share { back, to, a, b } => (back, to, vec![a, b]),
+        Ins::Call3Share { back, to, a, b, c } => (back, to, vec![a, b, c]),
+        Ins::Call { dst, own, to, args } => (Back::new(own, dst), to, args.iter().collect()),
+        Ins::CallWide { dst, own, to, args } => {
+            (Back::new(own, dst), to, args.args(lists).to_vec())
+        }
         _ => return out,
     };
+    let (dst, own) = (back.dst(), back.own());
     let ways = [CallArg::takes, CallArg::shares, CallArg::lends];
     for (i, was) in args.iter().enumerate().take(8) {
         for now in ways.map(|way| way(was.reg)) {
@@ -1060,16 +1048,9 @@ fn passed_otherwise(ins: &Ins<Reg>, lists: &mut Lists<Reg>) -> Vec<Ins<Reg>> {
             let mut args = args.clone();
             args[i] = now;
             out.push(match *args {
-                [a] => Ins::Call1Share { dst, own, to, a },
-                [a, b] => Ins::Call2Share { dst, own, to, a, b },
-                [a, b, c] => Ins::Call3Share {
-                    dst,
-                    own,
-                    to,
-                    a,
-                    b,
-                    c,
-                },
+                [a] => Ins::Call1Share { back, to, a },
+                [a, b] => Ins::Call2Share { back, to, a, b },
+                [a, b, c] => Ins::Call3Share { back, to, a, b, c },
                 _ => match CallArgs::new(&args) {
                     Some(args) => Ins::Call { dst, own, to, args },
                     None => {
@@ -1321,12 +1302,19 @@ fn each_rule_refuses_what_breaks_it() {
     assert_eq!(calls(call(2, 6, START + 1)), Err((0, Wrong::Callee)));
     assert_eq!(calls(call(2, 5, START)), Err((0, Wrong::Frame)));
     let one = Ins::Call1 {
-        dst: Dst(r(4)),
-        own: Room(6),
+        back: Back::new(Room(6), Dst(r(4))),
         to: EntryPc(START),
         a: Uncounted::takes(r(2)),
     };
     assert_eq!(wrong(&[one, give_back(4, &[3])]), Err((0, Wrong::Arity)));
+    let short = Ins::Call0 {
+        back: Back::new(Room(5), Dst(r(4))),
+        to: EntryPc(START),
+    };
+    assert_eq!(
+        wrong(&[short, give_back(4, &[2, 3])]),
+        Err((0, Wrong::Frame))
+    );
     // It goes on past its end, or jumps there.
     assert_eq!(wrong(&[constant(4, false)]), Err((0, Wrong::Target)));
     let jump = |to: u32| Ins::Jump { to: Pc(START + to) };
@@ -1892,8 +1880,7 @@ fn part(dst: u8, src: u8) -> Ins<Reg> {
 /// A call of the function at `START`, as it is loaded.
 fn call_it(dst: u8, a: CallArg<Reg>, b: CallArg<Reg>) -> Ins<Reg> {
     let call = Ins::Call2Share {
-        dst: Dst(Reg(dst)),
-        own: Room(6),
+        back: Back::new(Room(6), Dst(Reg(dst))),
         to: EntryPc(START),
         a,
         b,

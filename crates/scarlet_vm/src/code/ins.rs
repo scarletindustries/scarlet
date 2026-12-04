@@ -33,14 +33,14 @@ use crate::value::{Float, SmallInt, Tag, Value};
 mod fields;
 
 pub(crate) use fields::{
-    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
-    CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList, Hands, Hit,
-    HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList, Looks,
-    MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Parts, Pc, Place,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, Back, BitsOp, BlockId, CallArg,
+    CallArgs, CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList,
+    Hands, Hit, HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList,
+    Looks, MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Parts, Pc, Place,
     PlaceList, Places, Reg, Role, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken,
     TakenList, Takens, Uncounted, Unplaced, VReg, WhyId,
 };
-pub(super) use fields::{Callee, Label, OwnEntry, OwnRoom, RetGives, TailGives};
+pub(super) use fields::{Callee, Label, OwnBack, OwnEntry, OwnRoom, RetGives, TailGives};
 
 /// Declares [`Ins`] and everything that is one case for each of its kinds. An
 /// instruction is added to [`each_instruction`] and to the interpreter's `match`, and nowhere
@@ -306,18 +306,18 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// A call to the function at `to`. `own` is this frame's size, which is
     /// how far above it the callee's frame starts. One with a number at its
     /// end has that many arguments and takes or lends each of them, so it has
-    /// nothing to share ([`Ins::taking`]).
-    Call0 { dst: Dst<R>, own: R::Own, to: R::Entry },
-    Call1 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Uncounted<R> },
-    Call2 { dst: Dst<R>, own: R::Own, to: R::Entry, a: Uncounted<R>, b: Uncounted<R> },
+    /// nothing to share ([`Ins::taking`]). In those `back` is `dst` and `own`.
+    Call0 { back: R::Back, to: R::Entry },
+    Call1 { back: R::Back, to: R::Entry, a: Uncounted<R> },
+    Call2 { back: R::Back, to: R::Entry, a: Uncounted<R>, b: Uncounted<R> },
     Call3 {
-        dst: Dst<R>, own: R::Own, to: R::Entry, a: Uncounted<R>, b: Uncounted<R>, c: Uncounted<R>,
+        back: R::Back, to: R::Entry, a: Uncounted<R>, b: Uncounted<R>, c: Uncounted<R>,
     },
     /// The same, for a call that shares an argument.
-    Call1Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: CallArg<R> },
-    Call2Share { dst: Dst<R>, own: R::Own, to: R::Entry, a: CallArg<R>, b: CallArg<R> },
+    Call1Share { back: R::Back, to: R::Entry, a: CallArg<R> },
+    Call2Share { back: R::Back, to: R::Entry, a: CallArg<R>, b: CallArg<R> },
     Call3Share {
-        dst: Dst<R>, own: R::Own, to: R::Entry, a: CallArg<R>, b: CallArg<R>, c: CallArg<R>,
+        back: R::Back, to: R::Entry, a: CallArg<R>, b: CallArg<R>, c: CallArg<R>,
     },
     Call { dst: Dst<R>, own: R::Own, to: R::Entry, args: CallArgs<R> },
     CallWide { dst: Dst<R>, own: R::Own, to: R::Entry, args: CallList },
@@ -511,32 +511,17 @@ impl<R: Names> Ins<R> {
             }
             return one_of!(Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6 Ctor7 Ctor8);
         }
-        if let Ins::Call1Share { dst, own, to, a } = *self {
+        if let Ins::Call1Share { back, to, a } = *self {
             let a = a.uncounted()?;
-            return Some(Ins::Call1 { dst, own, to, a });
+            return Some(Ins::Call1 { back, to, a });
         }
-        if let Ins::Call2Share { dst, own, to, a, b } = *self {
+        if let Ins::Call2Share { back, to, a, b } = *self {
             let (a, b) = (a.uncounted()?, b.uncounted()?);
-            return Some(Ins::Call2 { dst, own, to, a, b });
+            return Some(Ins::Call2 { back, to, a, b });
         }
-        if let Ins::Call3Share {
-            dst,
-            own,
-            to,
-            a,
-            b,
-            c,
-        } = *self
-        {
+        if let Ins::Call3Share { back, to, a, b, c } = *self {
             let (a, b, c) = (a.uncounted()?, b.uncounted()?, c.uncounted()?);
-            return Some(Ins::Call3 {
-                dst,
-                own,
-                to,
-                a,
-                b,
-                c,
-            });
+            return Some(Ins::Call3 { back, to, a, b, c });
         }
         None
     }
@@ -640,14 +625,17 @@ impl Ins<Reg> {
 
     /// The size that it has of its frame.
     pub(super) fn own(&self) -> Option<Room> {
-        if let Ins::Call0 { own, .. }
-        | Ins::Call1 { own, .. }
-        | Ins::Call2 { own, .. }
-        | Ins::Call3 { own, .. }
-        | Ins::Call1Share { own, .. }
-        | Ins::Call2Share { own, .. }
-        | Ins::Call3Share { own, .. }
-        | Ins::Call { own, .. }
+        if let Ins::Call0 { back, .. }
+        | Ins::Call1 { back, .. }
+        | Ins::Call2 { back, .. }
+        | Ins::Call3 { back, .. }
+        | Ins::Call1Share { back, .. }
+        | Ins::Call2Share { back, .. }
+        | Ins::Call3Share { back, .. } = *self
+        {
+            return Some(back.own());
+        }
+        if let Ins::Call { own, .. }
         | Ins::CallWide { own, .. }
         | Ins::CallParts { own, .. }
         | Ins::CallPartsWide { own, .. }

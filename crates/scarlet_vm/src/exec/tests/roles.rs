@@ -216,7 +216,7 @@ impl<'f> Steps<'f> {
     ) -> Result<Option<Value>, Stop> {
         self.stack
             .resize(WINDOW, self.ghost.unwrap_or(Value::POISON));
-        let link = Link::new(0, Room(0), Dst(RESULT));
+        let link = Link::new(0, Back::new(Room(0), Dst(RESULT)));
         window(&mut self.stack, 0).expect("a window").start(link);
         let mut at = At {
             pc: entry.pc.index(),

@@ -1,6 +1,6 @@
 use super::super::ins::{
-    ArgList, Assign, AssignList, Callee, HitList, Length, MaybeHit, OwnEntry, OwnRoom, Split,
-    SplitWide,
+    ArgList, Assign, AssignList, Callee, HitList, Length, MaybeHit, OwnBack, OwnEntry, OwnRoom,
+    Split, SplitWide,
 };
 use super::super::tests::{SHAPES, a_ctor, body, entries, named, of, program, targets};
 use super::super::tests::{load, load_counted};
@@ -253,14 +253,14 @@ fn a_call_holds_where_its_callee_starts() {
         for ins in body(&code, entry) {
             // Where it goes when it says, and whether that is by name.
             let goes = match *ins {
-                Ins::Call0 { to, own, .. }
-                | Ins::Call1 { to, own, .. }
-                | Ins::Call2 { to, own, .. }
-                | Ins::Call3 { to, own, .. }
-                | Ins::Call1Share { to, own, .. }
-                | Ins::Call2Share { to, own, .. }
-                | Ins::Call3Share { to, own, .. }
-                | Ins::Call { to, own, .. }
+                Ins::Call0 { to, back, .. }
+                | Ins::Call1 { to, back, .. }
+                | Ins::Call2 { to, back, .. }
+                | Ins::Call3 { to, back, .. }
+                | Ins::Call1Share { to, back, .. }
+                | Ins::Call2Share { to, back, .. }
+                | Ins::Call3Share { to, back, .. } => Some((back.own(), Some((to, true)))),
+                Ins::Call { to, own, .. }
                 | Ins::CallWide { to, own, .. }
                 | Ins::CallParts { to, own, .. }
                 | Ins::CallPartsWide { to, own, .. } => Some((own, Some((to, true)))),
@@ -514,6 +514,7 @@ fn what_has_no_place_is_refused() {
 #[test]
 fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
     let (dst, own, to) = (Dst(VReg(0)), OwnRoom, Callee(FuncIdx(1)));
+    let back = OwnBack(dst.0);
     let [a, b, c] = [Uncounted::takes(VReg(0)); 3];
     let shared = Arg::shared(VReg(0));
     let handed = CallArg::shares(VReg(0));
@@ -522,33 +523,23 @@ fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
         ArgList(0),
     );
     let by_name: [Ins<VReg>; 10] = [
-        Ins::Call0 { dst, own, to },
-        Ins::Call1 { dst, own, to, a },
-        Ins::Call2 { dst, own, to, a, b },
-        Ins::Call3 {
-            dst,
-            own,
-            to,
-            a,
-            b,
-            c,
-        },
+        Ins::Call0 { back, to },
+        Ins::Call1 { back, to, a },
+        Ins::Call2 { back, to, a, b },
+        Ins::Call3 { back, to, a, b, c },
         Ins::Call1Share {
-            dst,
-            own,
+            back,
             to,
             a: handed,
         },
         Ins::Call2Share {
-            dst,
-            own,
+            back,
             to,
             a: handed,
             b: handed,
         },
         Ins::Call3Share {
-            dst,
-            own,
+            back,
             to,
             a: handed,
             b: handed,
@@ -614,4 +605,14 @@ fn the_code_starts_with_a_halt_and_has_no_gaps() {
     assert_eq!(halts.count(), 1);
     let total: usize = entries(&code).iter().map(|e| body(&code, e).len()).sum();
     assert_eq!(total + 1, code.ins.len());
+}
+
+/// A program has no more places than a frame's link has room for.
+#[test]
+fn a_place_is_one_that_a_link_can_name() {
+    let most = Link::PLACES as usize;
+    assert_eq!(position(most - 1), Ok(Link::PLACES - 1));
+    for at in [most, most + 1, u32::MAX as usize, usize::MAX] {
+        assert_eq!(position(at), Err(Stop::ProgramTooLong), "{at}");
+    }
 }

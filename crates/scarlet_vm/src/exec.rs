@@ -25,9 +25,10 @@ use crate::bigint;
 use crate::binary;
 use crate::code::CallArg;
 use crate::code::{
-    AnyDst, AnyHit, Arg, AssignList, BitsOp, CallArgs, CallList, Checked, Code, CountedCode, Dead,
-    Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeAnyHit,
-    MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split, SplitWide, Src, Taken,
+    AnyDst, AnyHit, Arg, AssignList, Back, BitsOp, CallArgs, CallList, Checked, Code, CountedCode,
+    Dead, Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes,
+    MaybeAnyHit, MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split, SplitWide, Src,
+    Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
@@ -223,9 +224,8 @@ enum Pause {
     /// The run ended, with this value.
     Done(Value),
     /// The call in front of `after` needs a window past the stack's end, for
-    /// a callee that starts `own` registers above it. It has done nothing yet,
-    /// so it can run again.
-    NeedStack { after: At, own: Room },
+    /// a callee that starts at `up`. It has done nothing yet, so it can run again.
+    NeedStack { after: At, up: u32 },
     /// The instruction in front of `after` is one that the loop leaves to the machine: one that
     /// moves a value to a slot of its frame, which is `own` long, or from one, or one that calls
     /// or returns from a function that gives back parts.
@@ -342,7 +342,7 @@ impl<'c, 'h> Machine<'c, 'h> {
         };
         // Nothing called this frame, so it returns to the code's first
         // instruction, the `Halt`, which takes the result from `RESULT`.
-        let link = Link::new(0, Room(0), Dst(RESULT));
+        let link = Link::new(0, Back::new(Room(0), Dst(RESULT)));
         self.grow(0)?;
         let win = window(&mut self.stack, 0);
         let mut win = win.ok_or_else(|| Stop::from(lost_window()))?;
@@ -357,8 +357,8 @@ impl<'c, 'h> Machine<'c, 'h> {
             let (stack, rest) = (self.stack.as_mut_slice(), &mut self.rest);
             match steps(stack, rest, at).map_err(|halted| self.stopped(halted))? {
                 Pause::Done(v) => return Ok(v),
-                Pause::NeedStack { after, own } => {
-                    let grown = self.grow(after.base.wrapping_add(own.below()));
+                Pause::NeedStack { after, up } => {
+                    let grown = self.grow(up);
                     let grown = grown.map_err(|stop| Halted::at(after, stop));
                     match grown.map_err(|halted| self.stopped(halted))? {
                         Grown::Longer => {}
@@ -581,29 +581,26 @@ fn steps_in<'c>(
     let At { mut pc, mut base } = at;
     let mut win = window(stack, base).ok_or_else(lost_window)?;
 
-    // Where the callee's frame starts, for a call from a frame of `$own`
-    // registers. Every call asks this first, before it has shared or written
-    // anything, so one with no room can run again from its start.
+    // Where the callee's frame starts. `$own` is the size of the frame that calls, as a `Room` or a
+    // `Back`. Every call asks this first, before it has shared or written anything, so one with no
+    // room can run again from its start.
     macro_rules! room {
         ($own:expr) => {{
             let up = base.wrapping_add($own.below());
             if !fits(len, up) {
-                return Ok(Pause::NeedStack {
-                    after: At { pc, base },
-                    own: $own,
-                });
+                let after = At { pc, base };
+                return Ok(Pause::NeedStack { after, up });
             }
             up
         }};
     }
 
-    // Make the frame at `$up` the running one, called from a frame of `$own`
-    // registers and with its result for `$dst`.
+    // Make the frame at `$up` the running one, whose result is for `$back`.
     macro_rules! open {
-        ($up:expr, $own:expr, $dst:expr) => {{
+        ($up:expr, $back:expr) => {{
             base = $up;
             win = window(stack, base).ok_or_else(lost_window)?;
-            win.start(Link::new(pc, $own, $dst));
+            win.start(Link::new(pc, $back));
         }};
     }
 
@@ -1038,92 +1035,68 @@ fn steps_in<'c>(
                 let regs = regs.regs(rest.lists());
                 win.drop_each(&mut rest.heap, regs)?;
             }
-            Ins::Call0 { dst, own, ref to } => {
-                let up = room!(own);
-                open!(up, own, dst);
+            Ins::Call0 { back, ref to } => {
+                let up = room!(back);
+                open!(up, back);
                 pc = to.index();
             }
-            Ins::Call1 {
-                dst,
-                own,
-                ref to,
-                a,
-            } => {
-                let up = room!(own);
+            Ins::Call1 { back, ref to, a } => {
+                let up = room!(back);
                 let a = win.pass_uncounted(a);
-                open!(up, own, dst);
+                open!(up, back);
                 win.receive(&[a]);
                 pc = to.index();
             }
-            Ins::Call2 {
-                dst,
-                own,
-                ref to,
-                a,
-                b,
-            } => {
-                let up = room!(own);
+            Ins::Call2 { back, ref to, a, b } => {
+                let up = room!(back);
                 let a = win.pass_uncounted(a);
                 let b = win.pass_uncounted(b);
-                open!(up, own, dst);
+                open!(up, back);
                 win.receive(&[a, b]);
                 pc = to.index();
             }
             Ins::Call3 {
-                dst,
-                own,
+                back,
                 ref to,
                 a,
                 b,
                 c,
             } => {
-                let up = room!(own);
+                let up = room!(back);
                 let a = win.pass_uncounted(a);
                 let b = win.pass_uncounted(b);
                 let c = win.pass_uncounted(c);
-                open!(up, own, dst);
+                open!(up, back);
                 win.receive(&[a, b, c]);
                 pc = to.index();
             }
-            Ins::Call1Share {
-                dst,
-                own,
-                ref to,
-                a,
-            } => {
-                let up = room!(own);
+            Ins::Call1Share { back, ref to, a } => {
+                let up = room!(back);
                 let a = win.pass_to(&mut rest.heap, a)?;
-                open!(up, own, dst);
+                open!(up, back);
                 win.receive(&[a]);
                 pc = to.index();
             }
-            Ins::Call2Share {
-                dst,
-                own,
-                ref to,
-                a,
-                b,
-            } => {
-                let up = room!(own);
+            Ins::Call2Share { back, ref to, a, b } => {
+                let up = room!(back);
                 let a = win.pass_to(&mut rest.heap, a)?;
                 let b = win.pass_to(&mut rest.heap, b)?;
-                open!(up, own, dst);
+                open!(up, back);
                 win.receive(&[a, b]);
                 pc = to.index();
             }
             Ins::Call3Share {
-                dst,
-                own,
+                back,
                 ref to,
                 a,
                 b,
                 c,
             } => {
-                let up = room!(own);
+                let up = room!(back);
                 let a = win.pass_to(&mut rest.heap, a)?;
                 let b = win.pass_to(&mut rest.heap, b)?;
                 let c = win.pass_to(&mut rest.heap, c)?;
-                open!(up, own, dst);
+                open!(up, back);
                 win.receive(&[a, b, c]);
                 pc = to.index();
             }
@@ -1136,7 +1109,7 @@ fn steps_in<'c>(
                 let up = room!(own);
                 let mut values = UNSET;
                 let values = pass_to_few(win.lend(), rest, args, &mut values)?;
-                open!(up, own, dst);
+                open!(up, Back::new(own, dst));
                 win.receive(values);
                 pc = to.index();
             }
@@ -1148,7 +1121,7 @@ fn steps_in<'c>(
             } => {
                 let up = room!(own);
                 pass_each(stack, rest, base, up, args)?;
-                open!(up, own, dst);
+                open!(up, Back::new(own, dst));
                 pc = to.index();
             }
             Ins::CallSelf {
@@ -1161,7 +1134,7 @@ fn steps_in<'c>(
                 let closure = rest.share(win.closure())?;
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
-                open!(up, own, dst);
+                open!(up, Back::new(own, dst));
                 win.run_as(closure);
                 win.receive(values);
                 pc = to.index();
@@ -1175,7 +1148,7 @@ fn steps_in<'c>(
                 let up = room!(own);
                 let closure = rest.share(win.closure())?;
                 pass_all(stack, rest, base, up, args.args(rest.lists()))?;
-                open!(up, own, dst);
+                open!(up, Back::new(own, dst));
                 win.run_as(closure);
                 pc = to.index();
             }
@@ -1190,7 +1163,7 @@ fn steps_in<'c>(
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
                 let mut values = UNSET;
                 let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
-                open!(up, own, dst);
+                open!(up, Back::new(own, dst));
                 win.run_as(closure);
                 win.receive(values);
                 pc = entry.pc.index();
@@ -1206,7 +1179,7 @@ fn steps_in<'c>(
                 let (entry, closure) =
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
                 pass_all(stack, rest, base, up, args)?;
-                open!(up, own, dst);
+                open!(up, Back::new(own, dst));
                 win.run_as(closure);
                 pc = entry.pc.index();
             }
@@ -1748,7 +1721,7 @@ fn steps_in<'c>(
             } => {
                 let up = room!(own);
                 pass_each(stack, rest, base, up, args)?;
-                open!(up, own, Dst(LINK));
+                open!(up, Back::new(own, Dst(LINK)));
                 pc = to.index();
             }
             // The caller's registers are below the frame that ends, so each part goes straight
@@ -1808,7 +1781,7 @@ fn parts_aside(
     let ins = rest.code.ins.get(after.pc.wrapping_sub(1))?;
     if let Ins::CallPartsWide { to, args, .. } = *ins {
         let up = after.base.wrapping_add(own.below());
-        let link = Link::new(after.pc, own, Dst(LINK));
+        let link = Link::new(after.pc, Back::new(own, Dst(LINK)));
         let called = call_parts(stack, rest, after.base, up, link, args);
         let next = At {
             pc: to.index(),

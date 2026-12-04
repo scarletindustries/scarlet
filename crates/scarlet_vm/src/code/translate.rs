@@ -36,9 +36,9 @@ use super::forms::Form;
 use super::ins::{
     AnyDst, Arg, ArgList, Args, Assign, AssignList, BitsOp, CallArg, CallArgs, CallList, Dead, Dst,
     DstList, Fields, Hit, HitList, Hits, Ins, IntSrc, IntTable, Joins, Label, Length, Lists,
-    LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnEntry, OwnRoom,
-    Parts, PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table, TailGives, Taken,
-    TakenList, Takens, VReg,
+    LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnBack, OwnEntry,
+    OwnRoom, Parts, PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table,
+    TailGives, Taken, TakenList, Takens, VReg,
 };
 use super::{
     Arms, Atom, Callee, Cases, CoreExpr, CoreFn, ReadsClosure, Source, Tables, Unfit, Why, add,
@@ -633,25 +633,22 @@ impl<'c, 'p> Translator<'c, 'p> {
         args: &[Use],
     ) -> Result<Ins<VReg>, Unfit> {
         let (own, to) = (OwnRoom, super::ins::Callee(func));
-        let few = dst;
+        let back = OwnBack(dst.0);
         Ok(match *args {
-            [] => Ins::Call0 { dst: few, own, to },
+            [] => Ins::Call0 { back, to },
             [a] => Ins::Call1Share {
-                dst: few,
-                own,
+                back,
                 to,
                 a: self.call_arg(a),
             },
             [a, b] => Ins::Call2Share {
-                dst: few,
-                own,
+                back,
                 to,
                 a: self.call_arg(a),
                 b: self.call_arg(b),
             },
             [a, b, c] => Ins::Call3Share {
-                dst: few,
-                own,
+                back,
                 to,
                 a: self.call_arg(a),
                 b: self.call_arg(b),

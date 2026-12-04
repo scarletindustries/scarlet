@@ -28,11 +28,11 @@ use crate::array::End;
 use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
-    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, BitsOp, BlockId, CallArg, CallArgs,
-    CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit, HitList, Hits,
-    How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks, Makes, MaybeAnyHit, MaybeDst,
-    MaybeHit, Near, Newline, On, Over, Parts, Pc, PlaceList, Room, Sets, Shared, Slot, Split, Src,
-    Table, Taken, TakenList, Takens, Uncounted, Why, WhyId,
+    AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, Back, BitsOp, BlockId, CallArg,
+    CallArgs, CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit,
+    HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks, Makes,
+    MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Over, Parts, Pc, PlaceList, Room, Sets,
+    Shared, Slot, Split, Src, Table, Taken, TakenList, Takens, Uncounted, Why, WhyId,
 };
 use crate::frame::{self, FIRST};
 use crate::frozen::{Lit, LitKind};
@@ -235,6 +235,12 @@ fn literal(code: &Code, lit: Lit) -> String {
 impl Show for Dst<Reg> {
     fn show(self, line: &mut Line<'_>) {
         line.writes(Some(self.0));
+    }
+}
+
+impl Show for Back {
+    fn show(self, line: &mut Line<'_>) {
+        self.dst().show(line);
     }
 }
 
