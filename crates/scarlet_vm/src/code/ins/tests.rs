@@ -27,6 +27,7 @@ fn operands<R: Names>(ins: &Ins<R>, lists: &Lists<R>) -> Vec<(R, Role)> {
 fn every_operator_instruction_names_its_operands() {
     let (dst, a, b) = (Dst(VReg(5)), Src(VReg(6)), Src(VReg(7)));
     let k = SmallInt::new(-3).expect("small");
+    let (by, word) = (Amount::of(3), IntWord::of(-3));
     let x = Float::new(0.5);
     let to = Label(9);
     let mut two = Vec::new();
@@ -64,13 +65,14 @@ fn every_operator_instruction_names_its_operands() {
     }
     int_arith!(pairs);
     float_arith!(pairs);
+    int_step!(with by);
     int_arith_k!(with k);
     int_arith_k_first!(with k);
     float_arith_k!(with x);
     float_arith_k_first!(with x);
     int_compare!(compare_pairs);
     float_compare!(compare_pairs);
-    int_compare_k!(compare_with k);
+    int_compare_k!(compare_with word);
     float_compare_k!(compare_with x);
     assert_eq!((two.len(), one.len(), jumps.len()), (16, 22, 16));
 
@@ -235,13 +237,14 @@ fn an_instruction_says_when_it_makes_no_cell() {
         };
     }
     int_arith!(makes Int { dst, a: a.into(), b: b.into() });
+    int_step!(makes Int { dst, a: a.into(), k: Amount::of(1) });
     int_arith_k!(makes Int { dst, a: a.into(), k });
     int_arith_k_first!(makes Int { dst, a: a.into(), k });
     float_arith!(makes NoCell { dst, a, b });
     float_arith_k!(makes NoCell { dst, a, k: x });
     float_arith_k_first!(makes NoCell { dst, a, k: x });
     int_compare!(makes NoCell { dst, a: a.into(), b: b.into() });
-    int_compare_k!(makes NoCell { dst, a: a.into(), k });
+    int_compare_k!(makes NoCell { dst, a: a.into(), k: IntWord::of(1) });
     float_compare!(makes NoCell { dst, a, b });
     float_compare_k!(makes NoCell { dst, a, k: x });
     assert_eq!(made.len(), 38);

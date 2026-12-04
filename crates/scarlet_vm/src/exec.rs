@@ -43,7 +43,7 @@ use crate::map;
 use crate::ops::{Arith, Compare, Order};
 use crate::stop::{BadProgram, Broken, Missing, Stopped, Trace, fault};
 use crate::text::{self, Behind, Sole};
-use crate::value::{Float, Value, View};
+use crate::value::{Float, IntCase, Value, View};
 use crate::word::to_usize;
 use crate::{Audit, Stop};
 
@@ -79,7 +79,7 @@ macro_rules! or_stop {
 macro_rules! int {
     ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $a:ident, $b:ident, $op:expr) => {{
         let (x, y) = ($win.look_int($a), $win.look_int($b));
-        match x.both_small(y).and_then(|(x, y)| int::fast($op, x, y)) {
+        match int::fast($op, x, y) {
             Some(v) => $win.put(*$dst, v),
             None => or_stop!(
                 $pc,
@@ -93,7 +93,7 @@ macro_rules! int {
 macro_rules! int_k {
     ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $a:ident, $k:ident, $op:expr) => {{
         let x = $win.look_int($a);
-        match x.as_small().and_then(|x| int::fast($op, x, $k)) {
+        match int::fast_k($op, x, $k) {
             Some(v) => $win.put(*$dst, v),
             None => or_stop!(
                 $pc,
@@ -104,10 +104,24 @@ macro_rules! int_k {
     }};
 }
 
+macro_rules! int_by {
+    ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $a:ident, $by:ident, $goes:ident, $op:expr) => {{
+        let x = $win.look_int($a);
+        match x.$goes($by) {
+            Some(v) => $win.put(*$dst, v),
+            None => or_stop!(
+                $pc,
+                $base,
+                int_slow($win.lend(), $rest, $dst, $op, (x, $by.value()), ($a, None))
+            ),
+        }
+    }};
+}
+
 macro_rules! int_k_first {
-    ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $k:ident, $a:ident, $op:expr) => {{
+    ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $k:ident, $a:ident, $goes:ident, $op:expr) => {{
         let y = $win.look_int($a);
-        match y.as_small().and_then(|y| int::fast($op, $k, y)) {
+        match y.$goes($k) {
             Some(v) => $win.put(*$dst, v),
             None => or_stop!(
                 $pc,
@@ -121,7 +135,7 @@ macro_rules! int_k_first {
 macro_rules! int_holds {
     ($win:ident, $rest:ident, $a:ident, $b:ident, $op:expr) => {{
         let (x, y) = ($win.look_int($a), $win.look_int($b));
-        match x.both_small(y) {
+        match x.both_words(y) {
             Some((x, y)) => $op.holds(x.cmp(&y)),
             None => int_compare_slow($win.lend(), $rest, $op, (x, y), ($a, Some($b)))?,
         }
@@ -131,9 +145,14 @@ macro_rules! int_holds {
 macro_rules! int_holds_k {
     ($win:ident, $rest:ident, $a:ident, $k:ident, $op:expr) => {{
         let x = $win.look_int($a);
-        match x.as_small() {
-            Some(x) => $op.holds(x.cmp(&$k)),
-            None => int_compare_slow($win.lend(), $rest, $op, (x, $k.value()), ($a, None))?,
+        // A small Int is the only Int with its word.
+        if matches!($op, Compare::Eq | Compare::Ne) && x.bits() == $k.value().bits() {
+            matches!($op, Compare::Eq)
+        } else {
+            match x.int_word() {
+                Some(x) => $op.holds(x.cmp(&$k)),
+                None => int_compare_slow($win.lend(), $rest, $op, (x, $k.value()), ($a, None))?,
+            }
         }
     }};
 }
@@ -719,10 +738,10 @@ fn steps_in<'c>(
                 ref b,
             } => int!(win, rest, pc, base, dst, a, b, Arith::Rem),
             Ins::IntAddK { ref dst, ref a, k } => {
-                int_k!(win, rest, pc, base, dst, a, k, Arith::Add)
+                int_by!(win, rest, pc, base, dst, a, k, up, Arith::Add)
             }
             Ins::IntSubK { ref dst, ref a, k } => {
-                int_k!(win, rest, pc, base, dst, a, k, Arith::Sub)
+                int_by!(win, rest, pc, base, dst, a, k, down, Arith::Sub)
             }
             Ins::IntMulK { ref dst, ref a, k } => {
                 int_k!(win, rest, pc, base, dst, a, k, Arith::Mul)
@@ -734,7 +753,7 @@ fn steps_in<'c>(
                 int_k!(win, rest, pc, base, dst, a, k, Arith::Rem)
             }
             Ins::IntRSubK { ref dst, k, ref a } => {
-                int_k_first!(win, rest, pc, base, dst, k, a, Arith::Sub)
+                int_k_first!(win, rest, pc, base, dst, k, a, taken_from, Arith::Sub)
             }
             Ins::IntEq {
                 ref dst,
@@ -784,7 +803,7 @@ fn steps_in<'c>(
             }
             Ins::IntNeg { ref dst, ref a } => {
                 let x = win.look_int(a);
-                match x.as_small().and_then(int::fast_neg) {
+                match int::fast_neg(x) {
                     Some(v) => win.put(*dst, v),
                     None => or_stop!(pc, base, int_neg_slow(win.lend(), rest, dst, a, x)),
                 }
@@ -1263,11 +1282,7 @@ fn steps_in<'c>(
                 }
             }
             Ins::SwitchInt { src, table } => {
-                let to = match win.look(src).small_int() {
-                    Some(n) => table.at(n, rest.tables),
-                    None => table.other(rest.tables),
-                };
-                pc = match to {
+                pc = match table.at(win.look(src), rest.tables) {
                     Some(to) => to.index(),
                     None => return Err(no_case().into()),
                 }
@@ -1277,8 +1292,8 @@ fn steps_in<'c>(
                 pc = found.unwrap_or(to).index();
             }
             Ins::JumpUnlessInt { ref src, n, ref to } => {
-                let holds = match win.look_int(src).small_int() {
-                    Some(m) => m == n,
+                let holds = match win.look_int(src).int_word() {
+                    Some(w) => n.is(w),
                     None => is_big_int(win.lend(), rest, src, n)?,
                 };
                 if !holds {
@@ -1576,8 +1591,8 @@ fn steps_in<'c>(
                         {
                             win.hit_any(&mut rest.heap, to, v)?;
                         }
-                        array::Near::Past => pc = miss.index(),
-                        array::Near::Found(_) | array::Near::Other => {
+                        array::Near::Past if i.small_int().is_some() => pc = miss.index(),
+                        array::Near::Found(_) | array::Near::Past | array::Near::Other => {
                             if !or_stop!(pc, base, array_get(win.lend(), rest, to, of, index)) {
                                 pc = miss.index();
                             }
@@ -3719,9 +3734,9 @@ fn is_big_int(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     src: &IntSrc<Reg>,
-    n: i64,
+    n: IntCase,
 ) -> Result<bool, DeadCell> {
-    let holds = rest.is_big_int(win.look_int(src), n);
+    let holds = rest.is_big_int(win.look_int(src), n.get());
     win.end_ints(&mut rest.heap, &[src], holds)?;
     Ok(holds)
 }

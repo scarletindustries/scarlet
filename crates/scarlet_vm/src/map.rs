@@ -108,8 +108,7 @@ pub(crate) fn audit(d: &[u64]) -> bool {
 
 /// The word of the size of that map when it has `more` entries.
 fn resized_word(d: &[u64], more: i64) -> u64 {
-    // A small Int's number is its low bits, and this one stays far from the ends of them.
-    size_in(d).wrapping_add_signed(more)
+    Value::from_bits(size_in(d)).moved(more).bits()
 }
 
 fn word(d: &[u64], i: usize) -> Value {

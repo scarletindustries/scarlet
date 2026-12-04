@@ -48,7 +48,7 @@ use crate::array::End;
 use crate::heap::{Ctor, Layout, Shape};
 use crate::ops::{Arith, Compare, NumOp, Order};
 use crate::stop::{Arity, Broken, Limit, Missing};
-use crate::value::{Float, SmallInt, Value};
+use crate::value::{Amount, Float, IntCase, SmallInt, Value};
 
 /// One thing a function does, before its values have registers.
 #[derive(Debug)]
@@ -384,8 +384,8 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// holds that side.
     fn int_arith(&self, dst: Dst<VReg>, op: Arith, a: Use, b: Use) -> Ins<VReg> {
         let held = match (self.small(a), self.small(b)) {
-            (_, Some(k)) => Some(int_arith_k(op, dst, int(a), k)),
-            (Some(k), None) if op.commutes() => Some(int_arith_k(op, dst, int(b), k)),
+            (_, Some(k)) => int_arith_k(op, dst, int(a), k),
+            (Some(k), None) if op.commutes() => int_arith_k(op, dst, int(b), k),
             (Some(k), None) => int_arith_k_first(op, dst, k, int(b)),
             (None, None) => None,
         };
@@ -1631,7 +1631,7 @@ impl<'c, 'p> Translator<'c, 'p> {
 
     fn tests_int(&mut self, scrut: Use, n: &i64) -> Result<Label, Unfit> {
         let to = self.label()?;
-        let (src, n) = (int(scrut), *n);
+        let (src, n) = (int(scrut), IntCase::new(*n));
         self.push(Ins::JumpUnlessInt { src, n, to });
         Ok(to)
     }
@@ -2217,8 +2217,24 @@ fn int_arith(op: Arith, dst: D, a: I, b: I) -> Ins<VReg> {
     int_arith!(instr_for op { dst, a, b })
 }
 
-fn int_arith_k(op: Arith, dst: D, a: I, k: SmallInt) -> Ins<VReg> {
-    int_arith_k!(instr_for op { dst, a, k })
+fn int_arith_k(op: Arith, dst: D, a: I, k: SmallInt) -> Option<Ins<VReg>> {
+    Some(int_arith_k!(instr_for op { dst, a, k }
+        Arith::Add | Arith::Sub => return int_step(op, dst, a, k)))
+}
+
+/// `a + k` or `a - k`. One of a number below 0 is the other of what is as far above 0, and no small
+/// Int is as far above 0 as the lowest is below.
+fn int_step(op: Arith, dst: D, a: I, k: SmallInt) -> Option<Ins<VReg>> {
+    if let Some(k) = Amount::new(k) {
+        return Some(int_step!(instr_for op { dst, a, k }
+            Arith::Mul | Arith::Div | Arith::Rem => return None));
+    }
+    let k = Amount::new(SmallInt::new(k.get().checked_neg()?)?)?;
+    match op {
+        Arith::Add => Some(Ins::IntSubK { dst, a, k }),
+        Arith::Sub => Some(Ins::IntAddK { dst, a, k }),
+        Arith::Mul | Arith::Div | Arith::Rem => None,
+    }
 }
 
 fn int_arith_k_first(op: Arith, dst: D, k: SmallInt, a: I) -> Option<Ins<VReg>> {
@@ -2232,6 +2248,7 @@ fn int_compare(op: Compare, dst: D, a: I, b: I) -> Ins<VReg> {
 }
 
 fn int_compare_k(op: Compare, dst: D, a: I, k: SmallInt) -> Ins<VReg> {
+    let k = k.word();
     int_compare_k!(instr_for op { dst, a, k })
 }
 

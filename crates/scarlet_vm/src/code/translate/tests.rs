@@ -587,6 +587,9 @@ fn an_operator_holds_a_constant_it_can() {
          fn from(x Int) Int { 100 - x }\n\
          fn over(x Int) Int { 100 / x }\n\
          fn past(x Int) Int { x + 1125899906842624 }\n\
+         fn back(x Int) Int { -3 + x }\n\
+         fn forth(x Int) Int { x - -3 }\n\
+         fn lowest(x Int) Int { x + -1125899906842624 }\n\
          fn half(x Float) Float { x / 2.0 }\n\
          fn inverse(x Float) Float { 1.0 / x }\n\
          fn less(x Float) Float { 1.5 - x }\n\
@@ -609,6 +612,11 @@ fn an_operator_holds_a_constant_it_can() {
     // small.
     is("over", &[Op::Const, Op::IntDiv, Op::Ret]);
     is("past", &[Op::BigInt, Op::IntAdd, Op::Ret]);
+    // What is added or taken away is never below 0, and no small Int is as far above 0 as the
+    // lowest is below.
+    is("back", &[Op::IntSubK, Op::Ret]);
+    is("forth", &[Op::IntAddK, Op::Ret]);
+    is("lowest", &[Op::Const, Op::IntAdd, Op::Ret]);
     is("half", &[Op::FloatDivK, Op::Ret]);
     is("inverse", &[Op::FloatRDivK, Op::Ret]);
     is("less", &[Op::FloatRSubK, Op::Ret]);
@@ -1316,7 +1324,7 @@ fn jumps(core: &CoreFn) -> Vec<String> {
         let to: Vec<String> = targets(ins, &draft.lists).iter().map(place).collect();
         let tag = match ins {
             Ins::JumpUnlessTag { tag, .. } => format!(" .{}", tag.variant()),
-            Ins::JumpUnlessInt { n, .. } => format!(" {n}"),
+            Ins::JumpUnlessInt { n, .. } => format!(" {n:?}"),
             Ins::JumpUnlessFloat { x, .. } => format!(" {x:?}"),
             _ => String::new(),
         };
@@ -1733,7 +1741,7 @@ fn every_int_goes_to_its_own_case() {
                 at = match &ins[at] {
                     Ins::Ret { src, .. } => return (src.0.0, steps),
                     Ins::Jump { to } => place(*to),
-                    Ins::JumpUnlessInt { n: k, to, .. } if *k != n => place(*to),
+                    Ins::JumpUnlessInt { n: k, to, .. } if k.get() != n => place(*to),
                     Ins::JumpUnlessInt { .. } => at + 1,
                     Ins::SwitchInt { table, .. } => {
                         let last = i128::from(table.table.last);

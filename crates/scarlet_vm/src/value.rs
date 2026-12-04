@@ -6,7 +6,8 @@
 //!
 //! | top 16 bits     | holds                                               |
 //! |-----------------|-----------------------------------------------------|
-//! | `0xFFF8` and up | a small Int: the low 51 bits, two's complement      |
+//! | `0xFFF8` and up | a small Int: the word of 0, which is `0xFFFC` and 0 |
+//! |                 | bits, and the number added                          |
 //! | `0x7FF8`        | an immediate: `Nil` (0), `False` (1), `True` (2) or |
 //! |                 | the empty array (3)                                 |
 //! | `0x7FF9`        | a function with no captures, by its `FuncIdx`       |
@@ -21,14 +22,19 @@
 //! cell. A constructor with no fields holds its variant there too, and its type
 //! in bits 0 to 31. So the top half of a word says which variant of its type a
 //! value is ([`Tag`]). A literal's word holds where it is in the program's
-//! literals and which kind it is ([`Lit`]). A small Int is the 13 top bits set,
-//! so two words are both small Ints when their `&` is at least `0xFFF8` shifted
-//! to the top.
+//! literals and which kind it is ([`Lit`]).
+//!
+//! The small Ints are the 2^51 highest words, in the order of their numbers, so two words are both
+//! small Ints when their `&` is one. No other word of a value is within 2^51 below them, and no
+//! small Int is more than 2^50 from 0. So when an operand of an addition is no small Int, the sum
+//! has no small Int's word, unless it went round from the lowest word to the highest. The
+//! instruction tests only the sum, and that it did not ([`Value::plus`], [`Value::up`],
+//! [`Value::down`]).
 //!
 //! Scarlet has no NaN and no infinity (`docs/semantics.md`), and the layout
 //! needs that. The NaN an ARM chip gives for `0.0 / 0.0` is
 //! `0x7FF8_0000_0000_0000`, the word for `Nil`, and the one an x86 chip
-//! gives is `0xFFF8_0000_0000_0000`, the word for the Int 0. A NaN that got
+//! gives is `0xFFF8_0000_0000_0000`, the word for the lowest small Int. A NaN that got
 //! in would be a value of another type. `Value::finite` and
 //! [`Value::float`] are the only ways to make a value from an `f64`, and
 //! neither lets one through.
@@ -49,6 +55,8 @@ const PAYLOAD: u64 = 0x0000_FFFF_FFFF_FFFF;
 
 /// Every word from here up is a small Int.
 const TAG_INT: u64 = 0xFFF8_0000_0000_0000;
+/// The word of the Int 0. That of any other small Int is as far from it as the number is from 0.
+const INT_ZERO: u64 = 0xFFFC_0000_0000_0000;
 const TAG_IMMEDIATE: u64 = 0x7FF8_0000_0000_0000;
 const TAG_FUNC: u64 = 0x7FF9_0000_0000_0000;
 const TAG_CELL: u64 = 0x7FFC_0000_0000_0000;
@@ -61,9 +69,6 @@ const SIGN: u64 = 1 << 63;
 const TAG_BIT_50: u64 = 1 << 50;
 const TAG_BIT_49: u64 = 1 << 49;
 const TAG_BIT_48: u64 = 1 << 48;
-
-/// How far a small Int's 51 bits sit below the top of the word.
-const INT_SHIFT: u32 = 13;
 
 /// The range a small Int covers. An Int outside it is a big int, kept in a
 /// heap cell (`bigint.rs`).
@@ -81,40 +86,94 @@ pub(crate) const SMALL_INT_MAX: i64 = (1 << 50) - 1;
 #[derive(Clone, Copy)]
 pub(crate) struct Value(u64);
 
-/// A small Int, held with its 51 bits at the top of the word and 0 below
-/// them. Adding or subtracting two of these overflows an `i64` exactly when
-/// the answer is no small Int, so the CPU's overflow flag is the range check.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A number that is a small Int.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SmallInt(i64);
 
 impl SmallInt {
+    pub(crate) const ZERO: SmallInt = SmallInt(0);
+
     /// `n`, or `None` when it is out of a small Int's range.
     pub(crate) fn new(n: i64) -> Option<SmallInt> {
-        Value::int(n).and_then(Value::as_small)
+        (SMALL_INT_MIN..=SMALL_INT_MAX)
+            .contains(&n)
+            .then_some(SmallInt(n))
     }
 
-    /// The number itself.
     #[inline]
     pub(crate) fn get(self) -> i64 {
-        self.0 >> INT_SHIFT
-    }
-
-    /// The number times 2^13, which is how it is held.
-    #[inline]
-    pub(crate) fn raised(self) -> i64 {
         self.0
-    }
-
-    /// The value for an answer worked out on [`Self::raised`] numbers. The
-    /// bits it has below the 51 are dropped.
-    #[inline]
-    pub(crate) fn lower(raised: i64) -> Value {
-        Value(TAG_INT | raised.cast_unsigned() >> INT_SHIFT)
     }
 
     #[inline]
     pub(crate) fn value(self) -> Value {
-        SmallInt::lower(self.0)
+        Value(INT_ZERO.wrapping_add_signed(self.0))
+    }
+
+    /// Its word, for a comparison.
+    pub(crate) fn word(self) -> IntWord {
+        IntWord(self.value().0)
+    }
+}
+
+/// The word of a small Int, which is what a comparison works on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct IntWord(u64);
+
+impl IntWord {
+    pub(crate) fn get(self) -> i64 {
+        Value::number(self.0)
+    }
+
+    #[inline]
+    pub(crate) fn value(self) -> Value {
+        Value(self.0)
+    }
+}
+
+/// An Int of 64 bits that a `match` names. It is held as a small Int is, so one that is none has a
+/// word that no small Int has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntCase(u64);
+
+impl IntCase {
+    pub(crate) fn new(n: i64) -> IntCase {
+        IntCase(INT_ZERO.wrapping_add_signed(n))
+    }
+
+    pub(crate) fn get(self) -> i64 {
+        Value::number(self.0)
+    }
+
+    /// Whether it is the small Int `w`.
+    #[inline(always)]
+    pub(crate) fn is(self, w: IntWord) -> bool {
+        self.0 == w.0
+    }
+
+    /// Whether it is a small Int.
+    pub(crate) fn is_small(self) -> bool {
+        SmallInt::new(self.get()).is_some()
+    }
+}
+
+/// What an addition or a subtraction of a constant adds or takes away. It is a small Int and never
+/// below 0, so only one end of the words has to be looked at ([`Value::up`], [`Value::down`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Amount(u64);
+
+impl Amount {
+    pub(crate) fn new(n: SmallInt) -> Option<Amount> {
+        u64::try_from(n.0).ok().map(Amount)
+    }
+
+    pub(crate) fn get(self) -> i64 {
+        self.0.cast_signed()
+    }
+
+    #[inline]
+    pub(crate) fn value(self) -> Value {
+        Value(INT_ZERO | self.0)
     }
 }
 
@@ -200,20 +259,16 @@ impl Value {
 
     /// `n` as a small Int, or `None` when it needs a big int.
     pub(crate) fn int(n: i64) -> Option<Value> {
-        // A number in range has bits 50 to 63 all alike, so setting the tag
-        // changes nothing below it.
-        (SMALL_INT_MIN..=SMALL_INT_MAX)
-            .contains(&n)
-            .then_some(Value(TAG_INT | n.cast_unsigned()))
+        SmallInt::new(n).map(SmallInt::value)
     }
 
-    pub(crate) const ZERO: Value = Value(TAG_INT);
-    pub(crate) const MINUS_ONE: Value = Value(u64::MAX);
+    pub(crate) const ZERO: Value = Value(INT_ZERO);
+    pub(crate) const MINUS_ONE: Value = Value(INT_ZERO - 1);
 
     /// The small Int `b`.
     #[inline(always)]
     pub(crate) fn byte(b: u8) -> Value {
-        Value(TAG_INT | u64::from(b))
+        Value(INT_ZERO | u64::from(b))
     }
 
     /// `x` as a Float, or `None` when it is NaN or infinite, which no Float
@@ -298,23 +353,91 @@ impl Value {
     /// The small Int this word holds, if it holds one.
     #[inline]
     pub(crate) fn small_int(self) -> Option<i64> {
-        (self.0 >= TAG_INT).then(|| Value::untag_int(self.0))
+        (self.0 >= TAG_INT).then_some(Value::number(self.0))
     }
 
-    /// [`Self::small_int`], in the form the Int instructions work on.
-    #[inline]
-    pub(crate) fn as_small(self) -> Option<SmallInt> {
-        (self.0 >= TAG_INT).then_some(SmallInt((self.0 << INT_SHIFT).cast_signed()))
-    }
-
-    /// Both words as small Ints, when both are. A word is one when its 13 top
+    /// Both words' numbers, when both are small Ints. A word is one when its 13 top
     /// bits are all set, so one test of the two words' `&` asks it of both.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn both_small(self, other: Value) -> Option<(SmallInt, SmallInt)> {
         (self.0 & other.0 >= TAG_INT).then_some((
-            SmallInt((self.0 << INT_SHIFT).cast_signed()),
-            SmallInt((other.0 << INT_SHIFT).cast_signed()),
+            SmallInt(Value::number(self.0)),
+            SmallInt(Value::number(other.0)),
         ))
+    }
+
+    /// How far up this word is from the Int 0. It is the number of a small Int that is not below 0.
+    /// For a lower one and for anything else it is 2^50 or more, so it is no place in anything.
+    #[inline(always)]
+    pub(crate) fn past_zero(self) -> u64 {
+        self.0.wrapping_sub(INT_ZERO)
+    }
+
+    /// This small Int with `by` added. It is for a count, which is far from the highest.
+    #[inline]
+    pub(crate) fn moved(self, by: i64) -> Value {
+        Value(self.0.wrapping_add_signed(by))
+    }
+
+    /// [`Self::small_int`], for an operator.
+    #[inline(always)]
+    pub(crate) fn as_small(self) -> Option<SmallInt> {
+        self.small_int().map(SmallInt)
+    }
+
+    /// This word, when it is a small Int's.
+    #[inline(always)]
+    pub(crate) fn int_word(self) -> Option<IntWord> {
+        (self.0 >= TAG_INT).then_some(IntWord(self.0))
+    }
+
+    /// Both words, when both are small Ints'.
+    #[inline(always)]
+    pub(crate) fn both_words(self, other: Value) -> Option<(IntWord, IntWord)> {
+        (self.0 & other.0 >= TAG_INT).then_some((IntWord(self.0), IntWord(other.0)))
+    }
+
+    // Each of these gives the word that its operator makes, when that and what it works on are
+    // small Ints. `value/tests.rs` goes over all the edges.
+
+    /// `self + other`.
+    #[inline(always)]
+    pub(crate) fn plus(self, other: Value) -> Option<Value> {
+        // The sum of two small Ints goes round, and has the word of 0 in it twice.
+        let (sum, round) = self.0.overflowing_add(other.0);
+        let sum = sum.wrapping_sub(INT_ZERO);
+        (round && sum >= TAG_INT).then_some(Value(sum))
+    }
+
+    /// `self - other`.
+    #[inline(always)]
+    pub(crate) fn minus(self, other: Value) -> Option<Value> {
+        let less = self.0.wrapping_sub(other.0).wrapping_add(INT_ZERO);
+        (self.0 & other.0 >= TAG_INT && less >= TAG_INT).then_some(Value(less))
+    }
+
+    /// `k - self`.
+    #[inline(always)]
+    pub(crate) fn taken_from(self, k: SmallInt) -> Option<Value> {
+        // That is the word of 0 and `k`, less what `self` is above the word of 0, and twice the
+        // word of 0 is `TAG_INT`.
+        let less = TAG_INT.wrapping_add_signed(k.0).wrapping_sub(self.0);
+        (self.0 >= TAG_INT && less >= TAG_INT).then_some(Value(less))
+    }
+
+    /// `self + by`. From the highest word that is no small Int it is too far to one.
+    #[inline(always)]
+    pub(crate) fn up(self, by: Amount) -> Option<Value> {
+        let sum = self.0.wrapping_add(by.0);
+        (sum >= TAG_INT).then_some(Value(sum))
+    }
+
+    /// `self - by`.
+    #[inline(always)]
+    pub(crate) fn down(self, by: Amount) -> Option<Value> {
+        // The Float 0.0 is the word 0, and one less is the highest word.
+        let less = self.0.checked_sub(by.0)?;
+        (less >= TAG_INT).then_some(Value(less))
     }
 
     /// The word as an `f64`, whatever it holds. Every word that is not a
@@ -325,11 +448,10 @@ impl Value {
         f64::from_bits(self.0)
     }
 
-    /// The number in a small Int's word. The shift up drops the tag and the
-    /// shift back down copies the number's sign into the bits it left.
+    /// The number that a small Int's word is for.
     #[inline]
-    fn untag_int(bits: u64) -> i64 {
-        (bits << INT_SHIFT).cast_signed() >> INT_SHIFT
+    fn number(bits: u64) -> i64 {
+        bits.wrapping_sub(INT_ZERO).cast_signed()
     }
 
     /// The cell this value points at, if it is one.
@@ -357,7 +479,7 @@ impl Value {
             return View::Float(f64::from_bits(bits));
         }
         if bits & SIGN != 0 {
-            return View::Int(Value::untag_int(bits));
+            return View::Int(Value::number(bits));
         }
         let payload = bits & PAYLOAD;
         // No constructor makes another tag with bit 49 set, or an immediate
@@ -388,6 +510,24 @@ impl Value {
 impl fmt::Debug for SmallInt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.get().fmt(f)
+    }
+}
+
+impl fmt::Debug for IntWord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Value::number(self.0).fmt(f)
+    }
+}
+
+impl fmt::Debug for IntCase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl fmt::Debug for Amount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 

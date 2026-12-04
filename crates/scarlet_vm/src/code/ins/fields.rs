@@ -13,7 +13,7 @@ use crate::frame::FIRST;
 use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
-use crate::value::{Float, SmallInt, Tag, Value};
+use crate::value::{Amount, Float, IntCase, IntWord, SmallInt, Tag, Value};
 use crate::word::{low_byte, low_u16};
 
 /// A register, which is a place in the running function's frame.
@@ -1691,18 +1691,18 @@ pub(crate) struct IntTable {
 }
 
 impl IntTable {
-    /// The entry for `n`.
+    /// The entry for `n`. What is no small Int has the last one, as it is further from every
+    /// `first` than a table is long.
     #[inline(always)]
-    pub(crate) fn at(self, n: i64, tables: &[Pc]) -> Option<Pc> {
-        let past = n.wrapping_sub(i64::from(self.first)).cast_unsigned();
+    pub(crate) fn at(self, n: Value, tables: &[Pc]) -> Option<Pc> {
+        let first = i64::from(self.first).cast_unsigned();
+        let past = n.past_zero().wrapping_sub(first);
         let i = past.min(u64::from(self.table.last));
         let i = usize::try_from(i).unwrap_or(usize::MAX);
         tables.get(self.table.place(i)).copied()
     }
 
-    /// The entry for what is no small Int. The table has none for a big one, because
-    /// it has fewer entries than there are small Ints past any `first`.
-    #[inline(always)]
+    /// The last entry.
     pub(crate) fn other(self, tables: &[Pc]) -> Option<Pc> {
         self.table.at(self.table.last, tables)
     }
@@ -1847,7 +1847,7 @@ macro_rules! plain {
 }
 
 plain! {
-    Newline, u16, u32, i64, f64, Value, SmallInt, Float, Tag, Ctor, Layout, Lit, WhyId,
+    Newline, u16, u32, i64, f64, Value, SmallInt, IntWord, IntCase, Amount, Float, Tag, Ctor, Layout, Lit, WhyId,
     BlockId, BitsOp, End, Length, Near, Makes, NumOp, Intrinsic, FuncIdx, ConstId, GlobalSlot,
     Slot, Leaves,
 }

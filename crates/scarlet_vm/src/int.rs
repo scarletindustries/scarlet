@@ -1,8 +1,8 @@
 //! What the Int instructions do: each operator on two small Ints, and the
 //! same operators on Ints of any size.
 //!
-//! An instruction asks [`fast`] when both its operands are small Ints. When
-//! one is not, or `fast` has no answer, it asks [`op`], out of line. [`op`]
+//! An instruction asks [`fast`], which has an answer when both operands are small
+//! Ints and it is one too. When there is none it asks [`op`], out of line. [`op`]
 //! alone says what every operator gives, and `fast` gives the same or nothing.
 
 use num_bigint::{BigInt, BigUint, Sign};
@@ -17,28 +17,54 @@ use crate::stop::{BadProgram, Broken, Stop, fault};
 use crate::text;
 use crate::value::{SmallInt, Value, View};
 
-/// `a op b`, or `None` when the answer is no small Int. An instruction names
+/// `x op y`, or `None` when one of the three is no small Int. An instruction names
 /// its operator, so inlined there this is that operator alone.
 #[inline(always)]
-pub(crate) fn fast(op: Arith, a: SmallInt, b: SmallInt) -> Option<Value> {
-    let raised = match op {
-        Arith::Add => a.raised().checked_add(b.raised())?,
-        Arith::Sub => a.raised().checked_sub(b.raised())?,
-        // With one factor raised and the other not, the product is raised.
-        Arith::Mul => a.raised().checked_mul(b.get())?,
-        // `checked_div` is `None` only for a divisor of 0 here, because no
-        // small Int is as low as an `i64` goes. The lowest one over -1 fits
-        // an `i64` and is no small Int, so the answer is tested.
-        Arith::Div => return Value::int(a.get().checked_div(b.get()).unwrap_or(0)),
-        Arith::Rem => return Value::int(a.get().checked_rem(b.get()).unwrap_or(a.get())),
-    };
-    Some(SmallInt::lower(raised))
+pub(crate) fn fast(op: Arith, x: Value, y: Value) -> Option<Value> {
+    match op {
+        Arith::Add => x.plus(y),
+        Arith::Sub => x.minus(y),
+        Arith::Mul | Arith::Div | Arith::Rem => {
+            let (a, b) = x.both_small(y)?;
+            on_small(op, a, b)
+        }
+    }
 }
 
-/// `-a`, or `None` for the lowest small Int.
+/// [`fast`], with a constant.
 #[inline(always)]
-pub(crate) fn fast_neg(a: SmallInt) -> Option<Value> {
-    a.raised().checked_neg().map(SmallInt::lower)
+pub(crate) fn fast_k(op: Arith, x: Value, k: SmallInt) -> Option<Value> {
+    on_small(op, x.as_small()?, k)
+}
+
+/// `a op b`, when it is a small Int. No instruction adds or subtracts this way, because
+/// [`Value::plus`] and its like work on the words.
+#[inline(always)]
+fn on_small(op: Arith, a: SmallInt, b: SmallInt) -> Option<Value> {
+    let (a, b) = (a.get(), b.get());
+    Value::int(match op {
+        Arith::Add => a.wrapping_add(b),
+        Arith::Sub => a.wrapping_sub(b),
+        // With one factor raised so that a small Int is as wide as the word, the CPU's overflow
+        // flag is the range check.
+        Arith::Mul => {
+            let raised = a.wrapping_shl(RAISE).checked_mul(b)?;
+            raised >> RAISE
+        }
+        // `checked_div` is `None` only for a divisor of 0 here, because no
+        // small Int is as low as an `i64` goes.
+        Arith::Div => a.checked_div(b).unwrap_or(0),
+        Arith::Rem => a.checked_rem(b).unwrap_or(a),
+    })
+}
+
+/// How many bits a small Int leaves free in an `i64`.
+const RAISE: u32 = 13;
+
+/// `-x`, or `None` when `x` is no small Int or the lowest.
+#[inline(always)]
+pub(crate) fn fast_neg(x: Value) -> Option<Value> {
+    x.taken_from(SmallInt::ZERO)
 }
 
 /// The Int `v` holds.

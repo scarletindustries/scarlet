@@ -36,6 +36,7 @@ unmarked! {
     [] Reg => Pc, [] Reg => EntryPc, [] Reg => Room, [] Reg => Back, [] Reg => Gone, [] Reg => GoneList,
     [R: Names] R => Newline, [R: Names] R => u16, [R: Names] R => u32, [R: Names] R => i64,
     [R: Names] R => f64, [R: Names] R => Value, [R: Names] R => SmallInt, [R: Names] R => Float,
+    [R: Names] R => Amount, [R: Names] R => IntWord, [R: Names] R => IntCase,
     [R: Names] R => Tag, [R: Names] R => Ctor, [R: Names] R => Layout, [R: Names] R => Lit,
     [R: Names] R => WhyId, [R: Names] R => BlockId, [R: Names] R => BitsOp, [R: Names] R => End,
     [R: Names] R => Length, [R: Names] R => Near, [R: Names] R => Makes, [R: Names] R => NumOp,

@@ -1432,7 +1432,7 @@ fn a_turn_leaves_nothing() {
     let sum = Ins::IntAddK {
         dst: Dst(Reg(4)),
         a: super::super::IntSrc::kept(Reg(2)),
-        k: crate::value::SmallInt::new(1).expect("small"),
+        k: crate::value::Amount::of(1),
     };
     let again = Ins::Jump { to: Pc(START) };
     let left = Err((1, Wrong::Left(Reg(4))));
@@ -1511,7 +1511,7 @@ fn what_may_be_stale_is_not_given_up() {
     // An Int that ends where it is looked at, on one way alone.
     let compare = |ends| Ins::JumpUnlessIntEqK {
         a: int(ends),
-        k: crate::value::SmallInt::new(1).expect("small"),
+        k: crate::value::IntWord::of(1),
         to: Pc(START + 2),
     };
     let left = |ends, gone: &[u8]| wrong(&[compare(ends), constant(4, false), give_back(3, gone)]);
@@ -1536,7 +1536,7 @@ fn what_may_be_stale_is_not_given_up() {
             reg: r(7),
             ends: Some(On::Every),
         },
-        k: crate::value::SmallInt::new(1).expect("small"),
+        k: crate::value::IntWord::of(1),
         to: Pc(START + 4),
     };
     let one_way = |before: Ins<Reg>| {
@@ -1730,7 +1730,7 @@ fn what_one_way_leaves_is_only_given_up() {
     let r = Reg;
     let branch = Ins::JumpUnlessIntEqK {
         a: Src(r(2)).into(),
-        k: crate::value::SmallInt::new(3).expect("small"),
+        k: crate::value::IntWord::of(3),
         to: Pc(START + 2),
     };
     let met = |end: Ins<Reg>| wrong(&[branch, constant(3, true), end]);
@@ -1914,7 +1914,7 @@ fn what_is_lent_is_not_given_up() {
             reg: r(2),
             ends: Some(On::Every),
         },
-        k: crate::value::SmallInt::new(0).expect("small"),
+        k: crate::value::Amount::of(0),
     };
     let ended = wrong_lent(&[ended, give_back(4, &[3])]);
     assert_eq!(ended, Err((0, Wrong::Lent(r(2)))));

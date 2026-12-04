@@ -80,6 +80,13 @@ Carried on:
 
 **It did not pay if** the rows that multiply (string_build, closures) lose more than fib and tak gain.
 
+**What happened.** It is built, and the geomean moved by a factor of 0.982, where 0.986 was expected: fib gains 6.5%, spectral_norm 5.0%, tak 4.6%, sieve 2.7%, binary_trees 2.5%, fannkuch, permute and storage 2.1% each, and no row loses. `IntAdd` is 20 machine instructions (it was 23 before steps 2 to 6), `IntSub` 22 (23), `IntAddK` and `IntSubK` 17 (21 and 22), `IntRSubK` 20 (21) and `IntMul` 29 (26). closures and string_build, which multiply, gain 0.2% and 0.9%. A program that does little but multiply two Ints pays: a loop of `a * b * c * d * a * b` is 3.5% dearer.
+
+- **An `IntAddK` with a number below 0 has the hole that the plan closed for `IntSubK`**: the Float 0.0 and -1 make the highest word there is. So the two hold a number that is never below 0 (`Amount`), and the loader makes `x + -3` a subtraction. The lowest small Int has no small Int as far above 0, so a program that adds or takes away exactly -1125899906842624 runs one `Const` more. No program of the tests, the examples or the benchmarks does any of this.
+- **An index is tested once.** How far a word is above the word of 0 is past the end of every array and table for all that is no index, so `ArrayGet` is 2 less and the test that it is a small Int comes only where it misses. Written as another result of the read, the test cost fannkuch 3%. As a second condition of the arm that misses it costs nothing.
+- `JumpUnlessIntEqK` compares the words first and is 12 where it goes on (15). `JumpUnlessInt` holds the word that the number would have, and is 1 less.
+- The tests go over every edge and two million random pairs of words of every kind, for each of the five operators that test their answer. Nothing outside `value.rs` does arithmetic on the word of a small Int. `array/flat.rs` and the table of a switch ask how far it is above the word of 0 (`Value::past_zero`), and `map.rs` counts its size up and down with `Value::moved`. A map's hash is of the number, so no map changes its order.
+
 ### Step 3. Make the Float arms cheaper
 
 **Build.** In `exec.rs`, let `float_slow` read the registers again, so that the fast path never moves the operands through integer registers. Test the answer with `z - z == 0.0`, which is true exactly when `z` is finite.

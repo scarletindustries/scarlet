@@ -175,15 +175,11 @@ impl Flat {
     }
 }
 
-/// Element `index` of `of`, when it is a short array and that is a small Int, with no
-/// reference added.
+/// Element `index` of `of`, when it is a short array, with no reference added. What is no small Int
+/// is past the end too.
 #[inline(always)]
 pub(crate) fn near(heap: &Heap, of: Value, index: Value) -> Near {
-    match index.small_int() {
-        // One below 0 is past the end this way.
-        Some(i) => look(heap, of, to_usize(i.cast_unsigned())),
-        None => Near::Other,
-    }
+    look(heap, of, to_usize(index.past_zero()))
 }
 
 /// Element `i` of `of`, when it is a short array, with no reference added.

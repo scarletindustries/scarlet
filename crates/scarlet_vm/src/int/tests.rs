@@ -18,6 +18,10 @@ fn small(n: i64) -> SmallInt {
     SmallInt::new(n).expect("in range")
 }
 
+fn word(n: i64) -> Value {
+    small(n).value()
+}
+
 /// Small Ints at every edge of an operator: 0, both ends of the range, and
 /// factors whose product is at an end or one past it.
 fn smalls() -> Vec<i64> {
@@ -58,7 +62,9 @@ fn the_fast_path_answers_exactly_the_small_answers() {
                     Arith::Rem => a % b,
                 };
                 let want = i64::try_from(exact).ok().and_then(Value::int);
-                let got = fast(op, small(x), small(y));
+                let got = fast(op, word(x), word(y));
+                let held = fast_k(op, word(x), small(y));
+                assert_eq!(held.map(Value::bits), got.map(Value::bits));
                 assert_eq!(
                     got.map(Value::bits),
                     want.map(Value::bits),
@@ -74,13 +80,20 @@ fn the_fast_path_answers_exactly_the_small_answers() {
                     Compare::Order(Order::Gt) => x > y,
                     Compare::Order(Order::Ge) => x >= y,
                 };
-                assert_eq!(op.holds(small(x).cmp(&small(y))), holds, "{x} {op:?} {y}");
-                assert_eq!(op.swapped().holds(small(y).cmp(&small(x))), holds);
+                assert_eq!(
+                    op.holds(small(x).word().cmp(&small(y).word())),
+                    holds,
+                    "{x} {op:?} {y}"
+                );
+                assert_eq!(
+                    op.swapped().holds(small(y).word().cmp(&small(x).word())),
+                    holds
+                );
             }
         }
         let want = Value::int(-x);
         assert_eq!(
-            fast_neg(small(x)).map(Value::bits),
+            fast_neg(word(x)).map(Value::bits),
             want.map(Value::bits),
             "{x}"
         );
@@ -92,24 +105,24 @@ fn the_fast_path_answers_exactly_the_small_answers() {
 /// an answer that fits an `i64` and is no small Int.
 #[test]
 fn what_leaves_the_small_range_at_either_end() {
-    let (lowest, highest) = (small(MIN), small(MAX));
-    let (one, minus_one) = (small(1), small(-1));
+    let (lowest, highest) = (word(MIN), word(MAX));
+    let (one, minus_one) = (word(1), word(-1));
     assert!(fast(Arith::Div, lowest, minus_one).is_none());
     assert!(fast_neg(lowest).is_none());
     assert!(fast(Arith::Mul, lowest, minus_one).is_none());
     assert!(fast(Arith::Add, highest, one).is_none());
     assert!(fast(Arith::Sub, lowest, one).is_none());
-    assert!(fast(Arith::Sub, small(0), lowest).is_none());
-    assert!(fast(Arith::Mul, small(1 << 25), small(1 << 25)).is_none());
+    assert!(fast(Arith::Sub, word(0), lowest).is_none());
+    assert!(fast(Arith::Mul, word(1 << 25), word(1 << 25)).is_none());
     let number = |v: Option<Value>| v.and_then(Value::small_int);
     assert_eq!(
-        number(fast(Arith::Mul, small(1 << 25), small(-(1 << 25)))),
+        number(fast(Arith::Mul, word(1 << 25), word(-(1 << 25)))),
         Some(MIN)
     );
     assert_eq!(number(fast(Arith::Div, highest, minus_one)), Some(-MAX));
     assert_eq!(number(fast(Arith::Rem, lowest, minus_one)), Some(0));
-    assert_eq!(number(fast(Arith::Rem, lowest, small(0))), Some(MIN));
-    assert_eq!(number(fast(Arith::Div, lowest, small(0))), Some(0));
+    assert_eq!(number(fast(Arith::Rem, lowest, word(0))), Some(MIN));
+    assert_eq!(number(fast(Arith::Div, lowest, word(0))), Some(0));
     assert_eq!(number(fast_neg(highest)), Some(-MAX));
 }
 

@@ -797,6 +797,23 @@ fn ints_are_exact_past_51_and_64_bits() {
     );
 }
 
+/// A constant that is added or taken away may be below 0, and be the lowest small Int.
+#[test]
+fn a_constant_below_0_is_added_and_taken_away() {
+    prints_by(
+        "fn each(x Int) String {\n\
+         \t\"${x + -3} ${x - -3} ${-3 + x} ${x + -1125899906842624} ${x - -1125899906842624} ${-3 - x}\"\n\
+         }\n\
+         pub fn main() {\n\
+         \tprintln(each(5))\n\tprintln(each(-5))\n\tprintln(each(0))\n\
+         \tprintln(each(1125899906842623))\n\tprintln(each(-1125899906842624))\n\
+         \tprintln(each(4611686018427387904))\n\
+         }\n",
+        "2 8 2 -1125899906842619 1125899906842629 -8\n-8 -2 -8 -1125899906842629 1125899906842619 2\n-3 3 -3 -1125899906842624 1125899906842624 -3\n1125899906842620 1125899906842626 1125899906842620 -1 2251799813685247 -1125899906842626\n-1125899906842627 -1125899906842621 -1125899906842627 -2251799813685248 0 1125899906842621\n4611686018427387901 4611686018427387907 4611686018427387901 4610560118520545280 4612811918334230528 -4611686018427387907\n",
+        &["IntAddK", "IntSubK", "IntRSubK"],
+    );
+}
+
 /// A small Int holds -2^50 to 2^50 - 1 and costs no cell. One step past
 /// either end is a heap cell, and one step back is no cell again. A program
 /// cannot see the difference, so this counts cells to find it.

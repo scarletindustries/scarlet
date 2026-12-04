@@ -9,7 +9,7 @@ use crate::code::{
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
 use crate::heap::{AuditFault, Cell, Ctors, Fault, Kind, Numbering};
-use crate::value::{Float, SmallInt, Tag};
+use crate::value::{Amount, Float, IntCase, SmallInt, Tag};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive as _;
 use scarlet_ir::core_ir::{FuncIdx, VariantRef};
@@ -2058,7 +2058,7 @@ fn what_an_instruction_takes_leaves_its_register() {
             let body = vec![
                 Ins::JumpUnlessInt {
                     src: Src(r(4)).into(),
-                    n: 1,
+                    n: IntCase::new(1),
                     to: pc(2),
                 },
                 ins,
@@ -2152,7 +2152,7 @@ fn a_tail_call_with_too_many_arguments_stops() {
         let body = vec![
             Ins::JumpUnlessInt {
                 src: Src(r(1)).into(),
-                n: 8,
+                n: IntCase::new(8),
                 to: pc(2),
             },
             ret(2),
@@ -2846,7 +2846,7 @@ fn a_call_with_its_arguments_in_a_list_passes_them() {
         },
         Ins::JumpUnlessInt {
             src: Src(r(1)).into(),
-            n: 1,
+            n: IntCase::new(1),
             to: pc(3),
         },
         ret(0),
@@ -3447,13 +3447,18 @@ fn int_instructions_agree(xs: &[BigInt], pairs: &[(BigInt, BigInt)]) {
             let mut one = Vec::new();
             let mut compares = Vec::new();
             for dst in OVER_ONE {
+                if let Some(by) = Amount::new(k) {
+                    for (ins, op) in int_step!(with_constant)(by, dst) {
+                        one.push((stores(ins, dst), dst, op, false));
+                    }
+                }
                 for (ins, op) in int_arith_k!(with_constant)(k, dst) {
                     one.push((stores(ins, dst), dst, op, false));
                 }
                 for (ins, op) in int_arith_k_first!(with_constant)(k, dst) {
                     one.push((stores(ins, dst), dst, op, true));
                 }
-                for (stored, jump, op) in int_compare_k!(compare_with_constant)(k, dst) {
+                for (stored, jump, op) in int_compare_k!(compare_with_constant)(k.word(), dst) {
                     compares.push((stores(stored, dst), falls_through(jump), dst, op));
                 }
             }
@@ -3765,6 +3770,10 @@ fn every_operator_instruction_stops_on_an_operand_of_the_wrong_kind() {
                 .into_iter()
                 .map(|(i, _)| (stores(i, 2), 2)),
         );
+        for by in [0, 1, 1 << 49] {
+            let steps = int_step!(with_constant)(Amount::of(by), 2);
+            ints.extend(steps.into_iter().map(|(i, _)| (stores(i, 2), 1)));
+        }
         ints.extend(
             int_arith_k!(with_constant)(small, 2)
                 .into_iter()
@@ -3778,13 +3787,13 @@ fn every_operator_instruction_stops_on_an_operand_of_the_wrong_kind() {
         for (stored, jump, _) in int_compare!(compare_pairs)(2) {
             ints.extend([(stores(stored, 2), 2), (falls_through(jump), 2)]);
         }
-        for (stored, jump, _) in int_compare_k!(compare_with_constant)(small, 2) {
+        for (stored, jump, _) in int_compare_k!(compare_with_constant)(small.word(), 2) {
             ints.extend([(stores(stored, 2), 1), (falls_through(jump), 1)]);
         }
         let (dst, a) = (Dst(r(2)), Src(r(0)));
         ints.push((stores(Ins::IntNeg { dst, a: a.into() }, 2), 1));
         ints.push((stores(Ins::FloatFromInt { dst, a: a.into() }, 2), 1));
-        assert_eq!(ints.len(), 5 + 5 + 1 + 8 + 12 + 2);
+        assert_eq!(ints.len(), 5 + 6 + 3 + 1 + 8 + 12 + 2);
         for (body, operands) in ints {
             stops_on_the_wrong_kind(m, body, operands, seven, is_int, no_int);
         }
@@ -3890,7 +3899,7 @@ fn an_int_answer_with_no_room_stops_and_keeps_its_operands() {
                     Ins::IntAddK {
                         dst,
                         a: a.into(),
-                        k,
+                        k: Amount::of(1),
                     },
                     over,
                     [n, &one],
@@ -4312,7 +4321,7 @@ fn runs_twice(reads: ReadsClosure, first: &[Ins<Reg>], second: &[Ins<Reg>]) -> &
         },
         Ins::JumpUnlessInt {
             src: Src(r(1)).into(),
-            n: 1,
+            n: IntCase::new(1),
             to: pc(2 + until),
         },
     ];

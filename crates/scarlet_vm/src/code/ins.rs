@@ -28,7 +28,7 @@ use crate::array::End;
 use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
-use crate::value::{Float, SmallInt, Tag, Value};
+use crate::value::{Amount, Float, IntCase, IntWord, SmallInt, Tag, Value};
 
 mod fields;
 
@@ -208,8 +208,8 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     IntMul { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
     IntDiv { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
     IntRem { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
-    IntAddK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
-    IntSubK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntAddK { dst: Dst<R>, a: IntSrc<R>, k: Amount },
+    IntSubK { dst: Dst<R>, a: IntSrc<R>, k: Amount },
     IntMulK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
     IntDivK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
     IntRemK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
@@ -218,12 +218,12 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     IntNe { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
     IntLt { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
     IntLe { dst: Dst<R>, a: IntSrc<R>, b: IntSrc<R> },
-    IntEqK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
-    IntNeK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
-    IntLtK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
-    IntLeK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
-    IntGtK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
-    IntGeK { dst: Dst<R>, a: IntSrc<R>, k: SmallInt },
+    IntEqK { dst: Dst<R>, a: IntSrc<R>, k: IntWord },
+    IntNeK { dst: Dst<R>, a: IntSrc<R>, k: IntWord },
+    IntLtK { dst: Dst<R>, a: IntSrc<R>, k: IntWord },
+    IntLeK { dst: Dst<R>, a: IntSrc<R>, k: IntWord },
+    IntGtK { dst: Dst<R>, a: IntSrc<R>, k: IntWord },
+    IntGeK { dst: Dst<R>, a: IntSrc<R>, k: IntWord },
     IntNeg { dst: Dst<R>, a: IntSrc<R> },
     FloatAdd { dst: Dst<R>, a: Src<R>, b: Src<R> },
     FloatSub { dst: Dst<R>, a: Src<R>, b: Src<R> },
@@ -366,12 +366,12 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     JumpUnlessIntNe { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
     JumpUnlessIntLt { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
     JumpUnlessIntLe { a: IntSrc<R>, b: IntSrc<R>, to: R::To },
-    JumpUnlessIntEqK { a: IntSrc<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntNeK { a: IntSrc<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntLtK { a: IntSrc<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntLeK { a: IntSrc<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntGtK { a: IntSrc<R>, k: SmallInt, to: R::To },
-    JumpUnlessIntGeK { a: IntSrc<R>, k: SmallInt, to: R::To },
+    JumpUnlessIntEqK { a: IntSrc<R>, k: IntWord, to: R::To },
+    JumpUnlessIntNeK { a: IntSrc<R>, k: IntWord, to: R::To },
+    JumpUnlessIntLtK { a: IntSrc<R>, k: IntWord, to: R::To },
+    JumpUnlessIntLeK { a: IntSrc<R>, k: IntWord, to: R::To },
+    JumpUnlessIntGtK { a: IntSrc<R>, k: IntWord, to: R::To },
+    JumpUnlessIntGeK { a: IntSrc<R>, k: IntWord, to: R::To },
     JumpUnlessFloatLt { a: Src<R>, b: Src<R>, to: R::To },
     JumpUnlessFloatLe { a: Src<R>, b: Src<R>, to: R::To },
     JumpUnlessFloatLtK { a: Src<R>, k: Float, to: R::To },
@@ -398,7 +398,7 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// not there.
     SwitchIntFar { src: Src<R>, places: PlaceList, to: R::To } => ends,
     /// Continue at `to` unless `src` is the Int `n`.
-    JumpUnlessInt { src: IntSrc<R>, n: i64, to: R::To },
+    JumpUnlessInt { src: IntSrc<R>, n: IntCase, to: R::To },
     /// Continue at `to` unless `src` is the Float `x`, compared as `==` does,
     /// so the two zeros match each other.
     JumpUnlessFloat { src: Src<R>, x: f64, to: R::To },
@@ -698,8 +698,9 @@ families! { $
         IntAdd Arith::Add, IntSub Arith::Sub, IntMul Arith::Mul, IntDiv Arith::Div,
         IntRem Arith::Rem
     }
+    int_step { IntAddK Arith::Add, IntSubK Arith::Sub }
     int_arith_k {
-        IntAddK Arith::Add, IntSubK Arith::Sub, IntMulK Arith::Mul, IntDivK Arith::Div,
+        IntMulK Arith::Mul, IntDivK Arith::Div,
         IntRemK Arith::Rem
     }
     int_arith_k_first { IntRSubK Arith::Sub }
@@ -766,6 +767,7 @@ impl<R: Names> Ins<R> {
         } else if matches!(
             self,
             int_arith!(any_of)
+                | int_step!(any_of)
                 | int_arith_k!(any_of)
                 | int_arith_k_first!(any_of)
                 | Ins::IntNeg { .. }
@@ -899,7 +901,7 @@ impl<R: Names> Ins<R> {
         }
         // A constant is a small Int where it fits one.
         if let Ins::JumpUnlessInt { src, n, .. } = self
-            && Value::int(*n).is_some()
+            && n.is_small()
         {
             return Some(src.reg);
         }

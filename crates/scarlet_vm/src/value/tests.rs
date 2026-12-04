@@ -1,5 +1,19 @@
 use super::*;
 
+impl Amount {
+    /// `n`, which is one.
+    pub(crate) fn of(n: i64) -> Amount {
+        Amount::new(SmallInt::new(n).expect("small")).expect("not below 0")
+    }
+}
+
+impl IntWord {
+    /// The word of `n`, which is small.
+    pub(crate) fn of(n: i64) -> IntWord {
+        SmallInt::new(n).expect("small").word()
+    }
+}
+
 fn nullary(t: i32, v: u16) -> VariantRef {
     VariantRef {
         type_id: TypeId(t),
@@ -281,8 +295,8 @@ fn by_the_table(bits: u64) -> View {
     let low_32 = u32::try_from(payload & 0xFFFF_FFFF).expect("32 bits");
     match bits >> 48 {
         0xFFF8..=0xFFFF => {
-            let low = i64::try_from(bits & ((1 << 51) - 1)).expect("51 bits");
-            View::Int(if low < 1 << 50 { low } else { low - (1 << 51) })
+            let above = i64::try_from(bits - (0xFFF8 << 48)).expect("51 bits");
+            View::Int(SMALL_INT_MIN + above)
         }
         0x7FF8 => match payload {
             1 => View::Bool(false),
@@ -351,49 +365,202 @@ fn each_kind_has_its_own_words() {
 /// The two words the file's header names: a NaN from either chip would
 /// read as a value of another type.
 #[test]
-fn a_stray_nan_would_be_nil_or_zero() {
+fn a_stray_nan_would_be_nil_or_an_int() {
     let arm = Value::from_bits(0x7FF8_0000_0000_0000);
     let x86 = Value::from_bits(0xFFF8_0000_0000_0000);
     assert_eq!(arm.view(), View::Nil);
-    assert_eq!(x86.view(), View::Int(0));
+    assert_eq!(x86.view(), View::Int(SMALL_INT_MIN));
     assert_eq!(arm.bits(), Value::NIL.bits());
-    assert_eq!(Some(x86.bits()), Value::int(0).map(Value::bits));
+    let lowest = Value::int(SMALL_INT_MIN);
+    assert_eq!(Some(x86.bits()), lowest.map(Value::bits));
 }
 
-/// Two words are both small Ints exactly when their `&` is one, which
-/// is the test an Int instruction makes on its two operands at once.
+/// Words of every kind there is, with those at the ends of each, and Floats next to 0 on both
+/// sides, the largest, and those whose words are near the small Ints'.
+fn words() -> Vec<Value> {
+    let floats = [0.0, 1.5, f64::MAX, f64::MIN_POSITIVE, f64::from_bits(1)];
+    let near_zero = (0..52).map(|bit| f64::from_bits(1 << bit));
+    let floats = floats.into_iter().chain(near_zero);
+    let floats = floats.flat_map(|x| [x, -x, x.next_up(), -x.next_up()]);
+    let mut all: Vec<Value> = floats.map(Value::float).collect();
+    all.extend(tagged());
+    all.extend([Value::UNSET, Value::POISON]);
+    all.extend(ints().into_iter().filter_map(Value::int));
+    all
+}
+
+/// Small Ints around each power of two, which are at every edge there is.
+fn ints() -> Vec<i64> {
+    let powers = (0..=50).map(|bit| 1 << bit);
+    let mut all: Vec<i64> = powers
+        .flat_map(|n: i64| [n - 1, n, n + 1])
+        .flat_map(|n| [n, -n])
+        .collect();
+    all.retain(|n| (SMALL_INT_MIN..=SMALL_INT_MAX).contains(n));
+    all
+}
+
+/// The answer an operator has for two words that should be small Ints, worked out the long way.
+fn answer(a: Value, b: Value, op: fn(i64, i64) -> i64) -> Option<u64> {
+    let (View::Int(a), View::Int(b)) = (a.view(), b.view()) else {
+        return None;
+    };
+    Value::int(op(a, b)).map(Value::bits)
+}
+
+fn bits(v: Option<Value>) -> Option<u64> {
+    v.map(Value::bits)
+}
+
+/// The tests of an addition and a subtraction look at what they have made. They refuse every word
+/// that is no small Int, on either side, and every answer that is none.
+#[test]
+fn a_sum_is_right_or_refused_whatever_the_words_are() {
+    let words = words();
+    for a in &words {
+        for b in &words {
+            let what = || format!("{a:?} {b:?}");
+            assert_eq!(bits(a.plus(*b)), answer(*a, *b, |a, b| a + b), "{}", what());
+            assert_eq!(
+                bits(a.minus(*b)),
+                answer(*a, *b, |a, b| a - b),
+                "{}",
+                what()
+            );
+        }
+        for n in ints() {
+            let k = SmallInt::new(n).expect("small");
+            let from = answer(*a, k.value(), |a, n| n - a);
+            assert_eq!(bits(a.taken_from(k)), from, "{n} - {a:?}");
+            let Some(by) = Amount::new(k) else {
+                assert!(n < 0, "{n}");
+                continue;
+            };
+            assert_eq!(by.value().small_int(), Some(n));
+            let (up, down) = (bits(a.up(by)), bits(a.down(by)));
+            assert_eq!(up, answer(*a, k.value(), |a, n| a + n), "{a:?} + {n}");
+            assert_eq!(down, answer(*a, k.value(), |a, n| a - n), "{a:?} - {n}");
+        }
+    }
+}
+
+/// The same of two million pairs of words that a value may be, from a generator that gives the same
+/// ones each time.
+#[test]
+fn a_sum_is_right_or_refused_for_words_at_random() {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    // Half of them are small Ints, and a fourth have a number of few bits.
+    let mut word = || {
+        let (way, bits) = (next(), next());
+        let few = bits >> (way >> 8 & 63);
+        match way & 7 {
+            0..=3 => Value(TAG_INT | bits),
+            4 => Value(INT_ZERO | few >> 14),
+            5 => Value::float(f64::from_bits(few)),
+            _ => Value::float(f64::from_bits(bits)),
+        }
+    };
+    for _ in 0..2_000_000 {
+        let (a, b) = (word(), word());
+        let what = || format!("{a:?} {b:?}");
+        assert_eq!(bits(a.plus(b)), answer(a, b, |a, b| a + b), "{}", what());
+        assert_eq!(bits(a.minus(b)), answer(a, b, |a, b| a - b), "{}", what());
+        if let Some(k) = b.as_small() {
+            assert_eq!(
+                bits(a.taken_from(k)),
+                answer(b, a, |b, a| b - a),
+                "{}",
+                what()
+            );
+            if let Some(by) = Amount::new(k) {
+                assert_eq!(bits(a.up(by)), answer(a, b, |a, b| a + b), "{}", what());
+                assert_eq!(bits(a.down(by)), answer(a, b, |a, b| a - b), "{}", what());
+            }
+        }
+    }
+}
+
+/// Two words are both small Ints exactly when their `&` is one, which is the test an Int
+/// instruction makes on its two operands at once. The words stand in the order of the numbers.
 #[test]
 fn two_small_ints_are_told_by_one_and() {
-    let mut words: Vec<Value> = tagged();
-    words.extend([0.0, -0.0, 1.5, -1.5, f64::MAX, f64::MIN].map(Value::float));
+    let words = words();
     for a in &words {
-        let alone = a.as_small().map(SmallInt::get);
-        assert_eq!(alone, a.small_int(), "{a:?}");
+        assert_eq!(a.as_small().map(SmallInt::get), a.small_int(), "{a:?}");
+        assert_eq!(a.int_word().map(IntWord::get), a.small_int(), "{a:?}");
         for b in &words {
             let both = a.small_int().zip(b.small_int());
             let got = a.both_small(*b).map(|(x, y)| (x.get(), y.get()));
             assert_eq!(got, both, "{a:?} {b:?}");
+            let got = a.both_words(*b);
+            assert_eq!(got.map(|(x, y)| (x.get(), y.get())), both, "{a:?} {b:?}");
+            let order = both.map(|(x, y)| x.cmp(&y));
+            assert_eq!(got.map(|(x, y)| x.cmp(&y)), order, "{a:?} {b:?}");
         }
     }
 }
 
-/// A small Int held at the top of a word is the same number, in the same
-/// order, and goes back to the same value.
+/// A small Int is one number in each form that an instruction has it in.
 #[test]
-fn a_raised_small_int_is_the_same_number() {
-    let ints = [SMALL_INT_MIN, -42, -1, 0, 1, 42, SMALL_INT_MAX];
-    for n in ints {
-        let held = SmallInt::new(n).expect("in range");
-        assert_eq!(held.get(), n);
-        assert_eq!(held.raised(), n << 13);
-        assert_eq!(Some(held.value().bits()), Value::int(n).map(Value::bits));
-        // The bits below the 51 are not part of the number.
-        let lowered = SmallInt::lower(held.raised() | 0x1FFF);
-        assert_eq!(lowered.bits(), held.value().bits());
-        for m in ints {
-            assert_eq!(SmallInt::new(m).expect("in range").cmp(&held), m.cmp(&n));
+fn a_small_int_is_the_same_number_in_every_form() {
+    for n in ints() {
+        let k = SmallInt::new(n).expect("small");
+        let word = Value::int(n).map(Value::bits);
+        assert_eq!((k.get(), Some(k.value().bits())), (n, word));
+        assert_eq!((k.word().get(), Some(k.word().value().bits())), (n, word));
+        if let Some(by) = Amount::new(k) {
+            assert_eq!((by.get(), Some(by.value().bits())), (n, word));
         }
     }
     assert!(SmallInt::new(SMALL_INT_MAX + 1).is_none());
     assert!(SmallInt::new(SMALL_INT_MIN - 1).is_none());
+    for b in 0..=u8::MAX {
+        assert_eq!(Value::byte(b).small_int(), Some(i64::from(b)));
+    }
+    assert_eq!(Value::ZERO.small_int(), Some(0));
+    assert_eq!(Value::MINUS_ONE.small_int(), Some(-1));
+}
+
+#[test]
+fn a_moved_count_is_the_sum() {
+    for n in [0, 1, 7, 1 << 32] {
+        for by in [-1, 0, 1, 40] {
+            let count = Value::int(n).expect("small");
+            assert_eq!(count.moved(by).small_int(), Some(n + by));
+        }
+    }
+}
+
+/// What a `match` names is a small Int's word only when it is one, though it is held as one. A
+/// number past them all may have the word of another value.
+#[test]
+fn a_case_is_no_small_int_but_its_own() {
+    let far = [i64::MIN, i64::MAX, SMALL_INT_MIN - 1, SMALL_INT_MAX + 1];
+    // Those that have the words of other values.
+    let others = words().into_iter().map(|v| Value::number(v.bits()));
+    for n in far.into_iter().chain(others).chain(ints()) {
+        let case = IntCase::new(n);
+        assert_eq!(case.get(), n);
+        assert_eq!(case.is_small(), Value::int(n).is_some(), "{n}");
+        for w in words().into_iter().filter_map(Value::int_word) {
+            assert_eq!(case.is(w), w.get() == n, "{n} {w:?}");
+        }
+    }
+}
+
+/// A word's place is its number when that is a small Int from 0 up, and past everything else.
+#[test]
+fn what_is_no_index_is_past_the_end() {
+    for v in words() {
+        match v.small_int() {
+            Some(n) if n >= 0 => assert_eq!(v.past_zero(), n.cast_unsigned()),
+            Some(_) | None => assert!(v.past_zero() >= 1 << 50, "{v:?}"),
+        }
+    }
 }

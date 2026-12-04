@@ -13,7 +13,7 @@ fn counting_to(len: usize, last: Ins<Reg>) -> Code {
     let one = Ins::IntAddK {
         dst: Dst(r(0)),
         a: Src(r(0)).into(),
-        k: SmallInt::new(1).expect("small"),
+        k: Amount::of(1),
     };
     let mut body = vec![int(0, 0)];
     body.resize(len - 2, one);

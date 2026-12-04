@@ -40,7 +40,7 @@ use crate::heap::{Ctor, Layout};
 use crate::ops::NumOp;
 use crate::stop::NotBuilt;
 use crate::text::{self, Text};
-use crate::value::{Float, SmallInt, Tag, Value, View};
+use crate::value::{Amount, Float, IntCase, IntWord, SmallInt, Tag, Value, View};
 use crate::{Audit, Stop};
 
 /// Every function of a program as the VM loaded it.
@@ -597,6 +597,24 @@ impl Show for Value {
 impl Show for Float {
     fn show(self, line: &mut Line<'_>) {
         self.value().show(line);
+    }
+}
+
+impl Show for IntCase {
+    fn show(self, line: &mut Line<'_>) {
+        self.get().show(line);
+    }
+}
+
+impl Show for IntWord {
+    fn show(self, line: &mut Line<'_>) {
+        self.get().show(line);
+    }
+}
+
+impl Show for Amount {
+    fn show(self, line: &mut Line<'_>) {
+        self.get().show(line);
     }
 }
 
