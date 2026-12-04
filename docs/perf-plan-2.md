@@ -116,6 +116,21 @@ Carried on:
 
 **It did not pay if** `Not` is not at least 5 machine instructions cheaper. The gains of bounce and queens are mostly in step 1.
 
+**What happened.** It is built, as the last of the five. `Not` is 18 machine instructions where it was 28 or 31, and `JumpIfFalse` is 14 when it goes on and 16 when it jumps, where it was 17. The geomean moved by a factor of 0.9994, which is in the size of what was left: queens gains 0.5%, bounce 0.4%, richards 0.3% and list 0.2%, and no row loses. No benchmark runs a `Not` often.
+
+Built straight after step 3, the same change made list 1.5% to 1.8% dearer, because the end of the arm of `Not` took a place from the end of `FieldLent`. After steps 5, 6 and 2 it moved no other arm. `JumpIfFalse` was also built with a comparison of each of the two words (13 and 19) and through an `Option<bool>` (19 or 20), which were worse.
+
+**Steps 2 to 6 together.** They were built in the order 3, 5, 6, 2 and 4, as step 4 moved other arms when it came earlier, and each is measured against the one before it. Together they take the score of `benches/run.py` from 0.758 to 0.727, a factor of 0.959 where the plan counted on about 0.963. Every row gains: mandelbrot 15.5%, fib 11.8%, tak 9.9%, spectral_norm 7.5%, nbody 7.3%, binary_trees 5.6%, cfold 4.7%, deriv 3.6%, then 1% to 3% for the others but richards (0.6%), closures and strings (0.2% each). string_build, which is beside the score, gains 1.4%. VM instructions, cells and heap words are the same on every row, and the listings of the 102 programs of the tests, the examples and the benchmarks too, but that a return is one of two kinds. The 67 of those programs that run to their end are 0.993 of what they were together, and none is more than 0.4% dearer. A program of 65,536 VM instructions or more, which runs in the second copy of the loop, gains as well: with 90 large functions in front of each benchmark the geomean is 0.96 to 0.97. Starting a program costs what it did.
+
+Carried on:
+
+- To every step that touches the loop: arms that end alike share their end, and all but one pay a jump for it. With LLVM's merging of ends off (`-enable-tail-merge=0`, tried once in the middle of this work) six rows were 0.9% cheaper together, where the toy showed nothing. It is a flag for the whole binary, so it was not used.
+- The start of the stack is still loaded from memory at each call and return, which is one machine instruction each.
+- To step 16: a `Call` has 8 bytes of arguments beside its `to`, so it has room for a `Back` only if they take one less.
+- To step 18: `Open3` is 56 to 61 machine instructions where it was 53 to 58, and `Open4` and `Open5` are 1 dearer on their shortest ways. It came with step 6, since when the arm moves three of the loop's values to other registers before it starts. No benchmark is dearer for it, but a loop that does little but take cells of three fields apart is (2.3%).
+- `IntMul` ends with a jump to a store that other arms share, which is 1 of the 3 it lost. A step that moves arms should look whether it has its own again.
+- To step 34: what is left for the sign bit is `IntSub`, the multiplications, the divisions and the comparisons.
+
 ### Step 5. A plain `Ret` for returns that give nothing up
 
 **Build.** Split `Ret { src, gone }` into `Ret { src }` and `RetDrop { src, gone }`. `code/emit.rs` picks the plain one when the set is empty, which is 91% of returns.

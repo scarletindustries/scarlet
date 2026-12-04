@@ -9,7 +9,7 @@ use crate::code::{
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
 use crate::heap::{AuditFault, Cell, Ctors, Fault, Kind, Numbering};
-use crate::value::{Amount, Float, IntCase, SmallInt, Tag};
+use crate::value::{Amount, Float, IntCase, SmallInt, Tag, View};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive as _;
 use scarlet_ir::core_ir::{FuncIdx, VariantRef};
@@ -3824,6 +3824,23 @@ fn every_operator_instruction_stops_on_an_operand_of_the_wrong_kind() {
         assert_eq!(floats.len(), 5 + 4 + 2 + 4 + 8 + 1);
         for (body, operands) in floats {
             stops_on_the_wrong_kind(m, body, operands, half, is_float, no_float);
+        }
+
+        let is_bool = |_: &Heap, v: Value| matches!(v.view(), View::Bool(_));
+        let truth = Value::bool(true);
+        let not = stores(Ins::Not { dst, a }, 2);
+        let no_not = |v| Stop::broken(Broken::NotOnNonBool(v));
+        stops_on_the_wrong_kind(m, not, 1, truth, is_bool, no_not);
+        let branch = falls_through(Ins::JumpIfFalse { cond: a, to: pc(3) });
+        let no_branch = |v| Stop::missing(Missing::Branch(v));
+        stops_on_the_wrong_kind(m, branch, 1, truth, is_bool, no_branch);
+        for b in [true, false] {
+            for (body, want) in [(not, !b), (branch, b)] {
+                let got = call(m, body, &[Value::bool(b), Value::NIL]);
+                is(m, got, &Answer::Bits(Value::bool(want).bits()), &|| {
+                    format!("{b}")
+                });
+            }
         }
     });
 }

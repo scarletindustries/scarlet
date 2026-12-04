@@ -554,6 +554,29 @@ fn a_case_is_no_small_int_but_its_own() {
     }
 }
 
+/// A Bool is told by its word alone, and so is which of the two it is.
+#[test]
+fn a_bool_is_one_of_two_words() {
+    for v in words() {
+        let other = match v.view() {
+            View::Bool(b) => {
+                assert_eq!(v.truth(), b);
+                Some(Value::bool(!b).bits())
+            }
+            View::Float(_)
+            | View::Int(_)
+            | View::Nil
+            | View::EmptyArray
+            | View::Func(_)
+            | View::Cell(_)
+            | View::Nullary(_)
+            | View::Frozen(_) => None,
+        };
+        assert_eq!(v.is_bool(), other.is_some(), "{v:?}");
+        assert_eq!(bits(v.not()), other, "{v:?}");
+    }
+}
+
 /// A word's place is its number when that is a small Int from 0 up, and past everything else.
 #[test]
 fn what_is_no_index_is_past_the_end() {

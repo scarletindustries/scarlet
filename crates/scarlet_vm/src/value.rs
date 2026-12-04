@@ -311,6 +311,25 @@ impl Value {
         if b { Value::TRUE } else { Value::FALSE }
     }
 
+    /// Whether this is a Bool. The words of the two are next to each other.
+    #[inline(always)]
+    pub(crate) fn is_bool(self) -> bool {
+        self.0.wrapping_sub(Value::FALSE.0) <= 1
+    }
+
+    /// Which Bool this is, when it is one. The word of `False` is odd.
+    #[inline(always)]
+    pub(crate) fn truth(self) -> bool {
+        self.0 & 1 == 0
+    }
+
+    /// The other Bool, when this is one.
+    #[inline(always)]
+    pub(crate) fn not(self) -> Option<Value> {
+        let both = Value::FALSE.0 ^ Value::TRUE.0;
+        self.is_bool().then_some(Value(self.0 ^ both))
+    }
+
     /// A function that captures nothing. It needs no heap cell, because its
     /// index says everything about it.
     pub(crate) fn func(f: FuncIdx) -> Value {

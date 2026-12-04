@@ -43,7 +43,7 @@ use crate::map;
 use crate::ops::{Arith, Compare, Order};
 use crate::stop::{BadProgram, Broken, Missing, Stopped, Trace, fault};
 use crate::text::{self, Behind, Sole};
-use crate::value::{Float, IntCase, Value, View};
+use crate::value::{Float, IntCase, Value};
 use crate::word::to_usize;
 use crate::{Audit, Stop};
 
@@ -1444,22 +1444,10 @@ fn steps_in<'c>(
                 let same = eq::equal(&rest.heap, a, b);
                 win.put_any(&mut rest.heap, dst, Value::bool(!same))?;
             }
-            Ins::Not { ref dst, a } => {
-                let b = match win.look(a).view() {
-                    View::Bool(b) => b,
-                    v @ (View::Float(_)
-                    | View::Int(_)
-                    | View::Nil
-                    | View::EmptyArray
-                    | View::Func(_)
-                    | View::Cell(_)
-                    | View::Nullary(_)
-                    | View::Frozen(_)) => {
-                        return Err(BadProgram::from(Broken::NotOnNonBool(v)).into());
-                    }
-                };
-                win.put(*dst, Value::bool(!b));
-            }
+            Ins::Not { ref dst, a } => match win.look(a).not() {
+                Some(v) => win.put(*dst, v),
+                None => return Err(no_bool(win.look(a)).into()),
+            },
             Ins::Range {
                 ref dst,
                 ref start,
@@ -1610,20 +1598,14 @@ fn steps_in<'c>(
             Ins::Bad { why } => {
                 return Err(Halted::at(At { pc, base }, rest.code.why(why)));
             }
-            Ins::JumpIfFalse { cond, ref to } => match win.look(cond).view() {
-                View::Bool(true) => {}
-                View::Bool(false) => pc = to.index(),
-                View::Float(_)
-                | View::Int(_)
-                | View::Nil
-                | View::EmptyArray
-                | View::Func(_)
-                | View::Cell(_)
-                | View::Nullary(_)
-                | View::Frozen(_) => {
+            Ins::JumpIfFalse { cond, ref to } => {
+                if !win.look(cond).is_bool() {
                     return Err(Halted::at(At { pc, base }, no_branch(win.look(cond))));
                 }
-            },
+                if !win.look(cond).truth() {
+                    pc = to.index();
+                }
+            }
             Ins::MapSet {
                 ref dst,
                 map,
@@ -3857,6 +3839,13 @@ fn float_from_int_slow(
 #[inline(never)]
 fn ran_past_end(code: &Code, pc: usize) -> BadProgram {
     code.past_end(pc).into()
+}
+
+/// The stop for a `!` on `v`, which is no `Bool`.
+#[cold]
+#[inline(never)]
+fn no_bool(v: Value) -> BadProgram {
+    Broken::NotOnNonBool(v.view()).into()
 }
 
 /// The stop for a branch on `v`, which is no `Bool`.
