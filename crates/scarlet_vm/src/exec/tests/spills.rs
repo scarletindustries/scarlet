@@ -6,9 +6,10 @@ use super::*;
 use crate::code::{Leaves, Slot};
 use crate::frame::{MAX_VALUES, slots};
 use crate::value::Value;
+use scarlet_ir::core_ir::Program;
 
 /// The program of `src`.
-fn compiled(src: &str) -> scarlet_ir::core_ir::Program {
+fn compiled(src: &str) -> Program {
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{src}: {:?}", result.diagnostics());
     result.into_runnable().expect("a clean compile is runnable")
@@ -183,7 +184,7 @@ fn wide(n: usize) -> Vec<(&'static str, String, String)> {
 
 /// What `code` prints, when it ends with every count right. A register that a slot lent something to
 /// may still have the word.
-fn prints(code: &'static Checked) -> (Result<(), Stop>, String) {
+pub(super) fn prints(code: &Checked) -> (Result<(), Stop>, String) {
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let mut m = Machine::new(code, &mut host);
     let ended = m.run().map_err(Stop::from);
@@ -453,10 +454,8 @@ fn a_spill_with_no_room_stops_with_a_full_stack() {
     }
 }
 
-/// The programs of the repository print what they do, with nothing in a register but where it is
-/// named.
-#[test]
-fn every_program_prints_the_same_with_slots() {
+/// Give `each` the programs of the repository that print the same every time, with their names.
+pub(super) fn every_quiet_program(each: &mut dyn FnMut(&Program, &str)) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut ran = 0;
     for dir in ["examples", "crates/scarlet/tests/programs"] {
@@ -465,32 +464,37 @@ fn every_program_prints_the_same_with_slots() {
             let Ok(src) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let quiet = [
+            let loud = [
                 "net", "http", "process", "time", "io::", "os::", "crypto", "bench",
             ];
             let Some(program) = scarlet_core::compile::compile_text(&src, None).into_runnable()
             else {
                 continue;
             };
-            if quiet.iter().any(|word| src.contains(word))
-                || path.display().to_string().contains("bench")
-            {
+            let what = path.display().to_string();
+            if loud.iter().any(|word| src.contains(word)) || what.contains("bench") {
                 continue;
             }
             ran += 1;
-            let run = |code: Result<Checked, Stop>| {
-                let code: &'static Checked = Box::leak(Box::new(code.expect("it loads")));
-                prints(code)
-            };
-            let checked = crate::checked(&program).expect("its counts balance");
-            let plain = run(crate::code::load(checked, Audit::Never));
-            for room in [0, 4] {
-                let slots = run(Checked::spilled(&program, (room, 2), Audit::Never));
-                assert_eq!(plain, slots, "{} in {room}", path.display());
-            }
+            each(&program, &what);
         }
     }
     assert!(ran > 25, "{ran}");
+}
+
+/// The programs of the repository print what they do, with nothing in a register but where it is
+/// named.
+#[test]
+fn every_program_prints_the_same_with_slots() {
+    every_quiet_program(&mut |program, what| {
+        let run = |code: Result<Checked, Stop>| prints(&code.expect("it loads"));
+        let checked = crate::checked(program).expect("its counts balance");
+        let plain = run(crate::code::load(checked, Audit::Never));
+        for room in [0, 4] {
+            let slots = run(Checked::spilled(program, (room, 2), Audit::Never));
+            assert_eq!(plain, slots, "{what} in {room}");
+        }
+    });
 }
 
 /// A move to a slot and from one, as the machine does it.

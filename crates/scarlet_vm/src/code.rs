@@ -88,10 +88,13 @@ type Cases = core_ir::Cases<CoreExpr>;
 type CoreExpr = core_ir::CoreExpr<Counted>;
 type CoreFn = core_ir::CoreFn<Counted>;
 
+/// How many instructions 16 bits can name.
+pub(crate) const SHORT: usize = 1 << u16::BITS;
+
 /// A whole loaded program.
 pub(crate) struct Code {
     /// Every function's instructions, one after another. The first is
-    /// [`Ins::Halt`] and belongs to none.
+    /// [`Ins::Halt`] and belongs to none, and so do the stops behind the last ([`Code::fill`]).
     pub(crate) ins: Vec<Ins<Reg>>,
     pub(crate) lists: Lists<Reg>,
     /// The strings and binaries the program spells, for a heap to read.
@@ -140,6 +143,31 @@ impl Code {
     pub(crate) fn named_at(&self, pc: usize) -> Option<&Entry> {
         let mut all = (&self.funcs).into_iter();
         all.find(|e| (e.pc.index()..e.end.index()).contains(&pc))
+    }
+
+    /// The name of the function that the instruction before `pc` is in.
+    pub(crate) fn name_before(&self, pc: usize) -> String {
+        let entry = self.function_at(pc.saturating_sub(1));
+        entry.map(|e| e.name.clone()).unwrap_or_default()
+    }
+
+    /// What is wrong with a run that comes to `pc`, behind the last instruction.
+    pub(crate) fn past_end(&self, pc: usize) -> Broken {
+        let func = self.name_before(pc);
+        Broken::RanPastEnd { func }
+    }
+
+    /// Put stops behind the last instruction: one, and in a program with fewer than [`SHORT`] as
+    /// many as it takes to have that many. The interpreter looks for an instruction of such a
+    /// program without a test of its place.
+    fn fill(&mut self) -> Result<(), Stop> {
+        let past_end = Why::Broken(self.past_end(self.ins.len()));
+        let why = add(&mut self.whys, past_end).map_err(|_| Stop::ProgramTooLong)?;
+        let stop = Ins::Bad { why: WhyId(why) };
+        let len = SHORT.max(self.ins.len().saturating_add(1));
+        self.ins.reserve_exact(len.saturating_sub(self.ins.len()));
+        self.ins.resize_with(len, || stop);
+        Ok(())
     }
 
     #[cold]
@@ -251,7 +279,8 @@ fn load_as(
     extra: emit::Extra<'_>,
 ) -> Result<Checked, Stop> {
     let maps = extra.audits_each();
-    let made = make(program, recheck, extra)?;
+    let mut made = make(program, recheck, extra)?;
+    made.code.fill()?;
     verify::check(made, maps)
 }
 

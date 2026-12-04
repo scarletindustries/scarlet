@@ -20,6 +20,7 @@ mod appends;
 mod arrays;
 mod bits;
 mod copies;
+mod lengths;
 mod maps;
 mod probes;
 mod roles;
@@ -4043,14 +4044,18 @@ fn on_a_stack_of(code: &'static Checked, limit: usize) -> (Result<(), Stop>, usi
     (ended, len, out)
 }
 
+/// The program of `src`, which is never freed and so has nothing behind its last instruction.
 fn loaded(src: &str, audit: Audit) -> &'static Checked {
+    Box::leak(Box::new(filled(src, audit).unfilled()))
+}
+
+/// The program of `src`, as a run has it.
+fn filled(src: &str, audit: Audit) -> Checked {
     let result = scarlet_core::compile::compile_text(src, None);
     assert!(result.success(), "{src}: {:?}", result.diagnostics());
     let program = result.into_runnable().expect("a clean compile is runnable");
-    Box::leak(Box::new(
-        crate::code::load(crate::checked(&program).expect("its counts balance"), audit)
-            .expect("the program loads"),
-    ))
+    let checked = crate::checked(&program).expect("its counts balance");
+    crate::code::load(checked, audit).expect("the program loads")
 }
 
 /// A recursion that goes deeper than the stack it starts with has room made

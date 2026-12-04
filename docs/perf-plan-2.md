@@ -48,6 +48,26 @@ A new arm in the interpreter loop can move rows it has nothing to do with by up 
 
 **It did not pay if** the disassembly still has a compare with the code's length, or tak gains less than 4%.
 
+**What happened.** It is built, and gained more than was expected. The geomean of the 23 rows moved by a factor of 0.9342, where 0.95 was expected, and `benches/run.py` puts the score at 0.758, where the same run has 0.812 for the old binary. Dispatch is 7 machine instructions, with no compare with the code's length. Every row gains: list 11.8%, fib 10.6%, tak 10.1%, mandelbrot 9.5%, binary_trees 8.4%, rbtree 8.4%, deriv 8.2%, nbody 7.0%, bounce, towers, spectral_norm and cfold 6.8% to 6.9%, permute 6.3%, fannkuch 6.2%, queens 5.6%, between 4.4% and 4.9% for richards, sieve, storage, json and string_keys, then closures 3.4%, map_churn 2.4% and strings 1.5%. string_build, which is beside the score, gains 3.4%. VM instructions by kind, cells and heap words are the same on every row, and the listings of 102 programs are the same byte for byte. Cycles moved less than instructions did, from 0.57 to 0.56 of LuaJIT's, because the processor guesses a test that always goes one way.
+
+Not all of it is the fetch. A build with the old fetch and the two changes to arms below is 0.9956 of the board. By its counts, `JumpIfFalse` is 0.2% to 0.3% of that.
+
+How it was built, and where the design was wrong:
+
+- **`pc` means what it did**, the place behind the running instruction. The design had the addition first, so that `pc` would name the running one, and every jump, link, trace and pause would change with it. Both orders were built, and both give the same 7 instructions and a board within 0.0001. So `code/emit.rs`, `RetParts`, the pauses and the traces are as they were.
+- **The fetch alone made the board dearer**, by 2.4% with the addition last and by 3.0% with it first. Dispatch was 10 machine instructions, because what the loop carries from one instruction to the next was in two machine registers, with a move between them. The machine code before registers are given out (`-print-after=register-coalescer`) showed two causes. `ArrayGet`, `ArraySet`, `ArraySlice` and `MapGet` read where a miss goes to before they knew that they missed. And `JumpIfFalse` kept one byte of the value that it would name in an error, which the compiler then carried round the whole loop. Now the first four read the place only when they jump, and the error is worded out of line. That also takes `JumpIfFalse` from 24 or 27 to 17, which is most of what step 4 was for.
+- **The loader fills a program of fewer than 65,536 instructions up to that many with stops** (`Code::fill`), and puts one behind a longer program. `steps` gives the first copy of the loop only an array of 65,536 instructions whose last is a stop, and every other program runs in the second (`exec/fetch.rs`). Without the test of the last one, a run past the end of a program of exactly that length would go on at the first instruction and end as if it had finished. A run past the end stops as it did and names the same function.
+- **The order of the loop's parameters matters.** With the code first, the start of the stack was no longer in a machine register, calls and returns were 1 to 3 dearer, and the board was 0.9417. With it last it is 0.9342.
+
+What it costs. Starting any program is 0.7 million machine instructions dearer, which is 1.4% to 1.9% of the empty program, and takes 1 MiB more. Nearly all of that is the system handing over 64 pages. The 67 programs of the tests and the examples that run to their end are 0.9986 of what they were together: those that work gain up to 10.7%, and those that only print something lose up to 1.9%. A smaller array for a small program would need one more machine instruction in dispatch, which is worth 2.65% of the board, so there is none. The binary is 29 KB bigger. A program of 65,536 instructions or more runs in the second copy of the loop, which gains less and is dearer for some. With 90 large functions in front of each benchmark, and the cost of compiling them taken off, the geomean was 0.990 and 0.995 in two measurements. Those that take many cells apart lose: binary_trees 1.9%, cfold 1.7% and rbtree 0.7%. `Open2` and `RetParts` are 3 machine instructions dearer there, `Call` 5 and `Call1` 1.
+
+Carried on:
+
+- To step 4: `JumpIfFalse` is 17, and only `Not` (28 or 31) is left. 0.2% to 0.3% of the 0.4% is taken.
+- To step 5: a `Ret` that gives nothing up is 23 already, before the split. Judge the step by what it takes off that.
+- To step 6: the link still holds the place behind the call, which the loader knows as well.
+- To every step that touches the loop: look at the machine code of dispatch first. If a `mov` is in it, or stands in front of the jumps back to it, some arm carries a value in another register than the others do. Taking two such values out was worth 8.6% of the board here.
+
 ### Step 2. Hold a small Int as an offset
 
 **Build.** In `value.rs`, make a small Int's word `0xFFFC << 48` plus the number, where it is two's complement under the tag now. Then `IntAddK` is one addition and one test of the answer. `IntAdd` needs the carry as well, and `IntSubK` the borrow. `IntSub`, the multiplications, the divisions and the comparisons keep today's test of both operands. `JumpUnlessIntEqK` compares the whole words first.
@@ -78,11 +98,11 @@ A new arm in the interpreter loop can move rows it has nothing to do with by up 
 
 **Evidence.** The arms cost 24 and 27 today (measured), and `JumpUnlessTag`, which does the same kind of work, costs 15 and 18. The form that keeps the typed stop saves about 10, which is an estimate.
 
-**Expected gain.** 0.4%: bounce 2.7, queens 2.4, richards 1.8.
+**Expected gain.** 0.4%: bounce 2.7, queens 2.4, richards 1.8. Step 1 has since built the `JumpIfFalse` half and taken 0.2% to 0.3% of that: bounce 1.3 to 2.1, queens 1.2 to 1.8, richards 0.9 to 1.4. `Not` is left.
 
 **Risk.** Very small.
 
-**It did not pay if** bounce and queens do not both gain at least 1%.
+**It did not pay if** `Not` is not at least 5 machine instructions cheaper. The gains of bounce and queens are mostly in step 1.
 
 ### Step 5. A plain `Ret` for returns that give nothing up
 
@@ -104,7 +124,7 @@ A new arm in the interpreter loop can move rows it has nothing to do with by up 
 
 **Expected gain.** 0.5%: fib 2.7, binary_trees 1.7, cfold 1.5.
 
-**Risk.** The checker reads what an argument is from field types, and must still be able to. It needs step 1's meaning of `pc`.
+**Risk.** The checker reads what an argument is from field types, and must still be able to.
 
 **It did not pay if** fib gains less than 1%.
 
@@ -489,7 +509,6 @@ What cannot go in safe Rust is the same in every row. Dispatch is 7, each operan
 ## What we are least sure of
 
 - **Steps 10 to 14, 17, 18 and 27.** They rest on counts for code that no one has compiled. They are about 8% together.
-- **Step 1's 5%.** It is measured on a stand-in. Build it first and measure again before pricing anything on it.
 - **Step 15.** One row, and a chain of five lambdas has not been tried.
 - **Step 25.** How a slot shared by two variants is counted is not designed.
 - **Compile time.** The score counts it, and nobody priced what the new compiler passes add.

@@ -96,6 +96,14 @@ pub(super) fn load_counted(program: &Program, audit: Audit) -> Result<CountedCod
     Ok(CountedCode { code, blocks })
 }
 
+impl Code {
+    /// The same with what the loader puts behind the last instruction.
+    pub(crate) fn filled(mut self) -> Code {
+        self.fill().expect("room for one more");
+        self
+    }
+}
+
 impl Checked {
     /// [`load`], with no more than `room` of each function's values in registers at once, and its
     /// cells in pieces of `piece` fields. What it makes is checked.

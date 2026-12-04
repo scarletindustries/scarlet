@@ -152,6 +152,14 @@ impl Checked {
         check(made, true).expect("it balances")
     }
 
+    /// The same with nothing behind its last instruction.
+    pub(crate) fn unfilled(mut self) -> Checked {
+        let end = self.code.toplevels.last().expect("the entry's").end;
+        self.code.ins.truncate(end.index());
+        self.code.ins.shrink_to_fit();
+        self
+    }
+
     /// Its instructions, to change some of them.
     pub(crate) fn ins_mut(&mut self) -> &mut [Ins<Reg>] {
         &mut self.code.ins

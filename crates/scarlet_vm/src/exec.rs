@@ -27,7 +27,7 @@ use crate::code::CallArg;
 use crate::code::{
     AnyDst, AnyHit, Arg, AssignList, BitsOp, CallArgs, CallList, Checked, Code, CountedCode, Dead,
     Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes, MaybeAnyHit,
-    MaybeDst, MaybeHit, Near, Op, Reg, Room, Sets, Split, SplitWide, Src, Taken,
+    MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split, SplitWide, Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
@@ -46,8 +46,10 @@ use crate::value::{Value, View};
 use crate::word::to_usize;
 use crate::{Audit, Stop};
 
+mod fetch;
 mod rest;
 
+use fetch::Fetch;
 use rest::{Rest, Span, empty_cell, not_an_array};
 
 // The handlers of the operator instructions. Each takes its operands out of
@@ -555,13 +557,31 @@ impl<'c, 'h> Machine<'c, 'h> {
 }
 
 /// Run from `at`, until the run ends or a call needs more stack.
+fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, Halted> {
+    let ins = rest.code.ins.as_slice();
+    match <&[Ins<Reg>; SHORT]>::try_from(ins) {
+        // Behind the last place is the first one again, so a run has to stop there.
+        Ok(ins @ [.., Ins::Bad { .. }]) => steps_in(stack, rest, at, ins),
+        Ok(_) | Err(_) => steps_in(stack, rest, at, ins),
+    }
+}
+
+/// [`steps`] in the program `ins`.
 ///
 /// The stack cannot grow while this runs, so its length and where it is are
 /// the same throughout, and `win` is the running frame's part of it.
+///
+/// What an arm carries from one instruction to the next has to be in one machine register
+/// throughout, or every instruction pays for a move. So an arm that may jump should read where to
+/// only once it does, and one that stops for a value should make what it says of it out of line.
 #[inline(never)]
-fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, Halted> {
+fn steps_in<'c>(
+    stack: &mut [Value],
+    rest: &mut Rest<'c, '_>,
+    at: At,
+    ins: impl Fetch<'c>,
+) -> Result<Pause, Halted> {
     let code = rest.code;
-    let ins = code.ins.as_slice();
     let len = stack.len();
     let At { mut pc, mut base } = at;
     let mut win = window(stack, base).ok_or_else(lost_window)?;
@@ -606,7 +626,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
     }
 
     loop {
-        let Some(i) = ins.get(pc) else {
+        let Some(i) = ins.fetch(pc) else {
             return Err(ran_past_end(code, pc).into());
         };
         // `pc` names an instruction, so one past it is exact.
@@ -1540,7 +1560,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 src,
                 ref start,
                 ref end,
-                miss,
+                ref miss,
             } => {
                 if !or_stop!(
                     pc,
@@ -1555,7 +1575,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 src,
                 ref index,
                 value,
-                miss,
+                ref miss,
             } => {
                 if !or_stop!(
                     pc,
@@ -1569,7 +1589,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 ref dst,
                 src,
                 ref index,
-                miss,
+                ref miss,
             } => {
                 let (of, i) = (win.look(src), win.look_int(index));
                 match dst.hit() {
@@ -1601,16 +1621,15 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
             Ins::JumpIfFalse { cond, ref to } => match win.look(cond).view() {
                 View::Bool(true) => {}
                 View::Bool(false) => pc = to.index(),
-                v @ (View::Float(_)
+                View::Float(_)
                 | View::Int(_)
                 | View::Nil
                 | View::EmptyArray
                 | View::Func(_)
                 | View::Cell(_)
                 | View::Nullary(_)
-                | View::Frozen(_)) => {
-                    let stop = Stop::missing(Missing::Branch(v));
-                    return Err(Halted::at(At { pc, base }, stop));
+                | View::Frozen(_) => {
+                    return Err(Halted::at(At { pc, base }, no_branch(win.look(cond))));
                 }
             },
             Ins::MapSet {
@@ -1623,7 +1642,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 ref dst,
                 map,
                 ref key,
-                miss,
+                ref miss,
             } => {
                 let m = rest.map(win.look(map))?;
                 let k = win.look_int(key);
@@ -1736,7 +1755,7 @@ fn steps(stack: &mut [Value], rest: &mut Rest<'_, '_>, at: At) -> Result<Pause, 
                 let from = base;
                 base = base.wrapping_sub(link.below());
                 pc = link.pc();
-                let parts = ins.get(pc.wrapping_sub(1));
+                let parts = ins.fetch(pc.wrapping_sub(1));
                 let Some(Ins::CallParts { dsts, .. }) = parts else {
                     return Err(BadProgram::from(Broken::Results).into());
                 };
@@ -3806,8 +3825,14 @@ fn float_from_int_slow(
 #[cold]
 #[inline(never)]
 fn ran_past_end(code: &Code, pc: usize) -> BadProgram {
-    let func = name_before(code, pc);
-    Broken::RanPastEnd { func }.into()
+    code.past_end(pc).into()
+}
+
+/// The stop for a branch on `v`, which is no `Bool`.
+#[cold]
+#[inline(never)]
+fn no_branch(v: Value) -> Stop {
+    Stop::missing(Missing::Branch(v.view()))
 }
 
 /// The stop for a switch that has nowhere to go for its value.
@@ -3871,14 +3896,8 @@ fn far_capture(
 #[cold]
 #[inline(never)]
 fn no_capture(code: &Code, pc: usize, index: u32) -> BadProgram {
-    let func = name_before(code, pc);
+    let func = code.name_before(pc);
     Broken::NoCapture { func, index }.into()
-}
-
-/// The name of the function that the instruction before `pc` is in.
-fn name_before(code: &Code, pc: usize) -> String {
-    let entry = code.function_at(pc.saturating_sub(1));
-    entry.map(|e| e.name.clone()).unwrap_or_default()
 }
 
 /// Check the heap against every reference the run holds in front of the instruction that `after`
