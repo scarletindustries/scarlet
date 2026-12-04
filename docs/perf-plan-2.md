@@ -1,0 +1,495 @@
+# The second speed plan
+
+This is the build order for the second round of work on the interpreter's speed on one core, written on 4 December 2026 against 71d69465. The first round is `docs/perf-plan.md`, and only its step 50 is left, which belongs to processes.
+
+## Summary
+
+**Where the score is.** It is 0.8123. That is the geometric mean, over 23 benchmarks, of CPU instructions retired against LuaJIT with its JIT off. The first round started at 6.17. Eight of the 23 rows still lose to LuaJIT: sieve, fannkuch, queens, closures, permute, nbody, richards and towers. string_build loses too, and is shown apart from the score.
+
+**Where this round should end.** We expect about 0.65. If every estimate below held, steps 1 to 33 would reach 0.60. We count on three quarters of that, because most of the VM steps are counted from machine code and none is built. Step 49 of the first round built 3.6% where its design said 7.8%. The steps that wait for the owner (34 to 38) would take the expected end to about 0.63.
+
+**When to stop.** The work is done when a full measuring round finds nothing worth 0.5% of the geometric mean or 5% of one row.
+
+## How to read the steps
+
+Each gain is a percentage of what the steps before it left, so they multiply. They come from one model of the board (`perf-scratch/round2/probes/plan/model3.py`, outside the repo), which takes each step's CPU instructions off in this order. It uses the figures as they stood after two reviewers had attacked the list. Where we write "measured by hand", someone rewrote the benchmark's source the way the compiler would, and checked that it prints the same. "The toy" is a small interpreter that was compiled alone, and has the same dispatch as the real loop.
+
+The rules from the first round hold:
+
+- We use safe Rust and add no dependency.
+- No program prints anything different, and no benchmark's source changes to make it faster.
+- Each step is built alone, measured with `benches/run.py --baseline`, and reverted if it does not pay.
+- Only instruction counts and the VM's counters are evidence.
+
+A new arm in the interpreter loop can move rows it has nothing to do with by up to 0.75% either way. So judge a step by the whole board as well as by the rows it was for. A step has not paid when the geometric mean gains less than half of what is written here, unless one row gains 5% or more and no row loses 1%. The "did not pay" line of a step says what else to look at.
+
+| steps | what they are | score if all hold |
+|---|---|---:|
+| 1 to 6 | the interpreter loop | 0.743 |
+| 7 to 9 | recursion and repeated sums | 0.704 |
+| 10 to 14 | arrays | 0.664 |
+| 15 to 16 | calls of values | 0.648 |
+| 17 to 21 | cells and fields | 0.628 |
+| 22 to 27 | strings, loops, results, maps | 0.605 |
+| 28 to 33 | small things | 0.599 |
+| 34 to 38 | what waits for the owner | 0.580 |
+
+## The order
+
+### Step 1. Dispatch with no bounds check on the code
+
+**Build.** In `steps` (`scarlet_vm/src/exec.rs`), hold the code as `&[Ins; 65536]` and fetch with `pc = pc.wrapping_add(1); let i = &ins[pc as u16 as usize]`. The addition has to come first and `pc` has to be a `usize`, because other forms give part of the saving back. `pc` then names the instruction that is running, so `code/emit.rs` writes every jump, entry and switch place less 1. `RetParts`, `NeedStack`, the aside pause, `At` and the traces change with it. The loader pads the code with a `Bad` that says the run went past the end. Make the array with `try_from` and an error path. A longer program runs the same loop, made generic over how it fetches.
+
+**Evidence.** It was measured twice on the toy: 76.6 to 67.8, and 76.9 to 67.7, for a turn of 4 instructions. Dispatch goes from 9 machine instructions to 7.
+
+**Expected gain.** 5.0%: mandelbrot 9, list 8, fib 8, binary_trees 7, tak 7, rbtree 7, deriv 6, cfold 6, nbody 6, towers 6. Every row gains.
+
+**Risk.** A program takes 1 MiB more memory and about 0.7M more instructions to start. The second copy of the loop adds about 28 KB, and may change what is inlined into the first.
+
+**It did not pay if** the disassembly still has a compare with the code's length, or tak gains less than 4%.
+
+### Step 2. Hold a small Int as an offset
+
+**Build.** In `value.rs`, make a small Int's word `0xFFFC << 48` plus the number, where it is two's complement under the tag now. Then `IntAddK` is one addition and one test of the answer. `IntAdd` needs the carry as well, and `IntSubK` the borrow. `IntSub`, the multiplications, the divisions and the comparisons keep today's test of both operands. `JumpUnlessIntEqK` compares the whole words first.
+
+**Evidence.** Measured on the toy with step 1's dispatch: `IntAdd` 23 to 20, `IntAddK` 20 to 17, `IntSubK` 21 to 17, and `IntMul` 26 to 27.8. We checked by arithmetic that the tests refuse every word that is no small Int, with two million random pairs for `IntAdd`. They found one hole in the first proposal: the Float 0.0 less 1 passed as an Int. The borrow test closes it, and measures the same.
+
+**Expected gain.** 1.4%: fib 5.5, tak 4, spectral_norm 3.5, sieve 2.4, binary_trees 2.
+
+**Risk.** It changes the table that every tag comes from, so it goes early. We did not measure an array index. It should cost no more, because subtracting the offset and comparing with the length also refuses everything that is not an index.
+
+**It did not pay if** the rows that multiply (string_build, closures) lose more than fib and tak gain.
+
+### Step 3. Make the Float arms cheaper
+
+**Build.** In `exec.rs`, let `float_slow` read the registers again, so that the fast path never moves the operands through integer registers. Test the answer with `z - z == 0.0`, which is true exactly when `z` is finite.
+
+**Evidence.** Measured on the toy with step 1's dispatch: a turn with 4 Float operations goes from 133.5 to 115.6. Each change alone gives about half.
+
+**Expected gain.** 0.9%: mandelbrot 12, nbody 6, spectral_norm 2.5.
+
+**Risk.** Very small. No instruction is new.
+
+**It did not pay if** mandelbrot gains less than 5%.
+
+### Step 4. Compare words in `JumpIfFalse` and `Not`
+
+**Build.** Both arms call `view()`, which tells every kind of value apart. Compare the word with `False` and `True`, and send anything else to a cold function that words the error.
+
+**Evidence.** The arms cost 24 and 27 today (measured), and `JumpUnlessTag`, which does the same kind of work, costs 15 and 18. The form that keeps the typed stop saves about 10, which is an estimate.
+
+**Expected gain.** 0.4%: bounce 2.7, queens 2.4, richards 1.8.
+
+**Risk.** Very small.
+
+**It did not pay if** bounce and queens do not both gain at least 1%.
+
+### Step 5. A plain `Ret` for returns that give nothing up
+
+**Build.** Split `Ret { src, gone }` into `Ret { src }` and `RetDrop { src, gone }`. `code/emit.rs` picks the plain one when the set is empty, which is 91% of returns.
+
+**Evidence.** Counted in the machine code: 2 instructions read and test the set, and 2 load the jump table's address again. Only the first 2 are sure to go.
+
+**Expected gain.** 0.5%: fib 2.4, tak 1.9, binary_trees 1.5.
+
+**Risk.** Step 43 found that an arm's placement can make every return 4 dearer. Read the machine code.
+
+**It did not pay if** `Ret` costs more than 23 after step 1.
+
+### Step 6. The loader makes a call's link word
+
+**Build.** Put the finished `Link` in `Call0` to `Call3` and their `Share` forms, in place of `own` and `dst`. How each argument passes goes in the link's free top bits. `emit.rs` fills it in, and `Ins::operands` and `code/verify.rs` read it through an accessor.
+
+**Evidence.** Measured on the toy: a call with its return is about 3 cheaper, in two separate measurements.
+
+**Expected gain.** 0.5%: fib 2.7, binary_trees 1.7, cfold 1.5.
+
+**Risk.** The checker reads what an argument is from field types, and must still be able to. It needs step 1's meaning of `pc`.
+
+**It did not pay if** fib gains less than 1%.
+
+### Step 7. Work out an Int sum once
+
+**Build.** `Known::key` in `scarlet_lower/src/simplify/known.rs` lists what is not done twice, and leaves Int arithmetic out. Add `IntAdd`, `IntSub`, `IntMul`, `IntDiv`, `IntRem` and `IntNeg`.
+
+**Evidence.** Measured by hand: spectral_norm 5.1%, binary_trees 1.9%, towers 1.05%, permute 0.85%.
+
+**Expected gain.** 0.4%: spectral_norm 5, binary_trees 2, towers 1, permute 1.
+
+**Risk.** A value lives longer. A big Int is a cell, so do not hold one over a recursive call. It comes before step 8, which would otherwise be credited with part of this.
+
+**It did not pay if** a deep recursion's stack gets bigger on any row.
+
+### Step 8. Split a recursive function into its test and the rest, and inline the test
+
+**Build.** Add a pass in `scarlet_lower`, after a function is first simplified and before `rc` and `borrow`. Where a function that calls itself starts with tests and has a small way out that does not recurse, move each arm that recurses into a new function, the rest. What is left is a small wrapper. `callgraph.rs` marks the rest as the loop breaker, so the wrapper is no longer in a cycle, and `inline.rs` copies it at every call. Build that first. As a second commit, choose loop breakers for functions that call each other (storage, permute), and for a test that is itself a call (list).
+
+**Evidence.** Measured by hand, twice: fib 3,307M to 2,652M, tak 10,319M to 7,051M, binary_trees 5,020M to 4,417M. cfold, deriv and towers gain too. The gain is taken at 80%, because steps 1 to 6 make calls cheaper. The second commit is taken at 40%, because its hand rewrites do more than the first commit's rule would.
+
+**Expected gain.** 3.1% for the first commit: tak 29, fib 19, binary_trees 10, deriv 3, towers 2, cfold 1.5. 0.4% for the second: storage 4, permute 2, list 2.
+
+**Risk.** Code size, compile time, and how much stack one level of a recursion takes. Keep step 37's `MORE` and `FEW` limits. An arm that asks the same `Switch` again costs 15 to 23, so move each heavy arm out by itself.
+
+**It did not pay if** tak gains less than 15%, or peak memory rises on a deep recursion.
+
+### Step 9. Inline a small recursive function into itself once
+
+**Build.** With step 8's loop breaker, let a rest of up to about 60 nodes be copied into itself one level. The level is part of the inliner's key, so it ends. Try several size limits.
+
+**Evidence.** Measured by hand on top of step 8: fib 15.2%, tak 13.3%, binary_trees 9.7%. 3.1 of binary_trees' 9.7 is a sum worked out once, which is step 7.
+
+**Expected gain.** 1.4%: fib 13, tak 11, binary_trees 6.
+
+**Risk.** Frames are wider, though there are half as many.
+
+**It did not pay if** compile time rises by more than the rows gain, or the peak stack grows.
+
+### Step 10. Write to an array in place through a function that makes no calls
+
+**Build.** `array_set` gives its answer back through memory and saves 12 registers on every write. Add `set_near`, not inlined and with no calls in it, which gives back a small enum in a register (done, past the end, or far). It takes a small Int index, an array that nothing else holds, a value that needs no count, and an old element that needs no free. It walks a tree in the same function. Everything else is far, and runs today's code.
+
+**Evidence.** A write costs 96 to 99 for a short array and 241 at 5,000 elements (measured). We expect 65 to 70 and about 140. It has not been compiled.
+
+**Expected gain.** 1.7%: sieve 19, fannkuch 10, permute 8.
+
+**Risk.** A write that turns out to be far pays 20 to 25 more until step 11.
+
+**It did not pay if** the function still saves more than two registers, or sieve gains less than 8%.
+
+### Step 11. One fast path for copying a short array
+
+**Build.** In the flat array code, write a copy for 4, 8, 16 and 32 slots that takes a freed cell, copies the words as a local array so that no library copy is called, counts up elements that are cells in the same pass, and makes the edit. Call it from step 10's function, from the push that outgrows its cell, and from `[h, ..t]` on an array that is held elsewhere. Where nothing else holds the old array, its references move and its cell goes straight on the free list. A refused copy must give up nothing that it was not handed.
+
+**Evidence.** A write that copies 8 elements is about 580 with its free, and a push that makes the array grow is 437 to 517 dearer than one that does not (measured). The new prices of about 170 and 150 are estimates, and the gain counts on only about half of the difference.
+
+**Expected gain.** 1.4%: queens 15, storage 8, fannkuch 4, bounce 2.
+
+**Risk.** 1 to 2 KB of code. Arrays whose elements are cells gain less.
+
+**It did not pay if** queens gains less than 7%.
+
+### Step 12. Swap two array elements in one operation
+
+**Build.** Add `ProbeOp::ArraySwap` to `scarlet_ir`. The lowering puts it where `array::swap` reads both elements and writes both back. When `xs` has both indices it goes on with the new array. Otherwise it runs the old code. The VM's arm calls a function that makes no calls, for a short array that nothing else holds. Anything else does both writes after one copy.
+
+**Evidence.** The four instructions of a swap are 297 (measured). We expect about 70 once steps 1 and 10 are in. fannkuch does 2.5M swaps. permute does 2M, but it writes its own swap with `or 0`. No one has shown a rule that sees through that, so it is not counted.
+
+**Expected gain.** 1.1%: fannkuch 23.
+
+**Risk.** A new probe in every pass over Core IR. The first plan rejected an array swap because nothing had measured a gain for it.
+
+**It did not pay if** fannkuch gains less than 10%.
+
+### Step 13. Push and `[h, ..t]` through functions that make no calls
+
+**Build.** Give `array_push` and `array_uncons` the shape of step 10. As a second commit, make the edges of a tree cheaper: the next leaf becomes the head, and a full tail is hung on, without a scan.
+
+**Evidence.** A push is 177 to 205 and an uncons 113 to 204 (measured). An emulator over the machine code splits them up. We expect about 58 and 60 for short arrays and about 110 and 100 in a tree. Not compiled.
+
+**Expected gain.** 1.0%: bounce 10, closures 4, storage 4, nbody 2.
+
+**Risk.** More special cases beside the general tree code. Judge the second commit by itself.
+
+**It did not pay if** bounce gains less than 5%.
+
+### Step 14. Read a long array without looking at everything twice
+
+**Build.** When the short-array test of `ArrayGet` fails, `array_get` tests the array and the index again. Give the long case a function that makes no calls and shares step 10's walk.
+
+**Evidence.** `array_get` is 115 of the 167 that a read costs at 700 elements (emulated). 36 to 40 off each read is the low end of the estimate.
+
+**Expected gain.** 0.6%: spectral_norm 9, sieve 5.
+
+**Risk.** Low. Reads of ranges and misses cost a few more.
+
+**It did not pay if** spectral_norm gains less than 4%.
+
+### Step 15. Unroll a loop over an array that is written out in the caller
+
+**Build.** First raise `DEPTH` in `specialise.rs` from 3 to 6, and run `perf-scratch/round2/probes/calls/u/closures1.sca`, which is the closures benchmark with its fold unrolled by hand. Go on only if it falls from about 5,300M to about 2,800M. Then teach the simplifier that an array of up to 8 listed elements is a known value, so that `[h, ..t]` of it takes the hit with a known rest. In `inline.rs`, copy a loop that is handed such an array, and copy it again for the shorter one.
+
+**Evidence.** The reviewers disagreed on whether `DEPTH` is what stops this, so we ran the probes again. A chain of three composed lambdas is specialised (2,742M) and a chain of four is not (4,841M). The same four lambdas composed as a balanced tree, which is 3 deep, are specialised (2,794M). The two differ only in depth, so the other limits are not the cause at that size. A chain of five, which the fold makes, has not been tried.
+
+**Expected gain.** 2.1%: closures 39. The other rows gain nothing.
+
+**Risk.** Three rules have to work together for one row. Folds over short literal arrays are common in real programs. Watch compile time as `DEPTH` goes up.
+
+**It did not pay if** the first test fails, or closures gains less than 20%.
+
+### Step 16. Cheap calls of values and of four arguments
+
+**Build.** `Window::receive` in `frame.rs` takes a slice of unknown length and compiles to a copy routine. Pass a fixed array of six values. Add `CallValue1`, `CallValue2`, a one-argument `TailCallValue`, and `Call4`. Keep a table of 8-byte records beside `code.funcs` for value calls to read.
+
+**Evidence.** `CallValue` is about 152, `TailCallValue` 114 to 133, and a `Call` of 4 arguments 98, where `Call3` is 32 (measured). The savings are estimates.
+
+**Expected gain.** 0.3%: closures 2, towers 2, storage 1, because step 15 takes nearly all the value calls out of closures. It is worth about 1%, and 15 on closures, if step 15 fails. Every program that calls a function it was handed gains, which the board does not show.
+
+**Risk.** Four new arms in the loop.
+
+**It did not pay if** the cheap arms' machine code gets longer, or a call of a value still costs more than 90.
+
+### Step 17. Read a field with one bounds check
+
+**Build.** `near_field` in `heap.rs` reads the cell's header with one bounds check and the field with another. Take the header and the field from one slice, and keep the header's test.
+
+**Evidence.** `Field` is 34 and 10 of those are bounds checks (counted). 2 to 3 should go. Not built.
+
+**Expected gain.** 0.5%: list 4, deriv 1.6, nbody 1, towers 1, richards 1.
+
+**Risk.** Low. The form with no test at all is dropped (see below).
+
+**It did not pay if** the arm's path is not at least 2 shorter in the disassembly.
+
+### Step 18. Take what is not work out of making cells and taking them apart
+
+**Build.** One commit each in `heap.rs` and `exec.rs`:
+
+- Keep the free lists of small sizes in a fixed array in `Heap`, with no length check.
+- Put the ready header in the instruction, for `Ctor1` to `5` and `Open1` to `5`.
+- Split `Open` into a form that has no cell fields to give up and one that has.
+- End `new_cell`'s fast path without writing `Ok` to the Rust stack.
+
+**Evidence.** Counted in the machine code: about 7 to 9 in a `Ctor2` and 8 to 10 in an `Open2`. Three quarters of that is taken. Nothing is built.
+
+**Expected gain.** 1.0%: cfold 5, binary_trees 5, rbtree 4, bounce 2.
+
+**Risk.** Each part is the size of the placement noise, so judge the four together as well.
+
+**It did not pay if** cfold gains less than 2% after all four.
+
+### Step 19. Move a record's last reads in front of the update that they make copy
+
+**Build.** The pass from step 44 in `rc.rs` stops at any line that names the cell. Let a read pass a record update whose base is that cell, so that the update can write in place. Keep the condition that nobody can tell when the value ends, and hold at most one moved read over a call.
+
+**Evidence.** Measured by hand: nbody 4,090.6M to 3,850.0M, storage 3.07% and richards 1.18% cheaper.
+
+**Expected gain.** 0.5%: nbody 6, storage 3.6, richards 1.
+
+**Risk.** Low. A recursion's frame must not get a register wider.
+
+**It did not pay if** nbody gains less than 3%.
+
+### Step 20. Lend a field that is read out of a local the frame owns
+
+**Build.** In `rc.rs` and `borrow.rs`, `x = Field(n)(y)` takes no count when every use of `x` only looks at it and `y` is held there anyway. Both checkers need to know which local a lent value hangs from, and refuse to give up, update or open that local while a lent part is live. `y` must not live longer than it does today, or handles close later and writes in place become copies. Build this simple case first. Taking a cell apart late, for deriv and cfold, comes second.
+
+**Evidence.** A read that is shared and dropped costs 36 more than a lent one (measured). An emulator counts how often it happens. The late case is an estimate.
+
+**Expected gain.** 0.6%: queens 5, deriv 4, richards 2, cfold 1.5.
+
+**Risk.** Medium. A wrong answer about what is live is a read of a freed cell, which the checkers and the audit should stop.
+
+**It did not pay if** queens gains less than 2.5%.
+
+### Step 21. Do not ask again what a case has already said
+
+**Build.** In the simplifier, when a case on an Int, a `Bool` or a constructor decides the ways into a join, and the join's body does a case on the same local, copy the body to each way and fold the second case. Keep a size limit like `matching.rs`'s.
+
+**Evidence.** Measured by hand: towers 8.5% and rbtree 2.1% cheaper.
+
+**Expected gain.** 0.4%: towers 7, rbtree 1.7.
+
+**Risk.** Code grows where a body is copied. Copied bodies need fresh names.
+
+**It did not pay if** towers gains less than 4%.
+
+### Step 22. Build short strings without calls
+
+**Build.** `Concat` has no fast path for a short literal put behind a short string that nothing else holds. Add a function that makes no calls for it, as step 10 does for arrays, with a path for the empty string and one for the byte that makes a new cell.
+
+**Evidence.** Measured: one letter on the end of a short string is about 125, the first letter on `""` about 200, and the letter that needs a new cell about 315. string_keys does 8.5M of these. We expect about 70, 80 and 150, which are estimates.
+
+**Expected gain.** 0.6%: string_keys 12, strings 2.
+
+**Risk.** Low. The hash and the order of maps do not change.
+
+**It did not pay if** string_keys gains less than 5%.
+
+### Step 23. Put the loop's test at the bottom
+
+**Build.** In `code/moves.rs`, a loop ends in a `Jump` to its start. When the first instruction there is a compare-and-jump, emit a copy of it in place of the `Jump`. Use the opposite comparison where the loop goes on by falling through. `code/verify.rs` has to accept a jump to the place behind the first instruction.
+
+**Evidence.** Measured twice on the toy: 76.8 to 68.7 and 76.9 to 69.1 for a turn.
+
+**Expected gain.** 0.95%: list 6, storage 3, sieve 2.5, mandelbrot 2.5, tak 2, towers 2, string_keys 2.
+
+**Risk.** Programs get one or two more VM instructions for each loop.
+
+**It did not pay if** list gains less than 3%.
+
+### Step 24. Leave the parts of a result where the callee has them
+
+**Build.** A worker returns its first part as a plain `Ret` does, and leaves the others in fixed registers of its own frame, which the caller's window reaches. The allocator, `code/verify.rs`, the audit and the poison words have to treat those as live. Today's form stays where the window is too small.
+
+**Evidence.** `CallParts` with `RetParts` is 178, where `Call2` with `Ret` is 57 (measured). We expect 76 to 105.
+
+**Expected gain.** 0.15%: nbody 3.4. Build it only with step 25, which needs cheap parts.
+
+**Risk.** Medium. Step 49 tried about six shapes and none of them left the parts in place.
+
+**It did not pay if** two parts still cost more than 120, and then step 25 should use its fallback.
+
+### Step 25. Give back records and `Ok((a, b))` in registers
+
+**Build.** Widen `unbox.rs` from tuples to results with a few variants. The first part is the variant and the others are its payload, so the caller's match is a `Switch` on the first part and no return needs two ways back. Build `Ok((a, b))` first, and one-constructor records of up to 4 fields after it. If the shared slots are too hard to count, the fallback is one flat cell that holds the variant and the tuple's fields together.
+
+**Evidence.** Measured by hand, twice: json 10.8% and permute 15% cheaper. json's hand version throws the error's payload away, so it does less than the pass has to. The flat cell wins nearly the same on a small program (206 of 208 for each `Ok((a, b))`).
+
+**Expected gain.** 1.2%: permute 14, json 9, storage 3.
+
+**Risk.** How `rc` counts a slot that variants share. Records need a size gate, because towers got 6% dearer by hand. Check first that json's `<-` closures are inlined.
+
+**It did not pay if** json gains less than 4%.
+
+### Step 26. A path with no calls for maps with small Int keys
+
+**Build.** `map::get` in `map.rs` may call the hasher, so it saves 12 registers. Give small Int keys their own function with no calls, and give set and delete in place the same form. The hash does not change, so the order of a map does not either.
+
+**Evidence.** A get is 150 to 265 and a set 230 to 349 (measured). About 50 off a get is counted from machine code. 30 off an edit is a guess.
+
+**Expected gain.** 0.4%: map_churn 5.5, richards 3.
+
+**Risk.** Low. It is one more copy of a short walk, which the random map test covers.
+
+**It did not pay if** map_churn gains less than 3%.
+
+### Step 27. Say in a short array's header that no element is a cell
+
+**Build.** Give class `ArrayFlat` a twin, one bit away. Freeing one of these only puts it on its free list, and copying one counts nothing. Makers set it when they saw no cell, writers clear it when they store one, and the audit checks it.
+
+**Evidence.** Emulated before steps 11 and 18: freeing a short array of 8 is 110, of 32 is 212. We expect about 20.
+
+**Expected gain.** 0.5%: queens 6, storage 3, fannkuch 2.
+
+**Risk.** Every writer must keep the rule, and each pays about 3 for it. Measure what a free costs after step 18 and drop this step if it is under 60.
+
+**It did not pay if** queens gains less than 3%.
+
+### Steps 28 to 33. Small things
+
+Each of steps 28 to 32 is under the stop rule by itself, and together they are worth about 1%. Build them after step 27, one at a time, while they stay small. Any that does not move its row by half of what is written did not pay.
+
+| step | build | evidence | gain | risk |
+|---|---|---|---|---|
+| 28. A table for byte cases that lie apart | `near` in `code/translate.rs` allows a table only when one place in four is used. Allow one for three or more literals within 256. | json tests each of 3.87M characters against three literals. The prices after steps 1 and 2 are estimated. | 0.1%, json 2.5 | A match whose first case nearly always fits is about 10 dearer. |
+| 29. Do not make a cell that the next branch only drops | Move a constructor into the one branch that uses it. | json makes a `ParseError` for each string before it knows of an error, 0.8M times, at about 100 each (estimated from counts). | 0.1%, json 2 | Low. `result::replace_err` gains everywhere. |
+| 30. Make a loop's constants once | In `code/translate.rs`, put a `Const` that every turn reaches in front of the loop. Needs step 23. | `Const` is 14 (measured). How many of storage's can move is not counted. | 0.2%, sieve 3, storage 2 | It holds a register round the loop. |
+| 31. Write constants in place, and lend globals | Put a number, a `Bool` or a string literal where a `const` is read. Read other globals without a count. Needs step 20's rule for lending. | richards is 1.5% cheaper with its constants written out (measured). The rest is estimated. | 0.25%, string_keys 4, richards 1.4 | Low. Keep to one compile and to the inliner's `same_unit`. |
+| 32. Compile only what a program reaches | Do not check or lower a stdlib function that the program never names. | Checking sieve takes 10M more than the empty program, and running a program that only calls `array::length` takes 14.6M more (measured). The score counts this. How much is never named is an estimate. | 0.3%, sieve 3.5, json 1 | A stdlib function no program names must still be checked in the tests. The passes of steps 7 to 9, 12, 15, 21 and 25 push the other way. |
+| 33. Put an Int behind a binary without making a binary | Add a `BitsOp` that appends an Int to a binary that nothing else holds. | A byte made from an Int is 632 to append, and a string's byte is 231 (measured). | 0 of the score, string_build 15 | Low, and outside the loop. |
+
+## Steps that wait for the owner
+
+The steps above need no new decision. The ones here do. In the order we would build them:
+
+### Step 34. Test an Int by its sign bit
+
+**Build.** The operand of an Int instruction is a small Int, whose sign bit is set, or a big Int's cell, whose sign bit is clear. So one test of the sign is enough. After step 2 this is left for the comparisons and the multiplications.
+
+**Evidence.** Measured on the toy: 2 off each of those.
+
+**Expected gain.** 1.1%: tak 4, fib 3, towers 2.
+
+**The question.** A compiler mistake that hands a negative Float to an Int instruction would give a wrong answer in a release build, where it stops the run today. Decision 1 of the first plan promised a leak or a typed stop. Nothing in `code/verify.rs` proves that an operand is an Int. We recommend that it learns to, and that this waits until it does.
+
+**It did not pay if** tak gains less than 2%.
+
+### Step 35. Test a tag and read a field in one instruction
+
+**Build.** `TagField { dst, src, i, tag, to }` and its lent form, picked while `code/translate.rs` translates a match arm that starts by binding a field. Build it after steps 17, 20 and 23.
+
+**Evidence.** Measured on the toy at today's dispatch: 11 a pair, so about 9 now. list's loop has two pairs a turn, and step 23 already takes one of them, so list gains half of what was first claimed.
+
+**Expected gain.** 0.6%: list 6, deriv 3, rbtree 3, binary_trees 1.
+
+**The question.** Decision 4 allows an instruction that is one Core construct with a fact built in. This one is a switch and a field read. Is a match arm that binds a field one construct?
+
+**It did not pay if** list gains less than 3%.
+
+### Step 36. Multiply and add Floats in one instruction
+
+**Build.** `FloatMulAdd`, with forms for the two subtractions, where a product has one reader and that is next. It rounds twice, as now. It must not use the CPU's fused instruction, which rounds once and would change what programs print.
+
+**Evidence.** Measured on the toy before step 3: 43 to 25 a pair. Step 3 takes about a quarter of that.
+
+**Expected gain.** 0.5%: mandelbrot 5, spectral_norm 3, nbody 3.
+
+**The question.** It joins two Core operations, which decision 4 does not allow today.
+
+**It did not pay if** mandelbrot gains less than 3%.
+
+### Step 37. Put a loop in the place of its call
+
+**Build.** A Core IR construct for a join that its body may jump back to. The inliner then puts a function that only calls itself in tail position where it is called. Start with loops whose parameters are numbers or lent.
+
+**Evidence.** A merged loop saves 57 a call, and 93 when the loop returns a `Bool` that is then tested (measured on small programs). The rows are those prices times the board's counts, and no benchmark was rewritten.
+
+**Expected gain.** 0.8%: list 6, fannkuch 5, json 2.4, storage 1.6.
+
+**The question.** `docs/core-ir-spec.md` says every jump goes forward and there are no loops. The Core checker, `rc`, `borrow`, liveness and the loader's one-pass check all rest on that. One reviewer would drop this and the other would build it last. The source bears out the first one's reason and the counts bear out the second one's gain. We put it here because it is the most work and risk in the plan for under 1%.
+
+**It did not pay if** a rewrite of list by hand, which should be done first, gains less than 5%.
+
+### Step 38. Read and write an array at an index plus or minus a constant
+
+**Build.** `ArrayGetAt` and `ArraySetAt`, which add a signed byte to a small Int index before the range check.
+
+**Evidence.** sieve does one `IntSubK` for each of its 0.72M reads and writes. About 12 saved for each is an estimate.
+
+**Expected gain.** 0.3%: sieve 5. This is the weakest step here. Build it only if sieve still matters by then.
+
+**The question.** It joins two operations, as step 36 does.
+
+**It did not pay if** sieve gains less than 3%, or any other row loses as much as it gains.
+
+## Where the reviewers disagreed, and how it is settled
+
+- **Does `DEPTH` stop the closures row (step 15)?** It does at four lambdas. We ran the probes again.
+- **Can a field be read with no test of the cell's header?** It cannot be done safely. A freed cell's header is 0, which is what stops a read of one today. Step 17 keeps the test.
+- **Does permute gain from the swap (step 12)?** Nobody has shown that it can, so only fannkuch is counted.
+- **Do storage, permute and list gain from splitting recursion (step 8)?** The first commit's rule covers functions that call themselves and start with a plain test. storage and permute are mutual recursion, and list's test is a call. They are a second commit with less than half of the gain.
+- **What is working out an Int sum once worth (step 7)?** It is worth twice what the first list said. We measured binary_trees again, at 1.9%.
+- **Are there two wins in calls of values?** No. Steps 15 and 16 take the same calls out of closures, so the second counts only what is left.
+- **Does the offset form keep every typed stop (step 2)?** The first proposal did not, for a Float 0.0. With the borrow test it does, at no cost.
+
+## What was dropped, and why
+
+- **Reading a field without the header's test.** It is worth 1% more than step 17. A read of a freed cell would give an old word, whose count might then be raised, and that would corrupt another cell. This breaks decision 1.
+- **Returning a sum in one instruction.** After steps 8 and 9 what is left is about 0.15%, which is the size of the noise that a new arm makes.
+- **Branching on a `Bool` array element in one instruction.** It is worth about 0.1%, it helps two rows, and nothing was compiled.
+- **Two copies of a small loop, so that the moves at its end go.** After step 9 tak's body is too big for it, and nbody alone is about 0.2%. Nothing was built or rewritten.
+- **One block for a long array until it is shared.** Nothing was measured. It adds a form to every array operation and lets one instruction cost the array's length.
+- **Leaving out the size that a freed cell's link holds.** The audit steps over free cells with it, and it costs one instruction.
+- **A compiler flag that stops the ends of arms being merged.** It saved nothing on the toy with step 1's fetch.
+- **Returning a constant in one instruction.** It is under 0.16%, and step 8 inlines most of those returns.
+- **Reuse tokens for freed cells.** They are worth at most 0.3% before the cost of holding one, and under 0.15% after step 18.
+- **Proving array indices in range, and splitting off the test for a wanted result in `ArrayGet`.** They are worth 0.12% and 0.18%.
+- **Reading two captures with one set of checks.** It is worth 0.13%, and step 15 removes most of those reads.
+- **Not counting the cells that are made.** It is worth 0.24% and changes exact counters that the tests hold.
+- **Typed storage for arrays of one kind, and a remembered last leaf.** No gain was found in either.
+
+## The floor for each losing row
+
+The first two columns are times LuaJIT. "Expected" is after steps 1 to 33, with three quarters of the estimated gain. "All hold" is what the model gives if every estimate is right, and we think of it as the floor under today's rules. The steps that wait for the owner move these by up to 0.12.
+
+| row | now | expected | all hold | what is left |
+|---|---:|---:|---:|---|
+| sieve | 2.85 | 2.1 | 1.9 | A write to a 5,000-element array walks a tree and costs about 140. LuaJIT does a plain store. 5% or more of the row is compiling. |
+| fannkuch | 2.03 | 1.4 | 1.2 | Each flip copies an array once. A read or write needs the type and range checks of safe Rust. |
+| queens | 1.83 | 1.4 | 1.25 | The program keeps the old board to go back to, so each of its 1.58M writes copies an array. |
+| closures | 1.66 | 1.1 | 0.9 | It stands or falls with step 15. Without that it stays near 1.3, with step 16 in its full form. |
+| permute | 1.64 | 1.2 | 1.1 | Its swaps are four instructions, and no rule sees through its `or 0`. |
+| nbody | 1.43 | 1.2 | 1.1 | Floats are 37% of it, and each needs a test that its answer is finite. Step 36 is the only idea left. |
+| string_build | 1.28 | 1.1 | 1.05 | Appending to a long string and formatting a number. It does not count in the score. |
+| richards | 1.18 | 1.05 | 1.0 | About 2M updates copy a task of 8 fields, because the map holds it while the program changes it. |
+| towers | 1.17 | 0.97 | 0.9 | Record updates of five fields, which were dearer when taken apart by hand. |
+
+What cannot go in safe Rust is the same in every row. Dispatch is 7, each operand costs 2, a window check is 3 to 5 at each call and return, and a cell has to be tested and found inside the heap each time.
+
+## What we are least sure of
+
+- **Steps 10 to 14, 17, 18 and 27.** They rest on counts for code that no one has compiled. They are about 8% together.
+- **Step 1's 5%.** It is measured on a stand-in. Build it first and measure again before pricing anything on it.
+- **Step 15.** One row, and a chain of five lambdas has not been tried.
+- **Step 25.** How a slot shared by two variants is counted is not designed.
+- **Compile time.** The score counts it, and nobody priced what the new compiler passes add.
