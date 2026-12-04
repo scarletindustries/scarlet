@@ -875,11 +875,11 @@ impl<'c, 'p> Translator<'c, 'p> {
                 }
                 CoreExpr::Ret(value) => {
                     let src = Taken(of(value.local));
-                    let gone = RetGives::default();
                     self.push(if self.closure.keeps() {
+                        let gone = RetGives::default();
                         Ins::RetClosure { src, gone }
                     } else {
-                        Ins::Ret { src, gone }
+                        Ins::Ret { src }
                     });
                     return Ok(());
                 }

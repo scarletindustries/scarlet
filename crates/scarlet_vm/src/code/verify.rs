@@ -784,6 +784,7 @@ impl Function<'_> {
         let gives_one = matches!(
             ins,
             Ins::Ret { .. }
+                | Ins::RetDrop { .. }
                 | Ins::RetClosure { .. }
                 | Ins::TailCallValue { .. }
                 | Ins::TailCallValueWide { .. }

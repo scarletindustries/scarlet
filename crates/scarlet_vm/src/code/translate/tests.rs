@@ -1031,7 +1031,7 @@ fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
         Op::Equal,
         Op::JumpIfFalse,
         Op::ConstOver,
-        Op::Ret,
+        Op::RetDrop,
         Op::IntAddK,
         Op::Jump,
     ];
@@ -1047,8 +1047,8 @@ fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
         Op::JumpIfFalse,
         Op::IntAddK,
         Op::Jump,
-        Op::Ret,
-        Op::Ret,
+        Op::RetDrop,
+        Op::RetDrop,
     ];
     assert_eq!(ops["same"], turn);
 }
@@ -2096,7 +2096,7 @@ fn a_function_keeps_the_closure_it_reads() {
         let keeps = reads != ReadsClosure::Nothing;
         assert_eq!(reads.keeps(), keeps);
         assert_eq!(has(&[Op::RetClosure]), keeps, "{}", e.name);
-        assert!(!(keeps && has(&[Op::Ret])), "{}", e.name);
+        assert!(!(keeps && has(&[Op::Ret, Op::RetDrop])), "{}", e.name);
         if has(&[Op::CallSelf, Op::Call1]) && !e.name.ends_with(".main") {
             seen.push((keeps, has(&[Op::CallSelf]), has(&[Op::Call1])));
         }
@@ -2200,7 +2200,7 @@ fn a_function_is_lent_what_its_caller_holds() {
     let kinds = |ins: &[Ins<Reg>]| ins.iter().map(Ins::op).collect::<Vec<_>>();
     use Op::{
         Call, Call2, CallWide, Const, Drop, Enter, Field, FieldLent, IntAdd, IntAddK, IntSubK,
-        Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, Open2, Ret, Tuple3,
+        Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, Open2, Ret, RetDrop, Tuple3,
     };
     let walk = [JumpUnlessTag, Open2, IntAddK, Jump, Ret];
     assert_eq!(kinds(of("size", 0)), walk);
@@ -2216,7 +2216,7 @@ fn a_function_is_lent_what_its_caller_holds() {
     assert_eq!(kinds(of("four", 1)), four.concat());
     // What is kept of it on one way has a reference of its own.
     let kept = [JumpUnlessTag, Field, FieldLent, JumpUnlessIntEqK, Ret];
-    let kept = [&kept[..], &[IntSubK, Drop, Jump, Const, Ret]].concat();
+    let kept = [&kept[..], &[IntSubK, Drop, Jump, Const, RetDrop]].concat();
     assert_eq!(kinds(of("last", 1)), kept);
     // A tail call lends what is lent.
     let held = [JumpUnlessIntEqK, Const, Enter, IntSubK, Call2, IntAddK, Ret];
@@ -2771,7 +2771,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
             "r2 = ArraySet(move r2, end r6, move r7) -> 4",
             "r3 = IntAdd(end r3, r4)",
             "Jump -> 0",
-            "Ret(move r2, drop r4)",
+            "RetDrop(move r2, drop r4)",
         ]
     );
     // The same, when the miss has something to do. That is out of the loop.
@@ -2788,7 +2788,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
             "r2 = ArraySet(move r2, end r6, move r7) -> 7",
             "r3 = IntAdd(end r3, r4)",
             "Jump -> 0",
-            "Ret(move r2, drop r4)",
+            "RetDrop(move r2, drop r4)",
             "Drop(r2)",
             "r2 = Const(true)",
             "r2 = Array(move r2)",
@@ -3043,7 +3043,7 @@ fn a_walk_takes_its_array_apart_in_one_instruction() {
             "r4, r2 = ArrayUncons(move r2) -> 3",
             "r3 = IntAdd(end r3, end r4)",
             "Jump -> 0",
-            "Ret(move r3, drop r2)",
+            "RetDrop(move r3, drop r2)",
         ]
     );
     // A head that nothing reads goes nowhere.
@@ -3083,7 +3083,7 @@ fn a_guard_looks_at_the_head_and_the_tail_is_taken_behind_it() {
             "JumpUnlessIntLt(end r3, end r4) -> 4",
             "_, r2 = ArrayUncons(move r2) -> 5",
             "Ret(move r2)",
-            "Ret(move r2, drop r3)",
+            "RetDrop(move r2, drop r3)",
             "Bad(NoArm)",
         ],
         "{f:#?}"

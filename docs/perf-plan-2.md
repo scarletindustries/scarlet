@@ -121,6 +121,10 @@ Carried on:
 
 **It did not pay if** `Ret` costs more than 23 after step 1.
 
+**What happened.** It is built, and the geomean moved by a factor of 0.996, where 0.995 was expected: tak gains 2.5% and fib 1.5%. closures and binary_trees lost 0.3%, and step 6 gave it back. A plain `Ret` was 21 machine instructions after this step, where a `Ret` that gave nothing up was 23. In the final build, where `Ret` is 20, the split is worth 0.6%.
+
+The compiler's return names no registers to give up, so `code/translate.rs` makes a plain `Ret`, and `code/moves.rs`, which finds what a return gives up, makes it a `RetDrop` when there is something. `code/emit.rs` has no part in it.
+
 ### Step 6. The loader makes a call's link word
 
 **Build.** Put the finished `Link` in `Call0` to `Call3` and their `Share` forms, in place of `own` and `dst`. How each argument passes goes in the link's free top bits. `emit.rs` fills it in, and `Ins::operands` and `code/verify.rs` read it through an accessor.

@@ -234,10 +234,12 @@ fn a_call_holds_where_its_callee_starts() {
         \tif n == 0 { f(n, 1, 2, 3, 4, 5, 6) } else { f(1, 2, 3, 4, 5, 6, n) + 1 }\n}\n\
         fn pair(n Int) (Int, Int) { if n == 0 { (n, 1) } else { pair(n - 1) } }\n\
         fn five(n Int) (Int, Int, Int, Int, Int) { if n == 0 { (n, 1, 2, 3, 4) } else { five(n - 1) } }\n\
-        pub fn main() {\n\
+        fn sum(xs Array(Int), n Int) Int {\n\
+         \tmatch xs {\n\t\t[x, ..rest] -> sum(rest, n + x)\n\t\t[] -> n\n\t}\n}\n\
+         pub fn main() {\n\
         \t(p, q) = pair(2)\n\
         \t(r, s, t, u, v) = five(2)\n\
-        \tprintln(p + q + r + s + t + u + v)\n\
+        \tprintln(p + q + r + s + t + u + v + sum([p, q], 0))\n\
         \tk = none()\n\
         \tsmall = fn(n) { if n == 0 { k } else { small(n - 1) + 1 } }\n\
         \tlong = fn(a, b, c, d, e, f, g) {\n\
@@ -272,6 +274,7 @@ fn a_call_holds_where_its_callee_starts() {
                     None
                 }
                 Ins::Ret { .. }
+                | Ins::RetDrop { .. }
                 | Ins::RetClosure { .. }
                 | Ins::RetParts { .. }
                 | Ins::RetPartsWide { .. } => {

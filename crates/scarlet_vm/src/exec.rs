@@ -620,6 +620,17 @@ fn steps_in<'c>(
         };
     }
 
+    // Go on in the frame that called this one, which gets `$v`.
+    macro_rules! back {
+        ($v:expr) => {{
+            let link = win.link();
+            base = base.wrapping_sub(link.below());
+            win = window(stack, base).ok_or_else(lost_window)?;
+            win.put(link.dst(), $v);
+            pc = link.pc();
+        }};
+    }
+
     loop {
         let Some(i) = ins.fetch(pc) else {
             return Err(ran_past_end(code, pc).into());
@@ -1771,20 +1782,16 @@ fn steps_in<'c>(
                 leave!(gone);
                 win.drop(&mut rest.heap, Dead(CLOSURE))?;
                 let v = win.take(src);
-                let link = win.link();
-                base = base.wrapping_sub(link.below());
-                win = window(stack, base).ok_or_else(lost_window)?;
-                win.put(link.dst(), v);
-                pc = link.pc();
+                back!(v);
             }
-            Ins::Ret { src, ref gone } => {
+            Ins::RetDrop { src, ref gone } => {
                 leave!(gone);
                 let v = win.take(src);
-                let link = win.link();
-                base = base.wrapping_sub(link.below());
-                win = window(stack, base).ok_or_else(lost_window)?;
-                win.put(link.dst(), v);
-                pc = link.pc();
+                back!(v);
+            }
+            Ins::Ret { src } => {
+                let v = win.take(src);
+                back!(v);
             }
         }
     }

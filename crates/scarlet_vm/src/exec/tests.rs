@@ -1071,10 +1071,7 @@ fn int(dst: u8, n: i64) -> Ins<Reg> {
 }
 
 fn ret(src: u8) -> Ins<Reg> {
-    Ins::Ret {
-        src: Taken(r(src)),
-        gone: Default::default(),
-    }
+    Ins::Ret { src: Taken(r(src)) }
 }
 
 fn drop_of(n: u8) -> Ins<Reg> {
@@ -4388,10 +4385,7 @@ fn back(reads: ReadsClosure, src: u8) -> Ins<Reg> {
             gone: Default::default(),
         }
     } else {
-        Ins::Ret {
-            src,
-            gone: Default::default(),
-        }
+        Ins::Ret { src }
     }
 }
 
@@ -5636,7 +5630,7 @@ fn an_audit_finds_what_nothing_gave_up() {
     let back = |gone: &[u8]| {
         let mut regs = crate::code::RegSet::default();
         gone.iter().for_each(|n| regs.add(r(*n)));
-        Ins::Ret {
+        Ins::RetDrop {
             src: Taken(r(1)),
             gone: crate::code::Gone::of(&mut regs),
         }

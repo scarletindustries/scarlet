@@ -342,9 +342,11 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     GetCapture { dst: Dst<R>, index: u32 },
     /// The closure running now, as a value.
     GetSelf { dst: Dst<R> },
-    /// The value in `src`, for the caller. The registers in `gone` are given up.
-    Ret { src: Taken<R>, gone: R::Gone } => ends,
-    /// [`Ins::Ret`], for a function that keeps the closure it runs as, which is
+    /// The value in `src`, for the caller.
+    Ret { src: Taken<R> } => ends,
+    /// The same, with the registers in `gone` given up first.
+    RetDrop { src: Taken<R>, gone: R::Gone } => ends,
+    /// [`Ins::RetDrop`], for a function that keeps the closure it runs as, which is
     /// given up after the rest.
     RetClosure { src: Taken<R>, gone: R::Gone } => ends,
     /// The values in `srcs`, for the [`Ins::CallParts`] in front of the instruction that the frame
@@ -804,6 +806,7 @@ impl<R: Names> Ins<R> {
         matches!(
             self,
             Ins::Ret { .. }
+                | Ins::RetDrop { .. }
                 | Ins::RetClosure { .. }
                 | Ins::RetParts { .. }
                 | Ins::RetPartsWide { .. }

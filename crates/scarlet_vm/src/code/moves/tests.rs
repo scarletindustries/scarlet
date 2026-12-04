@@ -292,10 +292,7 @@ fn what_ends_is_given_up_where_its_register_goes_to_something_else() {
     assert_eq!(lines[1..3], ["Drop 4", "ArraySet 4 2 3 3 -> 5"]);
     // One that can leaves it there for a miss, which has it in its register.
     let body = probe(of::get(Some(3), [0, 1], 0));
-    let gone = |at: usize| match body.ins[at] {
-        Ins::Ret { gone, .. } => gone.0.regs().collect::<Vec<_>>(),
-        _ => panic!("{:?}", body.ins[at]),
-    };
+    let gone = |at: usize| of::gone_at(&body.ins[at]).expect("a return");
     assert_eq!((gone(3), gone(4)), (vec![], vec![Reg(4)]));
     // A return gives up what is left, and a call of a value too.
     let steps = vec![
@@ -311,9 +308,8 @@ fn what_ends_is_given_up_where_its_register_goes_to_something_else() {
     let mut gone = Vec::new();
     for ins in &body.ins {
         match ins {
-            Ins::Ret { gone: of, .. } => gone.push(of.0.regs().collect::<Vec<_>>()),
             Ins::TailCallValue { gone: of, .. } => gone.push(of.0.highest_first().collect()),
-            _ => {}
+            ins => gone.extend(of::gone_at(ins)),
         }
     }
     // One is where its parameter was.
@@ -338,11 +334,8 @@ fn what_one_way_has_not_is_given_up_where_it_ends() {
         let mut d = draft(9, 2, steps, &[here, there]);
         d.kinds[6] = Some(Makes::NoCell);
         let body = expanded(d).expect("it fits");
-        let given = body.ins.iter().find_map(|ins| match ins {
-            Ins::Ret { gone, .. } => Some(gone.0.regs().count()),
-            _ => None,
-        });
-        (drops(&shown(&body)), given.expect("a return"))
+        let given = body.ins.iter().find_map(of::gone_at);
+        (drops(&shown(&body)), given.expect("a return").len())
     };
     // Its register is as it was when the function started, so it may be anything.
     assert_eq!(meet(vec![]), (1, 0));
@@ -449,7 +442,7 @@ fn a_drop_behind_where_ways_meet_goes_to_the_way_it_is_for() {
     let lines = made_of(steps, &[4]);
     assert_eq!(
         lines[1..],
-        ["JumpIfFalse 3 -> 4", "Drop 4", "Jump -> 0", "Ret 2!"]
+        ["JumpIfFalse 3 -> 4", "Drop 4", "Jump -> 0", "RetDrop 2!"]
     );
 }
 
@@ -518,10 +511,7 @@ fn what_is_handed_on_and_is_no_cell_stays_no_cell() {
         let body = expanded(d).expect("it fits");
         let lines = shown(&body);
         let dropped = lines.iter().filter(|l| l.starts_with("Drop")).count();
-        let left = body.ins.iter().find_map(|ins| match ins {
-            Ins::Ret { gone, .. } => Some(gone.0.regs().count()),
-            _ => None,
-        });
+        let left = body.ins.iter().find_map(of::gone_at).map(|gone| gone.len());
         assert_eq!((dropped, left), (drops, Some(gone)), "{kind:?} {lines:?}");
     }
 }
@@ -547,10 +537,7 @@ fn an_int_that_ends_where_it_is_looked_at_leaves_no_cell() {
         let mut d = draft(5, 2, steps, &[5]);
         d.kinds[2] = Some(Makes::Int);
         let body = expanded(d).expect("it fits");
-        let gone = body.ins.iter().find_map(|ins| match ins {
-            Ins::Ret { gone, .. } => Some(gone.0.regs().collect::<Vec<_>>()),
-            _ => None,
-        });
+        let gone = body.ins.iter().find_map(of::gone_at);
         (shown(&body), gone.expect("a return"))
     };
     let (on, gone) = lines(Some(super::super::ins::On::Jumping));
@@ -1201,9 +1188,9 @@ fn the_run_over_registers_finds_what_is_wrong() {
             of::ret(1).into(),
         ]
     };
-    assert!(wrong(gone(), Op::Ret, |ins| {
-        if let Ins::Ret { gone, .. } = ins {
-            *gone = RetGives::default();
+    assert!(wrong(gone(), Op::RetDrop, |ins| {
+        if let Ins::RetDrop { src, .. } = *ins {
+            *ins = Ins::Ret { src };
         }
     }));
     let write = || {

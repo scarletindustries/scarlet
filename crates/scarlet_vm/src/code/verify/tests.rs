@@ -126,7 +126,14 @@ fn finish(ins: &mut Ins<Reg>, lists: &mut Lists<Reg>, held: &State) {
         }
     }
     let mut left = held.held().without(&taken);
-    if let Ins::Ret { gone, .. } | Ins::RetClosure { gone, .. } = ins
+    let mut all = left;
+    if let Ins::Ret { src } = *ins
+        && !Gone::of(&mut all).none()
+    {
+        let gone = Gone::default();
+        *ins = Ins::RetDrop { src, gone };
+    }
+    if let Ins::RetDrop { gone, .. } | Ins::RetClosure { gone, .. } = ins
         && gone.none()
     {
         left.remove(CLOSURE);
@@ -825,7 +832,11 @@ fn marks(ins: &Ins<Reg>, lists: &mut Lists<Reg>, own: usize) -> Vec<Mutant> {
     let end = u8::try_from(own.min(66)).expect("a byte");
     for r in (2..end).map(Reg) {
         let mut changed = *ins;
-        if let Ins::Ret { gone, .. } | Ins::RetClosure { gone, .. } = &mut changed {
+        if let Ins::Ret { src } = changed {
+            let gone = Gone::default();
+            changed = Ins::RetDrop { src, gone };
+        }
+        if let Ins::RetDrop { gone, .. } | Ins::RetClosure { gone, .. } = &mut changed {
             let mut regs = RegSet::default();
             gone.regs().for_each(|r| regs.add(r));
             match regs.has(r) {
@@ -974,11 +985,13 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
             let b = CallArg { reg: a.reg, ..b };
             out.push(Ins::Call2Share { dst, own, to, a, b });
         }
-        Ins::Ret { src, gone } => {
-            out.extend(others(src.0).map(|reg| Ins::Ret {
+        Ins::Ret { src } => out.extend(others(src.0).map(|reg| Ins::Ret { src: Taken(reg) })),
+        Ins::RetDrop { src, gone } => {
+            out.extend(others(src.0).map(|reg| Ins::RetDrop {
                 src: Taken(reg),
                 gone,
             }));
+            out.push(Ins::Ret { src });
         }
         Ins::Call1 { dst, own, to, a } => {
             out.extend(others(a.reg).map(|reg| Ins::Call1 {
@@ -1210,9 +1223,10 @@ const START: u32 = 1;
 fn give_back(src: u8, gone: &[u8]) -> Ins<Reg> {
     let mut regs = RegSet::default();
     gone.iter().for_each(|r| regs.add(Reg(*r)));
-    Ins::Ret {
-        src: Taken(Reg(src)),
-        gone: Gone::of(&mut regs),
+    let (src, gone) = (Taken(Reg(src)), Gone::of(&mut regs));
+    match gone.none() {
+        true => Ins::Ret { src },
+        false => Ins::RetDrop { src, gone },
     }
 }
 
@@ -1293,7 +1307,7 @@ fn each_rule_refuses_what_breaks_it() {
     // One that keeps its closure gives it up with what it returns.
     let kept = |ins: &[Ins<Reg>]| small(ins, ReadsClosure::Captures).nth(0, |f| f.checks());
     assert_eq!(kept(&reads), Err((1, Wrong::Left(CLOSURE))));
-    let Ins::Ret { src, gone } = give_back(4, &[2, 3]) else {
+    let Ins::RetDrop { src, gone } = give_back(4, &[2, 3]) else {
         panic!("it is a return");
     };
     let back = Ins::RetClosure { src, gone };
@@ -2523,6 +2537,9 @@ fn a_call_and_a_return_agree_on_what_is_given_back() {
     assert_eq!(with(3, &keeps), Ok(()));
     assert_eq!(with(2, &keeps), Err((3, Wrong::Results)));
     assert_eq!(with(2, &then(give_back(4, &[]))), Err((4, Wrong::Results)));
+    let gives_up = [constant(4, false), give_back(4, &[2, 3])];
+    assert_eq!(with(1, &gives_up), Ok(()));
+    assert_eq!(with(2, &gives_up), Err((1, Wrong::Results)));
     assert_eq!(with(1, &then(give_back(4, &[]))), Ok(()));
     // One part is no parts.
     let mut few = Lists::default();

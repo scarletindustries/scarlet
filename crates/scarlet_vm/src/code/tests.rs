@@ -338,7 +338,15 @@ pub(super) mod of {
     pub(crate) fn ret(src: u32) -> Ins<VReg> {
         Ins::Ret {
             src: Taken(VReg(src)),
-            gone: Default::default(),
+        }
+    }
+
+    /// The registers that `ins` gives up when it ends the frame with one value.
+    pub(crate) fn gone_at(ins: &Ins<VReg>) -> Option<Vec<super::Reg>> {
+        match ins {
+            Ins::Ret { .. } => Some(Vec::new()),
+            Ins::RetDrop { gone, .. } => Some(gone.0.regs().collect()),
+            _ => None,
         }
     }
 

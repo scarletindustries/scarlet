@@ -110,6 +110,7 @@ fn only_these_instructions_end_or_jump() {
         Op::TailCallValue,
         Op::TailCallValueWide,
         Op::Ret,
+        Op::RetDrop,
         Op::RetClosure,
         Op::Jump,
         Op::Enter,
@@ -123,7 +124,16 @@ fn only_these_instructions_end_or_jump() {
     for (name, ends) in names {
         let looks = name.starts_with("TailCall")
             || name.starts_with("Switch")
-            || ["Halt", "Ret", "RetClosure", "Jump", "Enter", "Bad"].contains(&name);
+            || [
+                "Halt",
+                "Ret",
+                "RetDrop",
+                "RetClosure",
+                "Jump",
+                "Enter",
+                "Bad",
+            ]
+            .contains(&name);
         assert_eq!(looks, ends, "{name}");
     }
     let (to, why) = (Callee(FuncIdx(0)), WhyId(0));
@@ -134,7 +144,7 @@ fn only_these_instructions_end_or_jump() {
     let places = [(1, Label(6)), (900, Label(7))];
     lists.places.push(Box::new(places));
     let src = Src(VReg(0));
-    let ending: [Ins<VReg>; 11] = [
+    let ending: [Ins<VReg>; 12] = [
         Ins::Halt {
             src: Taken(VReg(0)),
         },
@@ -149,6 +159,9 @@ fn only_these_instructions_end_or_jump() {
             gone: Default::default(),
         },
         Ins::Ret {
+            src: Taken(VReg(0)),
+        },
+        Ins::RetDrop {
             src: Taken(VReg(0)),
             gone: Default::default(),
         },

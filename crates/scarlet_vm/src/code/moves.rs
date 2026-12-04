@@ -919,8 +919,15 @@ impl Out {
         mut gone: RegSet,
         closure: ReadsClosure,
     ) -> Result<(), Unfit> {
-        if let Ins::Ret { gone: of, .. }
-        | Ins::RetClosure { gone: of, .. }
+        if let Ins::Ret { src } = *ins {
+            let of = Gone::of(&mut gone);
+            if !of.none() {
+                let gone = RetGives(of);
+                *ins = Ins::RetDrop { src, gone };
+            }
+            return self.give_up_all(gone);
+        }
+        if let Ins::RetClosure { gone: of, .. }
         | Ins::RetParts { gone: of, .. }
         | Ins::RetPartsWide { gone: of, .. } = ins
         {
