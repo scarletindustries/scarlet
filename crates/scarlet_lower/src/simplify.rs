@@ -27,7 +27,7 @@
 use scarlet_ir::core_ir::{Rule, Simplified};
 use scarlet_ir::tivec::{Idx, TiVec};
 
-use super::{CoreBind, CoreExpr, JoinId, LocalId};
+use super::{CoreBind, CoreExpr, JoinId, LocalId, Within};
 use crate::inline::{Has, Host};
 use crate::lower::Lowered;
 use crate::program::{Consts, InternalLinkError, LinkError, Table};
@@ -161,6 +161,7 @@ impl<'s> Simplifier<'s> {
             body,
             locals: &mut f.locals,
             joins: &mut f.joins,
+            within: &mut f.within,
             ret: f.core.ret_ty,
             host,
             done: Simplified::default(),
@@ -210,6 +211,8 @@ struct Cx<'s> {
     locals: &'s mut TiVec<LocalId, RTy>,
     /// How many joins have been made.
     joins: &'s mut u32,
+    /// The functions that a line is also in.
+    within: &'s mut Within,
     /// The type of what the function gives.
     ret: RTy,
     /// What may be put in the places of calls.
@@ -247,6 +250,9 @@ impl Cx<'_> {
             | Rule::Merged
             | Rule::OneJump
             | Rule::Small
+            | Rule::Tests
+            | Rule::Ring
+            | Rule::Itself
             | Rule::OneCall
             | Rule::Handed
             | Rule::Lambda

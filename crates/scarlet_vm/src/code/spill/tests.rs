@@ -336,7 +336,7 @@ fn a_way_that_stops_holds_no_more_than_is_there() {
     let call = Ins::CallValueWide {
         dst: Dst(VReg(n + 1)),
         callee: Arg::shared(VReg(0)),
-        own: OwnRoom,
+        own: OwnRoom::ALL,
         args: super::super::ArgList(0),
     };
     let mut steps: Vec<Step> = (1..=n).map(|v| of::len(v, 0).into()).collect();

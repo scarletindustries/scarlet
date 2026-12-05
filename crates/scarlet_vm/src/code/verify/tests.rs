@@ -717,10 +717,8 @@ fn a_function_with_its_literals_in_pieces_is_checked() {
                 let Some(core) = literals::in_pieces(&f.core, &program.pool, piece) else {
                     continue;
                 };
-                let ints = super::super::Ints::of(f);
                 let this = FuncIdx(i);
-                if let Ok(body) =
-                    fit_core(source, &core, Some(this), ints, f.lent(), None, &mut tables)
+                if let Ok(body) = fit_core(source, &core, Some(this), f.lent(), None, &mut tables)
                     && let Some(fitted) = funcs.get_mut(this)
                 {
                     fitted.body = body;
@@ -1300,19 +1298,33 @@ fn each_rule_refuses_what_breaks_it() {
     let calls = |ins| wrong(&[ins, give_back(4, &[])]);
     assert_eq!(calls(call(2, 6, START)), Ok(()));
     assert_eq!(calls(call(2, 6, START + 1)), Err((0, Wrong::Callee)));
-    assert_eq!(calls(call(2, 5, START)), Err((0, Wrong::Frame)));
+    assert_eq!(calls(call(2, 7, START)), Err((0, Wrong::Frame)));
+    // It may keep less of the frame, but for the link and the closure and what it still holds.
+    assert_eq!(calls(call(2, 2, START)), Ok(()));
+    assert_eq!(calls(call(2, 1, START)), Err((0, Wrong::Frame)));
+    let args = [r(2), r(4)].map(CallArg::takes);
+    let holds_more = Ins::Call {
+        dst: Dst(r(4)),
+        own: Room(3),
+        to: EntryPc(START),
+        args: CallArgs::new(&args).expect("two"),
+    };
+    let held = [constant(4, false), holds_more, give_back(4, &[3])];
+    assert_eq!(wrong(&held), Err((1, Wrong::NoPlace(r(3)))));
+    let written = [constant(5, false), call(2, 5, START), give_back(5, &[4])];
+    assert_eq!(wrong(&written), Err((2, Wrong::Read(r(5)))));
     let one = Ins::Call1 {
         back: Back::new(Room(6), Dst(r(4))),
         to: EntryPc(START),
         a: Uncounted::takes(r(2)),
     };
     assert_eq!(wrong(&[one, give_back(4, &[3])]), Err((0, Wrong::Arity)));
-    let short = Ins::Call0 {
-        back: Back::new(Room(5), Dst(r(4))),
+    let long = Ins::Call0 {
+        back: Back::new(Room(7), Dst(r(4))),
         to: EntryPc(START),
     };
     assert_eq!(
-        wrong(&[short, give_back(4, &[2, 3])]),
+        wrong(&[long, give_back(4, &[2, 3])]),
         Err((0, Wrong::Frame))
     );
     // It goes on past its end, or jumps there.
@@ -1495,6 +1507,14 @@ fn what_may_be_stale_is_not_given_up() {
         assert_eq!(met(other, &[constant(4, false), kept]), over);
         let again = Ins::Jump { to: Pc(START) };
         assert_eq!(met(other, &[again]), Err((at(other, 0), Wrong::Left(r(4)))));
+        let short = Ins::Call {
+            dst: Dst(r(5)),
+            own: Room(4),
+            to: EntryPc(START),
+            args: CallArgs::new(&[2, 3].map(|v| CallArg::shares(r(v)))).expect("two"),
+        };
+        let above = Err((at(other, 0), Wrong::NoPlace(r(4))));
+        assert_eq!(met(other, &[short, gone]), above);
         assert_eq!(
             met(other, &[give_back(4, &[2, 3])]),
             Err((at(other, 0), Wrong::Read(r(4))))
@@ -1817,7 +1837,9 @@ fn a_program_that_is_refused_does_not_run() {
 #[test]
 fn a_map_says_what_is_held_at_a_call() {
     let source = "fn f(s String, t String) String { s + g(t) + s }\n\
-                  fn g(t String) String { if t == \"\" { t } else { f(t, \"\") } }\n\
+                  fn never(f b) a { never(f) }\n\
+                  fn g(t String) String {\n\
+                  if t == \"\" { t } else if t == \"never\" { never(f) } else { f(t, \"\") } }\n\
                   pub fn main() {\n\tprintln(f(\"a\", \"b\"))\n}\n";
     let program = program(source);
     let load = |audit| {

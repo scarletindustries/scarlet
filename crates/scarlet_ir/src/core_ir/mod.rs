@@ -1086,8 +1086,10 @@ pub struct LoweredFn {
     /// The functions whose bodies it has in the places of calls of them. What runs in one
     /// of these places runs in this function.
     pub holds: BTreeSet<FuncIdx>,
-    /// What it is a copy of, when the compiler made it. Nothing makes a closure of it.
-    pub clone_of: Option<CloneOf>,
+    pub origin: Origin,
+    /// Some lines were put here in the place of a call whose frame still counts as one. This says,
+    /// by what such a line binds, which functions were called, the innermost first.
+    pub within: Within,
     /// The function whose body it has, when some of its parameters are lent to it. Nothing makes
     /// a closure of one.
     pub borrows: Option<Borrows>,
@@ -1148,15 +1150,25 @@ impl Lent {
     }
 }
 
+/// Where a function comes from. Nothing makes a closure of one that the compiler made of another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The program has it.
+    Source,
+    Clone(CloneOf),
+    /// This function was split, and goes on as this one behind its tests.
+    Rest(FuncIdx),
+}
+
+/// The functions that some lines of a function are also in ([`LoweredFn::within`]).
+pub type Within = BTreeMap<LocalId, Vec<FuncIdx>>;
+
 /// The function that one is a copy of, and the lambdas that the copy has in it in the place
 /// of some of its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneOf {
     pub of: FuncIdx,
     pub with: Vec<FuncIdx>,
-    /// Whether it goes on behind a call of itself. There may be a great many frames of it
-    /// then.
-    pub deep: bool,
 }
 
 /// A whole compiled program in core IR: what a backend runs.
@@ -1168,7 +1180,8 @@ pub struct CloneOf {
 #[derive(Debug, Clone)]
 pub struct Program {
     /// Every function, indexed by [`FuncIdx`]: declared ones, lambdas, the
-    /// eta wrappers elaboration minted, the clones, the workers of functions that build a
+    /// eta wrappers elaboration minted, the clones and the rests of functions that were split, the
+    /// workers of functions that build a
     /// tuple ([`Results::Parts`]), and last the versions that calls lend to.
     pub fns: TiVec<FuncIdx, LoweredFn>,
     pub consts: Vec<Const>,

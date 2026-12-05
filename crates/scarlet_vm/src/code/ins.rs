@@ -24,6 +24,7 @@
 use scarlet_ir::core_ir::{ConstId, FuncIdx, GlobalSlot};
 use scarlet_ir::intrinsic::Intrinsic;
 
+use super::regset::RegSet;
 use crate::array::End;
 use crate::frozen::Lit;
 use crate::heap::{Ctor, Layout};
@@ -598,6 +599,44 @@ pub(super) enum Calls {
     Enters(EntryPc),
 }
 
+impl Ins<VReg> {
+    /// The registers that it gives up as it leaves the frame. No value is named for them.
+    pub(super) fn gives_up(&self) -> RegSet {
+        let mut gone = RegSet::default();
+        if let Ins::RetDrop { gone: of, .. }
+        | Ins::RetClosure { gone: of, .. }
+        | Ins::RetParts { gone: of, .. }
+        | Ins::RetPartsWide { gone: of, .. } = self
+        {
+            of.0.regs().for_each(|r| gone.add(r));
+        }
+        if let Ins::TailCallValue { gone: of, .. } | Ins::TailCallValueWide { gone: of, .. } = self
+        {
+            gone = of.0;
+        }
+        gone
+    }
+
+    /// Keep no more of the frame than `room` while the callee runs, where it may keep less.
+    pub(super) fn keep(&mut self, room: Room) {
+        let room = OwnRoom(Some(room));
+        if let Ins::Call0 { back, .. }
+        | Ins::Call1 { back, .. }
+        | Ins::Call2 { back, .. }
+        | Ins::Call3 { back, .. }
+        | Ins::Call1Share { back, .. }
+        | Ins::Call2Share { back, .. }
+        | Ins::Call3Share { back, .. } = self
+        {
+            back.1 = room;
+        }
+        if let Ins::Call { own, .. } | Ins::CallSelf { own, .. } | Ins::CallValue { own, .. } = self
+        {
+            *own = room;
+        }
+    }
+}
+
 impl Ins<Reg> {
     pub(super) fn callee(&self) -> Option<Calls> {
         if let Ins::Call0 { to, .. }
@@ -833,6 +872,24 @@ impl<R: Names> Ins<R> {
                 | Ins::CallSelfWide { .. }
                 | Ins::CallValue { .. }
                 | Ins::CallValueWide { .. }
+        )
+    }
+
+    /// Whether the call may keep less than the whole frame. One that writes an argument before it
+    /// has read them all, or that takes back more than one value, may not.
+    pub(super) fn keeps_less(&self) -> bool {
+        matches!(
+            self,
+            Ins::Call0 { .. }
+                | Ins::Call1 { .. }
+                | Ins::Call2 { .. }
+                | Ins::Call3 { .. }
+                | Ins::Call1Share { .. }
+                | Ins::Call2Share { .. }
+                | Ins::Call3Share { .. }
+                | Ins::Call { .. }
+                | Ins::CallSelf { .. }
+                | Ins::CallValue { .. }
         )
     }
 

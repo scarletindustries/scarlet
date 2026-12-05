@@ -245,7 +245,7 @@ impl Rewrite {
 
     /// Spill `v`, which is in a register.
     fn put(&mut self, v: VReg, to: Slot) {
-        let (own, src) = (OwnRoom, Taken(v));
+        let (own, src) = (OwnRoom::ALL, Taken(v));
         self.steps.push(Step::Ins(Ins::Spill { own, to, src }));
     }
 
@@ -344,7 +344,7 @@ impl Rewrite {
                 true => Leaves::Nothing,
                 false => Leaves::Value,
             };
-            let (dst, own, from) = (Dst(n.here), OwnRoom, n.slot);
+            let (dst, own, from) = (Dst(n.here), OwnRoom::ALL, n.slot);
             self.steps.push(Step::Ins(Ins::Unspill {
                 dst,
                 own,
@@ -510,12 +510,12 @@ impl Places<VReg> for Names<'_> {
         OwnEntry
     }
 
-    fn own(&self) -> OwnRoom {
-        OwnRoom
+    fn own(&self, of: OwnRoom) -> OwnRoom {
+        of
     }
 
-    fn back(&self, dst: VReg) -> OwnBack {
-        OwnBack(dst)
+    fn back(&self, dst: VReg, of: OwnRoom) -> OwnBack {
+        OwnBack(dst, of)
     }
 
     fn ret(&self, gives: RetGives) -> RetGives {

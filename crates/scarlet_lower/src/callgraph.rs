@@ -1,6 +1,6 @@
 //! Which functions of a program call or make which, and how often.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scarlet_ir::core_ir::{CaptureIdx, FuncIdx, Load, LocalId};
 use scarlet_ir::rty::RTy;
@@ -57,6 +57,8 @@ pub(crate) struct Naming {
     /// How often the branches around the last place that it does halve what comes there. A
     /// branch between two does once, and one between eight does three times.
     pub halves: u32,
+    /// Whether it makes a closure of it.
+    pub made: bool,
 }
 
 impl Naming {
@@ -187,6 +189,7 @@ impl Outline {
             }
             Atom::Closure { func_idx, .. } => {
                 self.callee(Callee::Known(*func_idx), halves);
+                self.names.entry(*func_idx).or_default().made = true;
                 true
             }
             Atom::Call { callee, .. } => {
@@ -314,8 +317,23 @@ pub(crate) struct Place {
     /// with a closure is not followed, so this is also so of a lambda that calls the
     /// function that it is made in.
     pub in_cycle: bool,
+    /// The ring that it is in, when others are in a cycle with it and all of them only call each
+    /// other.
+    pub ring: Option<Ring>,
     /// The one function that names it, when that is all that names it and it does once.
     pub only_in: Option<FuncIdx>,
+}
+
+/// The most functions of a ring that may be put in each other.
+const RING: usize = 16;
+
+/// Functions that call each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ring {
+    /// The one that is called from outside.
+    pub of: FuncIdx,
+    /// Whether this one stays a call. The others are in no cycle without those that do.
+    pub stays: bool,
 }
 
 /// The functions of a program by what names what.
@@ -337,13 +355,17 @@ impl CallGraph {
             stack: Vec::new(),
             order: Vec::with_capacity(fns.len()),
             in_cycle: vec![false; fns.len()],
+            rings: vec![None; fns.len()],
         };
         let from_starts = starts.iter().flat_map(|s| s.names.keys().copied());
         for root in from_starts.chain(main) {
             walk.from(root);
         }
         let Walk {
-            order, in_cycle, ..
+            order,
+            in_cycle,
+            rings,
+            ..
         } = walk;
         let mut named: Vec<Named> = vec![Named::Not; fns.len()];
         let mut name = |f: FuncIdx, by: Option<FuncIdx>, n: u32| {
@@ -362,9 +384,10 @@ impl CallGraph {
         }
         let starts = starts.iter().flat_map(|s| s.names.keys().copied());
         starts.chain(main).for_each(|f| name(f, None, 1));
-        let places = in_cycle.into_iter().zip(named);
-        let places = places.map(|(in_cycle, named)| Place {
+        let places = in_cycle.into_iter().zip(rings).zip(named);
+        let places = places.map(|((in_cycle, ring), named)| Place {
             in_cycle,
+            ring,
             only_in: match named {
                 Named::Once(by) => Some(by),
                 Named::Not | Named::More => None,
@@ -406,6 +429,7 @@ struct Walk<'g> {
     stack: Vec<FuncIdx>,
     order: Vec<FuncIdx>,
     in_cycle: Vec<bool>,
+    rings: Vec<Option<Ring>>,
 }
 
 impl<'g> Walk<'g> {
@@ -475,21 +499,82 @@ impl<'g> Walk<'g> {
             let outline = self.fns.get(of.index());
             outline.is_some_and(|o| o.itself || o.names.contains_key(&of))
         };
-        let mut cycle = itself(f);
-        while let Some(of) = self.stack.pop() {
-            cycle |= of != f;
+        let from = self.stack.iter().rposition(|of| *of == f)?;
+        let found = self.stack.split_off(from);
+        let cycle = found.len() > 1 || itself(f);
+        for of in &found {
             if let Some(node) = self.nodes.get_mut(of.index()) {
                 node.on_stack = false;
             }
             if let Some(slot) = self.in_cycle.get_mut(of.index()) {
                 *slot = cycle;
             }
-            self.order.push(of);
-            if of == f {
-                break;
-            }
+        }
+        match found.len() {
+            1 => self.order.extend(found),
+            _ => self.ring(&found),
         }
         Some(low)
+    }
+
+    /// Put the functions of the ring `found`, which is called at its first, in order: those that may
+    /// be put in others, each behind what it calls, and then those that stay calls.
+    fn ring(&mut self, found: &[FuncIdx]) {
+        let Some(of) = found.first().copied() else {
+            return;
+        };
+        let fns = self.fns;
+        let inner = |of: FuncIdx| {
+            let outline = fns.get(of.index());
+            let names = outline.into_iter().flat_map(|o| &o.names);
+            names.filter(|(to, _)| found.contains(to))
+        };
+        let itself = |of: &FuncIdx| {
+            let outline = fns.get(of.index());
+            outline.is_some_and(|o| o.itself || o.names.contains_key(of))
+        };
+        // What is done with a closure is not followed.
+        let many = found.len() > RING;
+        if many
+            || found
+                .iter()
+                .any(|of| inner(*of).any(|(_, naming)| naming.made))
+        {
+            self.order.extend(found.iter().rev());
+            return;
+        }
+        let mut stays: BTreeSet<FuncIdx> = found.iter().filter(|of| itself(of)).copied().collect();
+        let mut done: Vec<FuncIdx> = Vec::new();
+        for first in found {
+            // Those that are being gone over, each in front of one that it calls.
+            let mut open = vec![*first];
+            while let Some(of) = open.last().copied() {
+                let left = |to: &FuncIdx| !done.contains(to) && !stays.contains(to);
+                if !left(&of) {
+                    open.pop();
+                    continue;
+                }
+                match inner(of).map(|(to, _)| *to).find(left) {
+                    Some(to) if open.contains(&to) => {
+                        stays.insert(to);
+                    }
+                    Some(to) => open.push(to),
+                    None => {
+                        done.push(of);
+                        open.pop();
+                    }
+                }
+            }
+        }
+        for at in found {
+            if let Some(slot) = self.rings.get_mut(at.index()) {
+                let stays = stays.contains(at);
+                *slot = Some(Ring { of, stays });
+            }
+        }
+        self.order.extend(done);
+        let stays = found.iter().filter(|of| stays.contains(of));
+        self.order.extend(stays);
     }
 }
 

@@ -41,7 +41,7 @@
 use super::spine::Frame;
 use super::{
     Atom, Callee, Const, ConstId, CoreBind, CoreExpr, CoreFn, JoinId, Load, LocalId, PrimOp,
-    Results,
+    Results, Within,
 };
 use crate::matching::Allowance;
 use crate::program::{InternalLinkError, LinkError, PreludeCtors, Table};
@@ -75,6 +75,8 @@ pub(crate) struct Lowered {
     pub joins: u32,
     /// Whether the simplifier has walked back over it.
     pub walked_back: bool,
+    /// [`LoweredFn::within`](scarlet_ir::core_ir::LoweredFn::within).
+    pub within: Within,
 }
 
 /// What a function's types and constants are, and how its matches are lowered.
@@ -117,6 +119,7 @@ pub(crate) fn lower_fn(around: Around<'_>, f: &TypedFn) -> R<Lowered> {
         locals: lo.tys,
         joins: lo.joins,
         walked_back: false,
+        within: Within::new(),
     })
 }
 

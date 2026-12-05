@@ -258,7 +258,7 @@ fn a_loop_that_keeps_a_value_in_one_branch_moves_nothing_in_the_other() {
     );
     assert_eq!(
         ops(&best("if x > a { a } else { a + 1 }")),
-        "JumpUnlessIntLt Jump IntAddK IntSubK Jump"
+        "JumpUnlessIntLe IntAddK IntSubK Jump"
     );
     let both = "\t\tc = if x < a { x } else { a }\n\
                 \t\td = if x > b { x } else { b }\n\

@@ -294,6 +294,7 @@ impl Lending {
     pub(crate) fn new<'f>(
         pool: &ResolvedPool,
         fns: impl Iterator<Item = Result<&'f CoreFn, LinkError>>,
+        heads: &BTreeSet<FuncIdx>,
     ) -> Result<Lending, LinkError> {
         let mut lending = Lending {
             outlines: TiVec::new(),
@@ -330,7 +331,8 @@ impl Lending {
                     lendable = lendable.without(i);
                 }
             }
-            let outline = outline.unwrap_or_default();
+            let mut outline = outline.unwrap_or_default();
+            outline.walks |= heads.contains(&this);
             lending.outlines.push(outline).map_err(full)?;
             lending.lendable.push(lendable).map_err(full)?;
             let own = Version {

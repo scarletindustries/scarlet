@@ -365,7 +365,7 @@ fn a_recursion_through_what_is_lent_may_be_deep() {
     let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
     let counts = scarlet_vm::run_counted(&program, &mut host, Audit::AtEnd).expect("it runs");
     assert_eq!(host.out(), b"(100002, 2)\n");
-    assert!(counts.lent > 100_000, "{}", counts.lent);
+    assert!(counts.lent >= 50_000, "{}", counts.lent);
 }
 
 /// A version that the VM cannot run is called as one that is lent what it is, and stops the run

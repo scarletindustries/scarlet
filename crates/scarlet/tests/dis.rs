@@ -192,6 +192,24 @@ fn dis_lists_a_chain_as_one_join() {
     assert_eq!(names, (6, "%0", "give %0"), "{row}");
 }
 
+/// What a function goes on as behind its tests says whose it is.
+#[test]
+fn a_rest_says_what_it_is_of() {
+    let p = Project::new("dis_rests");
+    let src = "fn fib(n Int) Int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\n\
+        pub fn main() {\n\tprintln(fib(5))\n}\n";
+    p.write("fib.sca", src);
+    let out = Command::new(env!("CARGO_BIN_EXE_scarlet"))
+        .args(["dis", "--stats"])
+        .arg(p.dir.join("fib.sca"))
+        .output()
+        .expect("spawn scarlet");
+    let out = String::from_utf8_lossy(&out.stdout);
+    let of = "\n; a rest of fn#0 main.fib\n; inlined: fn#0 main.fib, fn#2 main.fib\n";
+    assert_eq!(out.matches(of).count(), 1, "{out}");
+    assert!(out.contains("inlined tests 2, inlined itself 2"), "{out}");
+}
+
 /// A function that something is lent to says what it is a version of, and which parameters it is
 /// lent.
 #[test]

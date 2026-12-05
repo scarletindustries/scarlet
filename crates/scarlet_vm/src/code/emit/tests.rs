@@ -217,7 +217,9 @@ fn an_audited_load_checks_what_is_written() {
 /// an instruction of each kind that holds one.
 #[test]
 fn a_call_holds_where_its_callee_starts() {
-    let src = "fn none() Int { early(1) }\n\
+    // One that is a value is put in no other.
+    let src = "fn never(f b) a { never(f) }\n\
+        fn none() Int { if 1 == 2 { never(early) } else { early(1) } }\n\
         fn early(n Int) Int { if n == 0 { none() + 0 } else { late(n - 1, 2, 3) } }\n\
         fn late(a Int, b Int, c Int) Int { early(a) + late(b, c, b) + two(a, b) + two(a, a) }\n\
         fn two(a Int, b Int) Int { early(a) + three(b, 1, 2) + a }\n\
@@ -249,6 +251,7 @@ fn a_call_holds_where_its_callee_starts() {
     let code = load(&program(src), Audit::Never).expect("the program loads");
     let mut seen = std::collections::BTreeSet::new();
     let mut kinds = std::collections::BTreeSet::new();
+    let mut kept_less = false;
     for entry in entries(&code) {
         for ins in body(&code, entry) {
             // Where it goes when it says, and whether that is by name.
@@ -289,7 +292,9 @@ fn a_call_holds_where_its_callee_starts() {
             if !matches!(ins, Ins::Enter { .. }) {
                 kinds.insert(ins.op().name());
             }
-            assert_eq!(own, entry.own, "{}", entry.name);
+            let shorter = ins.keeps_less() && own.len() >= 2 && own.len() < entry.own.len();
+            assert!(shorter || own == entry.own, "{}: {own:?}", entry.name);
+            kept_less |= shorter;
             if let Some((to, by_name)) = to {
                 let mut all = entries(&code).into_iter();
                 let called = all.find(|e| e.pc.index() == to.index());
@@ -310,6 +315,7 @@ fn a_call_holds_where_its_callee_starts() {
         let pair = (format!("main.{from}"), format!("main.{to}"));
         assert!(seen.contains(&pair), "{from} calls {to}: {seen:?}");
     };
+    assert!(kept_less);
     calls("early", "late");
     calls("late", "early");
     calls("late", "late");
@@ -513,8 +519,8 @@ fn what_has_no_place_is_refused() {
 /// itself pass the closure on, and one that reads only itself needs none.
 #[test]
 fn a_call_by_name_to_a_function_that_reads_captures_is_refused() {
-    let (dst, own, to) = (Dst(VReg(0)), OwnRoom, Callee(FuncIdx(1)));
-    let back = OwnBack(dst.0);
+    let (dst, own, to) = (Dst(VReg(0)), OwnRoom::ALL, Callee(FuncIdx(1)));
+    let back = OwnBack(dst.0, own);
     let [a, b, c] = [Uncounted::takes(VReg(0)); 3];
     let shared = Arg::shared(VReg(0));
     let handed = CallArg::shares(VReg(0));

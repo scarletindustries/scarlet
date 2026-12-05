@@ -382,7 +382,7 @@ fn each_argument_is_decided_on_its_own() {
             dst: Dst(VReg(9)),
             to: OwnEntry,
             args: filled(&regs),
-            own: OwnRoom,
+            own: OwnRoom::ALL,
         };
         let mut lists = Lists::default();
         ins.decide(&mut lists, &mut |v| bits >> v.0 & 1 == 1);
@@ -477,7 +477,7 @@ fn a_constructor_that_takes_its_fields_has_a_form_of_its_own() {
 /// number at its end, and one that shares any of them stays as it is.
 #[test]
 fn a_call_that_shares_nothing_has_a_form_of_its_own() {
-    let (back, to) = (OwnBack(VReg(3)), Callee(FuncIdx(1)));
+    let (back, to) = (OwnBack(VReg(3), OwnRoom::ALL), Callee(FuncIdx(1)));
     let each = [CallArg::shares, CallArg::takes, CallArg::lends];
     for ways in 0..27 {
         let [a, b, c] = [(10, 1), (11, 3), (12, 9)].map(|(reg, by)| each[ways / by % 3](VReg(reg)));
@@ -585,12 +585,12 @@ impl Places<Reg> for Shifted {
         EntryPc(300)
     }
 
-    fn own(&self) -> Room {
+    fn own(&self, _: OwnRoom) -> Room {
         Room(9)
     }
 
-    fn back(&self, dst: Reg) -> Back {
-        Back::new(self.own(), Dst(dst))
+    fn back(&self, dst: Reg, of: OwnRoom) -> Back {
+        Back::new(self.own(of), Dst(dst))
     }
 
     fn ret(&self, RetGives(gone): RetGives) -> Gone {
@@ -652,7 +652,7 @@ fn placing_an_instruction_keeps_what_it_does() {
         dst,
         to: Callee(FuncIdx(1)),
         args: CallArgs::new(&by_name).expect("it fits"),
-        own: OwnRoom,
+        own: OwnRoom::ALL,
     };
     let placed = call.place(&at).expect("a place for everything");
     let roles = [
@@ -670,7 +670,7 @@ fn placing_an_instruction_keeps_what_it_does() {
         dst,
         to: OwnEntry,
         args,
-        own: OwnRoom,
+        own: OwnRoom::ALL,
     };
     let Ok(Ins::CallSelf { to, own, .. }) = call.place(&at) else {
         panic!("a call to itself");
@@ -806,7 +806,7 @@ fn placing_an_instruction_keeps_what_it_does() {
             dst: Dst(VReg(1)),
             to: OwnEntry,
             args: filled(&[VReg(50)]),
-            own: OwnRoom,
+            own: OwnRoom::ALL,
         },
     ];
     for ins in lost {

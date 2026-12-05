@@ -2,6 +2,7 @@
 //! and run by the VM, and the test checks exactly what it prints.
 
 use scarlet_core::core_ir::{Atom, CoreBind, CoreExpr, Counted, FuncIdx, LocalId};
+use scarlet_ir::core_ir::Origin;
 use scarlet_ir::rty::RTy;
 use scarlet_vm::{Audit, OsHost, Stop, Stopped};
 
@@ -3287,7 +3288,7 @@ fn what_an_inlined_function_held_is_given_up() {
 fn clones(src: &str) -> Vec<String> {
     let program = compile(src);
     let all = (&program.fns).into_iter();
-    let clones = all.filter(|f| f.clone_of.is_some() && f.borrows.is_none());
+    let clones = all.filter(|f| matches!(f.origin, Origin::Clone(_)) && f.borrows.is_none());
     clones.map(|f| f.name.clone()).collect()
 }
 
@@ -3483,12 +3484,31 @@ fn a_frame_of_a_copy_does_not_hold_the_ints_of_its_lambda() {
         let src = src(sum);
         let program = compile(&src);
         let mut all = (&program.fns).into_iter();
-        assert!(all.any(|f| f.clone_of.is_some()), "{sum}");
+        assert!(all.any(|f| matches!(f.origin, Origin::Clone(_))), "{sum}");
         let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
         let counts = scarlet_vm::run_counted(&program, &mut host, Audit::AtEnd);
         let counts = counts.unwrap_or_else(|why| panic!("{sum}: {why:?}"));
         // Each of the three is four words at least.
         assert!(counts.heap_words < 5000, "{sum}: {counts:?}");
+    }
+}
+
+/// Two levels of a recursion may be one frame, which does not hold what the upper of them was passed
+/// while the lower goes on.
+#[test]
+fn a_frame_of_two_levels_does_not_hold_the_ints_of_the_first() {
+    for passed in [
+        "n * 1152921504606846976",
+        "n * 1152921504606846976 + 3",
+        "if n == 5 { 1 } else { n * 1152921504606846976 }",
+    ] {
+        let src = format!(
+            "fn down(n Int, b Int) Int {{\n\
+             \tif n <= 0 {{ b % 2 }} else {{ 1 + down(n - 1, {passed}) }}\n}}\n\
+             pub fn main() {{\n\tprintln(down(N, 2) / 1000)\n}}\n"
+        );
+        let (_, words) = cells_and_words(&src, 100, "0\n");
+        assert_eq!(cells_and_words(&src, 900, "0\n").1, words, "{passed}");
     }
 }
 
@@ -4569,15 +4589,16 @@ fn ran(counts: &scarlet_vm::Counts, op: &str) -> u64 {
 }
 
 /// A counted run prints what an ordinary one does, and counts each
-/// instruction under its kind. `fib(10)` is entered 177 times, once from
-/// `main` and 176 times from itself, and 89 of those return `n` as it is.
+/// instruction under its kind. `fib(10)` comes to 177 numbers, and 89 of those are given back as
+/// they are. Of the others every second is come to by a call.
 #[test]
 fn a_counted_run_counts_each_instruction_by_its_kind() {
     let (out, counts) = counted(FIB);
     assert_eq!(out, "55\n");
-    assert_eq!(ran(&counts, "Call1"), 177);
+    assert_eq!(ran(&counts, "Call1"), 44);
     assert_eq!(ran(&counts, "CallSelf"), 0);
-    assert_eq!(ran(&counts, "JumpUnlessIntLtK"), 177);
+    assert_eq!(ran(&counts, "JumpUnlessIntLtK"), 1);
+    assert_eq!(ran(&counts, "JumpUnlessIntGeK"), 176);
     assert_eq!(ran(&counts, "IntAdd"), 88);
     assert_eq!(ran(&counts, "Print"), 1);
     assert_eq!(ran(&counts, "Bad"), 0);
@@ -5449,19 +5470,20 @@ fn the_listing_shows_the_loaded_instructions() {
     let listing = scarlet_vm::listing(&compile(FIB)).expect("the program loads");
     let fib = listing.function(0).expect("fib is the first function");
     assert!(
-        fib.starts_with("; loaded: 4 registers, parameter in r2\n"),
+        fib.starts_with("; loaded: 3 registers, parameter in r2\n"),
         "{fib}"
     );
     assert!(
         fib.contains("    0  JumpUnlessIntLtK(r2, 2) -> 2\n"),
         "{fib}"
     );
-    assert!(fib.contains("= Call1(fn#0, move r"), "{fib}");
-    assert!(fib.contains("= IntAdd(end r"), "{fib}");
+    let rest = listing.function(2).expect("what it goes on as is behind");
+    assert!(rest.contains("= Call1(fn#2, move r"), "{rest}");
+    assert!(rest.contains("= IntAdd(end r"), "{rest}");
     let main = listing.function(1).expect("main is the second");
     assert!(main.contains("r2 = Call1(fn#0, move r2)\n"), "{main}");
     assert!(main.contains("r2 = Print(r2, newline)\n"), "{main}");
-    assert!(listing.function(2).is_none());
+    assert!(listing.function(3).is_none());
     assert!(listing.toplevel().starts_with("; loaded: 3 registers\n"));
 }
 
@@ -6216,6 +6238,65 @@ fn a_closure_called_in_tail_position_reads_its_captures() {
             },
         );
     }
+}
+
+/// Where one arm of a test only jumps, the test asks the opposite. It finds what it did for what is
+/// below, at and above a value, and for Ints that are cells.
+#[test]
+fn a_test_with_an_arm_that_only_jumps_finds_what_it_did() {
+    const LARGE: i128 = 9_000_000_000_000_000_000;
+    let values = [4, 5, 6, -5, LARGE, LARGE + 1, -LARGE];
+    let holds = |asks: &str, a: i128, b: i128| match asks {
+        "==" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        ">" => a > b,
+        "<=" => a <= b,
+        ">=" => a >= b,
+        _ => panic!("{asks}"),
+    };
+    let (mut fns, mut calls, mut want) = (String::new(), String::new(), String::new());
+    for (i, asks) in ["==", "!=", "<", ">", "<=", ">="].into_iter().enumerate() {
+        for (kind, with) in [("two", "b"), ("one", "5"), ("same", "a")] {
+            fns += &format!(
+                "fn {kind}{i}(a Int, b Int) Int {{\n\
+                 \tc = if a {asks} {with} {{ b }} else {{ b + 1 }}\n\tc - b\n}}\n"
+            );
+            for a in values {
+                for b in values {
+                    let with = [b, 5, a][["b", "5", "a"].iter().position(|w| *w == with).unwrap()];
+                    calls += &format!("\tprintln({kind}{i}({a}, {b}))\n");
+                    want += if holds(asks, a, with) { "0\n" } else { "1\n" };
+                }
+            }
+        }
+    }
+    prints_audited(&format!("{fns}pub fn main() {{\n{calls}}}\n"), &want);
+}
+
+/// Of two functions that call each other and give tuples in registers the one is in the other, and
+/// still counts as a frame, whether or not the parts are read.
+#[test]
+fn a_ring_that_gives_tuples_counts_each_level() {
+    prints(
+        "import scarlet/internal\n\
+         fn build(n Int) (Int, Int) {\n\
+         \tif n <= 0 {\n\t\t(0, internal::stack_depth())\n\t} else {\n\
+         \t\t(k, d) = kids(n - 1)\n\t\t(k + 1, d)\n\t}\n}\n\
+         fn kids(n Int) (Int, Int) {\n\t(k, d) = build(n)\n\t(k + 1, d)\n}\n\
+         pub fn main() {\n\t(k, d) = build(5)\n\tprintln(\"${k} ${d}\")\n}\n",
+        "10 12\n",
+    );
+    // Nothing is given up of these, so the call binds nothing that is read.
+    prints(
+        "import scarlet/internal\n\
+         fn build(n Int) (Bool, Float) {\n\
+         \tif n <= 0 {\n\t\tprintln(internal::stack_depth())\n\t\t(True, 1.5)\n\t} else {\n\
+         \t\t_ = kids(n - 1)\n\t\t(False, 2.5)\n\t}\n}\n\
+         fn kids(n Int) (Bool, Float) {\n\t_ = build(n)\n\t(True, 3.5)\n}\n\
+         pub fn main() {\n\t(k, d) = build(5)\n\tprintln(\"${k} ${d}\")\n}\n",
+        "12\nFalse 2.5\n",
+    );
 }
 
 /// `internal::stack_depth` counts the frames a call is in, whatever kind of call

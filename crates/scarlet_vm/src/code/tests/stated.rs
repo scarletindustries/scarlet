@@ -3,11 +3,11 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use scarlet_ir::core_ir::{FuncIdx, LoweredFn, verify};
+use scarlet_ir::core_ir::{FuncIdx, verify};
 
 use super::super::ins::{Ins, Label, Makes, Role, Src, VReg};
 use super::super::moves::labels_by_place;
-use super::super::translate::{Cells, Draft, Ints, Step, translate};
+use super::super::translate::{Cells, Draft, Step, translate};
 use super::super::{Source, Tables, Why, emit, literals, load_as, recheck};
 use super::program;
 use super::programs::changes::{change, changes};
@@ -29,8 +29,16 @@ enum Is {
 
 type Held = BTreeMap<VReg, Is>;
 
-/// What is known where two ways come together.
-fn both(mut a: Held, b: Held, what: &str) -> Held {
+/// What is known where two ways come together, at `to`. A run that stops there gives nothing up, so
+/// what is held on one way only is no matter.
+fn both(mut a: Held, mut b: Held, to: &Step, what: &str) -> Held {
+    if to.stops() {
+        let too = |is: &Is, other: Option<&Is>| {
+            other.is_some_and(|other| (*is == Is::Gone) == (*other == Is::Gone))
+        };
+        a.retain(|v, is| too(is, b.get(v)));
+        b.retain(|v, _| a.contains_key(v));
+    }
     let only_there = |l: &Held, r: &Held| {
         l.iter()
             .find(|(v, is)| **is == Is::Owned && !r.contains_key(*v))
@@ -61,7 +69,7 @@ fn ends_once(d: &Draft, what: &str) -> usize {
     for (i, step) in d.steps.iter().enumerate() {
         while let Some((_, Label(l))) = labels.next_if(|(at, _)| *at == i) {
             now = match (now, brought[l as usize].take()) {
-                (Some(a), Some(b)) => Some(both(a, b, what)),
+                (Some(a), Some(b)) => Some(both(a, b, step, what)),
                 (a, b) => a.or(b),
             };
         }
@@ -93,9 +101,10 @@ fn ends_once(d: &Draft, what: &str) -> usize {
                     there.insert(*v, Is::Plain);
                 }
             }
+            let to = &d.steps[d.labels[l as usize]];
             let place = &mut brought[l as usize];
             *place = Some(match place.take() {
-                Some(a) => both(a, there, what),
+                Some(a) => both(a, there, to, what),
                 None => there,
             });
         });
@@ -149,9 +158,8 @@ fn ends_once(d: &Draft, what: &str) -> usize {
 #[test]
 fn every_reference_ends_by_an_instruction() {
     let (mut ended, mut functions, mut cut) = (0, 0, 0);
-    let all = |_: &LoweredFn| Ints::Drop;
     every_program(&mut |program, what| {
-        functions += each_draft(program, what, all, &mut |d, what| {
+        functions += each_draft(program, what, &mut |d, what| {
             ended += ends_once(&d, what);
             true
         });
@@ -163,15 +171,7 @@ fn every_reference_ends_by_an_instruction() {
                 };
                 let what = format!("{what}: {} in pieces of {piece}", f.name);
                 let (this, mut tables) = (Some(FuncIdx(i)), Tables::default());
-                let d = translate(
-                    source,
-                    &core,
-                    this,
-                    Ints::Drop,
-                    f.lent(),
-                    Cells::Whole,
-                    &mut tables,
-                );
+                let d = translate(source, &core, this, f.lent(), Cells::Whole, &mut tables);
                 cut += d.map_or(0, |d| ends_once(&d, &what));
             }
         }

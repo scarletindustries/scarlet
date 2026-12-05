@@ -3,8 +3,8 @@
 //!
 //! A function is copied when it is small, or when a lambda that is made in the caller is
 //! passed to it and it is not large. A lambda that is made in the caller is copied when it
-//! is not large. These are of functions that are already simplified, and none of them is in
-//! a cycle, so there is always less left to copy.
+//! is not large. These are already simplified, and none of them is in a cycle, so there is
+//! always less left to copy.
 //!
 //! What names a function once, in all that can run, is given the function itself, however
 //! large that is: a function that it calls, or a lambda that it makes and calls once. The
@@ -16,14 +16,21 @@
 //!
 //! A toplevel runs once, so nothing is put in one.
 //!
-//! A function that calls itself is put nowhere. Where it is handed a lambda that is made in
-//! the caller, the caller may call a clone of it that has the lambda in it
-//! ([`crate::specialise`]), and a toplevel may too. The clones are functions of their own,
-//! behind all others. What a function asks for is made and simplified straight behind it.
-//! Where a clone would still make its lambda on every turn it is thrown away, with all that
-//! the function asked for, and the function is gone over again without it. Where a function
-//! goes on behind a call of itself, what a clone passes to itself has to be worth it
-//! ([`specialise::pays`]).
+//! A function that calls itself is put nowhere as a whole. One that goes on behind that may be
+//! split ([`crate::split`]). Its rests have its head in the places of their calls of it, and the
+//! head calls it no more. A small rest is put in itself once, from a copy that was made before,
+//! and the calls in that stay. Functions that call each other are put in each other, but for
+//! some that stay calls ([`Ring`]), without which the others are in no cycle. So this ends. None
+//! of it is done with a function that holds something whose end can be seen ([`crate::quiet`]),
+//! because that would end earlier or in another order.
+//!
+//! Where a function that calls itself is handed a lambda that is made in the caller, the caller
+//! may call a clone of it that has the lambda in it ([`crate::specialise`]), and a toplevel may
+//! too. The clones are functions of their own, behind all others. What a function asks for is
+//! made and simplified straight behind it. Where a clone would still make its lambda on every
+//! turn it is thrown away, with all that the function asked for, and the function is gone over
+//! again without it. Where a function goes on behind a call of itself, what a clone passes to
+//! itself has to be worth it ([`specialise::pays`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -32,12 +39,14 @@ use scarlet_ir::rty::{RTy, ResolvedPool};
 use scarlet_ir::tivec::Idx;
 use scarlet_types::name::ModuleKey;
 
-use crate::callgraph::{CallGraph, Last, Outline, Place, Size};
+use crate::callgraph::{CallGraph, Last, Outline, Place, Ring, Size};
 use crate::lower::Lowered;
+use crate::nodes;
 use crate::program::LinkError;
 use crate::simplify::held::Held;
 use crate::simplify::{Done, FULL};
 use crate::specialise::{self, DEPTH, Key, Lambda, Origin, Shape, Turns};
+use crate::split::{self, Split};
 
 /// The most nodes of a function that is copied wherever it is called.
 const SMALL: u32 = 16;
@@ -45,6 +54,12 @@ const SMALL: u32 = 16;
 /// The most nodes of a lambda that is copied, and of a function that is copied because it
 /// is handed one.
 const LAMBDA: u32 = 60;
+
+/// The most nodes of a function that is put in another of its ring.
+const RING: u32 = 40;
+
+/// How many nodes a rest may grow by when it is put in itself.
+const AGAIN: u32 = 120;
 
 /// What a function may come to have by what is put in it.
 const MOST: u32 = 3000;
@@ -135,7 +150,7 @@ pub(crate) struct Cloned {
     makes: Vec<LocalId>,
     generation: u32,
     /// Whether it goes on behind a call of itself.
-    pub deep: bool,
+    deep: bool,
 }
 
 /// A function that calls itself, and lambdas that it is handed.
@@ -153,7 +168,7 @@ struct Part {
     body: Stage,
     /// How large that is.
     size: Size,
-    /// How many sums are worked out once there that were worked out again.
+    /// How many sums it has fewer for working each out once.
     sums: u32,
     /// How many values it held at once as it was lowered.
     most: usize,
@@ -176,7 +191,21 @@ struct Part {
     /// clone of that.
     handed: bool,
     turning: Option<Turning>,
-    cloned: Option<Cloned>,
+    /// Whether nobody can tell when what it holds ends. That is only known of a function in a
+    /// ring, and of a rest.
+    quiet: bool,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    /// A function of the program.
+    Own,
+    /// One that was split ([`crate::split`]). This is its head.
+    Head,
+    /// What this function goes on as behind its head.
+    Rest(FuncIdx),
+    Clone(Cloned),
 }
 
 /// Where a function that only one other names is named in that.
@@ -262,16 +291,27 @@ impl Parts {
         }
     }
 
-    /// Where `f` is in the program. A clone calls itself.
+    /// Where `f` is in the program. A clone calls itself, and so does a rest.
     fn place(&self, f: FuncIdx) -> Place {
-        let clone = self.get(f).is_some_and(|part| part.cloned.is_some());
-        match clone {
-            true => Place {
-                in_cycle: true,
-                only_in: None,
-            },
-            false => self.graph.place(f),
+        let in_cycle = match self.get(f).map(|part| &part.kind) {
+            Some(Kind::Rest(_) | Kind::Clone(_)) => true,
+            Some(Kind::Head) => false,
+            Some(Kind::Own) | None => return self.graph.place(f),
+        };
+        Place {
+            in_cycle,
+            ring: None,
+            only_in: None,
         }
+    }
+
+    /// The ring that `f`, or what it is a rest of, is in.
+    fn ring(&self, f: FuncIdx) -> Option<Ring> {
+        let of = match self.get(f).map(|part| &part.kind) {
+            Some(Kind::Rest(of)) => *of,
+            Some(Kind::Own | Kind::Head | Kind::Clone(_)) | None => f,
+        };
+        self.graph.place(of).ring
     }
 
     /// The functions that can run and are not only named in one other, each behind all
@@ -283,7 +323,10 @@ impl Parts {
             let part = self.get(*f);
             part.is_some_and(|part| part.may_turn || part.handed)
         };
-        let first = |f: &FuncIdx| self.graph.place(*f).only_in.is_none() || turns(f);
+        let first = |f: &FuncIdx| {
+            let place = self.graph.place(*f);
+            place.only_in.is_none() || place.ring.is_some() || turns(f)
+        };
         order.filter(first).collect()
     }
 
@@ -315,13 +358,16 @@ impl Parts {
     /// Note that `f` came to be `body`, and what was done.
     fn done(&mut self, f: FuncIdx, body: &Lowered, of: &Done) {
         let holds = &of.has.holds;
-        let in_cycle = self.place(f).in_cycle;
+        let place = self.place(f);
+        let in_cycle = place.in_cycle;
+        let in_ring = place.ring.is_some_and(|ring| !ring.stays);
         let Some(part) = self.parts.get_mut(f.index()) else {
             return;
         };
-        // What is inlined is what it was before a sum was worked out once, and so are traces.
+        // A function counts as large as before its sums were worked out once. So what is put
+        // where does not depend on them, and neither does what a trace says.
         part.sums = of.rules.times(Rule::Sum).saturating_add(of.has.sums);
-        if !in_cycle {
+        if !in_cycle || in_ring {
             let outline = Outline::of(&body.core);
             (part.size, part.last) = (outline.size.with(part.sums), outline.last);
             if part.size.nodes <= part.most_copied() && holds.len() <= HOLDS {
@@ -332,8 +378,32 @@ impl Parts {
         {
             part.size = Outline::of(&body.core).size.with(part.sums);
             let own = || (body.clone(), holds.clone());
-            let body = part.cloned.is_none().then(own);
+            let body = part.cloned().is_none().then(own);
             part.turning = Some(Turning { turns, body });
+        }
+    }
+
+    /// Note that `f` is of this `kind` now, and that this is `body`.
+    fn set_kind(&mut self, f: FuncIdx, kind: Kind, body: Stage) {
+        if let Some(part) = self.parts.get_mut(f.index()) {
+            part.kind = kind;
+        }
+        self.set_body(f, body);
+    }
+
+    fn set_quiet(&mut self, f: FuncIdx, quiet: bool) {
+        if let Some(part) = self.parts.get_mut(f.index()) {
+            part.quiet = quiet;
+        }
+    }
+
+    fn set_body(&mut self, f: FuncIdx, body: Stage) {
+        if let Some(part) = self.parts.get_mut(f.index()) {
+            if let Stage::Raw(body) | Stage::Simple(body, _) = &body {
+                let outline = Outline::of(&body.core);
+                (part.size, part.last) = (outline.size, outline.last);
+            }
+            part.body = body;
         }
     }
 
@@ -348,14 +418,14 @@ impl Parts {
 
     /// Whether the clone `f`, which came to be `body`, has all its lambdas in it.
     fn has_lambdas(&self, f: FuncIdx, body: &Lowered) -> bool {
-        let cloned = self.get(f).and_then(|part| part.cloned.as_ref());
+        let cloned = self.get(f).and_then(Part::cloned);
         cloned.is_some_and(|cloned| !specialise::binds(&body.core, &cloned.makes))
     }
 
     /// Throw away the clones from `first` on, and make those that are `refused` never again.
     fn throw_away(&mut self, first: usize, refused: &[FuncIdx], cloned: u32) {
         for f in refused {
-            if let Some(cloned) = self.get(*f).and_then(|part| part.cloned.as_ref()) {
+            if let Some(cloned) = self.get(*f).and_then(Part::cloned) {
                 let key = cloned.key.clone();
                 self.clones.insert(key, Made::Refused);
             }
@@ -378,7 +448,7 @@ impl Parts {
     /// 0 for a function of the program, and for a clone one more than that of the function that
     /// it is called in the place of.
     fn generation(&self, f: FuncIdx) -> u32 {
-        let cloned = self.get(f).and_then(|part| part.cloned.as_ref());
+        let cloned = self.get(f).and_then(Part::cloned);
         cloned.map_or(0, |cloned| cloned.generation)
     }
 
@@ -431,6 +501,27 @@ pub(crate) trait Passes {
     /// Do the rest, of what came of it.
     fn finish(&mut self, code: Code, simple: Lowered, done: Done) -> Result<(), Self::Error>;
 
+    /// Whether nobody can tell when a value of type `ty` ends ([`crate::quiet`]).
+    fn ends_quietly(&mut self, ty: RTy) -> Result<bool, Self::Error>;
+
+    /// Split `f`, which came to be `simple`, when that is worth it. Its rests are the functions
+    /// from `first` on.
+    fn split(
+        &mut self,
+        f: FuncIdx,
+        simple: &Lowered,
+        first: usize,
+    ) -> Result<Option<Split>, Self::Error>;
+
+    /// Do the rest of `f`, which is a rest of `of`.
+    fn finish_rest(
+        &mut self,
+        f: FuncIdx,
+        of: FuncIdx,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<(), Self::Error>;
+
     /// Do the rest of `f`, which is the clone that `of` says. What it is a clone of, and
     /// the clones in front of it, are done.
     fn finish_clone(
@@ -467,12 +558,20 @@ pub(crate) fn each<P: Passes>(
             let Some(lowered) = parts.take(f) else {
                 continue;
             };
+            let in_ring = parts.graph.place(f).ring.is_some();
+            if in_ring {
+                parts.set_quiet(f, is_quiet(passes, &lowered)?);
+            }
             let Settled {
                 simple,
                 done,
                 copied,
             } = settle(&mut parts, passes, Settles::Function(f), lowered)?;
             parts.done(f, &simple, &done);
+            if in_ring {
+                parts.set_quiet(f, is_quiet(passes, &simple)?);
+            }
+            let simple = split_up(&mut parts, passes, f, simple, &done.has.holds)?;
             // A copy of a function that is as it was lowered calls what only that named, which
             // is gone over in front of that and so is taken by neither.
             let copied = copied.iter().flat_map(|of| parts.only_in(*of));
@@ -507,6 +606,120 @@ pub(crate) fn each<P: Passes>(
         passes.finish(code, simple, done)?;
     }
     Ok(())
+}
+
+/// Whether nobody can tell when any value that `f` holds ends.
+fn is_quiet<P: Passes>(passes: &mut P, f: &Lowered) -> Result<bool, P::Error> {
+    let mut types: BTreeSet<RTy> = f.core.params.iter().map(|p| p.ty).collect();
+    nodes::each_ref(&f.core.body, &mut |e| {
+        nodes::binds(e, &mut |bind| {
+            types.insert(bind.ty);
+        });
+    });
+    for ty in types {
+        if !passes.ends_quietly(ty)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Split `f`, which came to be `simple`, when that is worth it, and do the rest of what it goes on
+/// as. Gives what is left of it.
+fn split_up<P: Passes>(
+    parts: &mut Parts,
+    passes: &mut P,
+    f: FuncIdx,
+    simple: Lowered,
+    holds: &BTreeSet<FuncIdx>,
+) -> Result<Lowered, P::Error> {
+    let place = parts.place(f);
+    let Some(part) = parts.get(f) else {
+        return Ok(simple);
+    };
+    if !place.in_cycle || part.stops || part.turning.is_some() {
+        return Ok(simple);
+    }
+    let (first, module) = (parts.parts.len(), part.module.clone());
+    let Some(Split { head, rests }) = passes.split(f, &simple, first)? else {
+        return Ok(simple);
+    };
+    // What it holds would end earlier or in another order.
+    if !is_quiet(passes, &simple)? {
+        return Ok(simple);
+    }
+    let most = Held::of(&simple.core).most;
+    parts.set_kind(f, Kind::Head, Stage::Simple(head.clone(), holds.clone()));
+    for rest in rests {
+        let outline = Outline::of(&rest.core);
+        parts.parts.push(Part {
+            kind: Kind::Rest(f),
+            quiet: true,
+            ..Part::new(module.clone(), rest, outline, most)
+        });
+    }
+    let mut done = Vec::new();
+    for i in first..parts.parts.len() {
+        let rest = FuncIdx::from_usize(i).ok();
+        let lowered = rest.and_then(|rest| Some((rest, parts.take(rest)?)));
+        let made = match lowered.and_then(|of| Some((of, Host::new(parts, rest?, Asks::None)?))) {
+            Some(((rest, lowered), host)) => {
+                let simple = passes.simplify_clone(lowered, host)?;
+                simple.map(|(simple, done)| (rest, simple, done))
+            }
+            None => None,
+        };
+        // It is all for nothing where a rest still calls the head.
+        match made.filter(|(_, simple, _)| !Outline::of(&simple.core).names.contains_key(&f)) {
+            Some(made) => done.push(made),
+            None => {
+                parts.parts.truncate(first);
+                parts.set_kind(f, Kind::Own, Stage::Away);
+                return Ok(simple);
+            }
+        }
+    }
+    for (rest, simple, done) in done {
+        let (mut simple, done) = once_more(parts, passes, rest, simple, done)?;
+        split::call_itself(&mut simple, rest);
+        passes.finish_rest(rest, f, simple, done)?;
+    }
+    Ok(head)
+}
+
+/// Put the rest `f`, which came to be `simple`, in the places of its calls of itself, when that is
+/// not much. What it calls there stays a call.
+fn once_more<P: Passes>(
+    parts: &mut Parts,
+    passes: &mut P,
+    f: FuncIdx,
+    simple: Lowered,
+    done: Done,
+) -> Result<(Lowered, Done), P::Error> {
+    let size = Outline::of(&simple.core).size;
+    let more = size
+        .nodes
+        .saturating_mul(split::Calls::of(&simple.core.body, f).going_on);
+    let ring = parts.ring(f).map(|ring| ring.of);
+    let back = |to| ring.is_some() && parts.ring(to).map(|ring| ring.of) == ring;
+    if more == 0 || more > AGAIN || split::ends_as(&simple.core.body, f, &back) {
+        return Ok((simple, done));
+    }
+    let mut again = simple.clone();
+    split::call_itself(&mut again, f);
+    parts.set_body(f, Stage::Simple(again, done.has.holds.clone()));
+    let twice = match Host::new(parts, f, Asks::None) {
+        Some(host) => passes.simplify_clone(simple.clone(), host)?,
+        None => None,
+    };
+    parts.set_body(f, Stage::Away);
+    Ok(match twice {
+        Some((simple, mut twice)) if twice.has.holds.contains(&f) => {
+            twice.rules.add(&done.rules);
+            (simple, twice)
+        }
+        Some(_) | None => (simple, done),
+    })
 }
 
 /// What came of a function.
@@ -587,7 +800,7 @@ fn settle<P: Passes>(
         }
         if refused.is_empty() {
             for (f, simple, done) in clones {
-                if let Some(of) = parts.get(f).and_then(|part| part.cloned.as_ref()) {
+                if let Some(of) = parts.get(f).and_then(Part::cloned) {
                     passes.finish_clone(f, of, simple, done)?;
                 }
             }
@@ -624,7 +837,7 @@ pub(crate) struct Host<'p> {
     /// Those of which a closure is made here and that are called by their names too.
     named: BTreeSet<FuncIdx>,
     asks: Asks,
-    /// How many sums are worked out once in what was put in it.
+    /// How many sums what was put in it has fewer for working each out once.
     sums: u32,
     /// Whether it calls a clone.
     clones: bool,
@@ -662,7 +875,7 @@ pub(crate) struct Has {
     pub holds: BTreeSet<FuncIdx>,
     /// The clones that it asked for.
     pub asked: Vec<Asked>,
-    /// How many sums are worked out once in those.
+    /// How many sums those have fewer for working each out once.
     pub sums: u32,
     /// Whether it calls a clone.
     pub clones: bool,
@@ -678,14 +891,29 @@ pub(crate) struct Put<'p> {
     size: Size,
 }
 
+impl Put<'_> {
+    /// The function that it is, when the frame of a call of it still counts as one where the body
+    /// is in its place. There are as many frames of a recursion as before for whoever asks.
+    pub(crate) fn counts(&self) -> Option<FuncIdx> {
+        matches!(self.rule, Rule::Tests | Rule::Ring | Rule::Itself).then_some(self.func)
+    }
+}
+
 impl<'p> Host<'p> {
     /// For `of`, which has been taken out of `parts`.
     fn new(parts: &'p Parts, of: FuncIdx, asks: Asks) -> Option<Host<'p>> {
         let part = parts.get(of)?;
-        let held = part.cloned.as_ref().and_then(|cloned| {
-            let turning = parts.get(cloned.key.of)?.turning.as_ref()?;
-            Some(turning.body.as_ref()?.1.clone())
-        });
+        let held = match &part.kind {
+            Kind::Clone(cloned) => parts.get(cloned.key.of).and_then(|of| {
+                let turning = of.turning.as_ref()?;
+                Some(turning.body.as_ref()?.1.clone())
+            }),
+            Kind::Rest(of) => parts.get(*of).and_then(|of| match &of.body {
+                Stage::Simple(_, holds) => Some(holds.clone()),
+                Stage::Raw(_) | Stage::Away => None,
+            }),
+            Kind::Own | Kind::Head => None,
+        };
         Some(Host {
             of: Some(of),
             nodes: part.size.nodes,
@@ -732,7 +960,7 @@ impl<'p> Host<'p> {
     /// Whether it is a clone that goes on behind a call of itself.
     fn deep(&self) -> bool {
         let part = self.of.and_then(|of| self.parts.get(of));
-        part.and_then(|part| part.cloned.as_ref())
+        part.and_then(Part::cloned)
             .is_some_and(|cloned| cloned.deep)
     }
 
@@ -749,11 +977,24 @@ impl<'p> Host<'p> {
     }
 
     /// What to put in the place of a call of `f` by its name, which nests no deeper than
-    /// `room`. It is `handed` a lambda that is made here, or it is not.
-    pub(crate) fn call(&self, f: FuncIdx, handed: bool, room: u32) -> Option<Put<'p>> {
+    /// `room`. It is `handed` a lambda that is made here, or it is not, and is called `last` or goes
+    /// on.
+    pub(crate) fn call(&self, f: FuncIdx, handed: bool, last: bool, room: u32) -> Option<Put<'p>> {
         let part = self.fits(f, room, MOST)?;
+        if self.of == Some(f) && !last {
+            return part.put(f, Rule::Itself);
+        }
+        if let Kind::Head = part.kind {
+            let of = self.of.and_then(|of| self.parts.get(of));
+            let mine = of.is_some_and(|of| matches!(of.kind, Kind::Rest(of) if of == f));
+            let goes = mine || self.ring_with(f, part, last).is_some();
+            return part.put(f, Rule::Tests).filter(|_| goes);
+        }
         if self.parts.place(f).in_cycle {
-            return None;
+            let goes = self
+                .ring_with(f, part, last)
+                .is_some_and(|ring| !ring.stays);
+            return part.put(f, Rule::Ring).filter(|_| goes);
         }
         let rule = match &part.body {
             Stage::Raw(_) if self.only_here(f) && self.has_room(f, part) => Rule::OneCall,
@@ -762,6 +1003,17 @@ impl<'p> Host<'p> {
             Stage::Raw(_) | Stage::Simple(..) | Stage::Away => return None,
         };
         part.put(f, rule)
+    }
+
+    /// The ring that this function and `f` are in, when the one may be put in the other. A call that
+    /// is last is a jump, and the frame is that of what it calls. And what either holds would end
+    /// earlier or in another order.
+    fn ring_with(&self, f: FuncIdx, part: &Part, last: bool) -> Option<Ring> {
+        let of = self.of?;
+        let quiet = part.quiet && self.parts.get(of)?.quiet;
+        let (own, ring) = self.parts.ring(of).zip(self.parts.ring(f))?;
+        let fits = quiet && !last && part.size.nodes <= RING;
+        (own.of == ring.of && fits).then_some(ring)
     }
 
     /// What to put in the place of a call of a closure of `f` that is made here. It is
@@ -818,7 +1070,7 @@ impl<'p> Host<'p> {
             return Ok(None);
         };
         let known = |handed: &[(usize, Shape)]| {
-            let Some(cloned) = &part.cloned else {
+            let Some(cloned) = part.cloned() else {
                 return (f, handed.to_vec());
             };
             let mut with = cloned.key.with.clone();
@@ -838,7 +1090,7 @@ impl<'p> Host<'p> {
             let key = Key { module, of, with };
             if let Some(func) = self.made(pool, &key, self.parts.generation(f))? {
                 let takes = self.takes(func);
-                let from = part.cloned.as_ref().map(|cloned| cloned.takes.as_slice());
+                let from = part.cloned().map(|cloned| cloned.takes.as_slice());
                 let takes = takes.iter().map(|origin| taken(from, origin));
                 let Some(takes) = takes.collect() else {
                     return Ok(None);
@@ -891,7 +1143,7 @@ impl<'p> Host<'p> {
         };
         let part = Part {
             may_turn: true,
-            cloned: Some(cloned),
+            kind: Kind::Clone(cloned),
             ..Part::new(self.module.clone(), clone.body, outline, most)
         };
         self.places.insert(key.clone(), func);
@@ -917,7 +1169,7 @@ impl<'p> Host<'p> {
             Some(i) => self.asked.get(i).map(|asked| &*asked.part),
             None => self.parts.get(f),
         };
-        let cloned = part.and_then(|part| part.cloned.as_ref());
+        let cloned = part.and_then(Part::cloned);
         cloned.map_or(&[], |cloned| &cloned.takes)
     }
 
@@ -1080,6 +1332,13 @@ fn taken(from: Option<&[Origin]>, origin: &Origin) -> Option<(usize, Vec<usize>)
 }
 
 impl Part {
+    fn cloned(&self) -> Option<&Cloned> {
+        match &self.kind {
+            Kind::Clone(cloned) => Some(cloned),
+            Kind::Own | Kind::Head | Kind::Rest(_) => None,
+        }
+    }
+
     /// The most nodes that it may have to be copied as a lambda. One that may be in a clone
     /// had no more than others when it was lowered, and may have come to have more in it.
     fn most_copied(&self) -> u32 {
@@ -1102,7 +1361,8 @@ impl Part {
             may_turn: false,
             handed: false,
             turning: None,
-            cloned: None,
+            quiet: false,
+            kind: Kind::Own,
         }
     }
 

@@ -8,16 +8,20 @@ use scarlet_types::name::ModuleKey;
 use super::*;
 use crate::inline::{Cloned, Code, Parts, Passes, each};
 use crate::specialise::Key;
+use crate::split::{Split, split};
 use scarlet_ir::intrinsic::Intrinsic;
 
 mod clones;
 mod random;
+mod rests;
 
 /// A program made by hand. Function 0 runs by itself.
 #[derive(Default)]
 struct Program {
     fns: Vec<(ModuleKey, CoreFn)>,
     tops: Vec<(ModuleKey, CoreFn)>,
+    /// The types of which the end of a value can be seen.
+    loud: Vec<RTy>,
 }
 
 /// What became of one of its functions.
@@ -25,6 +29,7 @@ struct Became {
     core: CoreFn,
     done: Done,
     locals: TiVec<LocalId, RTy>,
+    within: crate::Within,
 }
 
 /// What became of each.
@@ -34,6 +39,8 @@ struct All {
     order: Vec<(u32, bool)>,
     /// Which copies there are, and how often one was made.
     clones: BTreeMap<FuncIdx, Key>,
+    /// The rests of functions that were split, with the function of each.
+    rests: BTreeMap<FuncIdx, FuncIdx>,
     tried: usize,
     /// What became of the toplevels.
     tops: Vec<Became>,
@@ -56,6 +63,7 @@ impl Simplify<'_> {
                 of: BTreeMap::new(),
                 order: Vec::new(),
                 clones: BTreeMap::new(),
+                rests: BTreeMap::new(),
                 tried: 0,
                 tops: Vec::new(),
             },
@@ -83,8 +91,18 @@ impl Simplify<'_> {
 }
 
 fn became(of: Lowered, done: Done) -> Became {
-    let Lowered { core, locals, .. } = of;
-    Became { core, done, locals }
+    let Lowered {
+        core,
+        locals,
+        within,
+        ..
+    } = of;
+    Became {
+        core,
+        done,
+        locals,
+        within,
+    }
 }
 
 impl Passes for Simplify<'_> {
@@ -146,6 +164,30 @@ impl Passes for Simplify<'_> {
         Ok(())
     }
 
+    fn split(
+        &mut self,
+        f: FuncIdx,
+        simple: &Lowered,
+        first: usize,
+    ) -> Result<Option<Split>, Infallible> {
+        Ok(split(self.pool, simple, f, first).expect("it is well made"))
+    }
+
+    fn ends_quietly(&mut self, ty: RTy) -> Result<bool, Infallible> {
+        Ok(!self.program.loud.contains(&ty))
+    }
+
+    fn finish_rest(
+        &mut self,
+        f: FuncIdx,
+        of: FuncIdx,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<(), Infallible> {
+        self.all.rests.insert(f, of);
+        self.finish(Code::Function(f), simple, done)
+    }
+
     fn finish_clone(
         &mut self,
         f: FuncIdx,
@@ -153,7 +195,8 @@ impl Passes for Simplify<'_> {
         simple: Lowered,
         done: Done,
     ) -> Result<(), Infallible> {
-        assert_eq!(f.index(), self.program.fns.len() + self.all.clones.len());
+        let made = self.all.clones.len() + self.all.rests.len();
+        assert_eq!(f.index(), self.program.fns.len() + made);
         self.all.clones.insert(f, of.key.clone());
         self.finish(Code::Function(f), simple, done)
     }
@@ -193,7 +236,10 @@ impl Program {
         let (parts, tops) = self.parts();
         let Ok(()) = each(parts, tops, &mut passes);
         let all = passes.all;
-        assert_eq!(all.of.len(), self.fns.len() + all.clones.len());
+        assert_eq!(
+            all.of.len(),
+            self.fns.len() + all.clones.len() + all.rests.len()
+        );
         all
     }
 
@@ -372,18 +418,16 @@ fn a_chain_that_holds_more_at_each_is_put_in_parts() {
 }
 
 #[test]
-fn nothing_in_a_cycle_is_put_anywhere() {
-    // 0 calls 1 once, which calls 2 once, which calls 1.
+fn what_calls_itself_is_put_nowhere() {
+    // 0 calls 1 once, which calls 2 once, which calls 1. So 1 has 2 in it, and 0 has neither.
     let to = |f| all(vec![(1, INT, call(f, &[0]))], ret(1));
     let program = Program::default()
         .with(&[(0, INT)], to(1), INT)
         .with(&[(0, INT)], to(2), INT)
         .with(&[(0, INT)], to(1), INT)
         .all();
-    for (_, became) in program.of {
-        assert_eq!(became.rules(), "");
-    }
-    // Nor one that calls itself.
+    let rules = program.of.values().map(Became::rules);
+    assert_eq!(rules.collect::<Vec<_>>(), ["", "inlined in a ring 1", ""]);
     let itself = all(
         vec![(
             1,
@@ -751,6 +795,54 @@ fn a_function_that_is_handed_a_lambda_is_put_there() {
         };
         assert_eq!(got.rules(), want, "{}", got.text());
         assert_eq!(got.count("closure"), usize::from(!put));
+    }
+}
+
+/// A function in which a sum is worked out once counts as large as it was before, and so does one
+/// that has it in it. So what is put where does not depend on it.
+#[test]
+fn a_sum_that_is_worked_out_once_still_counts() {
+    let twice = |f: u32| {
+        let calls = vec![(1, INT, call(f, &[0])), (2, INT, call(f, &[1]))];
+        all(calls, ret(2))
+    };
+    let mul = |a, b| prim(PrimOp::IntMul, &[a, b]);
+    let chain = |from: u32, n: u32| (from + 1..=from + n).map(move |i| (i, INT, mul(i - 1, 0)));
+    let sums = vec![
+        (10, INT, add(0, 0)),
+        (11, INT, add(0, 0)),
+        (12, INT, mul(10, 11)),
+    ];
+    for (n, put) in [(12, true), (13, false)] {
+        let body = all(
+            sums.iter().cloned().chain(chain(12, n)).collect(),
+            ret(12 + n),
+        );
+        let got = Program::default()
+            .with(&[(0, INT)], twice(1), INT)
+            .with(&[(0, INT)], body, INT)
+            .all();
+        assert_eq!(got.of[&FuncIdx(1)].count("IntAdd"), 1);
+        assert_eq!(got.of[&FuncIdx(0)].count("call"), if put { 0 } else { 2 });
+        let has = all(
+            [(12, INT, call(2, &[0]))]
+                .into_iter()
+                .chain(chain(12, n))
+                .collect(),
+            ret(12 + n),
+        );
+        let got = Program::default()
+            .with(&[(0, INT)], twice(1), INT)
+            .with(&[(0, INT)], has, INT)
+            .with(&[(0, INT)], all(sums.clone(), ret(12)), INT)
+            .with(&[(0, INT)], twice(2), INT)
+            .top(all(
+                vec![(0, INT, constant(1)), (1, INT, call(3, &[0]))],
+                ret(1),
+            ))
+            .all();
+        assert_eq!(got.of[&FuncIdx(1)].holds(), [2]);
+        assert_eq!(got.of[&FuncIdx(0)].count("call"), if put { 0 } else { 2 });
     }
 }
 
@@ -1385,6 +1477,24 @@ impl Passes for Took<'_> {
     fn finish(&mut self, _: Code, _: Lowered, _: Done) -> Result<(), Infallible> {
         Ok(())
     }
+
+    fn split(&mut self, _: FuncIdx, _: &Lowered, _: usize) -> Result<Option<Split>, Infallible> {
+        Ok(None)
+    }
+
+    fn ends_quietly(&mut self, _: RTy) -> Result<bool, Infallible> {
+        Ok(true)
+    }
+
+    fn finish_rest(
+        &mut self,
+        _: FuncIdx,
+        _: FuncIdx,
+        _: Lowered,
+        _: Done,
+    ) -> Result<(), Infallible> {
+        panic!("nothing is split")
+    }
 }
 
 /// What cannot be put anywhere is refused.
@@ -1442,6 +1552,29 @@ fn a_body_that_is_not_well_made_is_refused() {
 
         fn finish(&mut self, _: Code, _: Lowered, _: Done) -> Result<(), Infallible> {
             Ok(())
+        }
+
+        fn split(
+            &mut self,
+            _: FuncIdx,
+            _: &Lowered,
+            _: usize,
+        ) -> Result<Option<Split>, Infallible> {
+            Ok(None)
+        }
+
+        fn ends_quietly(&mut self, _: RTy) -> Result<bool, Infallible> {
+            Ok(true)
+        }
+
+        fn finish_rest(
+            &mut self,
+            _: FuncIdx,
+            _: FuncIdx,
+            _: Lowered,
+            _: Done,
+        ) -> Result<(), Infallible> {
+            panic!("nothing is split")
         }
     }
     let why = |body: CoreExpr| {

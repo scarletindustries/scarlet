@@ -1006,6 +1006,7 @@ fn code_of(
         toplevels,
         main: None,
         globals: 1,
+        within: Default::default(),
         types: empty.types.clone(),
         ctors,
         names: TiVec::new(),
@@ -3958,7 +3959,9 @@ const DEEP: [(&[&str], &str, &str); 12] = [
         &["Call1Share"],
         "fn down(xs Array(Int)) Int {\n\
          \tmatch xs {\n\t\t[] -> 0\n\t\t[_, ..t] -> part(t) + array::length(xs)\n\t}\n}\n\
-         fn part(xs Array(Int)) Int { down(xs) + array::length(xs) }\n\
+         fn never(f b) a { never(f) }\n\
+         fn part(xs Array(Int)) Int {\n\
+         \tif N < 0 { never(down) } else { down(xs) + array::length(xs) }\n}\n\
          pub fn main() { println(down([..{ 0..N }, 1])) }\n",
         "961\n",
     ),
@@ -4107,7 +4110,7 @@ fn a_recursion_through_any_kind_of_call_makes_the_stack_longer() {
         let code = loaded(&deep_source(body, 1000), Audit::Never);
         let (ended, len, _) = on_a_stack_of(code, DEEP_STACK);
         assert_eq!(ended, Ok(()), "{body}");
-        assert!(len > 3000, "{len}: {body}");
+        assert!(len > 1200, "{len}: {body}");
     }
 }
 
@@ -4133,8 +4136,8 @@ fn a_call_with_no_room_stops_with_every_count_right() {
             stopped += 1;
             limit += 1;
         }
-        // Each of 30 frames has a link, a closure and a value at least.
-        assert!(stopped > 90, "{stopped}: {body}");
+        // Each of 15 frames has a link and a closure at least.
+        assert!(stopped > 25, "{stopped}: {body}");
     }
     // Below a window not even the first frame is opened.
     let code = loaded("pub fn main() { println(1) }\n", Audit::Never);
@@ -5691,7 +5694,9 @@ fn an_audit_finds_what_nothing_gave_up() {
 /// is none, and makes what is stale in the running frame something that nothing can read.
 #[test]
 fn an_audit_goes_by_the_maps() {
-    let source = "fn g(s String, n Int) String { if n > 3 { s } else { f(s, n + 1) + \"c\" } }\n\
+    let source = "fn never(f b) a { never(f) }\n\
+                  fn g(s String, n Int) String {\n\
+                  if n > 3 { s } else if n < 0 { never(f) } else { f(s, n + 1) + \"c\" } }\n\
                   fn f(s String, n Int) String { t = n < 2\n\tu = g(\"\", n)\n\tif t { s + u } else { u } }\n\
                   pub fn main() {\n\tprintln(f(\"x\", 0))\n}\n";
     let code = loaded(source, Audit::EachInstruction);
@@ -5771,7 +5776,7 @@ fn an_audit_goes_by_the_maps() {
     }
     // The caller's string, and the callee's, and its Int, which may be a big one.
     assert!(
-        holders == 3 && plain >= 2 && stale > 300,
+        holders == 3 && plain >= 1 && stale > 300,
         "{holders} {plain} {stale}"
     );
     // A link to an instruction that has no map is told apart from a frame that is not there.

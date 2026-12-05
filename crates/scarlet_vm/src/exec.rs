@@ -472,6 +472,12 @@ impl<'c, 'h> Machine<'c, 'h> {
         let (mut pc, mut base) = (after.pc.wrapping_sub(1), after.base);
         let mut trace = Trace::default();
         loop {
+            for f in self.rest.code.within(pc) {
+                match self.rest.code.funcs.get(*f) {
+                    Some(f) if trace.names.len() < Trace::SHOWN => trace.names.push(f.name.clone()),
+                    Some(_) | None => trace.more = trace.more.saturating_add(1),
+                }
+            }
             let named = trace.names.len() < Trace::SHOWN;
             if named {
                 let func = self.rest.code.named_at(pc);
@@ -1430,7 +1436,7 @@ fn steps_in<'c>(
                 }
             }
             Ins::StackDepth { ref dst } => {
-                let v = or_stop!(pc, base, stack_depth(stack, rest, base));
+                let v = or_stop!(pc, base, stack_depth(stack, rest, At { pc, base }));
                 win = window(stack, base).ok_or_else(lost_window)?;
                 win.put(*dst, v);
             }
@@ -2045,8 +2051,16 @@ fn move_slot(stack: &mut [Value], base: u32, ins: &Ins<Reg>) -> Option<Option<()
 /// debugging asks, so the walk is kept out of the loop's way.
 #[cold]
 #[inline(never)]
-fn stack_depth(stack: &[Value], rest: &mut Rest<'_, '_>, base: u32) -> Result<Value, Stop> {
-    let frames = frame::depth(stack, base).ok_or_else(lost_window)?;
+fn stack_depth(stack: &[Value], rest: &mut Rest<'_, '_>, after: At) -> Result<Value, Stop> {
+    let mut frames = frame::depth(stack, after.base).ok_or_else(lost_window)?;
+    let (mut pc, mut base) = (after.pc.wrapping_sub(1), after.base);
+    loop {
+        frames = frames.saturating_add(rest.code.within(pc).len());
+        match frame::caller(stack, base) {
+            Some(caller) => (pc, base) = (caller.pc, caller.base),
+            None => break,
+        }
+    }
     bigint::int(&mut rest.heap, frames).map_err(fault)
 }
 

@@ -6,7 +6,7 @@
 //! something about an operand it picks an instruction for that: one that
 //! holds a constant, or one that compares and jumps.
 //!
-//! A function goes through six passes, and each hands the next a value:
+//! A function goes through seven passes, and each hands the next a value:
 //!
 //! 1. [`translate`] makes its instructions, over values that have no register
 //!    yet ([`Draft`]).
@@ -17,9 +17,10 @@
 //!    do nothing ([`alloc::Assigned`]).
 //! 4. [`moves`] makes each tail call to a function it knows moves and a jump
 //!    ([`moves::Body`]).
-//! 5. [`layout`] puts what a probe does on a miss behind the rest, where that takes
+//! 5. [`kept`] says how much of the frame each call keeps.
+//! 6. [`layout`] puts what a probe does on a miss behind the rest, where that takes
 //!    a jump out of the hit ([`Fitted`]).
-//! 6. [`emit`] puts every function's instructions in one array, where a jump
+//! 7. [`emit`] puts every function's instructions in one array, where a jump
 //!    and a call name a place in it.
 //!
 //! Before that, every constructor the program names is given what it is to the
@@ -35,8 +36,11 @@
 //! needs, and only a call to it stops the run. So a program runs as far as
 //! the VM has come.
 
+use std::collections::BTreeMap;
+
 use scarlet_ir::core_ir::{
-    self, Abi, Counted, FuncIdx, Lent, LoweredFn, MAX_PARAMS, OwnershipError, Program, Verified,
+    self, Abi, Counted, FuncIdx, Lent, LocalId, LoweredFn, MAX_PARAMS, OwnershipError, Program,
+    Verified,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
@@ -54,6 +58,7 @@ mod emit;
 mod forms;
 #[macro_use]
 mod ins;
+mod kept;
 mod layout;
 mod literals;
 mod live;
@@ -77,8 +82,9 @@ pub(crate) use regset::RegSet;
 pub(crate) use verify::{Checked, Unchecked};
 
 use forms::Forms;
+use ins::VReg;
 use moves::{Body, Fitted};
-use translate::{Cells, Ints};
+use translate::Cells;
 
 // Core IR as it is loaded: with every count stated.
 type Arms<K> = core_ir::Arms<K, CoreExpr>;
@@ -109,6 +115,9 @@ pub(crate) struct Code {
     pub(crate) types: Types,
     /// The constructors that have fields, for a heap to name cells by.
     pub(crate) ctors: Ctors,
+    /// The functions that an instruction is also in, the innermost first
+    /// ([`LoweredFn::within`]), for whoever asks which functions a run is in.
+    pub(crate) within: BTreeMap<usize, Box<[FuncIdx]>>,
     /// Each function's source name, for showing a function value.
     pub(crate) names: TiVec<FuncIdx, String>,
     /// The stdlib constructors the VM builds on its own.
@@ -143,6 +152,12 @@ impl Code {
     pub(crate) fn named_at(&self, pc: usize) -> Option<&Entry> {
         let mut all = (&self.funcs).into_iter();
         all.find(|e| (e.pc.index()..e.end.index()).contains(&pc))
+    }
+
+    /// The functions that instruction `pc` is in beside the one that it is one of, the innermost
+    /// first.
+    pub(crate) fn within(&self, pc: usize) -> &[FuncIdx] {
+        self.within.get(&pc).map_or(&[], |all| all)
     }
 
     /// The name of the function that the instruction before `pc` is in.
@@ -315,6 +330,16 @@ fn make(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Resu
         return Err(main.called_by_name());
     }
     let placed = emit::emit(&funcs, &toplevels, extra)?;
+    let mut within = BTreeMap::new();
+    for ((f, fitted), laid) in (&program.fns).into_iter().zip(&funcs).zip(&placed.laid) {
+        if !f.within.is_empty() {
+            let body = &fitted.body;
+            within.extend(body.ins.iter().enumerate().filter_map(|(at, ins)| {
+                let all = within_of(f, ins, &body.lists)?;
+                Some((laid.real(at)?, all))
+            }));
+        }
+    }
     let empty = Empty::new(&mut tables.frozen).map_err(|_| Stop::ProgramTooLong)?;
     let code = Code {
         ins: placed.ins,
@@ -325,6 +350,7 @@ fn make(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Resu
         toplevels: placed.toplevels,
         main: program.main,
         globals: program.globals,
+        within,
         types: program.types.clone(),
         ctors: source.ctors.clone(),
         names,
@@ -337,6 +363,17 @@ fn make(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Resu
         toplevels,
         laid: placed.laid,
     })
+}
+
+/// The functions that `ins` of `f` is also in. What it writes is what its line binds.
+fn within_of(f: &LoweredFn, ins: &Ins<VReg>, lists: &Lists<VReg>) -> Option<Box<[FuncIdx]>> {
+    let mut found = None;
+    ins.operands(lists, &mut |VReg(v), role| {
+        if role.writes() && found.is_none() {
+            found = f.within.get(&LocalId(v));
+        }
+    });
+    found.map(|all| all.as_slice().into())
 }
 
 /// The program being loaded, and what its constructors are to the VM.
@@ -428,9 +465,8 @@ fn fit<'p>(
 ) -> Result<Fitted, Stop> {
     let name = format!("{}.{}", f.module, f.name);
     let whys = tables.whys.len();
-    let ints = Ints::of(f);
     let lent = f.lent();
-    let mut fitted = fit_core(source, &f.core, this, ints, lent, None, tables);
+    let mut fitted = fit_core(source, &f.core, this, lent, None, tables);
     let holds_much = |fitted: &Result<Body, Unfit>| {
         fitted.as_ref().err() == Some(&Unfit::TooMany(Limit::Values))
     };
@@ -447,7 +483,7 @@ fn fit<'p>(
             None => core_ir::Body::Toplevel,
         };
         fitted = match recheck(f, body, &core) {
-            Ok(()) => fit_core(source, &core, this, ints, lent, None, tables),
+            Ok(()) => fit_core(source, &core, this, lent, None, tables),
             Err(why) => Err(Broken::Unverified(Box::new(why)).into()),
         };
         pieces = Some(core);
@@ -457,7 +493,7 @@ fn fit<'p>(
         if holds_much(&fitted) {
             tables.whys.truncate(whys);
             let narrow = Some(Narrow { room, piece: PIECE });
-            fitted = fit_core(source, core, this, ints, lent, narrow, tables);
+            fitted = fit_core(source, core, this, lent, narrow, tables);
         }
     }
     let (params, results) = (f.core.params.len(), f.core.results.count());
@@ -500,7 +536,6 @@ fn fit_core<'p>(
     source: &Source<'p>,
     core: &CoreFn,
     this: Option<FuncIdx>,
-    ints: Ints,
     lent: Lent,
     narrow: Option<Narrow>,
     tables: &mut Tables<'p>,
@@ -509,13 +544,17 @@ fn fit_core<'p>(
         return Err(Unfit::TooMany(Limit::Parameters));
     }
     let cells = narrow.map_or(Cells::Whole, |narrow| Cells::InPieces(narrow.piece));
-    let mut draft = translate::translate(source, core, this, ints, lent, cells, tables)?;
+    let mut draft = translate::translate(source, core, this, lent, cells, tables)?;
     if let Some(Narrow { room, .. }) = narrow {
         draft = spill::spill(draft, room)?;
     }
     let misses = std::mem::take(&mut draft.misses);
     let held = live::settle(&mut draft)?;
-    let body = moves::expand(alloc::allocate(draft, &held)?)?;
+    let mut body = moves::expand(alloc::allocate(draft, &held)?)?;
+    kept::shorten(&mut body, &|func| {
+        let f = source.program.fns.get(func)?;
+        Some(f.core.params.len())
+    });
     layout::lay_out(body, &misses)
 }
 

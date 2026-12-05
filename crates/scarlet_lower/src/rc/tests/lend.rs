@@ -20,7 +20,8 @@ fn calls(to: u32, args: &[u32]) -> Atom {
 
 /// `fns` with their counts, and behind them the versions that they ask for.
 fn together(pool: &ResolvedPool, fns: &[CoreFn]) -> Vec<LoweredFn> {
-    let lending = &mut Lending::new(pool, fns.iter().map(Ok)).expect("they are well made");
+    let lending = &mut Lending::new(pool, fns.iter().map(Ok), &Default::default())
+        .expect("they are well made");
     let mut out: Vec<LoweredFn> = Vec::new();
     while let Some(this) = lending.version(FuncIdx(u32::try_from(out.len()).unwrap())) {
         let f = &fns[this.of.0 as usize];

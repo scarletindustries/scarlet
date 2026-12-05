@@ -183,6 +183,53 @@ fn a_full_heap_says_where_it_was() {
     }
 }
 
+/// The way out of a recursion is run in the frame of the level above it, and counts as a level of
+/// its own all the same. Each cell is made one level further up.
+#[test]
+fn a_recursion_has_a_function_for_each_of_its_levels() {
+    let src = "type T {\n\tE\n\tN(l T, r T)\n}\n\
+               fn up(n Int) T { if n > 0 { N(up(n - 1), E) } else { N(E, E) } }\n\
+               pub fn main() {\n\tprintln(match up(LEVELS) {\nE -> 0\nN(..) -> 1\n})\n}\n";
+    for levels in [0, 1, 4, 30] {
+        let src = src.replace("LEVELS", &levels.to_string());
+        let mut met = Vec::new();
+        for stopped in stops(&src, 1000) {
+            let trace = stopped.trace;
+            let all = trace.names.len() + trace.more;
+            let ups = trace.names.iter().filter(|name| *name == "main.up").count();
+            assert!(ups + 1 == all || ups == Trace::SHOWN, "{trace:?}");
+            met.push(all.saturating_sub(1));
+        }
+        met.retain(|ups| *ups > 0);
+        met.dedup();
+        assert_eq!(met, (1..=levels + 1).rev().collect::<Vec<_>>());
+    }
+}
+
+/// So has one of functions that call each other and give tuples, where the one is in the other.
+#[test]
+fn a_ring_has_a_function_for_each_of_its_levels() {
+    let src = "type T {\n\tE\n\tN(l T, r T)\n}\n\
+               fn build(n Int) (Int, T) {\n\
+               \tif n <= 0 { (0, N(E, E)) } else {\n\
+               \t\t(k, t) = kids(n - 1)\n\t\t(k + 1, N(t, E))\n\t}\n}\n\
+               fn kids(n Int) (Int, T) {\n\t(k, t) = build(n)\n\t(k + 2, N(E, t))\n}\n\
+               pub fn main() {\n\t(k, t) = build(4)\n\tprintln(match t {\nE -> 0\nN(..) -> k\n})\n}\n";
+    let mut most = 0;
+    for stopped in stops(src, 1000) {
+        let names = stopped.trace.names.iter().rev();
+        let turns = ["main.build", "main.kids"].into_iter().cycle();
+        let want = ["main.main"].into_iter().chain(turns);
+        assert!(
+            names.zip(want).all(|(name, want)| name == want),
+            "{:?}",
+            stopped.trace
+        );
+        most = most.max(stopped.trace.names.len());
+    }
+    assert_eq!(most, 10);
+}
+
 /// A full stack says so too. The functions past the first twenty are counted, and the toplevel
 /// that none of them is, is not.
 #[test]
@@ -202,14 +249,19 @@ fn a_full_stack_says_where_it_was() {
         stopped.trace.names,
         vec!["main.down".to_string(); Trace::SHOWN]
     );
-    let down = (&code.funcs).into_iter().find(|e| e.name == "main.down");
-    let frames = stopped.trace.more + Trace::SHOWN;
-    // The last window is past the limit, so the frames end a little more than one short of it.
-    let room = down.expect("a function").own.len();
-    assert!(
-        frames * room + WINDOW + 2 * room > 1900 && frames * room < 2000,
-        "{frames}"
-    );
+    // The last window is past the limit, so the frames end a little more than one short of it. A
+    // frame may be more than one level.
+    let calls = (0..).zip(&code.ins).filter_map(|(pc, ins)| {
+        let Ins::Call1 { back, .. } = ins else {
+            return None;
+        };
+        let of = code.function_at(pc)?;
+        (of.name == "main.down").then(|| (pc, back.own().len()))
+    });
+    let (pc, each) = calls.last().expect("it calls itself");
+    let levels = (2000 - WINDOW) / each * (1 + code.within(pc).len());
+    let found = stopped.trace.more + Trace::SHOWN;
+    assert!(found.abs_diff(levels) <= 6, "{found} {levels}");
 }
 
 /// What a toplevel calls stops in that, and the toplevel is no function. Twenty frames and the

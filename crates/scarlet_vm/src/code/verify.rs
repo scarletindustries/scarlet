@@ -36,8 +36,8 @@ use super::ins::{Calls, EntryPc, Ins, Label, Makes, Pc, Reg, Role, Slot, VReg};
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
 use super::slots::{Holds, Lending, Slots, Unspilled};
-use super::{Code, Entry, Made};
-use crate::frame::{self, CLOSURE, LINK};
+use super::{Code, Entry, Made, Room};
+use crate::frame::{self, CLOSURE, FIRST, LINK};
 use crate::stop::{Broken, Stop};
 
 /// A loaded program whose instructions balance. Only [`check`] makes one, and nothing else runs.
@@ -156,7 +156,7 @@ pub(crate) enum Wrong {
     /// It takes back other values than its callee gives, or gives back other values than its
     /// function does: one, or the parts of a tuple and as many.
     Results,
-    /// It has a frame's size that is not its own.
+    /// It keeps less of the frame than it may, or more than there is.
     Frame,
     /// It goes on where there is no instruction of the function.
     Target,
@@ -804,9 +804,14 @@ impl Function<'_> {
 
     /// Whether the size that `ins` has of the frame is its size.
     fn frame(&self, at: usize, ins: &Ins<Reg>) -> Result<(), Found> {
-        let own = self.made.entry.own;
-        let is = ins.own().is_none_or(|of| of == own);
-        match is {
+        let all = self.made.entry.own;
+        let least = if ins.keeps_less() {
+            usize::from(FIRST.0)
+        } else {
+            all.len()
+        };
+        let is = |of: Room| (least..=all.len()).contains(&of.len());
+        match ins.own().is_none_or(is) {
             true => Ok(()),
             false => Err((at, Wrong::Frame)),
         }
@@ -823,15 +828,18 @@ impl Function<'_> {
         maps: Option<&mut BTreeMap<u32, Map>>,
     ) -> Result<(), Found> {
         if ins.calls() {
-            // A callee's frame starts where this one ends.
-            let own = RegSet::first(self.made.entry.own.len());
-            let mut past = state.full.with(&state.left).with(&state.torn);
-            past.remove_all(&own);
+            // A callee's frame starts behind what the call keeps of this one, so what is up there
+            // is the callee's to write.
+            let all = self.made.entry.own;
+            let own = RegSet::first(ins.own().unwrap_or(all).len());
+            let past = state.full.without(&RegSet::first(all.len()));
+            let mut past = past.with(&state.held().with(&state.torn).without(&own));
             if let Some(r) = past.take_highest() {
                 return Err((at, Wrong::NoPlace(r)));
             }
-            // What is up there is the callee's to write.
             state.clear.keep(&own);
+            let past = state.full.without(&own);
+            past.highest_first().for_each(|r| state.stale(r));
         }
         if ins.calls()
             && let (Some(maps), Some(pc)) = (maps, self.laid.real(at))

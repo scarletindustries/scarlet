@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use scarlet_vm::Listing;
 
 use crate::core_ir::{
-    Borrows, CloneOf, CoreExpr, Counted, FuncIdx, LoweredFn, Program, Simplified,
+    Borrows, CloneOf, CoreExpr, Counted, FuncIdx, LoweredFn, Origin, Program, Simplified,
 };
 use crate::module::ModuleKey;
 
@@ -80,10 +80,17 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
         };
         if keep {
             let _ = writeln!(out, "\n; fn#{i}");
-            if let Some(CloneOf { of, with, .. }) = &f.clone_of {
-                let with: Vec<String> = with.iter().filter_map(|f| name(*f)).collect();
-                let of = name(*of).unwrap_or_default();
-                let _ = writeln!(out, "; a clone of {of} with {}", with.join(", "));
+            match &f.origin {
+                Origin::Source => {}
+                Origin::Clone(CloneOf { of, with, .. }) => {
+                    let with: Vec<String> = with.iter().filter_map(|f| name(*f)).collect();
+                    let of = name(*of).unwrap_or_default();
+                    let _ = writeln!(out, "; a clone of {of} with {}", with.join(", "));
+                }
+                Origin::Rest(of) => {
+                    let of = name(*of).unwrap_or_default();
+                    let _ = writeln!(out, "; a rest of {of}");
+                }
             }
             if let Some(Borrows { of, lent }) = f.borrows {
                 let params = f.core.params.iter().enumerate();

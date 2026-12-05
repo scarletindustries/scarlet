@@ -1,7 +1,7 @@
 //! The stack of registers, and the frame on it that is running.
 //!
-//! Every frame's registers are on one stack. A frame starts where its
-//! caller's ends, and while it runs the interpreter holds the 256 registers
+//! Every frame's registers are on one stack. A frame starts behind what its
+//! caller still needs (`code::kept`), and while it runs the interpreter holds the 256 registers
 //! from its start as one array ([`Window`]). A register is named by a byte, so
 //! every register an instruction can name is in the window, and the types say
 //! so: reaching one tests nothing.

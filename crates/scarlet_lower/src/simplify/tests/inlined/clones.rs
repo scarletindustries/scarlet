@@ -1564,6 +1564,24 @@ impl Passes for Full<'_> {
         Ok(())
     }
 
+    fn split(&mut self, _: FuncIdx, _: &Lowered, _: usize) -> Result<Option<Split>, Infallible> {
+        Ok(None)
+    }
+
+    fn ends_quietly(&mut self, _: RTy) -> Result<bool, Infallible> {
+        Ok(true)
+    }
+
+    fn finish_rest(
+        &mut self,
+        _: FuncIdx,
+        _: FuncIdx,
+        _: Lowered,
+        _: Done,
+    ) -> Result<(), Infallible> {
+        panic!("nothing is split")
+    }
+
     fn finish_clone(
         &mut self,
         _: FuncIdx,

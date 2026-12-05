@@ -1692,7 +1692,8 @@ fn what_is_live_around_a_join_is_found_either_way() {
         }
         let types = types_of(f);
         let shapes = shapes();
-        let lending = &mut Lending::new(p, std::iter::empty()).expect("there is room for none");
+        let lending = &mut Lending::new(p, std::iter::empty(), &Default::default())
+            .expect("there is room for none");
         let this = None;
         let mut cx = Counter {
             pool: p,

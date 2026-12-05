@@ -34,7 +34,11 @@ fn body(lines: Vec<Atom>, end: CoreExpr) -> Outline {
 }
 
 fn naming(times: u32, halves: u32) -> Naming {
-    Naming { times, halves }
+    Naming {
+        times,
+        halves,
+        made: false,
+    }
 }
 
 #[test]
@@ -82,7 +86,13 @@ fn a_body_names_what_it_calls_and_makes() {
     );
     let want = [
         (FuncIdx(7), naming(2, 1)),
-        (FuncIdx(8), naming(2, 0)),
+        (
+            FuncIdx(8),
+            Naming {
+                made: true,
+                ..naming(2, 0)
+            },
+        ),
         (FuncIdx(9), naming(1, 1)),
     ];
     assert_eq!(got.names, want.into());
@@ -224,6 +234,54 @@ fn a_cycle_is_what_leads_back() {
     // By its name too.
     fns[5] = calls(&[5], None);
     assert_eq!(cycles(&graph(&fns, &[0])), [1, 2, 3, 5]);
+}
+
+/// Of functions that call each other some stay calls, and without those the others are in no cycle.
+/// Each of these comes behind what it calls.
+#[test]
+fn a_ring_is_opened_by_those_that_stay() {
+    let rings = |fns: &[Outline]| {
+        let g = graph(fns, &[0]);
+        let of = (0..u32::try_from(fns.len()).unwrap()).map(|i| g.place(FuncIdx(i)).ring);
+        let of: Vec<Option<(u32, bool)>> = of.map(|r| r.map(|r| (r.of.0, r.stays))).collect();
+        (of, order(&g))
+    };
+    // 1 and 2 call each other, and 1 is called from outside.
+    let two = [calls(&[1], None), calls(&[2], None), calls(&[1], None)];
+    let (of, at) = rings(&two);
+    assert_eq!(of, [None, Some((1, true)), Some((1, false))]);
+    assert_eq!(at, [2, 1, 0]);
+    // One that calls itself stays, and that is enough.
+    let itself = [calls(&[1], None), calls(&[2], None), calls(&[1, 2], None)];
+    let (of, at) = rings(&itself);
+    assert_eq!(of, [None, Some((1, false)), Some((1, true))]);
+    assert_eq!(at, [1, 2, 0]);
+    // 1, 2 and 3 lead round, and 3 and 2 call each other too.
+    let three = [
+        calls(&[1], None),
+        calls(&[2], None),
+        calls(&[3], None),
+        calls(&[1, 2], None),
+    ];
+    let (of, _) = rings(&three);
+    let stays = |i: usize| of[i].expect("it is in one").1;
+    assert!(stays(1) && stays(2) && !stays(3));
+    // A lambda that calls what it is made in, or one that is too long.
+    let lambda = [
+        calls(&[1], None),
+        body(vec![closure(2)], ret(1)),
+        calls(&[1], None),
+    ];
+    assert_eq!(rings(&lambda).0, [None; 3]);
+    for (n, is) in [(16u32, true), (17, false)] {
+        let next = |i| if i == n { 1 } else { i + 1 };
+        let all = (1..=n).map(|i| calls(&[next(i)], None));
+        let all: Vec<Outline> = std::iter::once(calls(&[1], None)).chain(all).collect();
+        assert_eq!(rings(&all).0[1].is_some(), is, "{n}");
+    }
+    // One alone is in none.
+    let alone = [calls(&[1], None), calls(&[1], None)];
+    assert_eq!(rings(&alone).0, [None; 2]);
 }
 
 /// What names what may be as long as a program, and takes no more stack for it.

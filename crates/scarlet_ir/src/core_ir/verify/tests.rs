@@ -1,6 +1,6 @@
 use super::*;
 use crate::core_ir::{
-    Abi, CaptureIdx, ConstId, FloatKey, Intrinsic, Simplified, TypeNames, VariantNames,
+    Abi, CaptureIdx, ConstId, FloatKey, Intrinsic, Origin, Simplified, TypeNames, VariantNames,
 };
 use crate::rty::{PrimIds, ResolvedPool};
 
@@ -47,7 +47,8 @@ fn program(params: &[RTy], body: Expr) -> Program {
         },
         simplified: Simplified::default(),
         holds: BTreeSet::new(),
-        clone_of: None,
+        origin: Origin::Source,
+        within: Default::default(),
         borrows: None,
     };
     let variant = |n: usize| VariantNames {

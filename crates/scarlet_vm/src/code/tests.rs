@@ -1,5 +1,5 @@
 use super::ins::{Label, MaybeDst, MaybeHit, VReg};
-use super::translate::{Draft, Ints, Step, TailTo};
+use super::translate::{Draft, Step, TailTo};
 use super::*;
 use crate::array::End;
 use crate::frozen::Lit;
@@ -129,8 +129,7 @@ pub(super) fn spilled(
     let mut tables = Tables::default();
     let mut fitted = |f: &LoweredFn, this| {
         let narrow = Some(Narrow { room, piece });
-        let ints = Ints::of(f);
-        let body = fit_core(source, &f.core, this, ints, f.lent(), narrow, &mut tables);
+        let body = fit_core(source, &f.core, this, f.lent(), narrow, &mut tables);
         let name = format!("{}.{}", f.module, f.name);
         let (params, results) = (f.core.params.len(), f.core.results.count());
         match body {
@@ -161,6 +160,7 @@ pub(super) fn spilled(
         toplevels: placed.toplevels,
         main: program.main,
         globals: program.globals,
+        within: Default::default(),
         types: program.types.clone(),
         ctors: source.ctors.clone(),
         names,
@@ -182,8 +182,7 @@ pub(super) fn translate<'c, 'p>(
     this: Option<FuncIdx>,
     tables: &'c mut Tables<'p>,
 ) -> Result<Draft, Unfit> {
-    let (ints, cells) = (Ints::Stay, Cells::Whole);
-    translate::translate(source, core, this, ints, Lent::NONE, cells, tables)
+    translate::translate(source, core, this, Lent::NONE, Cells::Whole, tables)
 }
 
 /// Each of `regs`, shared.
@@ -504,7 +503,7 @@ pub(super) mod of {
             to: super::super::ins::Callee(FuncIdx(0)),
             dst: Dst(VReg(dst)),
             args,
-            own: OwnRoom,
+            own: OwnRoom::ALL,
         }
     }
 }
@@ -897,8 +896,8 @@ fn a_function_is_tried_with_fewer_values_in_registers() {
             let f = program.fns.get(wide).expect("it is there");
             let mut tables = Tables::default();
             let narrow = Some(Narrow { room, piece: PIECE });
-            let (ints, lent) = (Ints::of(f), f.lent());
-            let body = fit_core(source, &f.core, Some(wide), ints, lent, narrow, &mut tables);
+            let lent = f.lent();
+            let body = fit_core(source, &f.core, Some(wide), lent, narrow, &mut tables);
             body.map(|body| crate::frame::slots(body.own))
         };
         let many = Err(Unfit::TooMany(Limit::Values));

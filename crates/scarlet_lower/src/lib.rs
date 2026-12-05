@@ -4,6 +4,7 @@
 //! turns each module's typed tree into typed IR, `lower` turns typed IR into
 //! Core IR, with what `matching` makes of each `match`, `immediates` turns `Bool`
 //! and `Nil` constructors into plain values, `simplify` takes out what need not be done,
+//! `split` takes a recursion's tests apart from the rest of it,
 //! `tail_args` puts the arguments of tail calls in order, `unbox` has a function that builds a tuple
 //! give back its parts by themselves, and `rc` states every count.
 //!
@@ -36,12 +37,14 @@ pub mod immediates;
 mod inline;
 pub(crate) mod lower;
 mod matching;
+mod nodes;
 pub mod program;
 mod quiet;
 pub(crate) mod rc;
 mod simplify;
 mod specialise;
 mod spine;
+mod split;
 mod tail_args;
 mod translate;
 pub mod typed_ir;

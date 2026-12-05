@@ -10,7 +10,7 @@ use std::cell::Cell as Switch;
 use std::collections::{BTreeMap, BTreeSet};
 
 use scarlet_ir::core_ir::{
-    Atom, Callee, CoreBind, CoreExpr, CoreFn, Counted, LocalId, LoweredFn, PrimOp, ProbeOp,
+    Atom, Callee, CoreBind, CoreExpr, CoreFn, Counted, LocalId, LoweredFn, Origin, PrimOp, ProbeOp,
     Program, Simplified, Takes, Use,
 };
 use scarlet_ir::rty::{RTy, Repr};
@@ -816,7 +816,8 @@ fn named(name: String, core: CoreFn<Counted>) -> LoweredFn {
         core,
         simplified: Simplified::default(),
         holds: BTreeSet::new(),
-        clone_of: None,
+        origin: Origin::Source,
+        within: Default::default(),
         borrows: None,
     }
 }

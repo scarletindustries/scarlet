@@ -195,6 +195,30 @@ The stretch of the spine that a sum is in is part of its key (`Key::Int` in `sim
 
 **It did not pay if** tak gains less than 15%, or peak memory rises on a deep recursion.
 
+**What happened, the first commit.** It is built, and the geomean moved by a factor of 0.961 on top of step 7, where 0.969 was expected: tak gains 32%, fib 25%, binary_trees 12%, cfold 3.6%, towers 2.6%, deriv 2.2%, queens 1.6% and rbtree 0.3%. No row loses more than the 0.1% that compiling it costs more. Written by hand on the same tree, fib gained 20%, tak 32%, binary_trees 12%, deriv and towers 2.4% and cfold 0.5%. `scarlet_lower/src/split.rs` takes a function apart and `docs/core-ir-spec.md`, "Splits", says what goes where.
+
+Over the programs of the tests and the examples, 58 of which run to their end and print the same, it and step 7 are 0.983 together and 0.999 in the geomean: bench_heavy gains 15%, and a program that does little but start pays up to 1.8% for compiling. A file of 1,500 functions like `fib` takes 1.64 times the machine instructions to compile and is 1.27 times the code, 400 that switch on seven constructors 1.62 and 1.37 times. cfold compiles 16% dearer, deriv 6%, and the others of the board 0% to 2%.
+
+Where it went another way:
+
+- **The head is put in the function's own rests and nowhere else.** Put at every call it was no faster, and deriv, whose caller lends the tree that it walks, was 3% dearer, because a caller that holds a value reads its parts with references of their own. A caller outside runs one `Enter` more.
+- **A call keeps only what is needed behind it.** A head puts its short way in the frame of the rest, and that frame had to be a register wider for it. The size of a frame was the most that its function ever uses. Now each call says how much of the frame it keeps (`scarlet_vm/src/code/kept.rs`), and 92% of the calls in the repository keep less than all of it. A recursion that held 45 MB at a million levels holds 21 to 45, and none that was tried holds more, but for the sixteenth by which the stack grows.
+- **An arm that only jumps is where a comparison of Ints jumps to.** The short way of `fib` was a jump over a jump. That is 5% of fib.
+- **A trace is as it was, and so is `internal::stack_depth`.** What the head makes in the frame of a rest is noted with the function whose frame it would have been (`LoweredFn::within`).
+- **Where more than two arms of a switch call the function, one rest has them all** and asks again. One rest for each is 2.3% better for deriv, and 5 times the compile time for a function of seven constructors.
+- **A function that gives a tuple is not split.** It may have a worker, and what a head gives is no tuple that it builds, so the worker would be lost and a cell made for each call.
+- **A function that takes and calls a lambda is not split, and neither are its clones.** Nothing on the board asked for it.
+- **A function that holds a value whose end can be seen is not split**, and is put in no other of its ring. Two reviews found programs that printed something else: an argument that nothing reads ends before the next one is worked out when the body is there and not called, so a listener was closed and its port was free again. No row moved for leaving these out.
+
+**What happened, the second commit.** It is built, and the geomean moved by a factor of 0.989 more, where 0.996 was expected: storage gains 14%, list 5.2% and permute 4.4%, and no other row moves. Written by hand they gained 13%, 5.2% and 4.8%.
+
+- **A test may be a call**, when it does not call the function that is split. That is list. A short way may have 12 nodes where it had 8, for permute.
+- **Functions that call each other are put in each other** (`Ring` in `callgraph.rs`). Those that call themselves stay calls, and so does one of each cycle that is left. Storage's `build` is in its `children`, and the record that the one gives and the other takes apart is never made. Permute's head is in its `swaps`. Two functions that call each other at each level take half the stack.
+- **Only where the caller goes on.** A call that is last is a jump, and the frame is that of what it calls, as a trace says.
+- **Not where one of them is a value in another**, because nothing follows what is done with that.
+
+A file of nothing but 400 rings of three functions takes twice the machine instructions to compile and is 1.9 times the code.
+
 ### Step 9. Inline a small recursive function into itself once
 
 **Build.** With step 8's loop breaker, let a rest of up to about 60 nodes be copied into itself one level. The level is part of the inliner's key, so it ends. Try several size limits.
@@ -206,6 +230,15 @@ The stretch of the spine that a sum is in is part of its key (`Key::Int` in `sim
 **Risk.** Frames are wider, though there are half as many.
 
 **It did not pay if** compile time rises by more than the rows gain, or the peak stack grows.
+
+**What happened.** It is built, and the geomean moved by a factor of 0.975 more, where 0.986 was expected: fib gains 17%, tak 14%, binary_trees 13%, cfold 9%, and list and towers 1%. No row loses. The three steps together are 0.925 (`benches/run.py`): tak runs 41% fewer machine instructions than before step 7, fib 37%, binary_trees 24%, storage 14%, cfold 12%, list 6%, permute and spectral_norm 5%, towers 3%, and deriv and queens 2%. These count compiling the program.
+
+- **What counts is how much the rest grows by**: its nodes for each call that it makes of itself, up to 120. A limit on its size alone made deriv 5% dearer and permute 1%. With 90 list and cfold gain less, and with 60 tak gains nothing.
+- **Compiling costs more where there is a recursion to put in itself.** Machine instructions of `scarlet dis --instrs`, against before step 7: cfold 1.44 times (1.16 at step 8), deriv 1.06, `examples/interpreter.sca` 1.03, the other rows of the board and the examples that were looked at no more than 1.01. A file of nothing but 1,500 functions like `fib` is 2.8 times (1.64 at step 8) with 2.4 times the code, and 400 rings of three functions 3 times. Each function costs no more than that however many there are. Of 58 programs of the tests and the examples that run to their end the geomean is 0.997 and the total is 0.973. The worst is `joins.sca`, at 1.033, which does little but start.
+- **The stack takes no more at any level.** At a million levels nine of ten recursions that were tried hold as much as before or less, down to a third. The tenth is one that is not split, and it holds 3% more at that length and 1% less at others, because the stack grows by a sixteenth at a time.
+- **An Int that ends where no instruction can say so gets a `Drop`.** It used to stay in its register until something else was written there. Two levels in one frame, and a sum that is worked out once and passed twice, each left a big Int in every frame of a deep recursion that had held none. So the loader does not do that any more, for any function, and `Ints` and `CloneOf::deep` are gone. No row moved by more than 0.1% for it, but for permute, which gains 0.4%. The programs of the tests and the examples run as many machine instructions as before it (1.0002), and small generated programs that do little but work out Ints run about 1.5% more VM instructions.
+
+**What the steps behind this one should know.** A recursion that is worth anything is now in functions of its own (`Origin::Rest`), and a call in one keeps fewer registers than its function has. `LoweredFn::within` has to be carried over by whatever makes new locals of old lines, or a trace loses a level. Compiling is what these steps cost, and `fz/ints107.py` in the scratch folder finds a frame that holds an Int for too long.
 
 ### Step 10. Write to an array in place through a function that makes no calls
 

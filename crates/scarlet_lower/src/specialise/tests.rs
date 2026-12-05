@@ -168,6 +168,7 @@ fn each_way_has_to_call_the_lambda_often_enough() {
             locals: TiVec::new(),
             joins: 0,
             walked_back: false,
+            within: Default::default(),
         };
         let turns = Turns {
             params: vec![],

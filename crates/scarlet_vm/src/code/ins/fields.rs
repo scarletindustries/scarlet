@@ -104,13 +104,19 @@ impl EntryPc {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OwnEntry;
 
-/// How many registers this function has, before that is known.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct OwnRoom;
+/// How many registers of this function's frame are its own while the instruction runs, before it
+/// is known how many it has. It is all of them where it does not say ([`super::super::kept`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnRoom(pub(crate) Option<Room>);
 
-/// The value that a call makes, before it has a register.
+impl OwnRoom {
+    pub(crate) const ALL: OwnRoom = OwnRoom(None);
+}
+
+/// The value that a call makes, before it has a register, and how much of the frame the call
+/// keeps.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct OwnBack(pub(crate) VReg);
+pub(crate) struct OwnBack(pub(crate) VReg, pub(crate) OwnRoom);
 
 /// How many registers a frame has, the two that are for its link and its
 /// closure among them.
@@ -317,9 +323,9 @@ pub(crate) trait Places<T: Names> {
     fn entry(&self, f: Callee) -> Result<T::Entry, Unplaced>;
     /// Where a function's call to itself goes.
     fn own_entry(&self) -> T::OwnEntry;
-    fn own(&self) -> T::Own;
-    /// Where the result of a call goes, for one that has it in `dst`.
-    fn back(&self, dst: T) -> T::Back;
+    fn own(&self, of: OwnRoom) -> T::Own;
+    /// Where the result of a call goes, for one that has it in `dst` and keeps `of` the frame.
+    fn back(&self, dst: T, of: OwnRoom) -> T::Back;
     fn ret(&self, gives: RetGives) -> T::Gone;
     /// Where the function's own list `i` is among the program's.
     fn reg_list(&self, i: u32) -> Result<u32, Unplaced>;
@@ -389,14 +395,14 @@ impl<T: Names> Place<T> for OwnEntry {
 impl<T: Names> Place<T> for OwnRoom {
     type Placed = T::Own;
     fn place(self, at: &impl Places<T>) -> Result<T::Own, Unplaced> {
-        Ok(at.own())
+        Ok(at.own(self))
     }
 }
 
 impl<T: Names> Place<T> for OwnBack {
     type Placed = T::Back;
     fn place(self, at: &impl Places<T>) -> Result<T::Back, Unplaced> {
-        at.reg(self.0).map(|dst| at.back(dst))
+        at.reg(self.0).map(|dst| at.back(dst, self.1))
     }
 }
 

@@ -10,6 +10,7 @@ use scarlet_types::name::{ModuleKey, ValueName};
 use super::*;
 use crate::inline::{Cloned, Code, Parts, Passes, each};
 use crate::program::{Typed, typed};
+use crate::split::{Split, split};
 use crate::testkit::programs::{Defs, files};
 use crate::typed_ir::TypedFn;
 
@@ -27,6 +28,7 @@ struct Checked<'t, 'a> {
     put: &'t mut usize,
     done: &'t mut Simplified,
     copies: &'t mut usize,
+    rests: &'t mut usize,
 }
 
 impl Checked<'_, '_> {
@@ -132,6 +134,30 @@ impl Passes for Checked<'_, '_> {
         Ok(())
     }
 
+    fn split(
+        &mut self,
+        f: FuncIdx,
+        simple: &Lowered,
+        first: usize,
+    ) -> Result<Option<Split>, Self::Error> {
+        Ok(split(self.typed.pool(), simple, f, first).expect("it is well made"))
+    }
+
+    fn ends_quietly(&mut self, _: RTy) -> Result<bool, Self::Error> {
+        Ok(true)
+    }
+
+    fn finish_rest(
+        &mut self,
+        _: FuncIdx,
+        _: FuncIdx,
+        _: Lowered,
+        _: Done,
+    ) -> Result<(), Self::Error> {
+        *self.rests += 1;
+        Ok(())
+    }
+
     fn finish_clone(
         &mut self,
         _: FuncIdx,
@@ -151,7 +177,7 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
     let mut seen = BTreeSet::new();
     let (mut functions, mut changed, mut put) = (0, 0, 0);
     let mut done = Simplified::default();
-    let mut copies = 0;
+    let (mut copies, mut rests) = (0, 0);
     for file in files() {
         let src = std::fs::read_to_string(&file).expect("a file");
         let Compiled::Runnable { analysis, .. } = compile_text(&src, None) else {
@@ -188,11 +214,12 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
             put: &mut put,
             done: &mut done,
             copies: &mut copies,
+            rests: &mut rests,
         };
         let Ok(()) = each(parts, tops, &mut checked);
     }
-    let found = format!("{functions} {changed} {put} {copies}");
-    let many = functions > 1000 && changed > 400 && put > 300 && copies > 50;
+    let found = format!("{functions} {changed} {put} {copies} {rests}");
+    let many = functions > 1000 && changed > 400 && put > 300 && copies > 50 && rests > 40;
     assert!(many, "{found}");
     let text = done.to_string();
     for rule in [
@@ -217,6 +244,10 @@ fn every_function_in_the_repository_is_right_after_each_walk() {
         "inlined handed a lambda",
         "inlined lambda",
         "inlined lambda made once",
+        "inlined tests",
+        "inlined in a ring",
+        "inlined itself",
+        "sum",
         "called by name",
         "called a clone",
     ] {

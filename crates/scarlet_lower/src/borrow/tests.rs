@@ -17,7 +17,7 @@ fn pool() -> (ResolvedPool, RTy, RTy, RTy) {
 }
 
 fn lending(pool: &ResolvedPool, fns: &[CoreFn]) -> Lending {
-    Lending::new(pool, fns.iter().map(Ok)).unwrap()
+    Lending::new(pool, fns.iter().map(Ok), &Default::default()).unwrap()
 }
 
 fn of(params: &[usize]) -> Lent {
@@ -406,7 +406,7 @@ fn a_function_that_is_not_there_is_an_error() {
     let (p, _, _, _) = pool();
     let why = LinkError::Internal(InternalLinkError::NoBody(FuncIdx(0)));
     let none = std::iter::once(Err(why.clone()));
-    assert_eq!(Lending::new(&p, none).err(), Some(why));
+    assert_eq!(Lending::new(&p, none, &Default::default()).err(), Some(why));
 }
 
 /// A version is made of a function that calls itself, and of one that such a function calls, when

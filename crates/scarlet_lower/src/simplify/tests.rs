@@ -298,6 +298,7 @@ fn lowered(core: CoreFn) -> Lowered {
         locals: types.into_iter().collect(),
         joins,
         walked_back: false,
+        within: Default::default(),
     }
 }
 

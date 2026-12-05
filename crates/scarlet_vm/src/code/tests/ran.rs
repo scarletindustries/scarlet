@@ -344,7 +344,9 @@ pub(in super::super) fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result
             if let Some(r) = f.cells().find(|r| ins.leaves_frame() && !takes.contains(r)) {
                 return Err(format!("{here}: r{r} is left with a cell"));
             }
-            f.left(here)?;
+            if ins.leaves_frame() {
+                f.left(here)?;
+            }
             trace.push(('r', by));
             return Ok(trace);
         }

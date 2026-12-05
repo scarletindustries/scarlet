@@ -51,6 +51,12 @@ pub enum Rule {
     Lambda,
     /// So did the one call of a lambda that is made in one place.
     OnceLambda,
+    /// A call of a function that calls itself became that function's tests.
+    Tests,
+    /// A call between functions that call each other became the body of the one called.
+    Ring,
+    /// A call that a function makes of itself became its body, one level deep.
+    Itself,
     /// A call of a function that is made a value here became one by its name.
     ByName,
     /// A call that passes a lambda that is made here became one of a copy of the function,
@@ -83,6 +89,9 @@ impl Rule {
             Rule::Handed => "inlined handed a lambda",
             Rule::Lambda => "inlined lambda",
             Rule::OnceLambda => "inlined lambda made once",
+            Rule::Tests => "inlined tests",
+            Rule::Ring => "inlined in a ring",
+            Rule::Itself => "inlined itself",
             Rule::ByName => "called by name",
             Rule::Clone => "called a clone",
         }

@@ -34,7 +34,8 @@ pub(crate) fn count_of(
     f: CoreFn,
 ) -> Result<CoreFn<Counted>, InternalLinkError> {
     let none = std::iter::empty();
-    let lending = &mut Lending::new(types.pool, none).expect("there is room for none");
+    let lending =
+        &mut Lending::new(types.pool, none, &Default::default()).expect("there is room for none");
     let calls = Calls {
         lending,
         this: None,

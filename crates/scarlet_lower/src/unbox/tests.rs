@@ -199,7 +199,9 @@ fn a_function_that_builds_its_tuple_and_calls_itself_behind_a_call_has_a_worker(
         [(FuncIdx(0), FuncIdx(10))]
     );
     let mut locals = locals_of(&f);
-    let worker = plan.worker(&t.pool, FuncIdx(0), &f, &mut locals).unwrap();
+    let worker = plan
+        .worker(&t.pool, FuncIdx(0), &f, &mut locals, &mut Within::new())
+        .unwrap();
     assert_eq!(worker.results, Results::Parts(vec![t.cell, t.int]));
     assert_eq!(builds(&worker.body), 0, "{}", worker.body);
     let all = nodes(&worker.body);
@@ -253,8 +255,14 @@ fn the_function_keeps_its_own_body() {
     assert_eq!(plan.workers().count(), 1);
     let mut body = f.body.clone();
     let mut locals = locals_of(&f);
-    plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(0)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut body,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(0)),
+    )
+    .unwrap();
     assert_eq!(body.to_string(), f.body.to_string());
 }
 
@@ -282,13 +290,21 @@ fn its_own_call_that_takes_the_tuple_apart_goes_to_the_worker() {
     );
     let mut own = f.body.clone();
     let mut locals = locals_of(&f);
-    plan.calls(&t.pool, &mut own, &mut locals, In::Own(FuncIdx(0)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut own,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(0)),
+    )
+    .unwrap();
     let text = own.to_string();
     assert!(text.contains("= call fn#10(%0, %1)"), "{text}");
     assert_eq!(builds(&own), 2, "{text}");
     let mut locals = locals_of(&f);
-    let worker = plan.worker(&t.pool, FuncIdx(0), &f, &mut locals).unwrap();
+    let worker = plan
+        .worker(&t.pool, FuncIdx(0), &f, &mut locals, &mut Within::new())
+        .unwrap();
     let text = worker.body.to_string();
     assert!(text.contains("= call self(%0, %1)"), "{text}");
     assert_eq!(builds(&worker.body), 0, "{text}");
@@ -302,7 +318,7 @@ fn a_call_whose_fields_are_read_builds_no_tuple() {
     let mut body = h.body.clone();
     let mut locals = locals_of(&h);
     let built = plan
-        .calls(&t.pool, &mut body, &mut locals, In::Top)
+        .calls(&t.pool, &mut body, &mut locals, &mut Within::new(), In::Top)
         .unwrap();
     assert_eq!(builds(&body), 0, "{body}");
     assert_eq!(
@@ -310,6 +326,27 @@ fn a_call_whose_fields_are_read_builds_no_tuple() {
         "let (%5:2, %6:0) = call fn#10(%0, %1)\nret %6\n"
     );
     assert_eq!(built.len(), 1);
+}
+
+/// The frames that a call still counts for are counted for the parts too.
+#[test]
+fn what_a_call_is_within_goes_with_its_parts() {
+    let t = types();
+    let (f, h) = (pull(&t), reader(&t, 0));
+    let plan = plan(&t, &[(0, &f), (1, &h)], &[]);
+    let mut body = h.body.clone();
+    let mut locals = locals_of(&h);
+    let CoreExpr::Let { bind: tuple, .. } = &h.body else {
+        panic!("it starts with the call: {}", h.body);
+    };
+    let of = vec![FuncIdx(7), FuncIdx(8)];
+    let mut is_in = Within::from([(tuple.id, of.clone())]);
+    plan.calls(&t.pool, &mut body, &mut locals, &mut is_in, In::Top)
+        .unwrap();
+    let CoreExpr::LetParts { binds, .. } = &body else {
+        panic!("{body}");
+    };
+    assert!(binds.len() == 2 && binds.iter().all(|b| is_in.get(&b.id) == Some(&of)));
 }
 
 /// A caller that keeps the tuple whole would build it again of the parts, so it calls the
@@ -333,8 +370,14 @@ fn a_call_that_keeps_the_tuple_whole_calls_the_function() {
     for (at, g) in [(1, &h), (2, &k)] {
         let mut body = g.body.clone();
         let mut locals = locals_of(g);
-        plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(at)))
-            .unwrap();
+        plan.calls(
+            &t.pool,
+            &mut body,
+            &mut locals,
+            &mut Within::new(),
+            In::Own(FuncIdx(at)),
+        )
+        .unwrap();
         assert_eq!(body.to_string(), g.body.to_string());
     }
 }
@@ -361,8 +404,14 @@ fn a_tail_call_from_a_function_with_no_worker_goes_to_the_function() {
     );
     let mut body = g.body.clone();
     let mut locals = locals_of(&g);
-    plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(1)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut body,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(1)),
+    )
+    .unwrap();
     assert_eq!(body.to_string(), g.body.to_string());
     assert!(body.to_string().contains("tail call fn#0(%0, %1)"));
 }
@@ -417,13 +466,19 @@ fn a_loop_through_a_function_with_no_worker_stays_on_the_own_bodies() {
     for (at, h) in [(0, &f), (1, &g)] {
         let mut body = h.body.clone();
         let mut locals = locals_of(h);
-        plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(at)))
-            .unwrap();
+        plan.calls(
+            &t.pool,
+            &mut body,
+            &mut locals,
+            &mut Within::new(),
+            In::Own(FuncIdx(at)),
+        )
+        .unwrap();
         assert_eq!(body.to_string(), h.body.to_string());
     }
     let mut body = top.body.clone();
     let mut locals = locals_of(&top);
-    plan.calls(&t.pool, &mut body, &mut locals, In::Top)
+    plan.calls(&t.pool, &mut body, &mut locals, &mut Within::new(), In::Top)
         .unwrap();
     assert!(body.to_string().contains("= call fn#10("), "{body}");
 }
@@ -445,7 +500,9 @@ fn a_worker_goes_on_as_the_worker_of_what_it_tail_calls() {
         [(FuncIdx(0), FuncIdx(10)), (FuncIdx(1), FuncIdx(11))]
     );
     let mut locals = locals_of(&g);
-    let worker = plan.worker(&t.pool, FuncIdx(1), &g, &mut locals).unwrap();
+    let worker = plan
+        .worker(&t.pool, FuncIdx(1), &g, &mut locals, &mut Within::new())
+        .unwrap();
     assert_eq!(worker.body.to_string(), "tail call fn#10(%0, %1)\n");
 }
 
@@ -555,13 +612,25 @@ fn a_caller_that_holds_a_part_as_another_kind_calls_the_function() {
     );
     let mut body = floats.body.clone();
     let mut locals = locals_of(&floats);
-    plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(1)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut body,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(1)),
+    )
+    .unwrap();
     assert_eq!(body.to_string(), floats.body.to_string());
     let mut body = cells.body.clone();
     let mut locals = locals_of(&cells);
-    plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(2)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut body,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(2)),
+    )
+    .unwrap();
     assert!(body.to_string().contains("= call fn#10(%0, %1)"), "{body}");
     assert_eq!(builds(&body), 0, "{body}");
 }
@@ -578,8 +647,14 @@ fn a_function_with_no_worker_calls_itself() {
     assert_eq!(plan.workers().count(), 1);
     let mut body = g.body.clone();
     let mut locals = locals_of(&g);
-    plan.calls(&t.pool, &mut body, &mut locals, In::Own(FuncIdx(1)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut body,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(1)),
+    )
+    .unwrap();
     assert_eq!(body.to_string(), g.body.to_string());
 }
 
@@ -592,7 +667,9 @@ fn a_call_by_its_own_name_is_a_call_of_itself() {
     let f = func(vec![bind(0, t.cell), bind(1, t.int)], body, t.pair);
     let plan = plan(&t, &[(0, &f), (1, &reader(&t, 0))], &[]);
     let mut locals = locals_of(&f);
-    let worker = plan.worker(&t.pool, FuncIdx(0), &f, &mut locals).unwrap();
+    let worker = plan
+        .worker(&t.pool, FuncIdx(0), &f, &mut locals, &mut Within::new())
+        .unwrap();
     let text = worker.body.to_string();
     assert!(text.contains("= call fn#10(%0, %1)"), "{text}");
     assert_eq!(builds(&worker.body), 0, "{text}");
@@ -663,13 +740,21 @@ fn a_worker_that_keeps_its_own_tuple_whole_calls_the_function() {
     let plan = plan(&t, &[(0, &f), (1, &reader(&t, 0))], &[]);
     assert_eq!(plan.workers().count(), 1);
     let mut locals = locals_of(&f);
-    let worker = plan.worker(&t.pool, FuncIdx(0), &f, &mut locals).unwrap();
+    let worker = plan
+        .worker(&t.pool, FuncIdx(0), &f, &mut locals, &mut Within::new())
+        .unwrap();
     let text = worker.body.to_string();
     assert!(text.contains("let %4:4 = call fn#0(%0, %1)"), "{text}");
     assert!(!text.contains("self"), "{text}");
     let mut own = f.body.clone();
     let mut locals = locals_of(&f);
-    plan.calls(&t.pool, &mut own, &mut locals, In::Own(FuncIdx(0)))
-        .unwrap();
+    plan.calls(
+        &t.pool,
+        &mut own,
+        &mut locals,
+        &mut Within::new(),
+        In::Own(FuncIdx(0)),
+    )
+    .unwrap();
     assert_eq!(own.to_string(), f.body.to_string());
 }

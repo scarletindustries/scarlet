@@ -24,7 +24,9 @@ use scarlet_ir::tivec::TiVec;
 
 use super::{
     Atom, Callee, CoreBind, CoreExpr, CoreFn, FuncIdx, Load, LocalId, MAX_PARTS, PrimOp, Results,
+    Within,
 };
+use crate::nodes::{each, each_ref, reads, rename, try_each};
 use crate::program::{InternalLinkError, LinkError, Table};
 use crate::typed_ir::{RTy, ResolvedPool};
 
@@ -359,11 +361,12 @@ impl Plan {
         f: FuncIdx,
         core: &CoreFn,
         locals: &mut TiVec<LocalId, RTy>,
+        is_in: &mut Within,
     ) -> Result<CoreFn, LinkError> {
         let worker = self.workers.get(&f).ok_or(InternalLinkError::NoBody(f))?;
         let mut core = core.clone();
-        let mut built = self.calls(pool, &mut core.body, locals, In::Worker(f))?;
-        each(&mut core.body, &mut |e| {
+        let mut built = self.calls(pool, &mut core.body, locals, is_in, In::Worker(f))?;
+        try_each(&mut core.body, &mut |e| {
             if let CoreExpr::Let {
                 bind,
                 rhs:
@@ -378,7 +381,7 @@ impl Plan {
             }
             Ok(())
         })?;
-        each(&mut core.body, &mut |e| {
+        try_each(&mut core.body, &mut |e| {
             match e {
                 CoreExpr::Ret(x) => {
                     let parts = built.get(x).ok_or(InternalLinkError::NotParts(*x))?;
@@ -405,7 +408,7 @@ impl Plan {
             }
             Ok(())
         })?;
-        drop_unread(&mut core.body, &built.into_keys().collect())?;
+        drop_unread(&mut core.body, &built.into_keys().collect());
         core.results = Results::Parts(worker.shape.parts.clone());
         Ok(core)
     }
@@ -419,11 +422,12 @@ impl Plan {
         pool: &ResolvedPool,
         body: &mut CoreExpr,
         locals: &mut TiVec<LocalId, RTy>,
+        is_in: &mut Within,
         within: In,
     ) -> Result<BTreeMap<LocalId, Vec<LocalId>>, LinkError> {
         let whole = read_whole(body, within);
         let mut built: BTreeMap<LocalId, Vec<LocalId>> = BTreeMap::new();
-        each(body, &mut |e| {
+        try_each(body, &mut |e| {
             let CoreExpr::Let {
                 bind,
                 rhs: Atom::Call { callee, args },
@@ -467,6 +471,9 @@ impl Plan {
                 binds.push(CoreBind::new(id, ty));
             }
             let parts: Vec<LocalId> = binds.iter().map(|b| b.id).collect();
+            if let Some(all) = is_in.get(&tuple.id).cloned() {
+                is_in.extend(parts.iter().map(|part| (*part, all.clone())));
+            }
             built.insert(tuple.id, parts.clone());
             let rest = std::mem::replace(&mut **body, CoreExpr::NoArm);
             let args = std::mem::take(args);
@@ -505,13 +512,11 @@ impl Plan {
                 part_of.insert(bind.id, *part);
                 *e = std::mem::replace(&mut **body, CoreExpr::NoArm);
             }
-            Ok(())
-        })?;
+        });
         each(body, &mut |e| {
             rename(e, &|l| part_of.get(&l).copied().unwrap_or(l));
-            Ok(())
-        })?;
-        drop_unread(body, &built.keys().copied().collect())?;
+        });
+        drop_unread(body, &built.keys().copied().collect());
         Ok(built)
     }
 }
@@ -528,14 +533,13 @@ fn held_parts(
 }
 
 /// Take out the `Let` of each of `tuples` that nothing reads.
-fn drop_unread(body: &mut CoreExpr, tuples: &BTreeSet<LocalId>) -> Result<(), LinkError> {
+fn drop_unread(body: &mut CoreExpr, tuples: &BTreeSet<LocalId>) {
     let mut read: BTreeSet<LocalId> = BTreeSet::new();
-    each(body, &mut |e| {
+    each_ref(body, &mut |e| {
         reads(e, &mut |l| {
             read.insert(l);
         });
-        Ok(())
-    })?;
+    });
     each(body, &mut |e| {
         while let CoreExpr::Let { bind, body, .. } = e
             && tuples.contains(&bind.id)
@@ -543,113 +547,7 @@ fn drop_unread(body: &mut CoreExpr, tuples: &BTreeSet<LocalId>) -> Result<(), Li
         {
             *e = std::mem::replace(&mut **body, CoreExpr::NoArm);
         }
-        Ok(())
-    })
-}
-
-/// Call `f` with each node of `e`, the outer first. What `f` leaves in a node's place is gone
-/// into. The nodes are walked in a loop, so a long spine costs no stack.
-fn each(
-    e: &mut CoreExpr,
-    f: &mut impl FnMut(&mut CoreExpr) -> Result<(), LinkError>,
-) -> Result<(), LinkError> {
-    let mut work = vec![e];
-    while let Some(e) = work.pop() {
-        f(e)?;
-        match e {
-            CoreExpr::Let { body, .. }
-            | CoreExpr::LetParts { body, .. }
-            | CoreExpr::SetGlobal { body, .. } => work.push(body),
-            CoreExpr::Join { cont, body, .. } => work.extend([&mut **cont, &mut **body]),
-            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
-            CoreExpr::Switch { cases, default, .. } => {
-                work.extend(cases.arms_mut());
-                work.extend(default.as_deref_mut());
-            }
-            CoreExpr::If {
-                then: a, els: b, ..
-            }
-            | CoreExpr::Probe {
-                hit: a, miss: b, ..
-            } => work.extend([&mut **a, &mut **b]),
-            CoreExpr::NoArm
-            | CoreExpr::Ret(_)
-            | CoreExpr::RetParts(_)
-            | CoreExpr::TailCall { .. }
-            | CoreExpr::Jump { .. } => {}
-        }
-    }
-    Ok(())
-}
-
-/// [`each`], to look at.
-fn each_ref(e: &CoreExpr, f: &mut impl FnMut(&CoreExpr)) {
-    let mut work = vec![e];
-    while let Some(e) = work.pop() {
-        f(e);
-        match e {
-            CoreExpr::Let { body, .. }
-            | CoreExpr::LetParts { body, .. }
-            | CoreExpr::SetGlobal { body, .. } => work.push(body),
-            CoreExpr::Join { cont, body, .. } => work.extend([&**cont, &**body]),
-            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
-            CoreExpr::Switch { cases, default, .. } => {
-                work.extend(cases.arms());
-                work.extend(default.as_deref());
-            }
-            CoreExpr::If {
-                then: a, els: b, ..
-            }
-            | CoreExpr::Probe {
-                hit: a, miss: b, ..
-            } => work.extend([&**a, &**b]),
-            CoreExpr::NoArm
-            | CoreExpr::Ret(_)
-            | CoreExpr::RetParts(_)
-            | CoreExpr::TailCall { .. }
-            | CoreExpr::Jump { .. } => {}
-        }
-    }
-}
-
-/// Call `f` with each local that the node `e` reads, but for what is behind it.
-fn reads(e: &CoreExpr, f: &mut impl FnMut(LocalId)) {
-    match e {
-        CoreExpr::Let { rhs, .. } => rhs.for_each_operand(f),
-        CoreExpr::LetParts { callee, args, .. } | CoreExpr::TailCall { callee, args } => {
-            callee.local().into_iter().for_each(&mut *f);
-            args.iter().for_each(|l| f(*l));
-        }
-        CoreExpr::SetGlobal { value: x, .. }
-        | CoreExpr::Switch { scrut: x, .. }
-        | CoreExpr::If { cond: x, .. }
-        | CoreExpr::Ret(x) => f(*x),
-        CoreExpr::Probe { args: xs, .. }
-        | CoreExpr::RetParts(xs)
-        | CoreExpr::Jump { args: xs, .. } => xs.iter().for_each(|l| f(*l)),
-        CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
-        CoreExpr::Join { .. } | CoreExpr::NoArm => {}
-    }
-}
-
-/// Put `f` of each local that the node `e` reads in its place, but for what is behind it.
-fn rename(e: &mut CoreExpr, f: &impl Fn(LocalId) -> LocalId) {
-    match e {
-        CoreExpr::Let { rhs, .. } => rhs.rename(f),
-        CoreExpr::LetParts { callee, args, .. } | CoreExpr::TailCall { callee, args } => {
-            *callee = callee.renamed(f);
-            args.iter_mut().for_each(|l| *l = f(*l));
-        }
-        CoreExpr::SetGlobal { value: x, .. }
-        | CoreExpr::Switch { scrut: x, .. }
-        | CoreExpr::If { cond: x, .. }
-        | CoreExpr::Ret(x) => *x = f(*x),
-        CoreExpr::Probe { args: xs, .. }
-        | CoreExpr::RetParts(xs)
-        | CoreExpr::Jump { args: xs, .. } => xs.iter_mut().for_each(|l| *l = f(*l)),
-        CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
-        CoreExpr::Join { .. } | CoreExpr::NoArm => {}
-    }
+    });
 }
 
 #[cfg(test)]

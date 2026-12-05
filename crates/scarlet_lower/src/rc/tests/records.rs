@@ -805,7 +805,8 @@ fn what_is_lent_is_left_whole() {
         ret(5),
     );
     let f = func(vec![bind(0, t), bind(1, t)], body, int);
-    let lending = &mut Lending::new(&p, [&f].map(Ok).into_iter()).expect("they are well made");
+    let lending = &mut Lending::new(&p, [&f].map(Ok).into_iter(), &Default::default())
+        .expect("they are well made");
     let lent = crate::Lent::NONE.with(0);
     let (at, version) = lending.lend(FuncIdx(0), lent);
     assert_eq!((at, version.lent), (FuncIdx(1), lent));

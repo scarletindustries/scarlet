@@ -23,8 +23,8 @@ use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
     Abi, AddressTypes, Borrows, CaptureIdx, CloneOf, Const, ConstId, CoreFn, FuncIdx, GlobalSlot,
-    HttpTypes, IoErrors, JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, ParseReasons, ProbeOp,
-    Program, Radix, Simplified, TlsTypes, TypeNames, VariantNames, VariantRef,
+    HttpTypes, IoErrors, JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, Origin, ParseReasons,
+    ProbeOp, Program, Radix, Simplified, TlsTypes, TypeNames, VariantNames, VariantRef, Within,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
@@ -42,6 +42,7 @@ use crate::matching::Allowance;
 use crate::quiet::Quiet;
 use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::Shape;
+use crate::split::{self, Split};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
 use crate::{immediates, inline, lower, rc, simplify, tail_args, unbox};
 
@@ -858,7 +859,12 @@ impl Typed<'_> {
         lowered: Lowered,
         done: Done,
     ) -> Result<Finished, LinkError> {
-        let Lowered { core, locals, .. } = lowered;
+        let Lowered {
+            core,
+            locals,
+            within,
+            ..
+        } = lowered;
         let Done { rules, has } = done;
         let reached = core.body.always_reached();
         let core = tail_args::schedule(self.pool(), &reached, core)?;
@@ -870,7 +876,8 @@ impl Typed<'_> {
             reached,
             simplified: rules,
             holds: has.holds,
-            clone_of: None,
+            origin: Origin::Source,
+            within,
         })
     }
 
@@ -892,7 +899,8 @@ struct Finished {
     reached: BTreeSet<JoinId>,
     simplified: Simplified,
     holds: BTreeSet<FuncIdx>,
-    clone_of: Option<CloneOf>,
+    origin: Origin,
+    within: Within,
 }
 
 impl Finished {
@@ -907,7 +915,8 @@ impl Finished {
             core,
             simplified: self.simplified,
             holds: self.holds,
-            clone_of: self.clone_of,
+            origin: self.origin,
+            within: self.within,
             borrows,
         })
     }
@@ -922,6 +931,8 @@ struct Middle<'t, 'a> {
     tops: &'t [TypedFn],
     finished: BTreeMap<FuncIdx, Finished>,
     finished_tops: Vec<Finished>,
+    /// What [`Quiet`] says of the types that it was asked of.
+    quiet: BTreeMap<RTy, bool>,
 }
 
 impl<'t> Middle<'t, '_> {
@@ -1029,17 +1040,52 @@ impl Passes for Middle<'_, '_> {
         simple: Lowered,
         done: Done,
     ) -> Result<(), LinkError> {
-        let Cloned { key, deep, .. } = of;
+        let Cloned { key, .. } = of;
         let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
         let name = self.name_of(key.of, &shapes)?;
         let module = &key.module;
         let body = self.typed.finish(name, module, simple, done)?;
-        let clone_of = Some(CloneOf {
+        let origin = Origin::Clone(CloneOf {
             of: key.of,
             with: shapes.into_iter().flat_map(Shape::funcs).collect(),
-            deep: *deep,
         });
-        self.finished.insert(f, Finished { clone_of, ..body });
+        self.finished.insert(f, Finished { origin, ..body });
+        Ok(())
+    }
+
+    fn split(
+        &mut self,
+        f: FuncIdx,
+        simple: &Lowered,
+        first: usize,
+    ) -> Result<Option<Split>, LinkError> {
+        split::split(&self.typed.frozen.pool, simple, f, first)
+    }
+
+    fn ends_quietly(&mut self, ty: RTy) -> Result<bool, LinkError> {
+        if let Some(quiet) = self.quiet.get(&ty) {
+            return Ok(*quiet);
+        }
+        let frozen = &self.typed.frozen;
+        let name = |id| frozen.name(id);
+        let quiet = Quiet::new(&frozen.pool, frozen.defs, &name).is(ty);
+        let quiet = quiet.map_err(InternalLinkError::from)?;
+        self.quiet.insert(ty, quiet);
+        Ok(quiet)
+    }
+
+    fn finish_rest(
+        &mut self,
+        f: FuncIdx,
+        of: FuncIdx,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<(), LinkError> {
+        let Named { name, module, .. } = self.named(of)?;
+        let name = name.clone();
+        let body = self.typed.finish(name, module, simple, done)?;
+        let origin = Origin::Rest(of);
+        self.finished.insert(f, Finished { origin, ..body });
         Ok(())
     }
 }
@@ -1129,6 +1175,7 @@ pub fn build_program(
         tops: &tops,
         finished: BTreeMap::new(),
         finished_tops: Vec::new(),
+        quiet: BTreeMap::new(),
     };
     inline::each(parts, lowered, &mut middle)?;
     let Middle {
@@ -1194,20 +1241,24 @@ fn workers(
     for (f, at) in plan.workers() {
         let own = fns.get(&f).ok_or(InternalLinkError::NoBody(f))?;
         let mut locals = own.locals.clone();
-        let core = plan.worker(pool, f, &own.core, &mut locals)?;
+        let mut within = own.within.clone();
+        let core = plan.worker(pool, f, &own.core, &mut locals, &mut within)?;
         let worker = Finished {
             core,
             locals,
+            within,
             ..own.clone()
         };
         made.push((at, worker));
     }
     for (f, own) in fns.iter_mut() {
         let within = unbox::In::Own(*f);
-        plan.calls(pool, &mut own.core.body, &mut own.locals, within)?;
+        let (locals, is_in) = (&mut own.locals, &mut own.within);
+        plan.calls(pool, &mut own.core.body, locals, is_in, within)?;
     }
     for top in tops.iter_mut() {
-        plan.calls(pool, &mut top.core.body, &mut top.locals, unbox::In::Top)?;
+        let (locals, is_in) = (&mut top.locals, &mut top.within);
+        plan.calls(pool, &mut top.core.body, locals, is_in, unbox::In::Top)?;
     }
     let all = all.saturating_add(made.len());
     for (at, worker) in made {
@@ -1229,7 +1280,12 @@ fn counted(
     let cores = (0..).map(FuncIdx).take(all);
     let cores = cores.map(|f| fns.get(&f).map(|f| &f.core).ok_or(no_body(f)));
     let pool = quiet.pool;
-    let lending = &mut Lending::new(pool, cores)?;
+    let head = |f: &Finished| match f.origin {
+        Origin::Rest(of) => Some(of),
+        Origin::Source | Origin::Clone(_) => None,
+    };
+    let heads = fns.values().filter_map(head).collect();
+    let lending = &mut Lending::new(pool, cores, &heads)?;
     let quiet = &mut |ty| Ok(quiet.is(ty)?);
     let tops = tops.into_iter().map(|top| {
         let this = None;

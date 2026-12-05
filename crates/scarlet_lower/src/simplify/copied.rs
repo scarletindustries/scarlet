@@ -8,7 +8,7 @@ use super::{Cx, Each, R};
 use crate::lower::Lowered;
 use crate::program::InternalLinkError;
 use crate::typed_ir::RTy;
-use crate::{Atom, Callee, Cases, CoreBind, CoreExpr, JoinId, Load, LocalId};
+use crate::{Atom, Callee, Cases, CoreBind, CoreExpr, FuncIdx, JoinId, Load, LocalId, Within};
 
 /// What a body is copied with.
 pub(super) struct Call<'c> {
@@ -17,6 +17,12 @@ pub(super) struct Call<'c> {
     pub captures: &'c [LocalId],
     /// The type of what it gives.
     pub ty: RTy,
+    /// The functions that the call is also in ([`Within`]).
+    pub within: &'c [FuncIdx],
+    /// The function that is called, when its frame still counts as one.
+    pub counts: Option<FuncIdx>,
+    /// Whether the body is of the function that it is put in. What it calls as itself is that.
+    pub itself: bool,
 }
 
 /// What is known of the copy.
@@ -38,8 +44,15 @@ pub(super) fn copy(
     call: Call<'_>,
     to: Option<JoinId>,
 ) -> R<(Block, Copied)> {
+    // A call that nothing is behind gave its frame to what it called.
+    let goes_on = to.is_some();
+    let around = call.counts.iter().chain(call.within);
     let mut copy = Copy {
         cx,
+        of: &of.within,
+        around: around.filter(|_| goes_on).copied().collect(),
+        within: call.within,
+        itself: call.itself,
         uses,
         captures: call.captures,
         ty: call.ty,
@@ -72,6 +85,12 @@ pub(super) fn copy(
 
 struct Copy<'c, 's> {
     cx: &'c mut Cx<'s>,
+    of: &'c Within,
+    /// What each line of it is in here too.
+    around: Vec<FuncIdx>,
+    /// What the call is.
+    within: &'c [FuncIdx],
+    itself: bool,
     uses: &'c mut Uses,
     captures: &'c [LocalId],
     ty: RTy,
@@ -119,7 +138,15 @@ impl Copy<'_, '_> {
         let ty = self.ty(bind.ty)?;
         let own = self.cx.fresh(ty)?;
         self.names.set(bind.id, Some(own.id));
+        let was = self.of.get(&bind.id).into_iter().flatten();
+        self.is_within(own.id, was.chain(&self.around).copied().collect());
         Ok(own)
+    }
+
+    fn is_within(&mut self, l: LocalId, all: Vec<FuncIdx>) {
+        if !all.is_empty() {
+            self.cx.within.insert(l, all);
+        }
     }
 
     fn join(&self, j: JoinId) -> R<JoinId> {
@@ -253,7 +280,7 @@ impl Copy<'_, '_> {
     fn renamed(&self, atom: &Atom) -> R<Atom> {
         let its_own = match atom {
             Atom::Load(load) => *load == Load::SelfClosure,
-            Atom::Call { callee, .. } => *callee == Callee::Self_,
+            Atom::Call { callee, .. } => *callee == Callee::Self_ && !self.itself,
             Atom::Local(_)
             | Atom::Const(_)
             | Atom::Nil
@@ -286,6 +313,7 @@ impl Copy<'_, '_> {
             Atom::Local(value) if self.cx.stands_for(value, self.ty)? => value,
             rhs => {
                 let bind = self.cx.fresh(self.ty)?;
+                self.is_within(bind.id, self.within.to_vec());
                 self.uses.reads(&bind, &rhs);
                 lines.push(Line::Let { bind, rhs });
                 bind.id

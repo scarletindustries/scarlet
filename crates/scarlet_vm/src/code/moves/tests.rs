@@ -1209,13 +1209,13 @@ fn the_run_over_registers_finds_what_is_wrong() {
 #[test]
 fn what_is_lent_to_the_frame_stays_in_its_slot() {
     let spill = Ins::Spill {
-        own: OwnRoom,
+        own: OwnRoom::ALL,
         to: Slot(0),
         src: Taken(VReg(0)),
     };
     let unspill = |dst| Ins::Unspill {
         dst: Dst(VReg(dst)),
-        own: OwnRoom,
+        own: OwnRoom::ALL,
         from: Slot(0),
         leaves: Leaves::Nothing,
     };

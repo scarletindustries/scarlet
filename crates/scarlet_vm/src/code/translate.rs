@@ -25,8 +25,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    CloneOf, Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Lent, Load, LocalId, LoweredFn,
-    MAX_PARAMS, Pass, PrimOp, ProbeOp, Use, VariantRef,
+    Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Lent, Load, LocalId, MAX_PARAMS, Pass,
+    PrimOp, ProbeOp, Use, VariantRef,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::rty::{ForeignRTy, Prim, RTy, Repr, ResolvedPool};
@@ -144,27 +144,6 @@ pub(super) struct Draft {
     pub(super) brief: VReg,
 }
 
-/// What becomes of an Int that ends where no instruction has a bit for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ints {
-    /// It stays in its register until that is written or the frame ends, where what does that
-    /// gives it up whichever way led there. That is an instruction fewer for each.
-    Stay,
-    /// It is given up like any other value. A great many frames of a clone that goes on behind
-    /// a call of itself may hold one each.
-    Drop,
-}
-
-impl Ints {
-    /// Those of `f`.
-    pub(super) fn of(f: &LoweredFn) -> Ints {
-        match f.clone_of {
-            Some(CloneOf { deep: true, .. }) => Ints::Drop,
-            Some(CloneOf { deep: false, .. }) | None => Ints::Stay,
-        }
-    }
-}
-
 /// How a cell of many fields is made and taken apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cells {
@@ -188,7 +167,6 @@ pub(super) fn translate<'c, 'p>(
     source: &'c Source<'p>,
     core: &'c CoreFn,
     this: Option<FuncIdx>,
-    ints: Ints,
     lent: Lent,
     cells: Cells,
     tables: &'c mut Tables<'p>,
@@ -210,7 +188,6 @@ pub(super) fn translate<'c, 'p>(
     let mut t = Translator {
         source,
         this,
-        ints,
         cells,
         tables,
         values,
@@ -303,7 +280,6 @@ struct Join<'c> {
 struct Translator<'c, 'p> {
     source: &'c Source<'p>,
     this: Option<FuncIdx>,
-    ints: Ints,
     cells: Cells,
     tables: &'c mut Tables<'p>,
     /// [`Draft::values`].
@@ -488,16 +464,17 @@ impl<'c, 'p> Translator<'c, 'p> {
             Calls::Own(_) | Calls::Value(_) => return self.broken(Broken::Results),
             Calls::Bad(bad) => return Ok(bad),
         };
-        let dsts: Vec<MaybeDst<VReg>> = binds
-            .iter()
-            .map(|b| {
-                let read = self.reads.get(&b.id).is_some_and(|n| *n > 0);
-                MaybeDst::new(read.then_some(of(b.id)))
-            })
-            .collect();
+        let read = |b: &CoreBind| self.reads.get(&b.id).is_some_and(|n| *n > 0);
+        // What it binds says which line it is ([`LoweredFn::within`]), so one is there.
+        let first = binds.first().filter(|_| !binds.iter().any(read));
+        let dst = |b: &CoreBind| {
+            let there = read(b) || first.is_some_and(|first| first.id == b.id);
+            MaybeDst::new(there.then_some(of(b.id)))
+        };
+        let dsts: Vec<MaybeDst<VReg>> = binds.iter().map(dst).collect();
         let args: Vec<CallArg<VReg>> = args.iter().map(|x| self.call_arg(*x)).collect();
         let args = add(&mut self.lists.calls, args.into()).map(CallList)?;
-        let (own, to) = (OwnRoom, super::ins::Callee(func));
+        let (own, to) = (OwnRoom::ALL, super::ins::Callee(func));
         Ok(match Parts::new(&dsts) {
             Some(dsts) => Ins::CallParts {
                 dsts,
@@ -553,7 +530,7 @@ impl<'c, 'p> Translator<'c, 'p> {
 
     /// The call of `callee` that puts its result in `dst`.
     fn call(&mut self, dst: Dst<VReg>, callee: &Callee, args: &[Use]) -> Result<Ins<VReg>, Unfit> {
-        let own = OwnRoom;
+        let own = OwnRoom::ALL;
         Ok(match self.calls(callee, args.len())? {
             Calls::Func(func) => self.call_by_name(dst, func, args)?,
             Calls::Own(this) if !self.closure.keeps() => self.call_by_name(dst, this, args)?,
@@ -632,8 +609,8 @@ impl<'c, 'p> Translator<'c, 'p> {
         func: FuncIdx,
         args: &[Use],
     ) -> Result<Ins<VReg>, Unfit> {
-        let (own, to) = (OwnRoom, super::ins::Callee(func));
-        let back = OwnBack(dst.0);
+        let (own, to) = (OwnRoom::ALL, super::ins::Callee(func));
+        let back = OwnBack(dst.0, own);
         Ok(match *args {
             [] => Ins::Call0 { back, to },
             [a] => Ins::Call1Share {
@@ -786,6 +763,13 @@ impl<'c, 'p> Translator<'c, 'p> {
                             cond: src(*cond),
                             to,
                         },
+                    };
+                    // An arm that only jumps is where the test jumps to, and the other comes next.
+                    let jumps = matches!(**then, CoreExpr::Jump { .. }) && !only_jumps(els);
+                    let other = jump_if(&jump).filter(|_| jumps);
+                    let (jump, then, els) = match other {
+                        Some(jump) => (jump, els, then),
+                        None => (jump, then, els),
                     };
                     let from = self.steps.len();
                     self.push(jump);
@@ -1102,10 +1086,6 @@ impl<'c, 'p> Translator<'c, 'p> {
     /// Give up each of `locals`, which end here.
     fn give_up_all(&mut self, locals: &[LocalId]) {
         for l in locals {
-            if self.is_int(*l) && self.ints == Ints::Stay {
-                self.steps.push(Step::End(of(*l)));
-                continue;
-            }
             let reg = Dead(of(*l));
             self.push(Ins::Drop { reg });
         }
@@ -2296,6 +2276,42 @@ fn jump_unless(ins: &Ins<VReg>, cond: VReg, to: Label) -> Option<Ins<VReg>> {
     float_compare!(of_pairs);
     float_compare_k!(with_constants);
     None
+}
+
+/// Whether `e` gives up some values and jumps.
+fn only_jumps(mut e: &CoreExpr) -> bool {
+    while let CoreExpr::Drop { body, .. } = e {
+        e = body;
+    }
+    matches!(e, CoreExpr::Jump { .. })
+}
+
+/// The jump where the comparison of two Ints holds that `ins` is a jump unless it holds.
+fn jump_if(ins: &Ins<VReg>) -> Option<Ins<VReg>> {
+    macro_rules! other_way {
+        ($($name:ident => $other:ident),*) => {
+            $(if let Ins::$name { a, k, to } = *ins {
+                return Some(Ins::$other { a, k, to });
+            })*
+        };
+    }
+    other_way!(
+        JumpUnlessIntEqK => JumpUnlessIntNeK, JumpUnlessIntNeK => JumpUnlessIntEqK,
+        JumpUnlessIntLtK => JumpUnlessIntGeK, JumpUnlessIntGeK => JumpUnlessIntLtK,
+        JumpUnlessIntLeK => JumpUnlessIntGtK, JumpUnlessIntGtK => JumpUnlessIntLeK
+    );
+    if let Ins::JumpUnlessIntEq { a, b, to } = *ins {
+        Some(Ins::JumpUnlessIntNe { a, b, to })
+    } else if let Ins::JumpUnlessIntNe { a, b, to } = *ins {
+        Some(Ins::JumpUnlessIntEq { a, b, to })
+    } else if let Ins::JumpUnlessIntLt { a, b, to } = *ins {
+        // Of two that are one value the second is the one that may end it.
+        (a.reg != b.reg).then_some(Ins::JumpUnlessIntLe { a: b, b: a, to })
+    } else if let Ins::JumpUnlessIntLe { a, b, to } = *ins {
+        (a.reg != b.reg).then_some(Ins::JumpUnlessIntLt { a: b, b: a, to })
+    } else {
+        None
+    }
 }
 
 /// What a value of type `ty` may be.

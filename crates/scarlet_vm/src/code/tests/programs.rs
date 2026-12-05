@@ -1,11 +1,11 @@
 //! Every function of the programs in the repository, for the tests of the
 //! passes, and a test of the functions themselves.
 
-use scarlet_ir::core_ir::{FuncIdx, LoweredFn, Program, Results, verify};
+use scarlet_ir::core_ir::{FuncIdx, LoweredFn, Origin, Program, Results, verify};
 
 use super::super::ins::{Makes, Role, VReg};
 use super::super::live::settle;
-use super::super::translate::{Cells, Draft, Ints, Step, translate};
+use super::super::translate::{Cells, Draft, Step, translate};
 use super::super::{Atom, CoreExpr, CoreFn, PIECE, Source, Tables, literals};
 use super::mutants::{emptied, put};
 use super::{SHAPES, program};
@@ -19,12 +19,10 @@ mod types;
 pub(super) mod changes;
 
 /// Give `check` the draft of every function of `program`, which says whether it
-/// fits. One that does not is given again with its literals in pieces. `ints` says
-/// what becomes of the Ints of a function.
+/// fits. One that does not is given again with its literals in pieces.
 pub(super) fn each_draft(
     program: &Program,
     what: &str,
-    ints: impl Fn(&LoweredFn) -> Ints,
     check: &mut impl FnMut(Draft, &str) -> bool,
 ) -> usize {
     let source = &Source::new(program).expect("a whole program");
@@ -32,30 +30,13 @@ pub(super) fn each_draft(
     let mut one = |f: &LoweredFn, this: Option<FuncIdx>| {
         let what = format!("{what}: {}.{}", f.module, f.name);
         let mut tables = Tables::default();
-        let ints = ints(f);
-        let Ok(d) = translate(
-            source,
-            &f.core,
-            this,
-            ints,
-            f.lent(),
-            Cells::Whole,
-            &mut tables,
-        ) else {
+        let Ok(d) = translate(source, &f.core, this, f.lent(), Cells::Whole, &mut tables) else {
             return;
         };
         if !check(d, &what) {
             let pieces = literals::in_pieces(&f.core, &program.pool, PIECE);
             let core = pieces.unwrap_or_else(|| panic!("{what} does not fit"));
-            let d = translate(
-                source,
-                &core,
-                this,
-                ints,
-                f.lent(),
-                Cells::Whole,
-                &mut tables,
-            );
+            let d = translate(source, &core, this, f.lent(), Cells::Whole, &mut tables);
             assert!(check(d.expect("it loads"), &what), "{what} does not fit");
         }
         checked += 1;
@@ -106,7 +87,7 @@ pub(in super::super) fn every_program(each: &mut impl FnMut(&Program, &str)) {
 /// that is one file, and of the stdlib modules they import.
 pub(in super::super) fn every_draft(check: &mut impl FnMut(Draft, &str) -> bool) {
     let mut functions = 0;
-    every_program(&mut |program, what| functions += each_draft(program, what, Ints::of, check));
+    every_program(&mut |program, what| functions += each_draft(program, what, check));
     assert!(functions > 3000, "{functions} functions");
 }
 
@@ -147,11 +128,11 @@ fn made_of(e: &CoreExpr) -> Vec<FuncIdx> {
     made
 }
 
-/// Nothing makes a closure of a clone or of a version, and the clones are the last functions but
-/// for the versions.
+/// Nothing makes a closure of a clone, a rest or a version, and those are the last functions.
 #[test]
 fn no_closure_is_of_a_clone() {
     let (mut clones, mut closures) = (0, 0);
+    let made = |f: &LoweredFn| f.origin != Origin::Source;
     every_program(&mut |program, what| {
         let all: Vec<&LoweredFn> = (&program.fns).into_iter().collect();
         let versions = all.iter().filter(|f| f.borrows.is_some()).count();
@@ -166,21 +147,17 @@ fn no_closure_is_of_a_clone() {
             last.iter().all(|f| f.core.results != Results::One),
             "{what}"
         );
-        let of_program = all.iter().filter(|f| f.clone_of.is_some()).count();
+        let of_program = all.iter().filter(|f| made(f)).count();
         let (_, last) = all.split_at(all.len() - of_program);
-        assert!(last.iter().all(|f| f.clone_of.is_some()), "{what}");
+        assert!(last.iter().all(|f| made(f)), "{what}");
         clones += of_program;
         let tops = program.inits.iter().chain([&program.toplevel]);
         let each = (&program.fns).into_iter();
         for f in each.chain(tops) {
             for of in made_of(&f.core.body) {
                 let of = program.fns.get(of).expect("it is there");
-                assert_eq!(
-                    (&of.clone_of, of.borrows),
-                    (&None, None),
-                    "{what}: {}",
-                    f.name
-                );
+                let own = !made(of) && of.borrows.is_none();
+                assert!(own, "{what}: {}", f.name);
                 closures += 1;
             }
         }

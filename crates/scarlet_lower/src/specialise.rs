@@ -13,6 +13,7 @@ use scarlet_ir::tivec::TiVec;
 use scarlet_types::name::ModuleKey;
 
 use crate::lower::Lowered;
+use crate::nodes::is_self;
 use crate::program::{InternalLinkError, LinkError, Table};
 use crate::{Atom, Callee, CoreBind, CoreExpr, CoreFn};
 
@@ -251,14 +252,6 @@ impl Uses {
                 *param = None;
             }
         }
-    }
-}
-
-fn is_self(callee: Callee, this: FuncIdx) -> bool {
-    match callee {
-        Callee::Self_ => true,
-        Callee::Known(f) => f == this,
-        Callee::Local(_) => false,
     }
 }
 

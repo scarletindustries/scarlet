@@ -12,8 +12,8 @@ use scarlet_ir::core_ir::FuncIdx;
 use scarlet_ir::tivec::TiVec;
 
 use super::ins::{
-    Assign, Back, Callee, Dst, Gone, GoneList, Ins, Label, Lists, Makes, Place, Places, RetGives,
-    SplitWide, Src, Table, TailGives, Taken, Unplaced, VReg,
+    Assign, Back, Callee, Dst, Gone, GoneList, Ins, Label, Lists, Makes, OwnRoom, Place, Places,
+    RetGives, SplitWide, Src, Table, TailGives, Taken, Unplaced, VReg,
 };
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
@@ -443,12 +443,12 @@ impl Places<Reg> for At<'_> {
         self.start
     }
 
-    fn own(&self) -> Room {
-        self.body.own
+    fn own(&self, OwnRoom(of): OwnRoom) -> Room {
+        of.unwrap_or(self.body.own)
     }
 
-    fn back(&self, dst: Reg) -> Back {
-        Back::new(self.own(), Dst(dst))
+    fn back(&self, dst: Reg, of: OwnRoom) -> Back {
+        Back::new(self.own(of), Dst(dst))
     }
 
     fn ret(&self, RetGives(gone): RetGives) -> Gone {

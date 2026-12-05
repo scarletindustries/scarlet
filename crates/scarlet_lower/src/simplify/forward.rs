@@ -415,12 +415,12 @@ impl<'s> Forward<'_, 's> {
         };
         // It may go in the body of a join.
         let room = DEEP.saturating_sub(depth.saturating_add(1));
-        let put = self.put_for(*callee, args, room);
+        let put = self.put_for(*callee, args, false, room);
         let Some(put) = put.filter(|put| self.gives_way(put, *callee, args, room)) else {
             return Ok(None);
         };
         let to = self.cx.fresh_join()?;
-        let (mut block, ways) = self.put(&put, *callee, args, bind.ty, Some(to))?;
+        let (mut block, ways) = self.put(&put, *callee, args, bind.ty, Some((to, bind.id)))?;
         if let End::Jump { to: join, args } = &block.end
             && *join == to
             && ways == 1
@@ -442,12 +442,12 @@ impl<'s> Forward<'_, 's> {
 
     /// What to put in the place of a call of `callee` with `args`, nested no deeper than
     /// `room`.
-    fn put_for(&self, callee: Callee, args: &[LocalId], room: u32) -> Option<Put<'s>> {
+    fn put_for(&self, callee: Callee, args: &[LocalId], last: bool, room: u32) -> Option<Put<'s>> {
         let host = self.cx.host.as_ref()?;
         match callee {
             Callee::Known(f) => {
                 let handed = args.iter().any(|l| self.known.closure(*l).is_some());
-                host.call(f, handed, room)
+                host.call(f, handed, last, room)
             }
             Callee::Local(l) => {
                 let (f, _) = self.known.closure(l)?;
@@ -485,29 +485,41 @@ impl<'s> Forward<'_, 's> {
     }
 
     /// The body that `put` is of, with `args` in place of its parameters, and how many ways
-    /// through it give a value.
+    /// through it give a value of type `ty`. It goes on with `to`, unless it is called last, and
+    /// with that is what the call binds.
     fn put(
         &mut self,
         put: &Put<'s>,
         callee: Callee,
         args: &[LocalId],
         ty: RTy,
-        to: Option<JoinId>,
+        to: Option<(JoinId, LocalId)>,
     ) -> R<(Block, u32)> {
         self.cx.count(put.rule);
         let closure = callee.local();
         let captures = closure.and_then(|l| self.known.closure(l));
         let captures = captures.map(|(_, all)| all.to_vec()).unwrap_or_default();
         closure.iter().chain(args).for_each(|l| self.uses.lose(*l));
+        let within = to.and_then(|(_, bind)| self.cx.within.get(&bind));
+        let within = within.cloned().unwrap_or_default();
         let call = Call {
             args,
             captures: &captures,
             ty,
+            within: &within,
+            counts: put.counts(),
+            itself: put.rule == Rule::Itself,
         };
         if let Some(host) = &mut self.cx.host {
             host.put(put);
         }
-        let (block, copied) = copy(self.cx, &mut self.uses, put.body, call, to)?;
+        let (block, copied) = copy(
+            self.cx,
+            &mut self.uses,
+            put.body,
+            call,
+            to.map(|(to, _)| to),
+        )?;
         for (join, height) in copied.heights {
             self.heights.set(join, height);
         }
@@ -1339,7 +1351,7 @@ impl<'s> Forward<'_, 's> {
                 self.rename(&mut args);
                 let callee = callee.renamed(|l| self.known.name(l));
                 let room = DEEP.saturating_sub(depth);
-                if let Some(put) = self.put_for(callee, &args, room) {
+                if let Some(put) = self.put_for(callee, &args, true, room) {
                     let ty = self.cx.ret;
                     let (block, _) = self.put(&put, callee, &args, ty, None)?;
                     return Ok(Next::Walk(block));

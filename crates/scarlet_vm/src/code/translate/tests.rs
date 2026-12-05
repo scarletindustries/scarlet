@@ -1200,7 +1200,6 @@ fn translator<'c>(
         values: 0,
         kinds: Vec::new(),
         closes_nothing: Vec::new(),
-        ints: Ints::Stay,
         cells: Cells::Whole,
         came_by: None,
         steps: Vec::new(),
@@ -2170,6 +2169,46 @@ fn a_call_is_the_one_for_its_arguments() {
     }
 }
 
+/// An arm that only jumps is where the test goes, which asks the opposite then, and the other arm
+/// comes next. Two Ints change places for that.
+#[test]
+fn a_test_jumps_to_an_arm_that_only_jumps() {
+    use Op::{
+        JumpUnlessIntEq, JumpUnlessIntEqK, JumpUnlessIntGeK, JumpUnlessIntGtK, JumpUnlessIntLe,
+        JumpUnlessIntLeK, JumpUnlessIntLt, JumpUnlessIntLtK, JumpUnlessIntNe, JumpUnlessIntNeK,
+    };
+    for (asks, of_two, of_one) in [
+        ("==", JumpUnlessIntNe, JumpUnlessIntNeK),
+        ("!=", JumpUnlessIntEq, JumpUnlessIntEqK),
+        ("<", JumpUnlessIntLe, JumpUnlessIntGeK),
+        (">", JumpUnlessIntLe, JumpUnlessIntLeK),
+        ("<=", JumpUnlessIntLt, JumpUnlessIntGtK),
+        (">=", JumpUnlessIntLt, JumpUnlessIntLtK),
+    ] {
+        for (with, want) in [("a", of_two), ("5", of_one)] {
+            let code = code(&format!(
+                "fn go(n Int, a Int) Int {{\n\
+                 \tif n == 1000 {{ a }} else {{\n\
+                 \t\tx = n * 7 % 1000\n\
+                 \t\tc = if x {asks} {with} {{ a }} else {{ a + 1 }}\n\
+                 \t\tgo(n + 1, c)\n\t}}\n}}\n\
+                 pub fn main() {{ println(go(9, 0)) }}\n"
+            ));
+            let ops = ops(&code, "main.go");
+            let at = ops
+                .iter()
+                .position(|op| *op == Op::IntRemK)
+                .expect("it is there");
+            let got = &ops[at + 1..];
+            assert_eq!(
+                got,
+                [want, Op::IntAddK, Op::IntAddK, Op::Jump],
+                "{asks} {with}"
+            );
+        }
+    }
+}
+
 /// What calls lend and what their callees do with it.
 const LENDS: &str = "type L {\n\tC(h String, t L)\n\tN\n}\n\
     fn size(l L, n Int) Int { match l {\n\tC(_, t) -> size(t, n + 1)\n\tN -> n\n} }\n\
@@ -2227,8 +2266,13 @@ fn a_function_is_lent_what_its_caller_holds() {
     let kept = [&kept[..], &[IntSubK, Drop, Jump, Const, RetDrop]].concat();
     assert_eq!(kinds(of("last", 1)), kept);
     // A tail call lends what is lent.
-    let held = [JumpUnlessIntEqK, Const, Enter, IntSubK, Call2, IntAddK, Ret];
-    assert_eq!(kinds(of("held", 1)), held);
+    let held = [JumpUnlessIntEqK, Const, Enter, Enter];
+    assert_eq!(kinds(of("held", 2)), held);
+    // It has itself in it once.
+    let level = [IntSubK, JumpUnlessIntEqK, Const, Call2, Jump];
+    let ends = [Call2, IntAddK, IntAddK, Ret];
+    let rest = [&level[..], &level, &ends].concat();
+    assert_eq!(kinds(of("held", 3)), rest);
     assert_eq!(kinds(of("some", 0)), [Const, Call, Tuple3, Ret]);
     let wide = [Const, Const, Const, CallWide, Tuple3, Ret];
     assert_eq!(kinds(of("wide", 0)), wide);
@@ -2243,10 +2287,10 @@ fn a_function_is_lent_what_its_caller_holds() {
     assert_eq!(roles(of("some", 0), Call), some);
     let wide = [lends, lends, takes, lends, takes, takes, lends];
     assert_eq!(roles(of("wide", 0), CallWide), wide);
-    assert_eq!(roles(of("held", 1), Call2), [lends, Role::Take]);
+    assert_eq!(roles(of("held", 3), Call2), [lends, Role::Take]);
     let count = |ins: &[Ins<Reg>]| ins.iter().map(|i| i.lends(&code.lists)).sum::<u64>();
     assert_eq!((count(of("some", 0)), count(of("wide", 0))), (3, 4));
-    assert_eq!(count(of("held", 1)), 1);
+    assert_eq!(count(of("held", 3)), 3);
     assert_eq!((count(of("size", 1)), count(of("held", 0))), (0, 0));
 }
 
@@ -3234,7 +3278,6 @@ fn in_twos(src: &str) -> Vec<String> {
         &source,
         &f.core,
         Some(FuncIdx(0)),
-        Ints::Stay,
         f.lent(),
         Cells::InPieces(2),
         &mut Tables::default(),

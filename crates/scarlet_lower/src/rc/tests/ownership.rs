@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use super::types::types;
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Abi, Atom, Callee, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, LocalId, LoweredFn, Program,
-    Simplified, TypeNames, VariantNames, VariantRef, verify,
+    Abi, Atom, Callee, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, LocalId, LoweredFn, Origin,
+    Program, Simplified, TypeNames, VariantNames, VariantRef, verify,
 };
 use scarlet_ir::rty::{RTy, ResolvedPool};
 
@@ -54,7 +54,8 @@ pub(crate) fn named(core: CoreFn<Counted>) -> LoweredFn {
         core,
         simplified: Simplified::default(),
         holds: Default::default(),
-        clone_of: None,
+        origin: Origin::Source,
+        within: Default::default(),
         borrows: None,
     }
 }
