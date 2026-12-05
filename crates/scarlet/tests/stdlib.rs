@@ -198,6 +198,17 @@ fn stdlib_array() {
          }\n",
         "True\nFalse\nTrue\nFalse\n",
     );
+    run_outputs(
+        "import scarlet/array\n\
+         import scarlet/int\n\
+         pub fn main() {\n\
+         \tprintln(array::filter_map([\"1\", \"x\", \"\", \"30\"], int::from_string))\n\
+         \tprintln(array::filter_map([\"x\"], int::from_string))\n\
+         \tprintln(array::filter_map([], int::from_string))\n\
+         \tprintln(array::filter_map([3, 1, 2], fn(x) if x > 1 { Ok(\"n${x}\") } else { Err(Nil) }))\n\
+         }\n",
+        "[1, 30]\n[]\n[]\n[n3, n2]\n",
+    );
     // The base cases on an empty array.
     run_outputs(
         "import scarlet/array\n\

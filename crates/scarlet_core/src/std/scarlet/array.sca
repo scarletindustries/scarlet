@@ -48,6 +48,22 @@ fn filter_onto(acc Array(a), xs Array(a), p fn(a) Bool) Array(a) {
 	}
 }
 
+// What `f` gives as `Ok` for each element. An element it gives `Err(Nil)` for is
+// left out.
+pub fn filter_map(xs Array(a), f fn(a) Result(b, Nil)) Array(b) {
+	filter_map_onto([], xs, f)
+}
+
+fn filter_map_onto(acc Array(b), xs Array(a), f fn(a) Result(b, Nil)) Array(b) {
+	match xs {
+		[] -> acc
+		[h, ..t] -> match f(h) {
+			Ok(y) -> filter_map_onto([..acc, y], t, f)
+			Err(Nil) -> filter_map_onto(acc, t, f)
+		}
+	}
+}
+
 // Folds from the first element to the last.
 pub fn fold(xs Array(a), init b, f fn(b, a) b) b {
 	match xs {
