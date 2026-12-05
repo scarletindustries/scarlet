@@ -195,13 +195,21 @@ module.exports = grammar({
         field('value', $._expression),
       ),
 
-    // `a, b <- call(args)` desugars to `call(args, fn(a, b) { rest })`.
+    // `a, b <- call(args)` desugars to `call(args, fn(a, b) { rest })`, and
+    // `<- call(args)` to `call(args, fn() { rest })`.
+    // Where a line ends is not seen here, so a pattern in front is a binder.
     backpass: ($) =>
-      seq(
-        field('binder', $._pattern),
-        repeat(seq(',', field('binder', $._pattern))),
-        '<-',
-        field('call', $.call_expression),
+      choice(
+        prec.dynamic(
+          1,
+          seq(
+            field('binder', $._pattern),
+            repeat(seq(',', field('binder', $._pattern))),
+            '<-',
+            field('call', $.call_expression),
+          ),
+        ),
+        seq('<-', field('call', $.call_expression)),
       ),
 
     // Expressions ------------------------------------------------------------

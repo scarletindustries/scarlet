@@ -417,6 +417,42 @@ fn test_backpass_discard_binder() {
 }
 
 #[test]
+fn a_backpass_can_bind_nothing() {
+    let r = assert_no_errors("{\n<- g(1)\n0\n}");
+    assert_backpass(first_block_node(&r), &[]);
+}
+
+/// It is a statement of its own, and no part of the line above.
+#[test]
+fn a_backpass_that_binds_nothing_can_follow_a_line() {
+    for line in ["x = y", "x", "f(x)", "x <- g(1)", "// x"] {
+        let r = assert_no_errors(&format!("{{\n<- g(1)\n{line}\n<- h()\n}}"));
+        let ast::Node::Expression(ast::Expression::BlockExpression(b)) = &r.ast.body[0] else {
+            panic!("expected a block, got {:#?}", r.ast.body[0]);
+        };
+        assert_backpass(b.body.last().expect("a last line"), &[]);
+        assert_eq!(b.body.len(), if line == "// x" { 2 } else { 3 }, "{line}");
+    }
+}
+
+#[test]
+fn a_backpass_that_binds_nothing_has_the_same_rules() {
+    assert_has_error(
+        "{\n<- g\n0\n}",
+        "A backpass needs a function call on the right of `<-`",
+    );
+    assert_has_error(
+        "{\n<- g(1) or 0\n0\n}",
+        "A backpass statement can't have `or`",
+    );
+    assert_has_error(
+        "<- g(1)\n",
+        "Backpassing is not allowed at the top level of a module",
+    );
+    assert_has_error("{\n, a <- g(1)\n0\n}", "Expected a pattern");
+}
+
+#[test]
 fn test_backpass_without_spaces_is_still_backpass() {
     // `a<-g(1)` lexes as ident `<-` call, not `a < -g(1)`.
     let r = assert_no_errors("{\na<-g(1)\na\n}");

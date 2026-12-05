@@ -280,7 +280,7 @@
     "fields": {
       "binder": {
         "multiple": true,
-        "required": true,
+        "required": false,
         "types": [
           {
             "type": "array_pattern",

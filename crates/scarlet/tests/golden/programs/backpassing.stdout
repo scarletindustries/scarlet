@@ -6,4 +6,6 @@ no
 acquire db
 use db
 release db
+checked 7
+error: too small
 done

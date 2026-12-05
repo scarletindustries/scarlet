@@ -159,6 +159,7 @@ fn can_begin(kind: &Kind) -> bool {
         | Kind::PuncMinusminus
         | Kind::PuncExclamationMark
         | Kind::PuncAt
+        | Kind::PuncBackArrow
         | Kind::Error(_) => true,
         Kind::Keyword(kw) => match kw {
             Keyword::Fn
@@ -180,7 +181,6 @@ fn can_begin(kind: &Kind) -> bool {
         | Kind::BitwiseOr
         | Kind::PuncPipe
         | Kind::PuncArrow
-        | Kind::PuncBackArrow
         | Kind::PuncComma
         | Kind::PuncColon
         | Kind::PuncColonColon

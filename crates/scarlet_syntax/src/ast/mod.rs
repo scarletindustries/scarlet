@@ -240,7 +240,8 @@ pub struct ConstBinding {
 /// else.
 ///
 /// Each binder is a pattern, like the left of `=`: `Nil <- f()`,
-/// `(a, b) <- g()`. It has to match every value, as a binding's does.
+/// `(a, b) <- g()`. It has to match every value, as a binding's does. With
+/// none, `<- f()`, the rest of the block is a function of no arguments.
 #[derive(Debug, Clone)]
 pub struct BackpassBinding {
     pub(crate) binders: Vec<Pattern>,

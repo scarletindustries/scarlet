@@ -1,7 +1,9 @@
 // Backpassing: `x <- f(args)` hands the rest of the enclosing block to `f`
 // as a trailing callback argument. This checks the whole desugaring: binding,
-// several binders, `_`, nesting order, how a block's value comes back, and
+// several binders, none, `_`, nesting order, how a block's value comes back, and
 // that code after the callback in the callee still runs.
+
+import scarlet/result
 
 fn require_positive(n Int, k fn(Int) String) String {
 	if n > 0 {
@@ -51,6 +53,24 @@ fn use_resource() Nil {
 	println("use ${r}")
 }
 
+fn print_error(k fn() Result(Nil, e)) Nil {
+	match k() {
+		Ok(Nil) -> Nil
+		Err(e) -> println("error: ${e}")
+	}
+}
+
+fn check(n Int) Nil {
+	said = "checked"
+	<- print_error()
+	n <- result::map(if n > 0 {
+		Ok(n)
+	} else {
+		Err("too small")
+	})
+	println("${said} ${n}")
+}
+
 pub fn main() {
 	println(describe(5))
 	println(describe(-3))
@@ -58,5 +78,7 @@ pub fn main() {
 	println(digits())
 	println(discard_example())
 	use_resource()
+	check(7)
+	check(0)
 	println("done")
 }

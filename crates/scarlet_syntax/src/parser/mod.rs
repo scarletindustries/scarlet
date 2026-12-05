@@ -2150,10 +2150,13 @@ impl Parser {
 
     fn parse_backpass(&mut self) -> PResult<ast::Statement> {
         let span = self.current_span();
-        let mut binders = vec![self.parse_backpass_binder()?];
-        while self.kind() == Kind::PuncComma {
-            self.eat(Kind::PuncComma)?;
+        let mut binders = Vec::new();
+        if self.kind() != Kind::PuncBackArrow {
             binders.push(self.parse_backpass_binder()?);
+            while self.kind() == Kind::PuncComma {
+                self.eat(Kind::PuncComma)?;
+                binders.push(self.parse_backpass_binder()?);
+            }
         }
         self.eat(Kind::PuncBackArrow)?;
 

@@ -407,7 +407,8 @@ impl Formatter {
                     }
                     parts.push(self.pattern(b)?);
                 }
-                parts.push(text(" <- "));
+                let arrow = if s.binders.is_empty() { "<- " } else { " <- " };
+                parts.push(text(arrow));
                 parts.push(self.expr(&s.call)?);
                 doc::concat(parts)
             }
