@@ -76,6 +76,14 @@ pub(crate) struct Size {
     pub height: u32,
 }
 
+impl Size {
+    /// The same with so many nodes more.
+    pub(crate) fn with(self, nodes: u32) -> Size {
+        let nodes = self.nodes.saturating_add(nodes);
+        Size { nodes, ..self }
+    }
+}
+
 impl Outline {
     pub(crate) fn of(f: &CoreFn) -> Outline {
         let mut out = Outline::default();

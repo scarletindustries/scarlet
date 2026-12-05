@@ -728,8 +728,8 @@ fn a_function_that_is_handed_a_lambda_is_put_there() {
     for (nodes, put) in [(60, true), (61, false)] {
         // It calls what it is handed, and is called in two places.
         let mut lets = vec![(100, INT, call_value(1, &[0]))];
-        lets.extend((2..nodes).map(|i| (i, INT, add(100, 0))));
-        let takes = all(lets, ret(nodes - 1));
+        lets.extend((101..99 + nodes).map(|i| (i, INT, add(i - 1, 0))));
+        let takes = all(lets, ret(98 + nodes));
         let host = all(
             vec![
                 (2, FUN, closure(2, &[])),

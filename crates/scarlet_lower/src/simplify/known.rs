@@ -98,6 +98,9 @@ pub(super) enum Key {
     Global(GlobalSlot),
     One(PrimOp, Operand),
     Two(PrimOp, Operand, Operand),
+    /// An Int that was worked out in this stretch ([`super::forward`]). A big one is a cell, so
+    /// it is not kept for longer.
+    Int(u32, PrimOp, Operand, Option<Operand>),
 }
 
 /// A hasher for keys that are a few small numbers, all the compiler's own. It mixes
@@ -362,8 +365,23 @@ impl<'a> Known<'a> {
         Key::One(at.op(), self.operand(l))
     }
 
-    /// The key of `op` of `args`, when it makes no cell and is the same each time.
-    pub(super) fn key(&self, op: PrimOp, args: &[LocalId]) -> Option<Key> {
+    /// The key of `op` of `args`, which is in the stretch `here`, when it makes no cell or may
+    /// make only a big Int, and is the same each time.
+    pub(super) fn key(&self, op: PrimOp, args: &[LocalId], here: u32) -> Option<Key> {
+        let int = matches!(
+            op,
+            PrimOp::IntAdd
+                | PrimOp::IntSub
+                | PrimOp::IntMul
+                | PrimOp::IntDiv
+                | PrimOp::IntRem
+                | PrimOp::IntNeg
+        );
+        if int {
+            let (a, rest) = args.split_first()?;
+            let b = rest.first().map(|b| self.operand(*b));
+            return Some(Key::Int(here, op, self.operand(*a), b));
+        }
         let reads = matches!(
             op,
             PrimOp::IntEq

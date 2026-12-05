@@ -12,7 +12,8 @@
 //!
 //! - Only what has no effect is left out or not done again. No call is.
 //! - A cell is never made in place of another: two cells are not one, because a value
-//!   that nothing else holds is changed in place. An Int operation may make a cell.
+//!   that nothing else holds is changed in place. Only two big Ints may be one, as nothing
+//!   changes those, and then nothing is between them but what reads and computes.
 //! - A value is held for longer only in a local, and only up to where something that
 //!   holds it was read before. So it dies no later, and what would have been changed in
 //!   place still is.
@@ -230,6 +231,7 @@ impl Cx<'_> {
             Rule::Copy => {}
             Rule::KnownPart
             | Rule::Common
+            | Rule::Sum
             | Rule::Negated
             | Rule::Folded
             | Rule::Moved

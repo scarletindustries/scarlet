@@ -480,7 +480,7 @@ fn a_part_of_an_update_is_never_read_of_its_base() {
 }
 
 /// What makes no cell and is the same each time is worked out once: a part, a Float
-/// operation, a length, a capture, a global. An Int operation may make a cell.
+/// operation, a length, a capture, a global. So is what makes none but a big Int.
 #[test]
 fn what_makes_no_cell_is_worked_out_once() {
     let capture = Atom::Load(Load::Capture(CaptureIdx(0)));
@@ -493,8 +493,13 @@ fn what_makes_no_cell_is_worked_out_once() {
         (prim(PrimOp::ArrayLen, &[3]), INT, true),
         (capture, ANY, true),
         (global, ANY, true),
-        (prim(PrimOp::IntAdd, &[4, 4]), INT, false),
-        (prim(PrimOp::IntNeg, &[4]), INT, false),
+        (prim(PrimOp::IntAdd, &[4, 4]), INT, true),
+        (prim(PrimOp::IntSub, &[4, 5]), INT, true),
+        (prim(PrimOp::IntMul, &[4, 5]), INT, true),
+        (prim(PrimOp::IntDiv, &[4, 5]), INT, true),
+        (prim(PrimOp::IntRem, &[4, 5]), INT, true),
+        (prim(PrimOp::IntNeg, &[4]), INT, true),
+        (prim(PrimOp::Add, &[4, 4]), INT, false),
         (prim(PrimOp::IntLt, &[4, 5]), BOOL, false),
         (prim(PrimOp::Eq, &[3, 3]), BOOL, false),
         (made(s(), &[4, 3]), S, false),
@@ -517,6 +522,43 @@ fn what_makes_no_cell_is_worked_out_once() {
         };
         assert!(lines(&got).contains(&want.to_string()), "{once}");
     }
+}
+
+/// A big Int is a cell, so one is held over nothing but what reads and computes: not over a
+/// call, which may come back here, not over what makes a cell, and not into a branch. The last
+/// of those that were worked out is the one that is read again.
+#[test]
+fn an_int_is_not_held_to_be_read_again() {
+    let sum = || prim(PrimOp::IntAdd, &[0, 1]);
+    let sums = |core: &Simple| core.core.body.to_string().matches("IntAdd(").count();
+    let params = [(0, INT), (1, INT), (2, ANY), (3, BOOL)];
+    for (between, ty, again) in [
+        (prim(PrimOp::IntMul, &[10, 10]), INT, false),
+        (prim(PrimOp::IntLt, &[10, 1]), BOOL, false),
+        (call(0, &[10]), ANY, true),
+        (made(s(), &[10, 2]), S, true),
+    ] {
+        let lets = vec![
+            (10, INT, sum()),
+            (11, ty, between.clone()),
+            (12, INT, sum()),
+            (13, INT, sum()),
+            (14, ANY, call(0, &[11, 12, 13])),
+        ];
+        let got = simple(&params, all(lets, ret(14)), ANY);
+        assert_eq!(sums(&got), 1 + usize::from(again), "{between}");
+    }
+    let arm = |i| all(vec![(i, INT, sum())], ret(i));
+    let body = all(vec![(10, INT, sum())], iff(3, arm(11), ret(10)));
+    assert_eq!(sums(&simple(&params, body, INT)), 2);
+    // Another operation, and the same of the other way round.
+    let lets = vec![
+        (10, INT, sum()),
+        (11, INT, prim(PrimOp::IntSub, &[0, 1])),
+        (12, INT, prim(PrimOp::IntSub, &[1, 0])),
+        (13, ANY, call(0, &[10, 11, 12])),
+    ];
+    assert_eq!(lines(&simple(&params, all(lets, ret(13)), ANY)).len(), 5);
 }
 
 /// What is the same each time but of another type is another local.

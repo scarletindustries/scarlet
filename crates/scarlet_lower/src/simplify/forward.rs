@@ -385,7 +385,7 @@ impl<'s> Forward<'_, 's> {
                     let (of, branch) = (*of, self.branch);
                     self.known.make(bind.id, Made::Part { of, at, branch });
                 }
-                if let Some(key) = self.known.key(*op, args) {
+                if let Some(key) = self.known.key(*op, args, self.stretch) {
                     self.known.find(key, bind.id);
                 }
             }
@@ -606,7 +606,7 @@ impl<'s> Forward<'_, 's> {
             self.cx.count(Rule::KnownBool);
             return Ok(Atom::Bool(!b));
         }
-        if let Some(key) = self.known.key(op, &args)
+        if let Some(key) = self.known.key(op, &args, self.stretch)
             && let Some(same) = self.same(key, bind.ty)?
         {
             if let Some(b) = self.known.bool(same) {
@@ -616,7 +616,10 @@ impl<'s> Forward<'_, 's> {
             // A comparison is one instruction with the branch on it, where nothing
             // else reads it.
             if !is_comparison(op) {
-                self.cx.count(Rule::Common);
+                self.cx.count(match key {
+                    Key::Int(..) => Rule::Sum,
+                    Key::Capture(_) | Key::Global(_) | Key::One(..) | Key::Two(..) => Rule::Common,
+                });
                 if let (Some(at), [of]) = (At::of(op), args.as_slice()) {
                     self.taken(same, at, *of, true);
                 }

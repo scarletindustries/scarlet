@@ -13,6 +13,8 @@ pub enum Rule {
     KnownPart,
     /// What had been worked out before was not worked out again.
     Common,
+    /// An Int that had been worked out before was not worked out again.
+    Sum,
     /// A `Switch` whose outcome was known was taken out.
     KnownVariant,
     /// A Bool that was known, or an `If` on one.
@@ -62,6 +64,7 @@ impl Rule {
             Rule::Copy => "copy",
             Rule::KnownPart => "known part",
             Rule::Common => "common",
+            Rule::Sum => "sum",
             Rule::KnownVariant => "known variant",
             Rule::KnownBool => "known bool",
             Rule::Flipped => "flipped",
@@ -95,6 +98,11 @@ impl Simplified {
     pub fn count(&mut self, rule: Rule) {
         let n = self.0.entry(rule).or_default();
         *n = n.saturating_add(1);
+    }
+
+    /// How often `rule` was used.
+    pub fn times(&self, rule: Rule) -> u32 {
+        self.0.get(&rule).copied().unwrap_or(0)
     }
 
     /// Count the uses in `other` too.

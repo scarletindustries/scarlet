@@ -177,6 +177,12 @@ The compiler's return names no registers to give up, so `code/translate.rs` make
 
 **It did not pay if** a deep recursion's stack gets bigger on any row.
 
+**What happened.** It is built for sums that have nothing between them but what reads and computes, and the geomean moved by a factor of 0.9976, where 0.996 was expected: spectral_norm gains 4.8%, json, sieve and deriv 0.2%, and no row loses. No function of the 144 programs in the repository has a wider frame, and they load as 18 VM instructions fewer.
+
+A sum that is kept over a call was built first, as the plan has it, and is 0.9963: binary_trees gains 2.1%, towers 0.8% and permute 0.2% more. But what is kept is a cell when it is a big Int, and then each frame of a recursion holds one. `x + 1` in front of a call and behind it, where `x` is one big Int that all the frames share, would hold as many cells as there are frames, where they held one. Nothing in the simplifier says that an Int is small, so a sum is not kept over a call, over anything that makes a cell, or into a branch. The last keeps frames as they were: in one lambda of `examples/life.sca` sums that went into branches made the frame 2 registers wider.
+
+The stretch of the spine that a sum is in is part of its key (`Key::Int` in `simplify/known.rs`), so there is nothing to forget and nothing to undo. A sum of the same two values the other way round is another sum.
+
 ### Step 8. Split a recursive function into its test and the rest, and inline the test
 
 **Build.** Add a pass in `scarlet_lower`, after a function is first simplified and before `rc` and `borrow`. Where a function that calls itself starts with tests and has a small way out that does not recurse, move each arm that recurses into a new function, the rest. What is left is a small wrapper. `callgraph.rs` marks the rest as the loop breaker, so the wrapper is no longer in a cycle, and `inline.rs` copies it at every call. Build that first. As a second commit, choose loop breakers for functions that call each other (storage, permute), and for a test that is itself a call (list).

@@ -153,6 +153,8 @@ struct Part {
     body: Stage,
     /// How large that is.
     size: Size,
+    /// How many sums are worked out once there that were worked out again.
+    sums: u32,
     /// How many values it held at once as it was lowered.
     most: usize,
     /// Where the one call or closure of it is, when there is one.
@@ -310,22 +312,25 @@ impl Parts {
         }
     }
 
-    /// Note that `f` came to be `body`, in which `holds` have been put.
-    fn done(&mut self, f: FuncIdx, body: &Lowered, holds: &BTreeSet<FuncIdx>) {
+    /// Note that `f` came to be `body`, and what was done.
+    fn done(&mut self, f: FuncIdx, body: &Lowered, of: &Done) {
+        let holds = &of.has.holds;
         let in_cycle = self.place(f).in_cycle;
         let Some(part) = self.parts.get_mut(f.index()) else {
             return;
         };
+        // What is inlined is what it was before a sum was worked out once, and so are traces.
+        part.sums = of.rules.times(Rule::Sum).saturating_add(of.has.sums);
         if !in_cycle {
             let outline = Outline::of(&body.core);
-            (part.size, part.last) = (outline.size, outline.last);
+            (part.size, part.last) = (outline.size.with(part.sums), outline.last);
             if part.size.nodes <= part.most_copied() && holds.len() <= HOLDS {
                 part.body = Stage::Simple(body.clone(), holds.clone());
             }
         } else if part.may_turn
             && let Some(turns) = Turns::of(&body.core, f)
         {
-            part.size = Outline::of(&body.core).size;
+            part.size = Outline::of(&body.core).size.with(part.sums);
             let own = || (body.clone(), holds.clone());
             let body = part.cloned.is_none().then(own);
             part.turning = Some(Turning { turns, body });
@@ -467,7 +472,7 @@ pub(crate) fn each<P: Passes>(
                 done,
                 copied,
             } = settle(&mut parts, passes, Settles::Function(f), lowered)?;
-            parts.done(f, &simple, &done.has.holds);
+            parts.done(f, &simple, &done);
             // A copy of a function that is as it was lowered calls what only that named, which
             // is gone over in front of that and so is taken by neither.
             let copied = copied.iter().flat_map(|of| parts.only_in(*of));
@@ -573,7 +578,7 @@ fn settle<P: Passes>(
             match passes.simplify_clone(lowered, host)? {
                 Some((simple, mut done)) if parts.has_lambdas(f, &simple) => {
                     parts.add(std::mem::take(&mut done.has.asked));
-                    parts.done(f, &simple, &done.has.holds);
+                    parts.done(f, &simple, &done);
                     copied.append(&mut done.has.copied);
                     clones.push((f, simple, done));
                 }
@@ -619,6 +624,8 @@ pub(crate) struct Host<'p> {
     /// Those of which a closure is made here and that are called by their names too.
     named: BTreeSet<FuncIdx>,
     asks: Asks,
+    /// How many sums are worked out once in what was put in it.
+    sums: u32,
     /// Whether it calls a clone.
     clones: bool,
     /// Those that it asked for, and where each is.
@@ -655,6 +662,8 @@ pub(crate) struct Has {
     pub holds: BTreeSet<FuncIdx>,
     /// The clones that it asked for.
     pub asked: Vec<Asked>,
+    /// How many sums are worked out once in those.
+    pub sums: u32,
     /// Whether it calls a clone.
     pub clones: bool,
 }
@@ -698,6 +707,7 @@ impl<'p> Host<'p> {
             holds: BTreeSet::new(),
             named: BTreeSet::new(),
             asks,
+            sums: 0,
             clones: false,
             asked: Vec::new(),
             places: HashMap::new(),
@@ -733,6 +743,7 @@ impl<'p> Host<'p> {
             copied: self.copied,
             holds: self.holds,
             clones: self.clones,
+            sums: self.sums,
             asked: self.asked,
         }
     }
@@ -957,6 +968,8 @@ impl<'p> Host<'p> {
     /// Note that `put` was put here.
     pub(crate) fn put(&mut self, put: &Put<'p>) {
         self.nodes = self.nodes.saturating_add(put.size.nodes);
+        let sums = self.parts.get(put.func).map_or(0, |part| part.sums);
+        self.sums = self.sums.saturating_add(sums);
         if put.rule == Rule::OneCall || put.rule == Rule::OnceLambda {
             let at = self.at(put.func).unwrap_or_default();
             self.taken.insert(put.func, at);
@@ -1078,6 +1091,7 @@ impl Part {
             module,
             body: Stage::Raw(body),
             size: outline.size,
+            sums: 0,
             most,
             at: At::default(),
             itself: outline.itself,
