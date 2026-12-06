@@ -237,6 +237,23 @@ fn stdlib_array_frequencies() {
 }
 
 #[test]
+fn stdlib_pair() {
+    run_outputs(
+        "import scarlet/array\n\
+         import scarlet/pair\n\
+         pub fn main() {\n\
+         \tps = [(1, \"a\"), pair::new(2, \"b\")]\n\
+         \tprintln(array::map(ps, pair::first))\n\
+         \tprintln(array::map(ps, pair::second))\n\
+         \tprintln(array::map(ps, pair::swap))\n\
+         \tprintln((1, \"a\") |> pair::map_first(fn(n) n + 1))\n\
+         \tprintln((\"a\", 1) |> pair::map_second(fn(n) n + 1))\n\
+         }\n",
+        "[1, 2]\n[a, b]\n[\n  (a, 1),\n  (b, 2)\n]\n(2, a)\n(a, 2)\n",
+    );
+}
+
+#[test]
 fn stdlib_array_group() {
     run_outputs(
         "import scarlet/array\n\
