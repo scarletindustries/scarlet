@@ -32,16 +32,16 @@ held 5: - v1 v2 v3 v4 v5 - -
 True
 {{}: {}}
 [
+  Line(2, 3),
+  Named(s1, Dot),
   Dot,
-  Named(
-    s5,
-    Line(4, 5)
-  ),
+  Line(4, 5),
   Named(
     s3,
     Line(2, 3)
   ),
-  Line(2, 3),
-  Named(s1, Dot),
-  Line(4, 5)
+  Named(
+    s5,
+    Line(4, 5)
+  )
 ]

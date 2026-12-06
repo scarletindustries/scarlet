@@ -168,6 +168,83 @@ fn stdlib_resource() {
 }
 
 #[test]
+fn stdlib_array_take() {
+    run_outputs(
+        "import scarlet/array\n\
+         pub fn main() {\n\
+         \tprintln([1, 2, 3] |> array::take(2))\n\
+         \tprintln([1, 2, 3] |> array::take(3))\n\
+         \tprintln([1, 2, 3] |> array::take(4))\n\
+         \tprintln([1, 2, 3] |> array::take(0))\n\
+         \tprintln([1, 2, 3] |> array::take(-1))\n\
+         \tprintln([] |> array::take(2))\n\
+         }\n",
+        "[1, 2]\n[1, 2, 3]\n[1, 2, 3]\n[]\n[]\n[]\n",
+    );
+}
+
+#[test]
+fn stdlib_array_sort() {
+    run_outputs(
+        "import scarlet/array\n\
+         import scarlet/float\n\
+         import scarlet/int\n\
+         pub fn main() {\n\
+         \tprintln(array::sort([], int::compare))\n\
+         \tprintln(array::sort([3, 1, 2, 3, -5], int::compare))\n\
+         \tprintln(array::sort([3, 1, 2], fn(a, b) int::compare(b, a)))\n\
+         \tprintln(array::sort([1.5, -2.0, 0.5], float::compare))\n\
+         \tprintln([int::compare(1, 2), int::compare(2, 2), int::compare(3, 2)])\n\
+         }\n",
+        "[]\n[-5, 1, 2, 3, 3]\n[3, 2, 1]\n[-2.0, 0.5, 1.5]\n[Lt, Eq, Gt]\n",
+    );
+    // Equal elements keep their order, at every length around a leaf's.
+    run_outputs(
+        "import scarlet/array\n\
+         import scarlet/int\n\
+         fn made(n Int) Array(Int) {\n\
+         \tarray::map(0..n, fn(i) { i * 37 + 11 } % 101 * 10000 + i)\n\
+         }\n\
+         fn rises(xs Array(Int), last Int) Bool {\n\
+         \tmatch xs {\n\
+         \t\t[] -> True\n\
+         \t\t[x, ..t] -> x > last && rises(t, x)\n\
+         \t}\n\
+         }\n\
+         pub fn main() {\n\
+         \tarray::each([1, 2, 31, 32, 33, 64, 65, 1025, 3000], fn(n) {\n\
+         \t\txs = made(n)\n\
+         \t\tys = array::sort(xs, fn(a, b) int::compare(a / 10000, b / 10000))\n\
+         \t\tprintln(array::length(ys) == n && rises(ys, -1) && xs == made(n))\n\
+         \t})\n\
+         }\n",
+        &"True\n".repeat(9),
+    );
+}
+
+#[test]
+fn stdlib_array_group() {
+    run_outputs(
+        "import scarlet/array\n\
+         import scarlet/int\n\
+         import scarlet/map\n\
+         pub fn main() {\n\
+         \tby = array::group([5, 12, 7, 3, 18], fn(n) n / 10)\n\
+         \tprintln(map::get(by, 0) or [])\n\
+         \tprintln(map::get(by, 1) or [])\n\
+         \tprintln(map::size(array::group([], fn(n) n + 1)))\n\
+         \tby\n\
+         \t|> map::map_values(fn(k, ns) k * 100 + array::length(ns))\n\
+         \t|> map::to_list\n\
+         \t|> array::sort(fn(a, b) int::compare(b.1, a.1))\n\
+         \t|> array::map(fn(e) e.1)\n\
+         \t|> println\n\
+         }\n",
+        "[5, 7, 3]\n[12, 18]\n0\n[102, 3]\n",
+    );
+}
+
+#[test]
 fn stdlib_array() {
     run_outputs(
         "import scarlet/array\n\

@@ -2,6 +2,7 @@
  * Immutable arrays. Every operation returns a new array, and any other holder
  * of its input still sees the input as it was.
  */
+import scarlet/map
 
 // An array of `n` elements that are all `x`, and `[]` when `n` is 0 or less.
 pub fn repeat(x a, n Int) Array(a) {
@@ -60,6 +61,68 @@ fn filter_map_onto(acc Array(b), xs Array(a), f fn(a) Result(b, Nil)) Array(b) {
 		[h, ..t] -> match f(h) {
 			Ok(y) -> filter_map_onto([..acc, y], t, f)
 			Err(Nil) -> filter_map_onto(acc, t, f)
+		}
+	}
+}
+
+// The first `n` elements, or all of them when there are fewer.
+pub fn take(xs Array(a), n Int) Array(a) {
+	if n <= 0 {
+		[]
+	} else {
+		xs[0..n] or xs
+	}
+}
+
+// Sorts from the least to the greatest. Elements that `compare` says are `Eq`
+// stay in the order they were in.
+pub fn sort(xs Array(a), compare fn(a, a) Order) Array(a) {
+	n = length(xs)
+	if n < 2 {
+		xs
+	} else {
+		half = n / 2
+		left = xs[0..half] or []
+		right = xs[half..n] or []
+		merge_onto([], sort(left, compare), 0, sort(right, compare), 0, compare)
+	}
+}
+
+// `acc`, and then what `xs` has from `i` on and `ys` from `j` on. Both are
+// sorted, and the elements of `xs` come first where they are equal.
+fn merge_onto(
+	acc Array(a),
+	xs Array(a),
+	i Int,
+	ys Array(a),
+	j Int,
+	compare fn(a, a) Order,
+) Array(a) {
+	match xs[i] {
+		None -> [..acc, ..ys[j..length(ys)] or []]
+		Some(x) -> match ys[j] {
+			None -> [..acc, ..xs[i..length(xs)] or []]
+			Some(y) -> match compare(x, y) {
+				Lt | Eq -> merge_onto([..acc, x], xs, i + 1, ys, j, compare)
+				Gt -> merge_onto([..acc, y], xs, i, ys, j + 1, compare)
+			}
+		}
+	}
+}
+
+// The elements by what `key` gives for each. Those with the same key are in the
+// order they were in.
+pub fn group(xs Array(a), key fn(a) k) map::Map(k, Array(a)) {
+	group_onto(map::new(), xs, key)
+}
+
+fn group_onto(acc map::Map(k, Array(a)), xs Array(a), key fn(a) k) map::Map(k, Array(a)) {
+	match xs {
+		[] -> acc
+		[x, ..rest] -> {
+			k = key(x)
+			same = map::get(acc, k) or []
+			group_onto(map::set(acc, k, [..same, x]), rest, key)
 		}
 	}
 }

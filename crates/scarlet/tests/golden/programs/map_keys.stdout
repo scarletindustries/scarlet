@@ -35,7 +35,7 @@ None
 ]
 True
 False
-{Name{ first: a, last: bc }: 2, Name{ first: ab, last: c }: 2, Name{ first: , last: abc }: 2, Name{ first: abc, last:  }: 2}
+{Name{ first: a, last: bc }: 2, Name{ first: abc, last:  }: 2, Name{ first: ab, last: c }: 2, Name{ first: , last: abc }: 2}
 {(a, [b]): 2, (, [a, b]): 1, (ab, []): 1}
 {None: 1, Some(): 1, Some(a): 2}
 {<<97>>: 2, <<98>>: 1}

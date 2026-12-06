@@ -314,7 +314,7 @@ fn a_module_name_alone_lists_what_is_in_it() {
         "int::abs(n)",
         "want the functions first:\n{out}"
     );
-    assert!(out.contains("and 1 more"), "{out}");
+    assert!(out.contains("and 2 more"), "{out}");
 }
 
 /// `:exit` leaves, like `:quit` does, because that's what other REPLs taught people.

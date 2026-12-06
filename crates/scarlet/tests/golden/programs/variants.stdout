@@ -93,24 +93,19 @@ None
 Some(group)
 None
 [
-  Circle(0),
-  Rect(5, 2),
+  Group(
+    [Dot, Line]
+  ),
   Group(
     [
       Rect(2, 9),
       Circle(4)
     ]
   ),
-  Line,
   Rect(1, 5),
-  Group(
-    []
-  ),
-  Group(
-    [Dot, Line]
-  ),
   Text(word),
-  Circle(7),
+  Rect(5, 2),
+  Dot,
   Group(
     [
       Text(a),
@@ -121,7 +116,12 @@ None
       )
     ]
   ),
-  Dot
+  Circle(7),
+  Group(
+    []
+  ),
+  Circle(0),
+  Line
 ]
-{One(3): 3, Two(10, 1): 10, One(9): 9, Two(4, 1): 4, Zero: 11, Two(1, 1): 1, One(0): 0, Two(7, 1): 7, One(6): 6}
-{(List(1), One(2)): a, (Null, Zero): b}
+{Two(10, 1): 10, Two(4, 1): 4, Zero: 11, Two(1, 1): 1, One(0): 0, One(6): 6, One(3): 3, Two(7, 1): 7, One(9): 9}
+{(Null, Zero): b, (List(1), One(2)): a}

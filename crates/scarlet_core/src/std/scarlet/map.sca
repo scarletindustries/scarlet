@@ -1,5 +1,3 @@
-import scarlet/array
-
 // An immutable map. `set` and `delete` return a new map and leave the old one
 // as it was. The two share structure, so neither is a copy.
 @covariant
@@ -51,10 +49,14 @@ fn put_all(entries Array((k, v)), m Map(k, v)) Map(k, v) {
 // Calls `f` with the accumulator, key and value of each entry, in the same
 // order as `keys`.
 pub fn fold(m Map(k, v), init r, f fn(r, k, v) r) r {
-	to_list(m)
-	|> array::fold(init, fn(acc, entry) match entry {
-		(key, value) -> f(acc, key, value)
-	})
+	fold_entries(to_list(m), init, f)
+}
+
+fn fold_entries(entries Array((k, v)), acc r, f fn(r, k, v) r) r {
+	match entries {
+		[] -> acc
+		[(key, value), ..rest] -> fold_entries(rest, f(acc, key, value), f)
+	}
 }
 
 // Returns every entry of `a` and `b`. On a shared key, `b`'s value wins.
@@ -74,5 +76,17 @@ fn filter_onto(entries Array((k, v)), acc Map(k, v), keep fn(k, v) Bool) Map(k, 
 		} else {
 			filter_onto(rest, acc, keep)
 		}
+	}
+}
+
+// The same keys, each with what `f` makes of it and its value.
+pub fn map_values(m Map(k, v), f fn(k, v) w) Map(k, w) {
+	map_values_onto(to_list(m), new(), f)
+}
+
+fn map_values_onto(entries Array((k, v)), acc Map(k, w), f fn(k, v) w) Map(k, w) {
+	match entries {
+		[] -> acc
+		[(key, value), ..rest] -> map_values_onto(rest, set(acc, key, f(key, value)), f)
 	}
 }

@@ -20,6 +20,16 @@ pub fn from_int(n Int) Float
 @vm(float__to_string)
 pub fn to_string(f Float) String
 
+pub fn compare(a Float, b Float) Order {
+	if a < b {
+		Lt
+	} else if a > b {
+		Gt
+	} else {
+		Eq
+	}
+}
+
 pub fn max(a Float, b Float) Float {
 	if a > b { a } else { b }
 }

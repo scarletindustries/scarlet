@@ -7,6 +7,16 @@ pub fn to_string(n Int) String
 @vm(int__from_string)
 pub fn from_string(s String) Result(Int, Nil)
 
+pub fn compare(a Int, b Int) Order {
+	if a < b {
+		Lt
+	} else if a > b {
+		Gt
+	} else {
+		Eq
+	}
+}
+
 pub fn max(a Int, b Int) Int {
 	if a > b { a } else { b }
 }

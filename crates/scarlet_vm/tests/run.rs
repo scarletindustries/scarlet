@@ -3310,11 +3310,14 @@ fn a_loop_has_the_lambda_in_it_that_it_is_handed() {
          fn turn(n Int, f fn(Int) Int, g fn(Int) Int, acc Int) Int {\n\
          \tif n == 0 { acc } else { turn(n - 1, g, f, f(acc)) }\n\
          }\n\
+         fn over(m map::Map(Int, Int), init Int, f fn(Int, Int, Int) Int) Int {\n\
+         \tarray::fold(map::to_list(m), init, fn(acc, e) f(acc, e.0, e.1))\n\
+         }\n\
          fn run(k Int, xs Array(Int), m map::Map(Int, Int)) (Int, Int, Int, Int, Int) {\n\
          \ta = array::fold(xs, 0, fn(acc, x) acc + x * k)\n\
          \tb = sum(4, fn(x) x * k)\n\
          \tc = last(4, fn(x) x + k)\n\
-         \td = map::fold(m, 0, fn(acc, key, v) acc + key * v * k)\n\
+         \td = over(m, 0, fn(acc, key, v) acc + key * v * k)\n\
          \te = array::fold(xs, 1, fn(acc, x) acc + sum(x, fn(y) y * acc + k))\n\
          \t(a, b, c, d, e)\n\
          }\n\
