@@ -75,7 +75,7 @@ mod flat;
 pub(crate) use audit::{AuditFailure, AuditFault};
 use ctors::Class;
 pub(crate) use ctors::{Ctor, Ctors, Layout, Numbering, TooManyCtors};
-pub(crate) use flat::{Alone, Run};
+pub(crate) use flat::{Alone, Run, Slots};
 
 /// The most words a heap holds: the arena's and the boxes' together, which
 /// is 16 GiB. A cell's index then fits in the 31 bits below [`DYING`].
@@ -890,6 +890,16 @@ impl Heap {
                 true
             }
             Some(_) | None => false,
+        }
+    }
+
+    /// Take a reference from `cell`, which has more than one holder. Nothing changes when it has not.
+    #[inline(always)]
+    pub(crate) fn count_one_less(&mut self, cell: Cell) {
+        if let Some(h) = self.arena.get_mut(cell.index().at())
+            && count(*h) > 1
+        {
+            *h = h.wrapping_sub(1);
         }
     }
 

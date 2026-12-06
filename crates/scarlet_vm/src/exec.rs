@@ -44,6 +44,7 @@ use crate::ops::{Arith, Compare, Order};
 use crate::stop::{BadProgram, Broken, Missing, Stopped, Trace, fault};
 use crate::text::{self, Behind, Sole};
 use crate::value::{Float, IntCase, Value};
+use crate::word::to_usize;
 use crate::{Audit, Stop};
 
 mod fetch;
@@ -1580,7 +1581,9 @@ fn steps_in<'c>(
                     }
                     array::Near::Past => pc = miss.index(),
                     array::Near::Other => {
-                        if !or_stop!(pc, base, array_set(win.lend(), rest, i)) {
+                        if !set_held(win.lend(), &mut rest.heap, i)?
+                            && !or_stop!(pc, base, set_apart(win.lend(), rest, i))
+                        {
                             pc = miss.index();
                         }
                     }
@@ -2952,7 +2955,67 @@ fn array_push(
         win.take_back(&mut rest.heap, item)?;
         pushed.map_err(fault)?;
     }
+    if push_copied(win.lend(), &mut rest.heap, dst, src, item, end) {
+        return Ok(());
+    }
     push_apart(win, rest, dst, src, item, end)
+}
+
+/// [`array_push`] where a short array is made in the space of a freed cell. Whether it did.
+/// Otherwise nothing has changed.
+#[inline(never)]
+fn push_copied(
+    mut win: Window<'_>,
+    heap: &mut Heap,
+    dst: &Dst<Reg>,
+    src: Arg<Reg>,
+    item: Arg<Reg>,
+    end: End,
+) -> bool {
+    let (of, x) = (win.get(src.reg), win.get(item.reg));
+    let lent = x.as_cell().filter(|_| !item.moved);
+    if lent.is_some_and(|x| !heap.count_up(x)) {
+        return false;
+    }
+    let made = match of.as_cell() {
+        Some(cell) if src.moved && heap.is_alone(cell, Kind::ArrayFlat) => {
+            flat::push_doubled(heap, cell, x, end)
+        }
+        Some(cell) => {
+            let made = push_held(heap, cell, x, end);
+            if made.is_some() && src.moved {
+                heap.count_one_less(cell);
+            }
+            made
+        }
+        None if of.bits() == Value::EMPTY_ARRAY.bits() => flat::one_in_freed(heap, x),
+        None => None,
+    };
+    match made {
+        Some(new) => {
+            win.handed(item);
+            win.handed(src);
+            win.put(*dst, Value::cell(new));
+            true
+        }
+        None => {
+            if let Some(x) = lent {
+                heap.count_one_less(x);
+            }
+            false
+        }
+    }
+}
+
+/// The short array `cell`, which something else holds too, with `x` at `end`, in the space of a freed
+/// cell. The caller keeps its reference to `cell`.
+#[inline(never)]
+fn push_held(heap: &mut Heap, cell: Cell, x: Value, end: End) -> Option<Cell> {
+    match flat::push_twin(heap, cell, x, end) {
+        flat::Twin::Made(new) => Some(new),
+        flat::Twin::Cells => flat::push_cells(heap, cell, x, end),
+        flat::Twin::Not => None,
+    }
 }
 
 /// [`array_push`] of any array.
@@ -3089,7 +3152,16 @@ fn uncons_apart(
     let found = match s {
         Seq::Empty => return Ok(false),
         Seq::Range { start, end } => rest.uncons_range(start, end, wants)?,
-        Seq::Flat(flat) => flat::uncons(&mut rest.heap, flat, wants).map_err(fault)?,
+        Seq::Flat(flat) => match uncons_held(&mut rest.heap, flat.cell()) {
+            Some(left) => {
+                let first = flat.get(&rest.heap, 0).ok_or_else(empty_cell)?;
+                if !wants {
+                    rest.release(first)?;
+                }
+                Some((first, Value::cell(left)))
+            }
+            None => flat::uncons(&mut rest.heap, flat, wants).map_err(fault)?,
+        },
         Seq::Tree(cell) => return uncons_tree(win, rest, head, tail, src, cell),
     };
     let (first, left) = found.ok_or_else(empty_cell)?;
@@ -3099,6 +3171,17 @@ fn uncons_apart(
     }
     win.hit(*tail, left);
     Ok(true)
+}
+
+/// The short array `cell` without its first element, in the space of a freed cell. That has a reference
+/// of its own. The caller keeps its reference to `cell`.
+#[inline(never)]
+fn uncons_held(heap: &mut Heap, cell: Cell) -> Option<Cell> {
+    match flat::uncons_twin(heap, cell) {
+        flat::Twin::Made(new) => Some(new),
+        flat::Twin::Cells => flat::uncons_cells(heap, cell),
+        flat::Twin::Not => None,
+    }
 }
 
 /// [`uncons_apart`] of the tree `cell`. One that something holds afterwards has the rest of its
@@ -3521,13 +3604,120 @@ fn set_near(
     found
 }
 
-/// What the `ArraySet` that `set` is does, where [`set_near`] was not asked or did not do it.
-/// Whether the array has the index. Where it has not, this has read the registers and changed
-/// nothing.
+/// What the `ArraySet` that `set` is does to a short array that something else holds too, where
+/// there is room for the copy in a freed cell. Whether it did. Otherwise nothing has changed.
+// Nothing is called here but at the end, so this saves few registers.
+#[inline(never)]
+fn set_held(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Result<bool, DeadCell> {
+    let Ins::ArraySet {
+        ref dst,
+        src,
+        ref index,
+        value,
+        ..
+    } = *set
+    else {
+        return Ok(false);
+    };
+    let (of, x) = (win.get(src.reg), win.get(value.reg));
+    let Some(cell) = of.as_cell() else {
+        return Ok(false);
+    };
+    if !value.moved && x.as_cell().is_some() {
+        return set_lent(win, heap, set);
+    }
+    let i = to_usize(win.look_int(index).past_zero());
+    let new = match flat::set_twin(heap, cell, i, x) {
+        flat::Twin::Made(new) => new,
+        flat::Twin::Cells => return Ok(set_held_cells(win, heap, set)),
+        flat::Twin::Not => return Ok(false),
+    };
+    win.handed(value);
+    if src.moved {
+        heap.count_one_less(cell);
+        win.handed(src);
+    }
+    win.hit(*dst, Value::cell(new));
+    Ok(true)
+}
+
+/// [`set_held`] of a value that its register keeps, which has not been tried in place.
+#[inline(never)]
+fn set_lent(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Result<bool, DeadCell> {
+    let Ins::ArraySet {
+        ref dst,
+        src,
+        ref index,
+        value,
+        ..
+    } = *set
+    else {
+        return Ok(false);
+    };
+    let (of, x) = (win.get(src.reg), win.get(value.reg));
+    if let Some(cell) = x.as_cell().filter(|_| src.moved) {
+        // It has its reference first, so that an array that is put in itself has another holder.
+        heap.share(cell)?;
+        if let array::Near::Found(old) = array::set_alone(heap, of, win.look_int(index), x) {
+            win.handed(src);
+            win.hit(*dst, of);
+            if let Some(old) = old.as_cell() {
+                heap.release(old)?;
+            }
+            return Ok(true);
+        }
+        heap.release(cell)?;
+    }
+    Ok(set_held_cells(win, heap, set))
+}
+
+/// [`set_held`] where there are cells to add references to.
+#[inline(never)]
+fn set_held_cells(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> bool {
+    let Ins::ArraySet {
+        ref dst,
+        src,
+        ref index,
+        value,
+        ..
+    } = *set
+    else {
+        return false;
+    };
+    let (of, x) = (win.get(src.reg), win.get(value.reg));
+    let Some(cell) = of.as_cell() else {
+        return false;
+    };
+    let lent = x.as_cell().filter(|_| !value.moved);
+    if lent.is_some_and(|x| !heap.count_up(x)) {
+        return false;
+    }
+    let i = to_usize(win.look_int(index).past_zero());
+    let Some((new, old)) = flat::set_cells(heap, cell, i, x) else {
+        if let Some(x) = lent {
+            heap.count_one_less(x);
+        }
+        return false;
+    };
+    // The array that was copied has it still.
+    if let Some(old) = old.as_cell() {
+        heap.count_one_less(old);
+    }
+    win.handed(value);
+    if src.moved {
+        heap.count_one_less(cell);
+        win.handed(src);
+    }
+    win.hit(*dst, Value::cell(new));
+    true
+}
+
+/// What the `ArraySet` that `set` is does, where it is not done yet. Whether the array has the index.
+/// Where it has not, this has read the registers and changed nothing.
 // It is given the instruction. The loop would have to keep its operands over the call of
 // `set_near` to give it those.
 #[inline(never)]
-fn array_set(mut win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Result<bool, Stop> {
+fn set_apart(mut win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Result<bool, Stop> {
     let Ins::ArraySet {
         ref dst,
         src,
@@ -3538,34 +3728,6 @@ fn array_set(mut win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Re
     else {
         return Err(Stop::broken(Broken::NoPlace));
     };
-    let (of, x) = (win.get(src.reg), win.get(value.reg));
-    if src.moved
-        && !value.moved
-        && let Some(cell) = x.as_cell()
-    {
-        rest.heap.share(cell)?;
-        let found = array::set_alone(&mut rest.heap, of, win.look_int(index), x);
-        if let array::Near::Found(old) = found {
-            win.handed(src);
-            win.hit(*dst, of);
-            rest.release(old)?;
-            return Ok(true);
-        }
-        rest.heap.release(cell)?;
-    }
-    set_apart(win, rest, dst, src, index, value)
-}
-
-/// [`array_set`] of any array.
-#[inline(never)]
-fn set_apart(
-    mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Hit<Reg>,
-    src: Arg<Reg>,
-    index: &IntSrc<Reg>,
-    value: Arg<Reg>,
-) -> Result<bool, Stop> {
     let s = rest.seq(win.get(src.reg))?;
     let i = rest.position_in(win.look_int(index))?;
     let i = i.filter(|i| (*i as u64) < s.len(&rest.heap));

@@ -3,10 +3,11 @@
 //! the slots are the array's.
 
 use super::{
-    CLASS_AND_COUNT, Cell, Class, DeadCell, Fault, Heap, Index, Kind, Make, STRIDE, class, scan,
-    with_class,
+    CLASS_AND_COUNT, Cell, Class, DeadCell, Fault, Heap, Index, Kind, LEAST_WORDS, Make, STRIDE,
+    class, scan, shelve, with_class, with_header,
 };
 use crate::value::Value;
+use crate::word::low_u32;
 
 const FLAT: Make = Make::of(Kind::ArrayFlat);
 
@@ -26,6 +27,75 @@ pub(crate) struct Run {
     pub(crate) of: Cell,
     pub(crate) at: usize,
     pub(crate) n: usize,
+}
+
+/// Copy `from`, from `turn` on and then from its first on, to `to`.
+#[inline(always)]
+fn copy_turned<const N: usize>(from: &[u64; N], to: &mut [u64; N], turn: usize) {
+    if turn != 0 {
+        for (i, to) in to.iter_mut().enumerate() {
+            if let Some(word) = from.get(turn.wrapping_add(i) & N.wrapping_sub(1)) {
+                *to = *word;
+            }
+        }
+        return;
+    }
+    // So few at a time go in registers. A copy of them all would be a call.
+    let (strides, rest) = from.as_chunks::<STRIDE>();
+    let (to_strides, to_rest) = to.as_chunks_mut::<STRIDE>();
+    for (from, to) in strides.iter().zip(to_strides) {
+        *to = *from;
+    }
+    let (fours, to_fours) = (rest.as_chunks::<4>().0, to_rest.as_chunks_mut::<4>().0);
+    for (from, to) in fours.iter().zip(to_fours) {
+        *to = *from;
+    }
+}
+
+/// Put `Nil` in each of `to`, of which there are some times four.
+// A loop of the same store would be a call.
+#[inline(always)]
+fn fill_nil<const N: usize>(to: &mut [u64; N]) {
+    let nil = Value::NIL.bits();
+    let mut fours = to.as_chunks_mut::<4>().0.iter_mut();
+    let mut four = || {
+        if let Some(four) = fours.next() {
+            *four = [nil, nil, nil, nil];
+        }
+    };
+    four();
+    if N > 4 {
+        four();
+    }
+    if N > 8 {
+        four();
+        four();
+    }
+}
+
+/// How many slots a short array's cell has, which are as many as [`crate::array`] says.
+#[derive(Clone, Copy)]
+pub(crate) enum Slots {
+    Four,
+    Eight,
+    Sixteen,
+    ThirtyTwo,
+}
+
+impl Slots {
+    const ALL: [Slots; 4] = [Slots::Four, Slots::Eight, Slots::Sixteen, Slots::ThirtyTwo];
+
+    /// The header of a new cell with as many.
+    #[inline(always)]
+    fn header(self) -> u64 {
+        let slots = match self {
+            Slots::Four => 4,
+            Slots::Eight => 8,
+            Slots::Sixteen => 16,
+            Slots::ThirtyTwo => 32usize,
+        };
+        FLAT.header(slots.wrapping_add(1))
+    }
 }
 
 impl Heap {
@@ -76,7 +146,15 @@ impl Heap {
         Some(cell)
     }
 
-    /// The same at the arena's end. One that is refused has asked `values` for nothing.
+    /// A new cell of `words`, the last of which is behind the slots, in the space of a freed one.
+    #[inline(always)]
+    pub(crate) fn flat_with<const W: usize>(&mut self, words: [u64; W]) -> Option<Cell> {
+        let (cell, to) = self.freed(FLAT, W)?;
+        *to.first_chunk_mut()? = words;
+        Some(cell)
+    }
+
+    /// The same of values, at the arena's end. One that is refused has asked `values` for nothing.
     #[inline(always)]
     pub(crate) fn flat_at_end(
         &mut self,
@@ -165,6 +243,127 @@ impl Heap {
             }
         }
         Ok(new)
+    }
+
+    /// How many slots the short array's cell `cell` has.
+    #[inline(always)]
+    pub(crate) fn flat_slots(&self, cell: Cell) -> Option<Slots> {
+        let h = self.header(cell.index()) >> 32;
+        Slots::ALL
+            .into_iter()
+            .find(|slots| h == slots.header() >> 32)
+    }
+
+    /// The `W` words after the header of the short array's cell `cell`, which has as many.
+    #[inline(always)]
+    pub(crate) fn flat_words<const W: usize>(&self, cell: Cell) -> Option<&[u64; W]> {
+        let (_, words) = self.arena.get(with_header::<W>(cell))?.split_first()?;
+        words.first_chunk()
+    }
+
+    /// Whether there is the space of a freed cell for one of `W` words after its header.
+    #[inline(always)]
+    pub(crate) fn flat_freed<const W: usize>(&self) -> bool {
+        let head = self.free.get(W.wrapping_add(1));
+        head.is_some_and(|head| *head != 0)
+    }
+
+    /// A new cell with what the `N` slots of the short array's cell `cell` hold, from slot `turn` on and
+    /// then from the first on, and so of `W` words, in the space of a freed one. The caller writes the last
+    /// word, and gives the references of what they hold. It is `None` when there is no such space, and
+    /// nothing has then changed.
+    #[inline(always)]
+    pub(crate) fn flat_twin<const N: usize, const W: usize>(
+        &mut self,
+        cell: Cell,
+        turn: usize,
+    ) -> Option<(Cell, &mut [u64; W])> {
+        let (new, from, to) = self.flat_apart::<N, W>(cell)?;
+        copy_turned(from, to.first_chunk_mut()?, turn);
+        Some((new, to))
+    }
+
+    /// A new cell of twice as many slots, and so of `W` words. What [`Self::flat_twin`] puts in its slots
+    /// is in the first `N` of them or in the `second`, and the others are `Nil`.
+    #[inline(always)]
+    pub(crate) fn flat_doubled<const N: usize, const W: usize>(
+        &mut self,
+        cell: Cell,
+        turn: usize,
+        second: bool,
+    ) -> Option<(Cell, &mut [u64; W])> {
+        let (new, from, to) = self.flat_apart::<N, W>(cell)?;
+        let (a, rest) = to.split_first_chunk_mut::<N>()?;
+        let b = rest.first_chunk_mut::<N>()?;
+        let (room, put) = if second { (a, b) } else { (b, a) };
+        copy_turned(from, put, turn);
+        fill_nil(room);
+        Some((new, to))
+    }
+
+    /// A new cell of `W` words behind its header, in the space of a freed one, for the caller to
+    /// write, and the first `N` words of the cell `of`.
+    #[inline(always)]
+    fn flat_apart<const N: usize, const W: usize>(
+        &mut self,
+        of: Cell,
+    ) -> Option<(Cell, &[u64; N], &mut [u64; W])> {
+        let head = self
+            .free
+            .get_mut(W.wrapping_add(1))
+            .filter(|head| **head != 0)?;
+        let new = Cell::new(Index(*head), 0);
+        let places = [with_header::<N>(of), with_header::<W>(new)];
+        let [from, to] = self.arena.get_disjoint_mut(places).ok()?;
+        let (_, from) = from.split_first()?;
+        let (h, to) = to.split_first_mut()?;
+        let (from, to) = (from.first_chunk()?, to.first_chunk_mut()?);
+        // What is on the free list behind it is in its first word.
+        *head = low_u32(*to.first()?);
+        *h = FLAT.header(W);
+        self.made = self.made.wrapping_add(1);
+        Some((new, from, to))
+    }
+
+    /// Free the short array's cell `cell` of `W` words, whose one holder has moved what it held
+    /// somewhere else. There is a free list for its size, because there is one for a longer cell.
+    #[inline(always)]
+    pub(crate) fn shelve_flat<const W: usize>(&mut self, cell: Cell) {
+        let (index, space) = (cell.index(), W.wrapping_add(1));
+        let words = index.at()..index.at().wrapping_add(LEAST_WORDS);
+        if let Some(head) = self.free.get_mut(space)
+            && let Some([h, next]) = self.arena.get_mut(words)
+        {
+            shelve(head, h, next, index, space);
+        }
+    }
+
+    /// Add a reference to what each slot of the short array's cell `cell` holds. Whether none of it
+    /// is freed.
+    #[inline(never)]
+    pub(crate) fn share_flat(&mut self, cell: Cell) -> bool {
+        let mut at = cell.index().at().wrapping_add(1);
+        let end = at.wrapping_add(scan(self.header(cell.index())));
+        let mut counted = true;
+        // There are four slots at the least, and always so many times four.
+        while let Some(words) = self.arena.get(at..end).and_then(|w| w.first_chunk()) {
+            let words: [u64; 4] = *words;
+            for w in words {
+                if let Some(held) = Value::from_bits(w).as_cell() {
+                    counted &= self.count_up(held);
+                }
+            }
+            at = at.wrapping_add(words.len());
+        }
+        counted || self.none_freed(cell)
+    }
+
+    /// The end of a [`Self::share_flat`] where something is not counted.
+    #[cold]
+    #[inline(never)]
+    fn none_freed(&self, cell: Cell) -> bool {
+        let slots = self.flat(cell).map_or(&[][..], |(slots, _)| slots);
+        !slots.iter().any(|w| self.is_freed(*w))
     }
 
     /// Copy what `run` holds to the slots of `new` from `put` on.

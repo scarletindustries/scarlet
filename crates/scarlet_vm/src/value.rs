@@ -478,6 +478,17 @@ impl Value {
         (self.0 & TAG == TAG_CELL).then(|| Cell::from_bits(self.0 & PAYLOAD))
     }
 
+    /// Whether any of `words` is a cell.
+    // It asks them all and then tests once, so that the compiler asks several at a time.
+    #[inline(always)]
+    pub(crate) fn any_cell<const N: usize>(words: &[u64; N]) -> bool {
+        let mut least = u32::MAX;
+        for w in words {
+            least = least.min(high_u32(*w) ^ high_u32(TAG_CELL));
+        }
+        least <= u32::from(u16::MAX)
+    }
+
     /// The literal this value is, if it is one.
     pub(crate) fn as_frozen(self) -> Option<Lit> {
         (self.0 & TAG == TAG_FROZEN).then(|| Lit::from_bits(self.0 & PAYLOAD))

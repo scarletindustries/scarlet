@@ -19,7 +19,7 @@
 //! makes a new cell of as few slots as the elements fit in.
 
 use super::{End, Near, Stored};
-use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Kind, Run};
+use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Kind, Run, Slots};
 use crate::value::Value;
 use crate::word::{low_u32, to_usize};
 
@@ -560,6 +560,313 @@ fn copied(
     let window = Window::from(at, len);
     let new = heap.flat_beside((before, run, after), (slots, at), window.0)?;
     Ok((new, at.wrapping_add(before.len())))
+}
+
+// A copy of a short array that something else holds, with one change, in the space of a freed cell. It is
+// for one that has as many slots as a new one would. What is in each slot of it is what would be there if
+// it were made the long way, because an array gives its elements up in the order of their slots, and a
+// handle is closed then. Every number of slots has its own code, which calls nothing unless there are
+// cells to count.
+
+/// What became of a copy.
+pub(crate) enum Twin {
+    Made(Cell),
+    /// There is none, because some of the elements are cells, and each would need a reference.
+    Cells,
+    /// It is no such array, or there is no such space.
+    Not,
+}
+
+/// The change to a copy of an array of `len` elements.
+trait Edit {
+    /// Whether the copy may have cells in it, which are then given a reference.
+    const COUNTS: bool = false;
+    /// Whether it is for one of so many slots.
+    fn fits(&self, len: usize, slots: usize) -> bool;
+    /// Which element is in the first slot of the copy. Those behind the last are `Nil`, as many as there
+    /// are slots for, and then comes the first again.
+    fn turn(&self, len: usize) -> usize;
+    /// What becomes of the slots of the copy, and which of them are its elements'.
+    fn edit(&self, len: usize, slots: &mut [u64]) -> Window;
+}
+
+/// A copy of the short array `cell` with `edit`. The caller keeps its reference to `cell`. Where
+/// none is made nothing has changed.
+#[inline(always)]
+fn twin<E: Edit>(heap: &mut Heap, cell: Cell, edit: &E) -> Twin {
+    match heap.flat_slots(cell) {
+        Some(Slots::Four) => twin_of::<4, 5, E>(heap, cell, edit),
+        Some(Slots::Eight) => twin_of::<8, 9, E>(heap, cell, edit),
+        Some(Slots::Sixteen) => twin_of::<16, 17, E>(heap, cell, edit),
+        Some(Slots::ThirtyTwo) => twin_of::<32, 33, E>(heap, cell, edit),
+        None => Twin::Not,
+    }
+}
+
+/// [`twin`] of a cell with `N` slots, and so with `W` words.
+#[inline(always)]
+fn twin_of<const N: usize, const W: usize, E: Edit>(heap: &mut Heap, cell: Cell, edit: &E) -> Twin {
+    let words = heap.flat_words::<W>(cell);
+    let Some((Some(slots), Some(last))) = words.map(|w| (w.first_chunk::<N>(), w.last())) else {
+        return Twin::Not;
+    };
+    let window = Window(*last);
+    let len = window.len();
+    if !edit.fits(len, N) || !heap.flat_freed::<W>() {
+        return Twin::Not;
+    }
+    if !E::COUNTS && Value::any_cell(slots) {
+        return Twin::Cells;
+    }
+    // A freed element is found again, and stops the run, by what makes the copy instead.
+    if E::COUNTS && !heap.share_flat(cell) {
+        return Twin::Not;
+    }
+    let turn = window.place(edit.turn(len), N);
+    let Some((new, to)) = heap.flat_twin::<N, W>(cell, turn) else {
+        return Twin::Not;
+    };
+    if let Some((last, slots)) = to.split_last_mut() {
+        *last = edit.edit(len, slots).0;
+    }
+    Twin::Made(new)
+}
+
+/// Whether `len` elements would get `slots` slots in a new cell.
+#[inline(always)]
+fn fills(len: usize, slots: usize) -> bool {
+    slots == LEAST_SLOTS || len > slots / 2
+}
+
+/// Put `v` in slot `i`.
+#[inline(always)]
+fn put(slots: &mut [u64], i: usize, v: Value) {
+    if let Some(word) = slots.get_mut(i) {
+        *word = v.bits();
+    }
+}
+
+/// No change but where the elements are.
+struct Turned {
+    turn: usize,
+    window: Window,
+}
+
+impl Edit for Turned {
+    const COUNTS: bool = true;
+
+    #[inline(always)]
+    fn fits(&self, _: usize, _: usize) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn turn(&self, _: usize) -> usize {
+        self.turn
+    }
+
+    #[inline(always)]
+    fn edit(&self, _: usize, _: &mut [u64]) -> Window {
+        self.window
+    }
+}
+
+/// A copy of the short array `cell` with element `turn` in its first slot, and the elements that `window`
+/// says. Each of the array's has a reference more.
+#[inline(never)]
+fn turned(heap: &mut Heap, cell: Cell, turn: usize, window: Window) -> Option<Cell> {
+    match twin(heap, cell, &Turned { turn, window }) {
+        Twin::Made(new) => Some(new),
+        Twin::Cells | Twin::Not => None,
+    }
+}
+
+/// [`turned`] with all its elements from the first slot on, where `edit` is for such an array.
+#[inline(always)]
+fn whole(heap: &mut Heap, cell: Cell, edit: &impl Edit) -> Option<Cell> {
+    let (slots, last) = heap.flat(cell)?;
+    let len = Window(last).len();
+    let fits = edit.fits(len, slots.len());
+    fits.then(|| turned(heap, cell, 0, Window::of(len)))?
+}
+
+struct Put {
+    i: usize,
+    x: Value,
+}
+
+impl Edit for Put {
+    #[inline(always)]
+    fn fits(&self, len: usize, slots: usize) -> bool {
+        self.i < len && fills(len, slots)
+    }
+
+    #[inline(always)]
+    fn turn(&self, _: usize) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn edit(&self, len: usize, slots: &mut [u64]) -> Window {
+        put(slots, self.i, self.x);
+        Window::of(len)
+    }
+}
+
+/// A copy of `cell` with `x`, and its reference, at index `i`.
+#[inline(always)]
+pub(crate) fn set_twin(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Twin {
+    twin(heap, cell, &Put { i, x })
+}
+
+/// The same of any elements. What was at the index has the reference that it got for the copy.
+#[inline(always)]
+pub(crate) fn set_cells(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Option<(Cell, Value)> {
+    let new = whole(heap, cell, &Put { i, x })?;
+    match set_alone(heap, new, i, x) {
+        Near::Found(old) => Some((new, old)),
+        Near::Past | Near::Other => None,
+    }
+}
+
+struct Push {
+    x: Value,
+    end: End,
+}
+
+impl Push {
+    /// The slots of the copy of an array of `len`, before there is one more. What is pushed in front is
+    /// in front of elements that end in the last slot.
+    #[inline(always)]
+    fn window(&self, len: usize, slots: usize) -> Window {
+        match self.end {
+            End::Front => Window::from(slots.wrapping_sub(len), len),
+            End::Back => Window::of(len),
+        }
+    }
+}
+
+impl Edit for Push {
+    #[inline(always)]
+    fn fits(&self, len: usize, slots: usize) -> bool {
+        len < slots && fills(len.wrapping_add(1), slots)
+    }
+
+    #[inline(always)]
+    fn turn(&self, len: usize) -> usize {
+        match self.end {
+            End::Front => len,
+            End::Back => 0,
+        }
+    }
+
+    #[inline(always)]
+    fn edit(&self, len: usize, slots: &mut [u64]) -> Window {
+        let longer = self.window(len, slots.len()).and_one(self.end);
+        let at = longer.place(self.end.put_at(len), slots.len());
+        put(slots, at, self.x);
+        longer
+    }
+}
+
+/// A copy of `cell` with `x`, and its reference, at `end`.
+#[inline(always)]
+pub(crate) fn push_twin(heap: &mut Heap, cell: Cell, x: Value, end: End) -> Twin {
+    twin(heap, cell, &Push { x, end })
+}
+
+/// The same of any elements.
+#[inline(never)]
+pub(crate) fn push_cells(heap: &mut Heap, cell: Cell, x: Value, end: End) -> Option<Cell> {
+    let push = Push { x, end };
+    let (slots, last) = heap.flat(cell)?;
+    let (len, slots) = (Window(last).len(), slots.len());
+    let fits = push.fits(len, slots);
+    let new = fits.then(|| turned(heap, cell, push.turn(len), push.window(len, slots)))??;
+    push_alone(heap, new, x, end).then_some(new)
+}
+
+struct Uncons;
+
+impl Edit for Uncons {
+    #[inline(always)]
+    fn fits(&self, len: usize, slots: usize) -> bool {
+        len > 1 && fills(len.wrapping_sub(1), slots)
+    }
+
+    #[inline(always)]
+    fn turn(&self, _: usize) -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn edit(&self, len: usize, slots: &mut [u64]) -> Window {
+        put(slots, slots.len().wrapping_sub(1), Value::NIL);
+        Window::of(len.wrapping_sub(1))
+    }
+}
+
+/// A copy of `cell` without its first element.
+#[inline(always)]
+pub(crate) fn uncons_twin(heap: &mut Heap, cell: Cell) -> Twin {
+    twin(heap, cell, &Uncons)
+}
+
+/// The same of any elements. The first one has the reference that it got for the copy.
+#[inline(never)]
+pub(crate) fn uncons_cells(heap: &mut Heap, cell: Cell) -> Option<Cell> {
+    let (slots, last) = heap.flat(cell)?;
+    let len = Window(last).len();
+    let fits = Uncons.fits(len, slots.len());
+    let left = Window::of(len.wrapping_sub(1));
+    let new = fits.then(|| turned(heap, cell, Uncons.turn(len), left))??;
+    Uncons.edit(len, heap.flat_alone(new)?.slots);
+    Some(new)
+}
+
+/// The array of `x`, whose reference passes to it, in the space of a freed cell.
+#[inline(always)]
+pub(crate) fn one_in_freed(heap: &mut Heap, x: Value) -> Option<Cell> {
+    let nil = Value::NIL.bits();
+    heap.flat_with([x.bits(), nil, nil, nil, Window::of(1).0])
+}
+
+/// The short array `cell`, which nothing else holds and which has no slot left, with `x` and its
+/// reference at `end`, in the space of a freed cell of twice the slots. Where it is `None` nothing
+/// has changed.
+#[inline(always)]
+pub(crate) fn push_doubled(heap: &mut Heap, cell: Cell, x: Value, end: End) -> Option<Cell> {
+    match heap.flat_slots(cell)? {
+        Slots::Four => doubled::<4, 5, 9>(heap, cell, x, end),
+        Slots::Eight => doubled::<8, 9, 17>(heap, cell, x, end),
+        Slots::Sixteen => doubled::<16, 17, 33>(heap, cell, x, end),
+        Slots::ThirtyTwo => None,
+    }
+}
+
+/// [`push_doubled`] of a cell with `N` slots, and so `W` words, to one with `V` words.
+#[inline(always)]
+fn doubled<const N: usize, const W: usize, const V: usize>(
+    heap: &mut Heap,
+    cell: Cell,
+    x: Value,
+    end: End,
+) -> Option<Cell> {
+    let window = Window(*heap.chunk_alone::<W>(cell, Kind::ArrayFlat)?.last()?);
+    if window.len() != N {
+        return None;
+    }
+    let (turn, second) = (window.place(0, N), end == End::Front);
+    let (new, to) = heap.flat_doubled::<N, V>(cell, turn, second)?;
+    let (last, slots) = to.split_last_mut()?;
+    let (at, start) = match end {
+        End::Front => (N.wrapping_sub(1), N.wrapping_sub(1)),
+        End::Back => (N, 0),
+    };
+    put(slots, at, x);
+    *last = Window::from(start, N.wrapping_add(1)).0;
+    heap.shelve_flat::<W>(cell);
+    Some(new)
 }
 
 // Everything that gives a short array another. The caller gives up its reference to the

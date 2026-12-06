@@ -272,6 +272,17 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** queens gains less than 7%.
 
+**What happened.** It is built, and the geomean moved by a factor of 0.976 more, where 0.986 was expected: queens gains 25%, storage 14%, fannkuch 6.1%, nbody 2.8%, bounce 1.0% and json 0.9%. A turn that writes to 8 elements that something else holds, and frees the copy, is 390 machine instructions where it was 719, and to 32 it is 541 (958). Where the elements are cells, 8 of them are 787 (908). Filling an array to 10 elements is 210 a push (267).
+
+- **The copy is made in this way only in a freed cell of the same size**, and when the array fills more than half of its slots. Anything else runs the code that was there.
+- **A tree that something else holds gains nothing.** A write to one was 1% dearer here, and after step 14 it is as it was before step 10.
+
+**What the steps behind this one should know.**
+
+- **A copy has to put each element in the slot that it always had.** A freed array gives its elements up in the order of its slots, and a handle among them is closed then. A copy that began at the first slot closed handles in another order.
+- **The Rust compiler makes a call of any loop that stores `Nil` a few times over**, and a call saves registers. `fill_nil` is written so that it does not. `flat_in_freed` and `flat_beside` still have that call, which is something for step 18.
+- **Most of what is left of a copy is freeing it**, which is step 27's.
+
 ### Step 12. Swap two array elements in one operation
 
 **Build.** Add `ProbeOp::ArraySwap` to `scarlet_ir`. The lowering puts it where `array::swap` reads both elements and writes both back. When `xs` has both indices it goes on with the new array. Otherwise it runs the old code. The VM's arm calls a function that makes no calls, for a short array that nothing else holds. Anything else does both writes after one copy.

@@ -587,3 +587,48 @@ fn what_is_no_index_is_past_the_end() {
         }
     }
 }
+
+/// A word is found to be a cell wherever it is among others, and nothing else is.
+#[test]
+fn a_cell_is_found_among_words() {
+    fn of<const N: usize>(others: &[u64], cells: &[u64]) {
+        for other in others {
+            assert!(!Value::any_cell(&[*other; N]), "{other:x}");
+            for (i, cell) in (0..N).zip(cells.iter().cycle()) {
+                let mut words = [*other; N];
+                words[i] = *cell;
+                assert!(Value::any_cell(&words), "{other:x} {i}");
+            }
+        }
+    }
+    let cells = [
+        TAG_CELL,
+        TAG_CELL | 1,
+        TAG_CELL | PAYLOAD,
+        TAG_CELL | 1 << 47,
+    ];
+    let tags = [
+        TAG_INT,
+        INT_ZERO,
+        TAG_IMMEDIATE,
+        TAG_FUNC,
+        TAG_NULLARY,
+        TAG_FROZEN,
+        0,
+        TAG_CELL - 1,
+        TAG_CELL + (1 << 48),
+        TAG_CELL | SIGN,
+        u64::MAX,
+        1.5f64.to_bits(),
+        (-f64::MAX).to_bits(),
+    ];
+    let others: Vec<u64> = tags
+        .into_iter()
+        .flat_map(|t| [t, t | 1, t | 1 << 40])
+        .collect();
+    let others: Vec<u64> = others.into_iter().filter(|w| w & TAG != TAG_CELL).collect();
+    of::<4>(&others, &cells);
+    of::<8>(&others, &cells);
+    of::<16>(&others, &cells);
+    of::<32>(&others, &cells);
+}

@@ -944,3 +944,283 @@ fn a_run_is_taken_out_of_a_short_array() {
     assert_eq!(numbers(&heap, flat), [1, 2]);
     assert_eq!(flat_at(&heap, flat).len(), 2);
 }
+
+/// What may be in the slots of a short array that is copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Numbers,
+    /// The last of them is a string.
+    OneString,
+    Strings,
+}
+
+/// A change that a copy is made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Set(usize),
+    Push(End),
+    Uncons,
+}
+
+/// A short array as [`turned`] makes one, with what `held` says in it, and how each element reads.
+fn filled(
+    heap: &mut Heap,
+    (slots, start, len): (usize, usize, usize),
+    held: Held,
+) -> (Value, VecDeque<String>) {
+    let array = turned(heap, slots, start, len);
+    let cell = array.as_cell().expect("a cell");
+    let mut reads: VecDeque<String> = (0..len).map(|i| i.to_string()).collect();
+    for (i, read) in reads.iter_mut().enumerate() {
+        if held == Held::Strings || (held == Held::OneString && i + 1 == len) {
+            *read = format!("string {i}");
+            let s = string(heap, read);
+            heap.set_field(cell, (start + i) % slots, s)
+                .expect("a slot");
+        }
+    }
+    (array, reads)
+}
+
+fn read(heap: &Heap, array: Value) -> VecDeque<String> {
+    let each = |v: Value| int(v).map_or_else(|| text(heap, v), |n| n.to_string());
+    elements(heap, array).into_iter().map(each).collect()
+}
+
+fn changed(heap: &mut Heap, cell: Cell, change: Change, x: Value) -> Twin {
+    match change {
+        Change::Set(i) => set_twin(heap, cell, i, x),
+        Change::Push(end) => push_twin(heap, cell, x, end),
+        Change::Uncons => uncons_twin(heap, cell),
+    }
+}
+
+/// [`changed`], where some elements are cells.
+fn changed_cells(heap: &mut Heap, cell: Cell, change: Change, x: Value) -> Twin {
+    let new = match change {
+        Change::Set(i) => set_cells(heap, cell, i, x).map(|(new, old)| {
+            release(heap, old).expect("live");
+            new
+        }),
+        Change::Push(end) => push_cells(heap, cell, x, end),
+        Change::Uncons => uncons_cells(heap, cell),
+    };
+    new.map_or(Twin::Not, Twin::Made)
+}
+
+/// The words of the copy that is made the long way, of an array of numbers.
+fn changed_slowly(
+    (slots, start, len): (usize, usize, usize),
+    change: Change,
+    x: Value,
+) -> Vec<u64> {
+    let mut heap = Heap::default();
+    let array = turned(&mut heap, slots, start, len);
+    heap.own(array).expect("live");
+    let flat = flat_at(&heap, array);
+    let new = match change {
+        Change::Set(i) => set_held(&mut heap, flat, i, x),
+        Change::Push(end) => grown(&mut heap, flat, &[x], end),
+        Change::Uncons => after(&mut heap, flat, 1),
+    };
+    heap.data(new.expect("room").as_cell().expect("a cell"))
+        .to_vec()
+}
+
+/// A copy of a short array that is changed is in a freed cell of as many slots as a new one would
+/// have, and holds what it should. The array that it was made of is as it was, and every reference is
+/// counted. Where it is none of these there is no copy, and nothing has changed.
+#[test]
+fn a_changed_copy_is_made_in_a_freed_cell() {
+    let mut made = 0;
+    for slots in [4usize, 8, 16, 32] {
+        for start in [0, 1, slots / 2, slots - 1] {
+            for len in 1..=slots {
+                for held in [Held::Numbers, Held::OneString, Held::Strings] {
+                    let sets = [0, len / 2, len - 1, len, usize::MAX].map(Change::Set);
+                    let others = [
+                        Change::Push(End::Front),
+                        Change::Push(End::Back),
+                        Change::Uncons,
+                    ];
+                    for change in sets.into_iter().chain(others) {
+                        for freed in [true, false] {
+                            made += copied_once((slots, start, len), held, change, freed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(made > 2000, "{made}");
+}
+
+fn copied_once(shape: (usize, usize, usize), held: Held, change: Change, freed: bool) -> usize {
+    let what = format!("{shape:?} {held:?} {change:?} {freed}");
+    let (slots, _, len) = shape;
+    let mut heap = Heap::default();
+    let (array, was) = filled(&mut heap, shape, held);
+    let cell = array.as_cell().expect("a cell");
+    let x = match held {
+        Held::Numbers => small(-5),
+        Held::OneString | Held::Strings => string(&mut heap, "new"),
+    };
+    let space = turned(&mut heap, slots, 0, slots);
+    let mut roots = vec![array, x];
+    if freed {
+        release(&mut heap, space).expect("live");
+    } else {
+        roots.push(space);
+    }
+    let (words, cells) = (heap.words_carved(), heap.made());
+    let after = match change {
+        Change::Set(i) if i < len => len,
+        Change::Push(_) if len < slots => len + 1,
+        Change::Uncons if len > 1 => len - 1,
+        Change::Set(_) | Change::Push(_) | Change::Uncons => 0,
+    };
+    let want = freed && after > 0 && slots_for(after) == slots;
+    let first = changed(&mut heap, cell, change, x);
+    let twin = match (first, want && held != Held::Numbers) {
+        (Twin::Cells, true) => {
+            counted(&heap, &roots, &what);
+            changed_cells(&mut heap, cell, change, x)
+        }
+        (twin @ (Twin::Made(_) | Twin::Not), false) => twin,
+        (Twin::Made(_) | Twin::Cells | Twin::Not, _) => panic!("{what}"),
+    };
+    assert_eq!(read(&heap, array), was, "{what}");
+    assert_eq!(heap.words_carved(), words, "{what}");
+    let Twin::Made(new) = twin else {
+        assert!(!want, "{what}");
+        assert_eq!(heap.made(), cells, "{what}");
+        counted(&heap, &roots, &what);
+        return 0;
+    };
+    assert!(want, "{what}");
+    assert_eq!(heap.made(), cells + 1, "{what}");
+    let new = Value::cell(new);
+    check(&heap, new);
+    assert_eq!(slots_of(&heap, new), slots, "{what}");
+    let mut reads = was.clone();
+    let added = read_one(&heap, x);
+    match change {
+        Change::Set(i) => reads[i] = added,
+        Change::Push(End::Front) => reads.push_front(added),
+        Change::Push(End::Back) => reads.push_back(added),
+        Change::Uncons => {
+            reads.pop_front();
+            // It has the reference that it got for the copy.
+            roots.push(flat_at(&heap, array).get(&heap, 0).expect("an element"));
+        }
+    }
+    // What goes in went with its reference.
+    if change != Change::Uncons {
+        roots.remove(1);
+    }
+    roots.push(new);
+    assert_eq!(read(&heap, new), reads, "{what}");
+    // What is in each slot is what the long way puts there.
+    if held == Held::Numbers {
+        let got = heap.data(new.as_cell().expect("a cell"));
+        assert_eq!(got, changed_slowly(shape, change, x), "{what}");
+    }
+    counted(&heap, &roots, &what);
+    for v in roots {
+        release(&mut heap, v).expect("live");
+    }
+    assert_eq!(heap.live(), 0, "{what}");
+    1
+}
+
+fn read_one(heap: &Heap, v: Value) -> String {
+    int(v).map_or_else(|| text(heap, v), |n| n.to_string())
+}
+
+/// An element that is never counted is in a copy too, and a freed one is in none.
+#[test]
+fn a_copy_of_what_is_not_counted() {
+    let mut heap = Heap::default();
+    let (array, was) = filled(&mut heap, (8, 3, 6), Held::OneString);
+    let cell = array.as_cell().expect("a cell");
+    let space = turned(&mut heap, 8, 0, 8);
+    release(&mut heap, space).expect("live");
+    let last = flat_at(&heap, array).get(&heap, 5).expect("an element");
+    let last = last.as_cell().expect("a string");
+    heap.keep_constant(scarlet_ir::core_ir::ConstId(0), last)
+        .expect("room");
+    let new = Value::cell(uncons_cells(&mut heap, cell).expect("a copy"));
+    let left: VecDeque<String> = was.into_iter().skip(1).collect();
+    assert_eq!(read(&heap, new), left);
+    release(&mut heap, new).expect("live");
+    heap.let_go_of_constants().expect("live");
+    assert!(uncons_cells(&mut heap, cell).is_none());
+}
+
+/// An array that nothing else holds, and that fills its slots, goes to a freed cell of twice as many with
+/// what is pushed on it, and its own is freed. Any other stays.
+#[test]
+fn a_full_array_is_moved_to_a_freed_cell() {
+    for slots in [4usize, 8, 16, 32] {
+        for (start, len) in [(0, slots), (1, slots), (slots - 1, slots), (0, slots - 1)] {
+            for end in [End::Front, End::Back] {
+                for (freed, alone) in [(true, true), (false, true), (true, false)] {
+                    let what = format!("{slots} {start} {len} {end:?} {freed} {alone}");
+                    let mut heap = Heap::default();
+                    let (array, mut want) = filled(&mut heap, (slots, start, len), Held::Strings);
+                    let cell = array.as_cell().expect("a cell");
+                    let x = string(&mut heap, "new");
+                    let double = (slots * 2).min(32);
+                    let space = turned(&mut heap, double, 0, double);
+                    let mut roots = vec![array, x];
+                    if freed {
+                        release(&mut heap, space).expect("live");
+                    } else {
+                        roots.push(space);
+                    }
+                    if !alone {
+                        roots.push(heap.own(array).expect("live"));
+                    }
+                    let words = heap.words_carved();
+                    let moves = freed && alone && slots < 32 && len == slots;
+                    let made = push_doubled(&mut heap, cell, x, end);
+                    assert_eq!(made.is_some(), moves, "{what}");
+                    if let Some(new) = made {
+                        roots = vec![Value::cell(new)];
+                        match end {
+                            End::Front => want.push_front("new".into()),
+                            End::Back => want.push_back("new".into()),
+                        }
+                        check(&heap, roots[0]);
+                        assert_eq!(slots_of(&heap, roots[0]), 2 * slots, "{what}");
+                        let window = flat_at(&heap, roots[0]).window;
+                        let first = if end == End::Front { slots - 1 } else { 0 };
+                        assert_eq!(window, Window::from(first, slots + 1), "{what}");
+                    }
+                    assert_eq!(heap.words_carved(), words, "{what}");
+                    assert_eq!(read(&heap, roots[0]), want, "{what}");
+                    counted(&heap, &roots, &what);
+                    for v in roots {
+                        release(&mut heap, v).expect("live");
+                    }
+                    assert_eq!(heap.live(), 0, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// An array of one element is in a freed cell.
+#[test]
+fn an_array_of_one_is_made_in_a_freed_cell() {
+    let mut heap = Heap::default();
+    assert!(one_in_freed(&mut heap, small(1)).is_none());
+    assert_eq!(heap.made(), 0);
+    let space = turned(&mut heap, 4, 0, 4);
+    release(&mut heap, space).expect("live");
+    let array = Value::cell(one_in_freed(&mut heap, small(1)).expect("a freed cell"));
+    check(&heap, array);
+    assert_eq!(numbers(&heap, array), [1]);
+    release(&mut heap, array).expect("live");
+    assert_eq!(heap.live(), 0);
+}
