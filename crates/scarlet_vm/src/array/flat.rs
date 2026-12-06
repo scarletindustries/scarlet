@@ -18,7 +18,7 @@
 //! What changes a cell in place asks for one that nothing else holds. What has another
 //! makes a new cell of as few slots as the elements fit in.
 
-use super::{End, Near, Stored};
+use super::{End, Near, Stored, Tried};
 use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Kind, Run, Slot, Slots};
 use crate::value::Value;
 use crate::word::{low_u32, to_usize};
@@ -207,6 +207,20 @@ pub(super) fn at(heap: &Heap, of: Value, i: usize) -> Option<Value> {
     }
 }
 
+/// [`at`], of a part of a tree. It has as many slots as there are, or is asked again.
+#[inline(always)]
+pub(super) fn part_at(heap: &Heap, of: Value, i: usize) -> Option<Value> {
+    let words = heap.chunk::<{ MOST + 1 }>(of.as_cell()?, Kind::ArrayFlat);
+    let Some([slots @ .., last]) = words else {
+        return at(heap, of, i);
+    };
+    let window = Window(*last);
+    let word = slots
+        .get(window.place(i, MOST))
+        .filter(|_| i < window.len());
+    word.map(|w| Value::from_bits(*w))
+}
+
 /// What an audit finds wrong with a short array's cell.
 pub(crate) enum Wrong {
     /// It has another number of slots, or counts more elements than it has slots.
@@ -341,22 +355,23 @@ pub(crate) fn set_alone(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Near
     }
 }
 
-/// Have elements `i` and `j` of `of` change places. It is `None` when that is no such array, and `false`
-/// when it does not have both.
+/// Have elements `i` and `j` of `of` change places.
 #[inline(always)]
-pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: Value, j: Value) -> Option<bool> {
-    let Alone { slots, last } = heap.flat_alone(of.as_cell()?)?;
+pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: usize, j: usize) -> Tried {
+    let alone = of.as_cell().and_then(|cell| heap.flat_alone(cell));
+    let Some(Alone { slots, last }) = alone else {
+        return Tried::Other;
+    };
     let window = Window(*last);
-    let [i, j] = [i, j].map(|v| to_usize(v.past_zero()));
     if i >= window.len() || j >= window.len() {
-        return Some(false);
+        return Tried::Past;
     }
     let places = [i, j].map(|i| window.place(i, slots.len()));
     // One that changes places with itself stays.
     if let Ok([a, b]) = slots.get_disjoint_mut(places) {
         std::mem::swap(a, b);
     }
-    Some(true)
+    Tried::Done
 }
 
 /// The slot of element `i` of `of`, for [`Heap::swap_slots`].
@@ -660,6 +675,21 @@ fn twin_of<const N: usize, const W: usize, E: Edit>(heap: &mut Heap, cell: Cell,
     Twin::Made(new)
 }
 
+/// What to say of `cell`, which no copy was made of: whether it is a short array that does not have one
+/// of the indices `at`, all of which are small Ints.
+#[inline(always)]
+pub(crate) fn past<const N: usize>(heap: &Heap, cell: Cell, at: [Value; N]) -> Tried {
+    let Some(flat) = Flat::of(heap, cell) else {
+        return Tried::Other;
+    };
+    let ints = at.iter().all(|i| i.small_int().is_some());
+    let has = at.iter().all(|i| to_usize(i.past_zero()) < flat.len());
+    match ints && !has {
+        true => Tried::Past,
+        false => Tried::Other,
+    }
+}
+
 /// Whether `len` elements would get `slots` slots in a new cell.
 #[inline(always)]
 fn fills(len: usize, slots: usize) -> bool {
@@ -819,7 +849,7 @@ impl Push {
 impl Edit for Push {
     #[inline(always)]
     fn fits(&self, len: usize, slots: usize) -> bool {
-        len < slots && fills(len.wrapping_add(1), slots)
+        push_fits(len, slots)
     }
 
     #[inline(always)]
@@ -837,6 +867,18 @@ impl Edit for Push {
         put(slots, at, self.x);
         longer
     }
+}
+
+#[inline(always)]
+fn push_fits(len: usize, slots: usize) -> bool {
+    len < slots && fills(len.wrapping_add(1), slots)
+}
+
+/// Whether `cell` is a short array that one more element can be put in a copy of.
+#[inline(always)]
+pub(crate) fn may_push_twin(heap: &Heap, cell: Cell) -> bool {
+    let flat = heap.flat(cell);
+    flat.is_some_and(|(slots, last)| push_fits(Window(last).len(), slots.len()))
 }
 
 /// A copy of `cell` with `x`, and its reference, at `end`.
@@ -876,22 +918,24 @@ impl Edit for Uncons {
     }
 }
 
-/// A copy of `cell` without its first element.
+/// A copy of `flat`, whose first element is `first`, without that.
+// Where there are cells in it the long way is as fast, so it is for an array that has none. An array
+// whose first element is no cell seldom has others.
 #[inline(always)]
-pub(crate) fn uncons_twin(heap: &mut Heap, cell: Cell) -> Twin {
-    twin(heap, cell, &Uncons)
+fn uncons_twin(heap: &mut Heap, flat: Flat, first: Value) -> Option<Cell> {
+    let (slots, _) = heap.flat(flat.cell)?;
+    if first.as_cell().is_some() || !Uncons.fits(flat.len(), slots.len()) {
+        return None;
+    }
+    uncons_plain(heap, flat.cell)
 }
 
-/// The same of any elements. The first one has the reference that it got for the copy.
 #[inline(never)]
-pub(crate) fn uncons_cells(heap: &mut Heap, cell: Cell) -> Option<Cell> {
-    let (slots, last) = heap.flat(cell)?;
-    let len = Window(last).len();
-    let fits = Uncons.fits(len, slots.len());
-    let left = Window::of(len.wrapping_sub(1));
-    let new = fits.then(|| turned(heap, cell, Uncons.turn(len), left))??;
-    Uncons.edit(len, heap.flat_alone(new)?.slots);
-    Some(new)
+fn uncons_plain(heap: &mut Heap, cell: Cell) -> Option<Cell> {
+    match twin(heap, cell, &Uncons) {
+        Twin::Made(new) => Some(new),
+        Twin::Cells | Twin::Not => None,
+    }
 }
 
 /// The array of `x`, whose reference passes to it, in the space of a freed cell.
@@ -1072,7 +1116,11 @@ pub(crate) fn uncons(
     let Some(first) = flat.get(heap, 0) else {
         return Ok(None);
     };
+    let twin = uncons_twin(heap, flat, first);
     let first = if head { first } else { Value::NIL };
+    if let Some(left) = twin {
+        return Ok(Some((first, Value::cell(left))));
+    }
     if len == 1 {
         heap.own(first)?;
         return Ok(Some((first, Value::EMPTY_ARRAY)));
@@ -1085,7 +1133,7 @@ pub(crate) fn uncons(
 /// The elements of `flat` but the first `n`, of which there are more, in a new cell. The caller
 /// keeps its reference to `flat`.
 #[inline(always)]
-pub(crate) fn after(heap: &mut Heap, flat: Flat, n: usize) -> Result<Value, Fault> {
+pub(super) fn after(heap: &mut Heap, flat: Flat, n: usize) -> Result<Value, Fault> {
     let left = flat.len().wrapping_sub(n);
     let (new, _) = copied(heap, flat, (n, left), (&[], &[]))?;
     heap.share_slots(new, 0..left)?;

@@ -544,7 +544,7 @@ fn leave_space(heap: &mut Heap, of: Of) {
 }
 
 /// A swap finds the array with two elements in each other's place, which may be one, and nothing else
-/// changes, as with a write. One that nothing reads only asks whether the array has both.
+/// changes, as with a write. One that nothing reads gives up the array when it has both.
 #[test]
 fn a_swap_finds_the_array_or_goes_on_at_its_miss() {
     for of in ARRAYS {

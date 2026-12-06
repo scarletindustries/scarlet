@@ -31,10 +31,14 @@
 //! Everything here that gives an array is handed one reference to each array that it
 //! works on, and to each element that goes in, and gives up what it does not put
 //! in the array that it gives. So a count of 1 says that nothing else holds an array,
-//! which may then change in place. The one exception is [`flat::uncons`], which takes
-//! nothing. What is refused for want of room has given up what it was handed too. What
-//! makes more than one cell asks for all their words first, and so is refused before it has
-//! changed anything.
+//! which may then change in place. What is refused for want of room has given up what it was
+//! handed too. What makes more than one cell asks for all their words first, and so is refused
+//! before it has changed anything.
+//!
+//! The functions that an instruction tries first are the exception. Where one of them does not do
+//! what it is asked for, it has changed nothing, and has given up nothing. Those that copy a short
+//! array that something else holds ([`flat::Twin`]) leave the caller its reference to that, and so
+//! do [`uncons`] and [`flat::uncons`].
 //!
 //! These are the rules for a tree:
 //!
@@ -481,18 +485,20 @@ pub(crate) enum Near {
     Other,
 }
 
-/// Element `i` of `array`, when it is a tree, with no reference added.
+/// Element `index` of `of`, when that is a tree, with no reference added.
 #[inline(always)]
-pub(crate) fn near(heap: &Heap, array: Cell, i: i64) -> Near {
-    let Some(r) = tree(heap, array) else {
+pub(crate) fn far(heap: &Heap, of: Value, index: Value) -> Near {
+    let root = of
+        .as_cell()
+        .and_then(|cell| heap.chunk(cell, Kind::ArrayRoot));
+    let Some(words) = root else {
         return Near::Other;
     };
-    // One below 0 is past the end this way.
-    let i = to_usize(i.cast_unsigned());
-    if i >= r.len() {
-        return Near::Past;
+    match spot::<false>(heap, words, to_usize(index.past_zero())) {
+        Spot::In(items, at) => flat::part_at(heap, items, at).map_or(Near::Other, Near::Found),
+        Spot::Past if index.small_int().is_some() => Near::Past,
+        Spot::Past | Spot::Other => Near::Other,
     }
-    item(heap, &r, i).map_or(Near::Other, Near::Found)
 }
 
 /// Element `i` of the tree `array`, with no reference added, or `None` past the end.
@@ -1212,6 +1218,15 @@ pub(crate) fn stored(heap: &mut Heap, items: &[Value]) -> Result<Stored, Fault> 
     })
 }
 
+/// What became of a change to an array that is made the short way.
+pub(crate) enum Tried {
+    Done,
+    /// The array does not have what was asked for.
+    Past,
+    /// It is not for such an array. Nothing has changed.
+    Other,
+}
+
 /// Put `x`, with its reference, at `index` of `of`, when that is an array that has the index and
 /// nothing else holds it or any part of it on the way there. Finds what was there, whose reference
 /// is the caller's. Where it finds nothing it has changed nothing.
@@ -1248,26 +1263,33 @@ fn set_tree_alone(heap: &mut Heap, array: Cell, i: usize, x: Value) -> Near {
 }
 
 /// Have elements `i` and `j` of the tree `of` change places, when it has both and nothing else holds
-/// it or any part of it on the way to them. Whether it did.
+/// it or any part of it on the way to them.
 #[inline(always)]
-pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: Value, j: Value) -> bool {
-    let at = [i, j].map(|v| to_usize(v.past_zero()));
-    let slots = slots_in_tree(heap, of, at);
-    if let Some([a, b]) = slots {
-        heap.swap_slots(a, b);
-    }
-    slots.is_some()
+pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: usize, j: usize) -> Tried {
+    let root = of.as_cell();
+    let Some(words) = root.and_then(|cell| heap.chunk_alone(cell, Kind::ArrayRoot)) else {
+        return Tried::Other;
+    };
+    let a = match slot(heap, words, i) {
+        Ok(a) => a,
+        Err(not) => return not,
+    };
+    let b = match slot(heap, words, j) {
+        Ok(b) => b,
+        Err(not) => return not,
+    };
+    heap.swap_slots(a, b);
+    Tried::Done
 }
 
-/// The slots of two elements of the tree `of`, as [`swap_alone`] asks for them.
+/// The slot of element `i` of the tree whose root has `words`, as [`swap_alone`] asks for it.
 #[inline(always)]
-fn slots_in_tree(heap: &Heap, of: Value, [i, j]: [usize; 2]) -> Option<[Slot; 2]> {
-    let words = heap.chunk_alone(of.as_cell()?, Kind::ArrayRoot)?;
-    let slot = |i| match spot::<true>(heap, words, i) {
-        Spot::In(items, at) => flat::slot_alone(heap, items, at),
-        Spot::Past | Spot::Other => None,
-    };
-    Some([slot(i)?, slot(j)?])
+fn slot(heap: &Heap, words: &[u64; ROOT], i: usize) -> Result<Slot, Tried> {
+    match spot::<true>(heap, words, i) {
+        Spot::In(items, at) => flat::slot_alone(heap, items, at).ok_or(Tried::Other),
+        Spot::Past => Err(Tried::Past),
+        Spot::Other => Err(Tried::Other),
+    }
 }
 
 /// `array` with `x` at index `i`. An index the array does not have changes nothing.
@@ -1412,11 +1434,11 @@ fn hang_edge(heap: &mut Heap, array: Cell, x: Value, end: End) -> Option<()> {
         End::Back => r.first.wrapping_add(r.tree_len),
         End::Front => round(r.first.wrapping_sub(B), r.shift),
     };
-    let above = branch_above(heap, &r, at)?;
+    let above = above_leaf(heap, &r, at)?;
     let new = flat::one_with_room(heap, x)?;
     match above {
-        Some(branch) => *heap.word_mut(branch, place_of(at))? = full.items.bits(),
-        None => r.tree = full.items,
+        Above::Branch(branch) => *heap.word_mut(branch, place_of(at))? = full.items.bits(),
+        Above::Nothing => r.tree = full.items,
     }
     *r.edge(end) = Edge {
         items: Value::cell(new),
@@ -1469,12 +1491,14 @@ fn next_in_leaf(heap: &mut Heap, r: &mut Root) -> Option<Value> {
     if left == 0 && r.tail.len == 0 {
         return None;
     }
-    let (above, place) = (branch_above(heap, r, r.first)?, place_of(r.first));
+    let (above, place) = (above_leaf(heap, r, r.first)?, place_of(r.first));
     let leaf = match above {
-        None => r.tree,
+        Above::Nothing => r.tree,
         // The last of a branch may leave it with none.
-        Some(_) if place == B - 1 || left <= room(r.shift.saturating_sub(BITS)) => return None,
-        Some(branch) => Value::from_bits(*heap.word_mut(branch, place)?),
+        Above::Branch(_) if place == B - 1 || left <= room(r.shift.saturating_sub(BITS)) => {
+            return None;
+        }
+        Above::Branch(branch) => Value::from_bits(*heap.word_mut(branch, place)?),
     };
     // What something else has the leaf of stays in it, when that is no cell.
     let (first, start, len) = match flat::take_first(heap, leaf.as_cell()?) {
@@ -1484,7 +1508,7 @@ fn next_in_leaf(heap: &mut Heap, r: &mut Root) -> Option<Value> {
             (first, 1, B)
         }
     };
-    if let Some(branch) = above {
+    if let Above::Branch(branch) = above {
         *heap.word_mut(branch, place)? = Value::NIL.bits();
     }
     r.start = start;
@@ -1497,19 +1521,25 @@ fn next_in_leaf(heap: &mut Heap, r: &mut Root) -> Option<Value> {
     Some(first)
 }
 
-/// The branch above the leaf at place `at` of `r`, when nothing else holds it or any branch on the way
-/// there. There is none above the leaf of a tree that is one leaf.
+/// What is above a leaf.
+enum Above {
+    /// The tree is the one leaf.
+    Nothing,
+    Branch(Cell),
+}
+
+/// What is above the leaf at place `at` of `r`, when nothing else holds that or any branch on the way there.
 #[inline(always)]
-fn branch_above(heap: &Heap, r: &Root, at: usize) -> Option<Option<Cell>> {
+fn above_leaf(heap: &Heap, r: &Root, at: usize) -> Option<Above> {
     let (mut node, mut shift) = (r.tree, r.shift);
     if shift == 0 {
-        return Some(None);
+        return Some(Above::Nothing);
     }
     loop {
         let branch = node.as_cell()?;
         let children: &[u64; B] = heap.chunk_alone(branch, Kind::ArrayBranch)?;
         if shift <= BITS {
-            return Some(Some(branch));
+            return Some(Above::Branch(branch));
         }
         node = Value::from_bits(*children.get(at.wrapping_shr(shift) % B)?);
         shift = shift.wrapping_sub(BITS);
@@ -1930,34 +1960,18 @@ pub(crate) fn uncons(
     Ok(Some((first, left)))
 }
 
-/// The first element of the tree `array`, taken out, when nothing else holds that, and nothing
-/// else holds its head either, or the element is in the root, or it is plain and is shared with the
-/// head. This is every step of a walk but one in 32. It is the array of the others then.
-#[inline(always)]
-pub(crate) fn take_first(heap: &mut Heap, array: Cell) -> Option<Value> {
-    let r = tree_alone(heap, array)?;
-    let head = r.head.items.as_cell()?;
-    if r.start != 0 || r.head.len == 1 {
-        return take_plain(heap, array, r.start, r.head);
-    }
-    match flat::take_first(heap, head) {
-        Some(first) => {
-            add_lens(heap, array, IN_HEAD.wrapping_neg());
-            Some(first)
-        }
-        None => take_plain(heap, array, 0, r.head),
-    }
-}
-
-/// [`take_first`] of an element that is in the root, or that stays where it is.
+/// The first element of the tree `array`, taken out, when nothing else holds the array, and the element is
+/// in the root, or is plain and stays in the head too. It is the array of the others then. This is for
+/// where there is no [`next`].
 #[inline(never)]
-fn take_plain(heap: &mut Heap, array: Cell, start: usize, head: Edge) -> Option<Value> {
-    let to = start.wrapping_add(1);
-    if start == FRONT {
+pub(crate) fn next_in_root(heap: &mut Heap, array: Cell) -> Option<Value> {
+    let r = tree_alone(heap, array)?;
+    let to = r.start.wrapping_add(1);
+    if r.start == FRONT {
         return Some(start_at(heap, array, to));
     }
-    let first = flat::at(heap, head.items, start)?;
-    if to >= head.len || !plain(heap, first) {
+    let first = flat::at(heap, r.head.items, r.start)?;
+    if to >= r.head.len || !plain(heap, first) {
         return None;
     }
     heap.own(first).ok()?;

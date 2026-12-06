@@ -256,9 +256,9 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 - **An old element that has to be freed is not far.** `set_near` gives it back, and the loop frees it.
 - **It puts the array in its register itself.** The loop would have to keep the array over the call to do that.
-- **A value that stays in its register as well is far**, because it needs a reference. Such a write is 4% dearer, and 9% from step 11 on.
+- **A value that stays in its register as well needs a reference first.** `set_lent` gives it one and then asks `set_near`. A turn with such a write is 165 machine instructions where it was 169, and 224 at 700 elements (288).
 
-**What the steps behind this one should know.** A function saves no registers only if there is no call in it at all, also on ways that are never taken. So what needs a call is a function of its own, which the loop asks next. That one is handed the instruction (`&Ins`) and not its operands, because the loop would have to keep those over the first call. References to the operands do not help, because the Rust compiler makes values of them.
+**What the steps behind this one should know.** A function saves no registers only if there is no call in it, also on ways that are never taken, but for one that is the last thing it does, which is a jump. So any other call is a function of its own, which the loop asks next. That one is handed the instruction (`&Ins`) and not its operands, because the loop would have to keep those over the first call. References to the operands do not help, because the Rust compiler makes values of them. An operand that only a debug build reads is not handed over in a release build, so the first use of one costs the loop three instructions.
 
 ### Step 11. One fast path for copying a short array
 
@@ -272,10 +272,12 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** queens gains less than 7%.
 
-**What happened.** It is built, and the geomean moved by a factor of 0.976 more, where 0.986 was expected: queens gains 25%, storage 14%, fannkuch 6.1%, nbody 2.8%, bounce 1.0% and json 0.9%. A turn that writes to 8 elements that something else holds, and frees the copy, is 390 machine instructions where it was 719, and to 32 it is 541 (958). Where the elements are cells, 8 of them are 787 (908). Filling an array to 10 elements is 210 a push (267).
+**What happened.** It is built, and the geomean moved by a factor of 0.976 more, where 0.986 was expected: queens gains 25%, storage 14%, fannkuch 6.1%, nbody 2.8%, bounce 1.0% and json 0.9%. A turn that writes to 8 elements that something else holds, and frees the copy, is 377 machine instructions where it was 709, and to 32 it is 529 (951). Where the elements are cells, 8 of them are 760 (901). Filling an array to 10 elements is 210 a push (267).
 
-- **The copy is made in this way only in a freed cell of the same size**, and when the array fills more than half of its slots. Anything else runs the code that was there.
-- **A tree that something else holds gains nothing.** A write to one was 1% dearer here, and after step 14 it is as it was before step 10.
+- **The copy is made in this way only in a freed cell of the same size**, and when the array fills more than half of its slots. Anything else runs the code that was there, after a few tests more.
+- **`[h, ..t]` copies in this way only an array with no cells in it.** With cells the code that was there is as fast, and the copy made it 3% to 17% dearer.
+- **`[h, ..t]` of a short array that something else holds is dearer where no copy is made in this way**, by 2% to 6%: 599 machine instructions a turn for 5 Ints (564), and 954 for 8 cells (924). So are a push on 17 cells, by 2% to 3%, and a write past the end of a tree, by 6%.
+- **A tree that something else holds gains nothing.** A write to one is 1% to 2% dearer.
 
 **What the steps behind this one should know.**
 
@@ -295,7 +297,7 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** fannkuch gains less than 10%.
 
-**What happened.** It is built in another form, and the geomean moved by a factor of 0.987 more, where 0.989 was expected: fannkuch gains 24%, and permute 0.9%. A turn that swaps is 130 machine instructions for a short array where it was 277 (and 345 before step 10), 225 at 700 elements (498), and 411 for 8 elements that something else holds (554).
+**What happened.** It is built in another form, and the geomean moved by a factor of 0.987 more, where 0.989 was expected: fannkuch gains 24%, and permute 0.9%. A turn that swaps is 130 machine instructions for a short array where it was 277 (and 345 before step 10), 225 at 700 elements (498), and 408 for 8 elements that something else holds (554). A swap with an index past the end is 114 (165 before step 10), and 176 at 700 elements (293). With one below 0 it is 117 (99).
 
 - **`array::swap` is a built-in, and no rule looks for two reads and two writes.** The Scarlet function calls `array__swap`, which the lowering makes a probe, as it does `array__put`. Its miss gives the array back, which is what the function did. The function is still there, so a trace still names it.
 - **A swap weighs eight nodes for the inliner** (`SWAP` in `callgraph.rs`), which is what its code weighed. When it weighed one, more functions were inlined, and handles that those held were closed earlier.
@@ -313,7 +315,7 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** bounce gains less than 5%.
 
-**What happened, the first commit.** It is built, and the geomean moved by a factor of 0.977 more, where 0.990 was expected for both: storage gains 17%, bounce 12%, closures 9.4%, nbody 5.2%, strings 2.4%, json 1.3% and richards 1.2%. Filling an array to 10 elements is 160 machine instructions a push where it was 209, and to 700 it is 159 (213). A step of `[h, ..t]` over 10 elements that something else holds is 131 (163), and over 700 166 (226). Neither function saves registers. A step whose first element nothing wants goes the long way.
+**What happened, the first commit.** It is built, and the geomean moved by a factor of 0.977 more, where 0.990 was expected for both: storage gains 17%, bounce 12%, closures 9.4%, nbody 5.2%, strings 2.4%, json 1.3% and richards 1.2%. Filling an array to 10 elements is 160 machine instructions a push where it was 209, and to 700 it is 159 (213). A step of `[h, ..t]` over 10 elements that something else holds is 131 (163), and over 700 166 (226). Neither function saves registers. A step whose first element nothing wants, `[_, ..t]`, is as short, because the function gives the element back and the loop frees it: 176 over 8 cells that something else holds (202 before step 10), and 136 over 700 Ints (226). A push of a value that stays in its register is 211 with a step of `[_, ..t]` (230).
 
 **What happened, the second commit.** It is built, and the geomean moved by a factor of 0.996 more: closures gains 5.3%, bounce 3.2% and storage 0.5%, and no row loses more than 0.4%. A step over 5,000 elements is 137 machine instructions where it was 175, and a push 148 (164). A step over 3 elements that something else holds is 4% dearer, and over 10 2%.
 
@@ -331,6 +333,12 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 **Risk.** Low. Reads of ranges and misses cost a few more.
 
 **It did not pay if** spectral_norm gains less than 4%.
+
+**What happened.** It is built, and the geomean moved by a factor of 0.995 more, where 0.994 was expected: spectral_norm gains 7.5% and sieve 3.5%. A turn that reads one of 700 elements is 193 machine instructions where it was 222, and one of 5,000 209 (238). Nothing got dearer: a read past the end is 166 (179), and one of a range 205 (208).
+
+**Steps 10 to 14 together.** `benches/run.py` puts the score at 0.614, where the same run has 0.671 for the binary before step 10: fannkuch runs 37% fewer machine instructions, storage 29%, queens 25%, sieve 21%, bounce 16%, closures 14%, spectral_norm 10%, permute 9%, nbody 7%, and json, richards and strings 2%. No row runs over 0.2% more. The geomean is 0.915. While these steps were built, others put new functions in `scarlet/array`, and a program that imports it now takes 12M machine instructions more to compile. The figures of each step are from before that. They come to 0.913, and what a review found after that took another 0.2% off. Every row makes as many cells and takes as much of the heap as before, and runs as many VM instructions, but for fannkuch, which runs 17% fewer. Of 58 programs of the tests and the examples the geomean is 0.981 against a build of the same source without these steps, and the worst runs 0.2% more. What is dearer is under steps 11 and 12. An index of 2^50 or more is dearer too, by 14% to 19%.
+
+**What the steps behind this one should know.** What is left of the price of a read, a write or a push is mostly tests: of what kind of cell it is, its size, its bounds, and on a tree the same for each level. No function on the short ways saves a register any more, so there is nothing left to gain there. A freed short array (step 27) and a write to a tree that something else holds, which is 2,390 machine instructions at 700 elements, are the dearest things on arrays now.
 
 ### Step 15. Unroll a loop over an array that is written out in the caller
 

@@ -220,7 +220,7 @@ pub(super) fn uncons(
         }
         return Ok(Some((if head { first } else { Value::NIL }, left)));
     }
-    if taken && let Some(first) = super::take_first(heap, cell) {
+    if taken && let Some(first) = next_in_root(heap, cell) {
         if !head {
             release(heap, first)?;
         }
@@ -1389,7 +1389,7 @@ fn whatever_is_done_to_a_freed_array_is_a_dead_cell() {
         assert!(matches!(first, Ok(None)), "{n}");
         if n > 32 {
             let cell = a.as_cell().expect("a tree");
-            assert!(super::take_first(&mut heap, cell).is_none());
+            assert!(next_in_root(&mut heap, cell).is_none());
             assert!(stepped(&mut heap, cell).is_none());
         }
         let cell = a.as_cell().expect("a cell");
@@ -2244,7 +2244,7 @@ fn a_cell_of_no_elements_has_no_first_one() {
         assert_eq!(of.len(), 0);
         assert!(matches!(flat::uncons(&mut heap, of, head), Ok(None)));
         assert!(flat::take_first(&mut heap, flat).is_none());
-        assert!(super::take_first(&mut heap, cell).is_none());
+        assert!(next_in_root(&mut heap, cell).is_none());
         assert!(stepped(&mut heap, cell).is_none() && stepped(&mut heap, flat).is_none());
     }
     assert_eq!(heap.unique(cell), Ok(true));

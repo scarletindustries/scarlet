@@ -20,7 +20,7 @@
 
 use scarlet_ir::core_ir::{GlobalSlot, MAX_PARAMS, MAX_PARTS};
 
-use crate::array::{self, End, Flat, Joined, Seq, Stored, flat};
+use crate::array::{self, End, Flat, Joined, Seq, Stored, Tried, flat};
 use crate::bigint;
 use crate::binary;
 use crate::code::CallArg;
@@ -1480,9 +1480,15 @@ fn steps_in<'c>(
                 end,
             } => {
                 let x = win.get(item.reg);
-                let near = src.moved && (item.moved || x.as_cell().is_none());
-                let of = win.get(src.reg);
-                if !near || !push_near(win.lend(), &mut rest.heap, *dst, of, x, end, [item, src]) {
+                let near = match src.moved {
+                    true if item.moved || x.as_cell().is_none() => {
+                        let of = win.get(src.reg);
+                        push_near(win.lend(), &mut rest.heap, *dst, of, x, end, [item, src])
+                    }
+                    true => push_lent(win.lend(), &mut rest.heap, i),
+                    false => false,
+                };
+                if !near {
                     or_stop!(pc, base, array_push(win.lend(), rest, i));
                 }
             }
@@ -1510,12 +1516,13 @@ fn steps_in<'c>(
                         let of = win.get(src.reg);
                         uncons_near(win.lend(), &mut rest.heap, *head, *tail, of, src)
                     }
-                    false => Tried::Long,
+                    false => Stepped::Other,
                 };
                 match near {
-                    Tried::Done => {}
-                    Tried::Miss => pc = miss.index(),
-                    Tried::Long => {
+                    Stepped::Done => {}
+                    Stepped::Frees(first) => rest.heap.release_apart(first)?,
+                    Stepped::Empty => pc = miss.index(),
+                    Stepped::Other => {
                         if !or_stop!(pc, base, array_uncons(win.lend(), rest, i)) {
                             pc = miss.index();
                         }
@@ -1580,13 +1587,13 @@ fn steps_in<'c>(
                 ref miss,
             } => {
                 let x = win.get(value.reg);
-                let near = src.moved && (value.moved || x.as_cell().is_none());
-                let found = match near {
-                    true => {
+                let found = match src.moved {
+                    true if value.moved || x.as_cell().is_none() => {
                         let (of, at) = (win.get(src.reg), win.look_int(index));
                         let gives = [value, src];
                         set_near(win.lend(), &mut rest.heap, *dst, of, at, x, gives)
                     }
+                    true => set_lent(win.lend(), &mut rest.heap, i),
                     false => array::Near::Other,
                 };
                 match found {
@@ -1596,13 +1603,15 @@ fn steps_in<'c>(
                         }
                     }
                     array::Near::Past => pc = miss.index(),
-                    array::Near::Other => {
-                        if !set_held(win.lend(), &mut rest.heap, i)?
-                            && !or_stop!(pc, base, set_apart(win.lend(), rest, i))
-                        {
-                            pc = miss.index();
+                    array::Near::Other => match set_held(win.lend(), &mut rest.heap, i) {
+                        Tried::Done => {}
+                        Tried::Past => pc = miss.index(),
+                        Tried::Other => {
+                            if !or_stop!(pc, base, set_apart(win.lend(), rest, i)) {
+                                pc = miss.index();
+                            }
                         }
-                    }
+                    },
                 }
             }
             Ins::ArraySwap {
@@ -1618,13 +1627,20 @@ fn steps_in<'c>(
                             (win.get(src.reg), win.look_int(first), win.look_int(second));
                         swap_near(win.lend(), &mut rest.heap, *to, of, (i, j), src)
                     }
-                    None => false,
+                    None => Tried::Other,
                 };
-                if !near
-                    && !swap_held(win.lend(), &mut rest.heap, i)
-                    && !or_stop!(pc, base, array_swap(win.lend(), rest, i))
-                {
-                    pc = miss.index();
+                let held = match near {
+                    Tried::Done | Tried::Past => near,
+                    Tried::Other => swap_held(win.lend(), &mut rest.heap, i),
+                };
+                match held {
+                    Tried::Done => {}
+                    Tried::Past => pc = miss.index(),
+                    Tried::Other => {
+                        if !or_stop!(pc, base, array_swap(win.lend(), rest, i)) {
+                            pc = miss.index();
+                        }
+                    }
                 }
             }
             Ins::ArrayGet {
@@ -1633,23 +1649,33 @@ fn steps_in<'c>(
                 ref index,
                 ref miss,
             } => {
-                let (of, i) = (win.look(src), win.look_int(index));
+                let (of, at) = (win.look(src), win.look_int(index));
                 match dst.hit() {
-                    Some(to) => match flat::near(&rest.heap, of, i) {
+                    Some(to) => match flat::near(&rest.heap, of, at) {
                         array::Near::Found(v)
                             if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) =>
                         {
                             win.hit_any(&mut rest.heap, to, v)?;
                         }
-                        array::Near::Past if i.small_int().is_some() => pc = miss.index(),
+                        array::Near::Past if at.small_int().is_some() => pc = miss.index(),
                         array::Near::Found(_) | array::Near::Past | array::Near::Other => {
-                            if !or_stop!(pc, base, array_get(win.lend(), rest, to, of, index)) {
-                                pc = miss.index();
+                            match get_far(win.lend(), &mut rest.heap, of, at, *to) {
+                                array::Near::Found(old) => {
+                                    if let Some(old) = old.as_cell() {
+                                        rest.heap.release_apart(old)?;
+                                    }
+                                }
+                                array::Near::Past => pc = miss.index(),
+                                array::Near::Other => {
+                                    if !or_stop!(pc, base, array_get(win.lend(), rest, i)) {
+                                        pc = miss.index();
+                                    }
+                                }
                             }
                         }
                     },
                     None => {
-                        let has = rest.has_index(of, i)?;
+                        let has = rest.has_index(of, at)?;
                         win.end_rare(&mut rest.heap, &[index], has)?;
                         if !has {
                             pc = miss.index();
@@ -2964,18 +2990,10 @@ fn take_or_share(
     }
 }
 
-/// What became of an instruction that was tried the short way.
-enum Tried {
-    Done,
-    /// The array does not have what was asked for.
-    Miss,
-    /// Nothing has changed, and it has to be done the long way.
-    Long,
-}
-
 /// Put `x`, with its reference, at `end` of `of`, and that in `dst`, when it is an array that nothing
 /// else holds. They are what `gives` hands over. Whether it did. Otherwise nothing has changed.
-// There is no call in this, as in [`set_near`].
+// The one call here is the last thing that it does, which is a jump. So it saves no registers, as long as
+// nothing comes behind that.
 #[inline(never)]
 fn push_near(
     mut win: Window<'_>,
@@ -2994,6 +3012,30 @@ fn push_near(
     }
     win.put(dst, of);
     true
+}
+
+/// [`push_near`] of a cell that stays in its register. It has its reference first, so that an array that
+/// is put in itself has another holder.
+#[inline(never)]
+fn push_lent(win: Window<'_>, heap: &mut Heap, push: &Ins<Reg>) -> bool {
+    let Ins::ArrayPush {
+        ref dst,
+        src,
+        item,
+        end,
+    } = *push
+    else {
+        return false;
+    };
+    let (of, x) = (win.get(src.reg), win.get(item.reg));
+    let Some(cell) = x.as_cell().filter(|cell| heap.share(*cell).is_ok()) else {
+        return false;
+    };
+    let did = push_near(win, heap, *dst, of, x, end, [item, src]);
+    if !did {
+        heap.count_one_less(cell);
+    }
+    did
 }
 
 /// [`push_near`] where a short array is made, in the space of a freed cell.
@@ -3059,31 +3101,29 @@ fn array_push(mut win: Window<'_>, rest: &mut Rest<'_, '_>, push: &Ins<Reg>) -> 
     else {
         return Err(Stop::broken(Broken::NoPlace));
     };
-    let (of, x) = (win.get(src.reg), win.get(item.reg));
-    let lent = x.as_cell().filter(|_| !item.moved);
-    if let Some(cell) = lent {
-        rest.heap.share(cell)?;
-    }
-    // What is lent has not been tried yet.
-    let alone = src.moved && lent.is_some();
-    if alone && push_near(win.lend(), &mut rest.heap, *dst, of, x, end, [item, src]) {
-        return Ok(());
-    }
-    if let Some(cell) = of.as_cell()
-        && let Some(made) = push_held(&mut rest.heap, cell, x, end)
-    {
-        if src.moved {
-            rest.heap.count_one_less(cell);
+    let held = win.get(src.reg).as_cell();
+    if let Some(cell) = held.filter(|cell| flat::may_push_twin(&rest.heap, *cell)) {
+        win.add(&mut rest.heap, item)?;
+        if let Some(made) = push_held(&mut rest.heap, cell, win.get(item.reg), end) {
+            win.handed(item);
+            if src.moved {
+                rest.heap.count_one_less(cell);
+                win.handed(src);
+            }
+            win.put(*dst, Value::cell(made));
+            return Ok(());
         }
-        win.handed(item);
-        win.handed(src);
-        win.put(*dst, Value::cell(made));
-        return Ok(());
+        win.take_back(&mut rest.heap, item)?;
     }
-    if let Some(cell) = lent {
-        rest.heap.release(cell)?;
-    }
-    push_apart(win, rest, dst, src, item, end)
+    let s = rest.seq(win.get(src.reg))?;
+    let x = win.pass(&mut rest.heap, item)?;
+    let a = match to_change(&mut win, rest, src, s) {
+        Ok(a) => a,
+        Err(stop) => return Err(rest.give_back([x], stop)),
+    };
+    let pushed = array::push(&mut rest.heap, a, x, end).map_err(fault)?;
+    win.put(*dst, pushed);
+    Ok(())
 }
 
 /// The short array `cell`, which something else holds too, with `x` at `end`, in the space of a freed
@@ -3095,27 +3135,6 @@ fn push_held(heap: &mut Heap, cell: Cell, x: Value, end: End) -> Option<Cell> {
         flat::Twin::Cells => flat::push_cells(heap, cell, x, end),
         flat::Twin::Not => None,
     }
-}
-
-/// [`array_push`] of any array.
-#[inline(never)]
-fn push_apart(
-    mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    src: Arg<Reg>,
-    item: Arg<Reg>,
-    end: End,
-) -> Result<(), Stop> {
-    let s = rest.seq(win.get(src.reg))?;
-    let x = win.pass(&mut rest.heap, item)?;
-    let a = match to_change(&mut win, rest, src, s) {
-        Ok(a) => a,
-        Err(stop) => return Err(rest.give_back([x], stop)),
-    };
-    let pushed = array::push(&mut rest.heap, a, x, end).map_err(fault)?;
-    win.put(*dst, pushed);
-    Ok(())
 }
 
 /// The array in `src` with the values in `items` at `end` of it.
@@ -3176,107 +3195,104 @@ fn array_join(
     }
 }
 
+/// What became of a step of `[h, ..t]` that was tried the short way.
+enum Stepped {
+    Done,
+    /// It is done, but nothing wants the first element, which is this and is the caller's.
+    Frees(Cell),
+    /// The array has no first element.
+    Empty,
+    /// Nothing has changed, and it is done the long way.
+    Other,
+}
+
 /// The first element of `of` into `head`, and the array of the others into `tail`, when `of` is an array
 /// that nothing else holds. It is what `gives` hands over.
-// There is no call in this, as in [`set_near`].
+// The one call here is the last thing that it does, as in [`push_near`].
 #[inline(never)]
 fn uncons_near(
-    mut win: Window<'_>,
+    win: Window<'_>,
     heap: &mut Heap,
     head: MaybeHit<Reg>,
     tail: Hit<Reg>,
     of: Value,
     gives: Arg<Reg>,
-) -> Tried {
+) -> Stepped {
     let Some(cell) = of.as_cell() else {
         return match of.bits() == Value::EMPTY_ARRAY.bits() {
-            true => Tried::Miss,
-            false => Tried::Long,
+            true => Stepped::Empty,
+            false => Stepped::Other,
         };
     };
-    let Some(head) = head.hit() else {
-        return Tried::Long;
-    };
-    let Some(first) = array::next(heap, cell) else {
-        return uncons_edge(win, heap, *head, tail, of, gives);
-    };
+    match array::next(heap, cell) {
+        Some(first) => stepped(win, (head, first), (tail, of), gives),
+        None => uncons_edge(win, heap, head, tail, cell, gives),
+    }
+}
+
+/// Put `first`, with its reference, and `left` where a step of `[h, ..t]` puts them.
+#[inline(always)]
+fn stepped(
+    mut win: Window<'_>,
+    (head, first): (MaybeHit<Reg>, Value),
+    (tail, left): (Hit<Reg>, Value),
+    gives: Arg<Reg>,
+) -> Stepped {
     win.handed(gives);
-    win.hit(*head, first);
-    win.hit(tail, of);
-    Tried::Done
+    win.hit(tail, left);
+    match (head.hit(), first.as_cell()) {
+        (Some(head), _) => {
+            win.hit(*head, first);
+            Stepped::Done
+        }
+        (None, Some(first)) => Stepped::Frees(first),
+        (None, None) => Stepped::Done,
+    }
 }
 
 /// [`uncons_near`] of a short array that has one element, and of a tree that has one in its head.
 #[inline(never)]
 fn uncons_edge(
-    mut win: Window<'_>,
+    win: Window<'_>,
     heap: &mut Heap,
-    head: Hit<Reg>,
+    head: MaybeHit<Reg>,
     tail: Hit<Reg>,
-    of: Value,
+    cell: Cell,
     gives: Arg<Reg>,
-) -> Tried {
-    let Some(cell) = of.as_cell() else {
-        return Tried::Long;
-    };
+) -> Stepped {
     if heap.has_others(cell) {
         return uncons_taken(win, heap, head, tail, cell, gives);
     }
     let (first, left) = match flat::take_only(heap, cell) {
         Some(first) => (first, Value::EMPTY_ARRAY),
         None => match array::next_past_edge(heap, cell) {
-            Some(first) => (first, of),
-            None => return Tried::Long,
+            Some(first) => (first, Value::cell(cell)),
+            None => return Stepped::Other,
         },
     };
-    win.handed(gives);
-    win.hit(head, first);
-    win.hit(tail, left);
-    Tried::Done
+    stepped(win, (head, first), (tail, left), gives)
 }
 
 /// [`uncons_near`] of a short array that something else holds too.
 #[inline(never)]
 fn uncons_taken(
-    mut win: Window<'_>,
+    win: Window<'_>,
     heap: &mut Heap,
-    head: Hit<Reg>,
+    head: MaybeHit<Reg>,
     tail: Hit<Reg>,
     cell: Cell,
     gives: Arg<Reg>,
-) -> Tried {
+) -> Stepped {
     let Some(flat) = Flat::of(heap, cell) else {
-        return Tried::Long;
+        return Stepped::Other;
     };
-    let Some(first) = flat.get(heap, 0) else {
-        return Tried::Long;
-    };
-    let left = match uncons_held(heap, cell) {
-        Some(left) => Value::cell(left),
-        None => {
-            let held = first.as_cell();
-            if held.is_some_and(|first| !heap.count_up(first)) {
-                return Tried::Long;
-            }
-            let left = match flat.len() {
-                1 => Ok(Value::EMPTY_ARRAY),
-                _ => flat::after(heap, flat, 1),
-            };
-            let Ok(left) = left else {
-                // The long way is refused too, and says why.
-                if let Some(first) = held {
-                    heap.count_one_less(first);
-                }
-                return Tried::Long;
-            };
-            left
-        }
+    let wants = head.hit().is_some();
+    // Where it is refused the long way is too, and says why.
+    let Ok(Some((first, left))) = flat::uncons(heap, flat, wants) else {
+        return Stepped::Other;
     };
     heap.count_one_less(cell);
-    win.handed(gives);
-    win.hit(head, first);
-    win.hit(tail, left);
-    Tried::Done
+    stepped(win, (head, first), (tail, left), gives)
 }
 
 /// What the `ArrayUncons` that `uncons` is does, where [`uncons_near`] was not asked or did not do it.
@@ -3296,54 +3312,13 @@ fn array_uncons(
     else {
         return Err(Stop::broken(Broken::NoPlace));
     };
-    let v = win.get(src.reg);
-    let Some(cell) = v.as_cell().filter(|_| src.moved) else {
-        return uncons_apart(win, rest, head, tail, src);
-    };
-    // Where the first element is wanted the first of these has been tried.
-    let wants = head.hit();
-    let next = match wants {
-        Some(_) => None,
-        None => array::next(&mut rest.heap, cell),
-    };
-    let Some(first) = next.or_else(|| array::take_first(&mut rest.heap, cell)) else {
-        return uncons_apart(win, rest, head, tail, src);
-    };
-    win.handed(src);
-    match wants {
-        Some(head) => win.hit(*head, first),
-        None => rest.release(first)?,
-    }
-    win.hit(*tail, v);
-    Ok(true)
-}
-
-/// [`array_uncons`] of any array, taken or not.
-#[inline(never)]
-fn uncons_apart(
-    mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    head: &MaybeHit<Reg>,
-    tail: &Hit<Reg>,
-    src: Arg<Reg>,
-) -> Result<bool, Stop> {
     let head = head.hit();
-    let v = win.get(src.reg);
-    let s = rest.seq(v)?;
+    let s = rest.seq(win.get(src.reg))?;
     let wants = head.is_some();
     let found = match s {
         Seq::Empty => return Ok(false),
         Seq::Range { start, end } => rest.uncons_range(start, end, wants)?,
-        Seq::Flat(flat) => match uncons_held(&mut rest.heap, flat.cell()) {
-            Some(left) => {
-                let first = flat.get(&rest.heap, 0).ok_or_else(empty_cell)?;
-                if !wants {
-                    rest.release(first)?;
-                }
-                Some((first, Value::cell(left)))
-            }
-            None => flat::uncons(&mut rest.heap, flat, wants).map_err(fault)?,
-        },
+        Seq::Flat(flat) => flat::uncons(&mut rest.heap, flat, wants).map_err(fault)?,
         Seq::Tree(cell) => return uncons_tree(win, rest, head, tail, src, cell),
     };
     let (first, left) = found.ok_or_else(empty_cell)?;
@@ -3355,18 +3330,7 @@ fn uncons_apart(
     Ok(true)
 }
 
-/// The short array `cell` without its first element, in the space of a freed cell. That has a reference
-/// of its own. The caller keeps its reference to `cell`.
-#[inline(never)]
-fn uncons_held(heap: &mut Heap, cell: Cell) -> Option<Cell> {
-    match flat::uncons_twin(heap, cell) {
-        flat::Twin::Made(new) => Some(new),
-        flat::Twin::Cells => flat::uncons_cells(heap, cell),
-        flat::Twin::Not => None,
-    }
-}
-
-/// [`uncons_apart`] of the tree `cell`. One that something holds afterwards has the rest of its
+/// [`array_uncons`] of the tree `cell`. One that something holds afterwards has the rest of its
 /// head shared with what is left, and one that nothing does gives up its parts.
 fn uncons_tree(
     mut win: Window<'_>,
@@ -3384,6 +3348,15 @@ fn uncons_tree(
             win.hit(*head, first);
         }
         win.hit(*tail, left);
+        return Ok(true);
+    }
+    if let Some(first) = array::next_in_root(&mut rest.heap, cell) {
+        win.handed(src);
+        match head {
+            Some(head) => win.hit(*head, first),
+            None => rest.release(first)?,
+        }
+        win.hit(*tail, Value::cell(cell));
         return Ok(true);
     }
     let first = array::get(&rest.heap, cell, 0).ok_or_else(empty_cell)?;
@@ -3717,40 +3690,53 @@ fn array_slice(
     Ok(true)
 }
 
-/// Element `index` of the array `of` into `to`, for any array. Whether it has one.
+/// Element `index` of `of`, when that is a tree, into `to`. Finds what ends there and is to be freed, whose
+/// reference is the caller's, or else `Nil`. Where it finds nothing it has changed nothing.
+// There is no call in this, as in [`set_near`].
 #[inline(never)]
-fn array_get(
+fn get_far(
     mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    to: &AnyHit<Reg>,
+    heap: &mut Heap,
     of: Value,
-    index: &IntSrc<Reg>,
-) -> Result<bool, Stop> {
-    // A tree is asked next, as a short array is asked first.
-    let found = match (of.as_cell(), win.look_int(index).small_int()) {
-        (Some(array), Some(i)) => array::near(&rest.heap, array, i),
-        (Some(_) | None, _) => array::Near::Other,
+    index: Value,
+    to: AnyHit<Reg>,
+) -> array::Near {
+    let found = array::far(heap, of, index);
+    let array::Near::Found(v) = found else {
+        return found;
     };
-    match found {
-        array::Near::Found(v) => {
-            let v = rest.share(v)?;
-            win.hit_any(&mut rest.heap, to, v)?;
-            Ok(true)
-        }
-        array::Near::Past => Ok(false),
-        array::Near::Other => array_get_apart(win, rest, to, of, index),
+    if v.as_cell().is_some_and(|cell| !heap.count_up(cell)) {
+        return array::Near::Other;
     }
+    let old = win.get(to.reg);
+    win.set(to.reg, v);
+    if let Some(cell) = old.as_cell()
+        && to.over
+    {
+        if !heap.has_others(cell) {
+            return array::Near::Found(old);
+        }
+        heap.count_one_less(cell);
+    }
+    array::Near::Found(Value::NIL)
 }
 
-/// [`array_get`] of what is no tree, or where the index is no small Int.
+/// What the `ArrayGet` that `get` is does, where it is not done yet. Whether the array has the element.
 #[inline(never)]
-fn array_get_apart(
-    mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    to: &AnyHit<Reg>,
-    of: Value,
-    index: &IntSrc<Reg>,
-) -> Result<bool, Stop> {
+fn array_get(mut win: Window<'_>, rest: &mut Rest<'_, '_>, get: &Ins<Reg>) -> Result<bool, Stop> {
+    let Ins::ArrayGet {
+        ref dst,
+        src,
+        ref index,
+        ..
+    } = *get
+    else {
+        return Err(Stop::broken(Broken::NoPlace));
+    };
+    let Some(to) = dst.hit() else {
+        return Err(Stop::broken(Broken::NoPlace));
+    };
+    let of = win.look(src);
     let found = rest.index(of, win.look_int(index))?;
     win.end_rare(&mut rest.heap, &[index], found.is_some())?;
     match found {
@@ -3786,11 +3772,9 @@ fn set_near(
     found
 }
 
-/// What the `ArraySet` that `set` is does to a short array that something else holds too, where
-/// there is room for the copy in a freed cell. Whether it did. Otherwise nothing has changed.
-// Nothing is called here but at the end, so this saves few registers.
+/// [`set_near`] of a cell that stays in its register, as [`push_lent`] is.
 #[inline(never)]
-fn set_held(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Result<bool, DeadCell> {
+fn set_lent(win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> array::Near {
     let Ins::ArraySet {
         ref dst,
         src,
@@ -3799,20 +3783,47 @@ fn set_held(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Result<bool
         ..
     } = *set
     else {
-        return Ok(false);
+        return array::Near::Other;
+    };
+    let (of, at, x) = (win.get(src.reg), win.look_int(index), win.get(value.reg));
+    let Some(cell) = x.as_cell().filter(|cell| heap.share(*cell).is_ok()) else {
+        return array::Near::Other;
+    };
+    let found = set_near(win, heap, *dst, of, at, x, [value, src]);
+    match found {
+        array::Near::Found(_) => {}
+        array::Near::Past | array::Near::Other => heap.count_one_less(cell),
+    }
+    found
+}
+
+/// What the `ArraySet` that `set` is does to a short array that something else holds too, where
+/// there is room for the copy in a freed cell.
+// Nothing is called here but at the end, so this saves few registers.
+#[inline(never)]
+fn set_held(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Tried {
+    let Ins::ArraySet {
+        ref dst,
+        src,
+        ref index,
+        value,
+        ..
+    } = *set
+    else {
+        return Tried::Other;
     };
     let (of, x) = (win.get(src.reg), win.get(value.reg));
     let Some(cell) = of.as_cell() else {
-        return Ok(false);
+        return Tried::Other;
     };
     if !value.moved && x.as_cell().is_some() {
-        return set_lent(win, heap, set);
+        return set_held_cells(win, heap, set);
     }
-    let i = to_usize(win.look_int(index).past_zero());
-    let new = match flat::set_twin(heap, cell, i, x) {
+    let at = win.look_int(index);
+    let new = match flat::set_twin(heap, cell, to_usize(at.past_zero()), x) {
         flat::Twin::Made(new) => new,
-        flat::Twin::Cells => return Ok(set_held_cells(win, heap, set)),
-        flat::Twin::Not => return Ok(false),
+        flat::Twin::Cells => return set_held_cells(win, heap, set),
+        flat::Twin::Not => return flat::past(heap, cell, [at]),
     };
     win.handed(value);
     if src.moved {
@@ -3820,42 +3831,12 @@ fn set_held(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Result<bool
         win.handed(src);
     }
     win.hit(*dst, Value::cell(new));
-    Ok(true)
-}
-
-/// [`set_held`] of a value that its register keeps, which has not been tried in place.
-#[inline(never)]
-fn set_lent(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Result<bool, DeadCell> {
-    let Ins::ArraySet {
-        ref dst,
-        src,
-        ref index,
-        value,
-        ..
-    } = *set
-    else {
-        return Ok(false);
-    };
-    let (of, x) = (win.get(src.reg), win.get(value.reg));
-    if let Some(cell) = x.as_cell().filter(|_| src.moved) {
-        // It has its reference first, so that an array that is put in itself has another holder.
-        heap.share(cell)?;
-        if let array::Near::Found(old) = array::set_alone(heap, of, win.look_int(index), x) {
-            win.handed(src);
-            win.hit(*dst, of);
-            if let Some(old) = old.as_cell() {
-                heap.release(old)?;
-            }
-            return Ok(true);
-        }
-        heap.release(cell)?;
-    }
-    Ok(set_held_cells(win, heap, set))
+    Tried::Done
 }
 
 /// [`set_held`] where there are cells to add references to.
 #[inline(never)]
-fn set_held_cells(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> bool {
+fn set_held_cells(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Tried {
     let Ins::ArraySet {
         ref dst,
         src,
@@ -3864,22 +3845,22 @@ fn set_held_cells(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> bool 
         ..
     } = *set
     else {
-        return false;
+        return Tried::Other;
     };
     let (of, x) = (win.get(src.reg), win.get(value.reg));
     let Some(cell) = of.as_cell() else {
-        return false;
+        return Tried::Other;
     };
     let lent = x.as_cell().filter(|_| !value.moved);
     if lent.is_some_and(|x| !heap.count_up(x)) {
-        return false;
+        return Tried::Other;
     }
-    let i = to_usize(win.look_int(index).past_zero());
-    let Some((new, old)) = flat::set_cells(heap, cell, i, x) else {
+    let at = win.look_int(index);
+    let Some((new, old)) = flat::set_cells(heap, cell, to_usize(at.past_zero()), x) else {
         if let Some(x) = lent {
             heap.count_one_less(x);
         }
-        return false;
+        return flat::past(heap, cell, [at]);
     };
     // The array that was copied has it still.
     if let Some(old) = old.as_cell() {
@@ -3891,7 +3872,7 @@ fn set_held_cells(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> bool 
         win.handed(src);
     }
     win.hit(*dst, Value::cell(new));
-    true
+    Tried::Done
 }
 
 /// What the `ArraySet` that `set` is does, where it is not done yet. Whether the array has the index.
@@ -3927,51 +3908,71 @@ fn set_apart(mut win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Re
     Ok(true)
 }
 
-/// Have two elements of `of` change places, and put that in `dst`, when it is an array that has both
-/// and that nothing else holds. It is what `gives` hands over. Whether it did.
-// There is no call in this, as in [`set_near`].
+/// Have two elements of `of` change places, and put that in `dst`, when it is an array that nothing else
+/// holds. It is what `gives` hands over.
+// The one call here is the last thing that it does, as in [`push_near`].
 #[inline(never)]
 fn swap_near(
-    mut win: Window<'_>,
+    win: Window<'_>,
     heap: &mut Heap,
     dst: Hit<Reg>,
     of: Value,
-    (i, j): (Value, Value),
+    at: (Value, Value),
     gives: Arg<Reg>,
-) -> bool {
+) -> Tried {
+    let (i, j) = (place(at.0), place(at.1));
     match flat::swap_alone(heap, of, i, j) {
-        Some(true) => {
-            win.handed(gives);
-            win.hit(dst, of);
-            true
-        }
-        Some(false) => false,
-        None => swap_in_tree(win, heap, dst, of, (i, j), gives),
+        Tried::Other => swap_in_tree(win, heap, dst, of, at, gives),
+        tried @ (Tried::Done | Tried::Past) => swapped(win, tried, (dst, of), at, gives),
     }
 }
 
 /// [`swap_near`] of a tree.
 #[inline(never)]
 fn swap_in_tree(
-    mut win: Window<'_>,
+    win: Window<'_>,
     heap: &mut Heap,
     dst: Hit<Reg>,
     of: Value,
+    at: (Value, Value),
+    gives: Arg<Reg>,
+) -> Tried {
+    let (i, j) = (place(at.0), place(at.1));
+    let tried = array::swap_alone(heap, of, i, j);
+    swapped(win, tried, (dst, of), at, gives)
+}
+
+/// Which element an index says. What is no small Int is past the end of every array.
+#[inline(always)]
+fn place(index: Value) -> usize {
+    to_usize(index.past_zero())
+}
+
+/// The end of a swap that was tried.
+#[inline(always)]
+fn swapped(
+    mut win: Window<'_>,
+    tried: Tried,
+    (dst, of): (Hit<Reg>, Value),
     (i, j): (Value, Value),
     gives: Arg<Reg>,
-) -> bool {
-    let did = array::swap_alone(heap, of, i, j);
-    if did {
-        win.handed(gives);
-        win.hit(dst, of);
+) -> Tried {
+    match tried {
+        Tried::Done => {
+            win.handed(gives);
+            win.hit(dst, of);
+            Tried::Done
+        }
+        // A big Int ends here, and what is no Int stops the run.
+        Tried::Past if i.small_int().is_none() || j.small_int().is_none() => Tried::Other,
+        Tried::Past | Tried::Other => tried,
     }
-    did
 }
 
 /// What the `ArraySwap` that `swap` is does to a short array that something else holds too, as
 /// [`set_held`] does a write.
 #[inline(never)]
-fn swap_held(mut win: Window<'_>, heap: &mut Heap, swap: &Ins<Reg>) -> bool {
+fn swap_held(mut win: Window<'_>, heap: &mut Heap, swap: &Ins<Reg>) -> Tried {
     let Ins::ArraySwap {
         ref dst,
         src,
@@ -3980,26 +3981,27 @@ fn swap_held(mut win: Window<'_>, heap: &mut Heap, swap: &Ins<Reg>) -> bool {
         ..
     } = *swap
     else {
-        return false;
+        return Tried::Other;
     };
     let (Some(to), Some(cell)) = (dst.hit(), win.get(src.reg).as_cell()) else {
-        return false;
+        return Tried::Other;
     };
-    let [i, j] = [first, second].map(|r| to_usize(win.look_int(r).past_zero()));
+    let at = (win.look_int(first), win.look_int(second));
+    let (i, j) = (place(at.0), place(at.1));
     let new = match flat::swap_twin(heap, cell, i, j) {
-        flat::Twin::Made(new) => new,
-        flat::Twin::Cells => match flat::swap_cells(heap, cell, i, j) {
-            Some(new) => new,
-            None => return false,
-        },
-        flat::Twin::Not => return false,
+        flat::Twin::Made(new) => Some(new),
+        flat::Twin::Cells => flat::swap_cells(heap, cell, i, j),
+        flat::Twin::Not => None,
+    };
+    let Some(new) = new else {
+        return flat::past(heap, cell, at.into());
     };
     if src.moved {
         heap.count_one_less(cell);
         win.handed(src);
     }
     win.hit(*to, Value::cell(new));
-    true
+    Tried::Done
 }
 
 /// What the `ArraySwap` that `swap` is does, where [`swap_near`] was not asked or did not do it.

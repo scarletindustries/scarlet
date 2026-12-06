@@ -993,7 +993,11 @@ fn changed(heap: &mut Heap, cell: Cell, change: Change, x: Value) -> Twin {
         Change::Set(i) => set_twin(heap, cell, i, x),
         Change::Swap(i, j) => swap_twin(heap, cell, i, j),
         Change::Push(end) => push_twin(heap, cell, x, end),
-        Change::Uncons => uncons_twin(heap, cell),
+        Change::Uncons => {
+            let flat = Flat::of(heap, cell).expect("a short array");
+            let first = flat.get(heap, 0).expect("an element");
+            uncons_twin(heap, flat, first).map_or(Twin::Not, Twin::Made)
+        }
     }
 }
 
@@ -1006,7 +1010,7 @@ fn changed_cells(heap: &mut Heap, cell: Cell, change: Change, x: Value) -> Twin 
         }),
         Change::Swap(i, j) => swap_cells(heap, cell, i, j),
         Change::Push(end) => push_cells(heap, cell, x, end),
-        Change::Uncons => uncons_cells(heap, cell),
+        Change::Uncons => None,
     };
     new.map_or(Twin::Not, Twin::Made)
 }
@@ -1091,7 +1095,12 @@ fn copied_once(shape: (usize, usize, usize), held: Held, change: Change, freed: 
         Change::Uncons if len > 1 => len - 1,
         Change::Set(_) | Change::Swap(..) | Change::Push(_) | Change::Uncons => 0,
     };
-    let want = freed && after > 0 && slots_for(after) == slots;
+    let fits = after > 0 && slots_for(after) == slots;
+    if let Change::Push(_) = change {
+        assert_eq!(may_push_twin(&heap, cell), fits, "{what}");
+    }
+    // One with cells in it is taken apart the long way.
+    let want = freed && fits && (change != Change::Uncons || held == Held::Numbers);
     let first = changed(&mut heap, cell, change, x);
     let twin = match (first, want && held != Held::Numbers) {
         (Twin::Cells, true) => {
@@ -1123,8 +1132,6 @@ fn copied_once(shape: (usize, usize, usize), held: Held, change: Change, freed: 
         Change::Push(End::Back) => reads.push_back(added),
         Change::Uncons => {
             reads.pop_front();
-            // It has the reference that it got for the copy.
-            roots.push(flat_at(&heap, array).get(&heap, 0).expect("an element"));
         }
     }
     // What goes in went with its reference.
@@ -1162,12 +1169,57 @@ fn a_copy_of_what_is_not_counted() {
     let last = last.as_cell().expect("a string");
     heap.keep_constant(scarlet_ir::core_ir::ConstId(0), last)
         .expect("room");
-    let new = Value::cell(uncons_cells(&mut heap, cell).expect("a copy"));
-    let left: VecDeque<String> = was.into_iter().skip(1).collect();
-    assert_eq!(read(&heap, new), left);
+    let new = Value::cell(swap_cells(&mut heap, cell, 0, 5).expect("a copy"));
+    let mut want = was;
+    want.swap(0, 5);
+    assert_eq!(read(&heap, new), want);
     release(&mut heap, new).expect("live");
     heap.let_go_of_constants().expect("live");
-    assert!(uncons_cells(&mut heap, cell).is_none());
+    assert!(swap_cells(&mut heap, cell, 0, 5).is_none());
+}
+
+/// A short array says of small Ints that it does not have one of them, and nothing of anything else.
+#[test]
+fn a_short_array_says_what_it_does_not_have() {
+    let mut heap = Heap::default();
+    let array = turned(&mut heap, 8, 3, 6);
+    let cell = array.as_cell().expect("a cell");
+    let other = string(&mut heap, "other").as_cell().expect("a string");
+    let past = |of, at: [Value; 2]| matches!(super::past(&heap, of, at), Tried::Past);
+    for i in [0, 5].map(small) {
+        assert!(!past(cell, [i, small(5)]));
+        for j in [6, 7, 8, 1 << 40, -1].map(small) {
+            assert!(past(cell, [i, j]) && past(cell, [j, i]) && past(cell, [j, j]));
+            assert!(!past(other, [i, j]));
+        }
+        for j in [Value::NIL, Value::cell(other), Value::float(1.0)] {
+            assert!(!past(cell, [i, j]) && !past(cell, [j, small(9)]));
+        }
+    }
+}
+
+/// Two elements change places in place, and one with itself, when the array has both. One that
+/// something else holds is not changed.
+#[test]
+fn two_elements_of_a_short_array_change_places() {
+    let mut heap = Heap::default();
+    let array = turned(&mut heap, 8, 3, 6);
+    let mut want = numbers(&heap, array);
+    for (i, j) in [(0, 5), (4, 4), (5, 1)] {
+        assert!(matches!(swap_alone(&mut heap, array, i, j), Tried::Done));
+        want.swap(i, j);
+        assert_eq!(numbers(&heap, array), want);
+    }
+    for (i, j) in [(0, 6), (6, 0), (9, usize::MAX)] {
+        assert!(matches!(swap_alone(&mut heap, array, i, j), Tried::Past));
+    }
+    heap.own(array).expect("live");
+    for j in [1, 6] {
+        assert!(matches!(swap_alone(&mut heap, array, 0, j), Tried::Other));
+    }
+    let none = swap_alone(&mut heap, Value::EMPTY_ARRAY, 0, 0);
+    assert!(matches!(none, Tried::Other));
+    assert_eq!(numbers(&heap, array), want);
 }
 
 /// An array that nothing else holds, and that fills its slots, goes to a freed cell of twice as many with
@@ -1246,13 +1298,13 @@ fn the_only_element_is_taken_with_its_cell() {
     let one = |heap: &mut Heap| {
         let x = string(heap, "only");
         let array = from_values(heap, &[x]).expect("room");
-        (array.as_cell().expect("a cell"), x)
+        array.as_cell().expect("a cell")
     };
     // Nothing of its size has been freed yet.
-    let (cell, x) = one(&mut heap);
+    let cell = one(&mut heap);
     assert!(take_only(&mut heap, cell).is_none());
     heap.release(cell).expect("live");
-    let (cell, y) = one(&mut heap);
+    let cell = one(&mut heap);
     heap.share(cell).expect("live");
     assert!(take_only(&mut heap, cell).is_none());
     heap.release(cell).expect("live");
@@ -1260,11 +1312,10 @@ fn the_only_element_is_taken_with_its_cell() {
     assert!(take_only(&mut heap, cell).is_none());
     heap.release(cell).expect("live");
     assert_eq!(heap.live(), 0);
-    let (cell, _) = one(&mut heap);
+    let cell = one(&mut heap);
     let only = take_only(&mut heap, cell).expect("the one");
     assert_eq!(text(&heap, only), "only");
     assert_eq!(heap.live(), 1);
     release(&mut heap, only).expect("live");
-    assert!(x.as_cell().is_some() && y.as_cell().is_some());
     assert_eq!(heap.live(), 0);
 }

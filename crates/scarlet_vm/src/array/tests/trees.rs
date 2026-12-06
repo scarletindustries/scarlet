@@ -517,9 +517,10 @@ fn some_places(n: usize) -> Vec<Value> {
     places.chain(no_places()).collect()
 }
 
-/// A write in place is to the element that is there, in every form of a tree. An Int that is no place is
-/// past the end. It may say nothing of one below 0, and does not of what is no Int, of what is in the root
-/// or of what is shared. What is no place in the array is none in what it has lost.
+/// A read and a write in place are of the element that is there, in every form of a tree. An Int that is
+/// no place is past the end. They may say nothing of one below 0, and do not of what is no Int or of what
+/// is in the root. A write says nothing of what is shared either. What is no place in the array is none in
+/// what it has lost.
 #[test]
 fn a_write_in_place_is_where_a_read_is() {
     let sizes = [33usize, 40, 64, 97, 1060, 5000].map(|n| FORMS.map(|form| (n, form)));
@@ -545,6 +546,7 @@ fn a_write_in_place_is_where_a_read_is() {
                     None => int(index).is_none_or(|i| i < 0),
                 },
             };
+            assert!(wants(&far(&heap, array, index), false), "{what}");
             let wrote = set_alone(&mut heap, array, index, small(-7));
             assert!(wants(&wrote, twin.is_some()), "{what}");
             let mut want = before.clone();
@@ -562,7 +564,8 @@ fn a_write_in_place_is_where_a_read_is() {
     }
 }
 
-/// Two elements change places in place, and one with itself, where both can be written so.
+/// Two elements change places in place, and one with itself, where both can be written so. Where the array
+/// does not have one of them, it says so, unless something else holds it.
 #[test]
 fn two_elements_change_places_in_place() {
     for n in [33usize, 64, 97, 1060, 5000] {
@@ -571,7 +574,7 @@ fn two_elements_change_places_in_place() {
             let mut items = vec![holder(&mut heap, "first")];
             items.extend((1..n as i64).map(small));
             let (array, twin) = formed(&mut heap, &items, form);
-            let front = root(&heap, array).start == FRONT;
+            let start = root(&heap, array).start;
             let some = [0, 1, 31, 32, 40, n / 2, n - 1, n, n + 9].map(|i| small(i as i64));
             let some: Vec<Value> = some
                 .into_iter()
@@ -584,11 +587,19 @@ fn two_elements_change_places_in_place() {
                         .and_then(|i| usize::try_from(i).ok())
                         .filter(|i| *i < n)
                 };
-                let far = |i| twin.is_some() || (front && i == 0);
-                let both = place(i).zip(place(j));
-                let both = both.filter(|(i, j)| !far(*i) && !far(*j));
-                let did = swap_alone(&mut heap, array, i, j);
-                assert_eq!(did, both.is_some(), "{n} {form:?} {i:?} {j:?}");
+                let far = |i| twin.is_some() || (start == FRONT && i == 0);
+                let has = place(i).zip(place(j));
+                let both = has.filter(|(i, j)| !far(*i) && !far(*j));
+                let [at, to] = [i, j].map(|v| to_usize(v.past_zero()));
+                let did = match swap_alone(&mut heap, array, at, to) {
+                    Tried::Done => both.is_some(),
+                    Tried::Past => has.is_none(),
+                    // What is no place in any array is told from others by where it starts.
+                    Tried::Other => {
+                        both.is_none() && (has.is_some() || twin.is_some() || start != 0)
+                    }
+                };
+                assert!(did, "{n} {form:?} {i:?} {j:?}");
                 if let Some((i, j)) = both {
                     want.swap(i, j);
                 }
@@ -761,12 +772,12 @@ fn a_full_edge_is_hung_on_in_place() {
                 for part in roots.iter().skip(1) {
                     heap.own(*part).expect("live");
                 }
+                let x = holder(&mut heap, "x");
                 if freed {
                     free_one(&mut heap);
                 }
                 let was = words(&heap, array);
                 let (made, carved) = (heap.made(), heap.words_carved());
-                let x = holder(&mut heap, "x");
                 let held = match also {
                     Also::Nothing | Also::Edge => false,
                     Also::Root => true,
@@ -787,16 +798,16 @@ fn a_full_edge_is_hung_on_in_place() {
                 let mut now = was.clone();
                 if did {
                     hung += 1;
-                    assert_eq!(made, 4, "{what}: the edge, and the three of `x`");
+                    assert_eq!(made, 1, "{what}: the edge");
                     match end {
                         End::Front => now.insert(0, x.bits()),
                         End::Back => now.push(x.bits()),
                     }
                 } else {
                     roots.push(x);
-                    assert_eq!(made, 3, "{what}");
+                    assert_eq!(made, 0, "{what}");
                 }
-                assert!(heap.words_carved() >= carved, "{what}");
+                assert_eq!(heap.words_carved(), carved, "{what}");
                 assert_eq!(words(&heap, array), now, "{what}");
                 check(&heap, array);
                 assert_eq!(heap.audit(roots.iter().copied()), Ok(()), "{what}");
@@ -960,7 +971,9 @@ fn what_a_root_counts_and_is_not_there_is_not_found() {
     let cell = array.as_cell().expect("a tree");
     heap.data_mut(cell)[LENS] += IN_TAIL;
     let at = small(40);
-    assert!(!swap_alone(&mut heap, array, small(0), at));
+    assert!(matches!(far(&heap, array, at), Near::Other));
+    let swapped = swap_alone(&mut heap, array, 0, 40);
+    assert!(matches!(swapped, Tried::Other));
     let wrote = set_alone(&mut heap, array, at, small(-1));
     assert!(matches!(wrote, Near::Past));
 }

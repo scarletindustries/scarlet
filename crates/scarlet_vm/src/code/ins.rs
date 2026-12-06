@@ -464,7 +464,8 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     ArraySet { dst: Hit<R>, src: Arg<R>, index: IntSrc<R>, value: Arg<R>, miss: R::To },
     /// The array in `src` with the elements at `first` and `second` changed over. When the
     /// array does not have both, nothing is taken and the run continues at `miss`. When it takes
-    /// `src` it may change the array in place.
+    /// `src` it may change the array in place. With no `dst` it gives up what it takes, the element
+    /// at `first` before the others.
     ArraySwap { dst: MaybeHit<R>, src: Arg<R>, first: IntSrc<R>, second: IntSrc<R>, miss: R::To },
     /// Field `index` of the constructor in `src`, or element `index` of the
     /// tuple there.

@@ -6,6 +6,7 @@ use super::probes::{
 };
 use super::*;
 use crate::code::{Hits, MaybeHit, Near};
+use crate::frame::{WINDOW, window};
 
 const FROM: Reg = Reg(FIRST.0);
 const WITH: Reg = Reg(FIRST.0 + 1);
@@ -1090,14 +1091,16 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
                         miss: miss(),
                     };
                     all.push((slice(Some(TAIL)), Lists::default()));
-                    let swap = Ins::ArraySwap {
-                        dst: MaybeHit::new(Some(TAIL)),
-                        src,
-                        first: Src(AT).into(),
-                        second: Src(UNTIL).into(),
-                        miss: miss(),
-                    };
-                    all.push((swap, Lists::default()));
+                    for dst in [Some(TAIL), None] {
+                        let swap = Ins::ArraySwap {
+                            dst: MaybeHit::new(dst),
+                            src,
+                            first: Src(AT).into(),
+                            second: Src(UNTIL).into(),
+                            miss: miss(),
+                        };
+                        all.push((swap, Lists::default()));
+                    }
                     let joins = [(FROM, SHORT), (SHORT, FROM), (FROM, SAME)];
                     for (a, b) in joins.into_iter().filter(|_| moved) {
                         let join = Ins::ArrayJoin {
@@ -1115,6 +1118,84 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
         }
     }
     assert!(full > 4000, "{full}");
+}
+
+/// A step whose first element nothing wants is made the short way, as any other is, and the element is
+/// there for the loop to free. The array of an element that something else holds too keeps it.
+#[test]
+fn a_step_past_an_element_that_nothing_wants_is_a_short_one() {
+    let mut stack = vec![Value::NIL; WINDOW];
+    for (len, held) in [(1, false), (4, false), (40, false), (4, true)] {
+        on_a_machine(|m| {
+            let heap = &mut m.rest.heap;
+            let items: Vec<_> = (0..len).map(|n| a_cell(heap, n)).collect();
+            let xs = array::from_values(heap, &items).expect("room");
+            leave_space(heap);
+            if held {
+                m.rest.globals.push(heap.own(xs).expect("live"));
+            }
+            let heap = &mut m.rest.heap;
+            let win = window(&mut stack, 0).expect("a window");
+            let src = Arg::moved(FROM);
+            match uncons_near(win, heap, MaybeHit::new(None), Hit(TAIL), xs, src) {
+                Stepped::Frees(first) => {
+                    assert!(!held && Some(first) == items[0].as_cell(), "{len}");
+                    heap.release(first).expect("live");
+                }
+                Stepped::Done => assert!(held, "{len}"),
+                Stepped::Empty | Stepped::Other => panic!("{len} {held}"),
+            }
+            let left = stack[usize::from(TAIL.0)];
+            let want: Vec<_> = items.iter().skip(1).copied().map(Ok).collect();
+            is_array(m, left, &want, "what is left");
+            m.rest.release(left).expect("live");
+            all_given_up(m, "a step");
+        });
+    }
+}
+
+/// A swap of what an array does not have is a miss, and the first that is asked says so.
+#[test]
+fn a_swap_past_the_end_is_a_short_one() {
+    let mut stack = vec![Value::NIL; WINDOW];
+    for (len, held) in [(8, false), (40, false), (8, true)] {
+        on_a_machine(|m| {
+            let items: Vec<_> = (0..len).map(small).collect();
+            let xs = array::from_values(&mut m.rest.heap, &items).expect("room");
+            if held {
+                m.rest.globals.push(m.rest.heap.own(xs).expect("live"));
+            }
+            let heap = &mut m.rest.heap;
+            let src = Arg::moved(FROM);
+            let mut tried = |i: Value, j: Value| {
+                for (reg, v) in [(FROM, xs), (AT, i), (UNTIL, j)] {
+                    stack[usize::from(reg.0)] = v;
+                }
+                let win = window(&mut stack, 0).expect("a window");
+                let swap = Ins::ArraySwap {
+                    dst: MaybeHit::new(Some(TAIL)),
+                    src,
+                    first: Src(AT).into(),
+                    second: Src(UNTIL).into(),
+                    miss: miss(),
+                };
+                match held {
+                    true => swap_held(win, heap, &swap),
+                    false => swap_near(win, heap, Hit(TAIL), xs, (i, j), src),
+                }
+            };
+            for past in [len, len + 9, -1, 1 << 40].map(small) {
+                for other in [0, len - 1, len].map(small) {
+                    assert!(matches!(tried(past, other), Tried::Past), "{len} {held}");
+                    assert!(matches!(tried(other, past), Tried::Past), "{len} {held}");
+                }
+                assert!(matches!(tried(past, Value::NIL), Tried::Other));
+                assert!(matches!(tried(Value::NIL, past), Tried::Other));
+            }
+            m.rest.release(xs).expect("live");
+            all_given_up(m, "a swap");
+        });
+    }
 }
 
 /// A literal of more elements than one cell has is a tree of them. Each register that gives
