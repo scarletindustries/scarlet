@@ -506,8 +506,20 @@ fn no_places() -> Vec<Value> {
     words
 }
 
-/// A write in place is to the element that a read finds, in every form of a tree. What is no place
-/// in the array is none in what it has lost either.
+/// Every place of an array of `n` that is near an end, some others, some Ints that are past its end and
+/// what is no place in any.
+fn some_places(n: usize) -> Vec<Value> {
+    let ends = (0..70).chain(n.saturating_sub(70)..n + 70);
+    let mut places: Vec<usize> = ends.chain((0..n).step_by(37)).collect();
+    places.sort_unstable();
+    places.dedup();
+    let places = places.into_iter().map(|i| small(i as i64));
+    places.chain(no_places()).collect()
+}
+
+/// A write in place is to the element that is there, in every form of a tree. An Int that is no place is
+/// past the end. It may say nothing of one below 0, and does not of what is no Int, of what is in the root
+/// or of what is shared. What is no place in the array is none in what it has lost.
 #[test]
 fn a_write_in_place_is_where_a_read_is() {
     let sizes = [33usize, 40, 64, 97, 1060, 5000].map(|n| FORMS.map(|form| (n, form)));
@@ -516,37 +528,78 @@ fn a_write_in_place_is_where_a_read_is() {
         let mut items = vec![holder(&mut heap, "first")];
         items.extend((1..n as i64).map(small));
         let (array, twin) = formed(&mut heap, &items, form);
-        let r = root(&heap, array);
-        let ends = (0..70).chain(n.saturating_sub(70)..n + 70);
-        let mut places: Vec<usize> = ends.chain((0..n).step_by(37)).collect();
-        places.sort_unstable();
-        places.dedup();
-        let words = places.iter().map(|i| small(*i as i64)).chain(no_places());
-        for index in words {
-            let before: Vec<u64> = elements(&heap, array).iter().map(|v| v.bits()).collect();
+        let front = root(&heap, array).start == FRONT;
+        for index in some_places(n) {
+            let what = format!("{n} {form:?} {index:?}");
+            let before = words(&heap, array);
             let place = int(index).and_then(|i| usize::try_from(i).ok());
             let place = place.filter(|i| *i < n);
-            // What is in the root, or is shared with another array, is not written in place.
-            let far = twin.is_some() || (r.start == FRONT && place == Some(0));
-            let mut want = before.clone();
-            match (set_alone(&mut heap, array, index, small(-7)), place) {
-                (Near::Found(old), Some(i)) => {
-                    assert!(!far, "{n} {form:?} {index:?}");
-                    assert_eq!(old.bits(), before[i], "{n} {form:?} {index:?}");
-                    release(&mut heap, old).expect("live");
-                    want[i] = small(-7).bits();
+            let in_root = front && place == Some(0);
+            let wants = |near: &Near, shared: bool| match near {
+                Near::Found(old) => {
+                    !shared && !in_root && Some(old.bits()) == place.map(|i| before[i])
                 }
-                (Near::Other, _) => assert!(place.is_none() || far, "{n} {form:?} {index:?}"),
-                (Near::Found(_) | Near::Past, _) => panic!("{n} {form:?} {index:?}"),
+                Near::Past => place.is_none() && int(index).is_some(),
+                Near::Other => match place {
+                    Some(_) => shared || in_root,
+                    None => int(index).is_none_or(|i| i < 0),
+                },
+            };
+            let wrote = set_alone(&mut heap, array, index, small(-7));
+            assert!(wants(&wrote, twin.is_some()), "{what}");
+            let mut want = before.clone();
+            if let (Near::Found(old), Some(i)) = (wrote, place) {
+                release(&mut heap, old).expect("live");
+                want[i] = small(-7).bits();
             }
-            let after: Vec<u64> = elements(&heap, array).iter().map(|v| v.bits()).collect();
-            assert_eq!(after, want, "{n} {form:?} {index:?}");
+            assert_eq!(words(&heap, array), want, "{what}");
         }
         check(&heap, array);
         for v in [Some(array), twin].into_iter().flatten() {
             release(&mut heap, v).expect("live");
         }
         assert_eq!(heap.live(), 0);
+    }
+}
+
+/// Two elements change places in place, and one with itself, where both can be written so.
+#[test]
+fn two_elements_change_places_in_place() {
+    for n in [33usize, 64, 97, 1060, 5000] {
+        for form in FORMS {
+            let mut heap = Heap::default();
+            let mut items = vec![holder(&mut heap, "first")];
+            items.extend((1..n as i64).map(small));
+            let (array, twin) = formed(&mut heap, &items, form);
+            let front = root(&heap, array).start == FRONT;
+            let some = [0, 1, 31, 32, 40, n / 2, n - 1, n, n + 9].map(|i| small(i as i64));
+            let some: Vec<Value> = some
+                .into_iter()
+                .chain(no_places().into_iter().step_by(7))
+                .collect();
+            for (i, j) in some.iter().flat_map(|i| some.iter().map(move |j| (*i, *j))) {
+                let mut want = words(&heap, array);
+                let place = |v| {
+                    int(v)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .filter(|i| *i < n)
+                };
+                let far = |i| twin.is_some() || (front && i == 0);
+                let both = place(i).zip(place(j));
+                let both = both.filter(|(i, j)| !far(*i) && !far(*j));
+                let did = swap_alone(&mut heap, array, i, j);
+                assert_eq!(did, both.is_some(), "{n} {form:?} {i:?} {j:?}");
+                if let Some((i, j)) = both {
+                    want.swap(i, j);
+                }
+                assert_eq!(words(&heap, array), want, "{n} {form:?} {i:?} {j:?}");
+            }
+            check(&heap, array);
+            for v in [Some(array), twin].into_iter().flatten() {
+                release(&mut heap, v).expect("live");
+            }
+            assert_eq!(heap.live(), 0);
+        }
     }
 }
 
@@ -583,6 +636,111 @@ fn a_write_in_place_to_a_short_array_is_where_a_read_is() {
             release(&mut heap, array).expect("live");
             assert_eq!(heap.live(), 0);
         }
+    }
+}
+
+/// A first element that is taken in place is the array's first, and leaves the others. Another array
+/// that has its parts is as it was.
+#[test]
+fn a_step_in_place_takes_the_first_element() {
+    let sizes = [1usize, 2, 5, 32, 33, 40, 64, 97, 1060].map(|n| FORMS.map(|form| (n, form)));
+    let mut taken = 0;
+    for (n, form) in sizes.into_iter().flatten() {
+        for cells in [Cells::None, Cells::Some, Cells::All] {
+            let mut heap = Heap::default();
+            if n < 33 && form != Form::Made {
+                continue;
+            }
+            let mut items = vec![holder(&mut heap, "-1")];
+            items.extend((1..n as i64).map(|i| match i % 3 == 0 {
+                true => small(i),
+                false => cells.value(&mut heap, i),
+            }));
+            let (array, twin) = formed(&mut heap, &items, form);
+            let cell = array.as_cell().expect("a cell");
+            let whole: Vec<u64> = twin.iter().flat_map(|t| words(&heap, *t)).collect();
+            let mut left = words(&heap, array);
+            let mut held: Vec<Value> = twin.into_iter().collect();
+            let made = heap.made();
+            let mut only = false;
+            while let Some((first, last)) = stepped(&mut heap, cell) {
+                taken += 1;
+                assert_eq!(first.bits(), left.remove(0), "{n} {form:?}");
+                held.push(first);
+                only = last;
+                assert_eq!(only, left.is_empty());
+                if only {
+                    break;
+                }
+                assert_eq!(words(&heap, array), left, "{n} {form:?}");
+                check(&heap, array);
+            }
+            assert_eq!(heap.made(), made);
+            let twins: Vec<u64> = twin.iter().flat_map(|t| words(&heap, *t)).collect();
+            assert_eq!(twins, whole, "{n} {form:?}");
+            if !only {
+                held.push(array);
+            }
+            assert_eq!(heap.audit(held.iter().copied()), Ok(()), "{n} {form:?}");
+            for v in held {
+                release(&mut heap, v).expect("live");
+            }
+            assert_eq!(heap.live(), 0);
+        }
+    }
+    assert!(taken > 400, "{taken}");
+}
+
+fn words(heap: &Heap, array: Value) -> Vec<u64> {
+    elements(heap, array).iter().map(|v| v.bits()).collect()
+}
+
+/// A root that counts one more than its tail has finds nothing there, and writes nothing.
+#[test]
+fn what_a_root_counts_and_is_not_there_is_not_found() {
+    let mut heap = Heap::default();
+    let mut array = Value::EMPTY_ARRAY;
+    for i in 0..40 {
+        array = push(&mut heap, array, small(i), End::Back).expect("room");
+    }
+    let cell = array.as_cell().expect("a tree");
+    heap.data_mut(cell)[LENS] += IN_TAIL;
+    let at = small(40);
+    assert!(!swap_alone(&mut heap, array, small(0), at));
+    let wrote = set_alone(&mut heap, array, at, small(-1));
+    assert!(matches!(wrote, Near::Past));
+}
+
+/// The first Int of a range is taken in place when it is a small one and not the last, and nothing
+/// else holds the range.
+#[test]
+fn a_step_of_a_range_is_taken_in_place() {
+    let (low, high) = (SMALL_INT_MIN, SMALL_INT_MAX);
+    for (start, end, steps) in [
+        (0i64, 1i64, 0usize),
+        (0, 2, 1),
+        (-3, 4, 6),
+        (high - 2, high + 3, 3),
+        (low - 2, low + 3, 0),
+        (high, i64::MAX, 1),
+        (i64::MAX - 1, i64::MAX, 0),
+        (i64::MIN, i64::MAX, 0),
+    ] {
+        let mut heap = Heap::default();
+        let array = range(&mut heap, start, end).expect("room");
+        let cell = array.as_cell().expect("a range");
+        heap.own(array).expect("live");
+        assert!(stepped(&mut heap, cell).is_none());
+        release(&mut heap, array).expect("live");
+        for step in 0..steps {
+            let (first, only) = stepped(&mut heap, cell).expect("a first");
+            assert_eq!(int(first), Some(start + step as i64), "{start} {end}");
+            assert!(!only);
+            let left = range_at(&heap, cell);
+            assert_eq!(left, Some((start + step as i64 + 1, end)));
+        }
+        assert!(stepped(&mut heap, cell).is_none(), "{start} {end}");
+        assert_eq!(range_at(&heap, cell), Some((start + steps as i64, end)));
     }
 }
 

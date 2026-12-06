@@ -4,7 +4,7 @@
 
 use super::{
     CLASS_AND_COUNT, Cell, Class, DeadCell, Fault, Heap, Index, Kind, LEAST_WORDS, Make, STRIDE,
-    class, scan, shelve, with_class, with_header,
+    class, scan, shelve, size, with_class, with_header,
 };
 use crate::value::Value;
 use crate::word::low_u32;
@@ -358,6 +358,23 @@ impl Heap {
         {
             shelve(head, h, next, index, space);
         }
+    }
+
+    /// Free `cell`, when it is a short array's, its one holder has moved what it held somewhere else, and
+    /// there is a free list for its size. Whether it did.
+    #[inline(always)]
+    pub(crate) fn free_flat(&mut self, cell: Cell) -> bool {
+        let index = cell.index();
+        let words = index.at()..index.at().wrapping_add(LEAST_WORDS);
+        if let Some([h, next]) = self.arena.get_mut(words)
+            && *h & CLASS_AND_COUNT == ALONE
+            && let Some(head) = self.free.get_mut(size(*h))
+        {
+            let space = size(*h);
+            shelve(head, h, next, index, space);
+            return true;
+        }
+        false
     }
 
     /// Add a reference to what each slot of the short array's cell `cell` holds. Whether none of it

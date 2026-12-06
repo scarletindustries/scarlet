@@ -1237,3 +1237,34 @@ fn an_array_of_one_is_made_in_a_freed_cell() {
     release(&mut heap, array).expect("live");
     assert_eq!(heap.live(), 0);
 }
+
+/// The only element of an array that nothing else holds is taken out, and its cell freed. One of more
+/// stays, and so does that of an array that something else holds.
+#[test]
+fn the_only_element_is_taken_with_its_cell() {
+    let mut heap = Heap::default();
+    let one = |heap: &mut Heap| {
+        let x = string(heap, "only");
+        let array = from_values(heap, &[x]).expect("room");
+        (array.as_cell().expect("a cell"), x)
+    };
+    // Nothing of its size has been freed yet.
+    let (cell, x) = one(&mut heap);
+    assert!(take_only(&mut heap, cell).is_none());
+    heap.release(cell).expect("live");
+    let (cell, y) = one(&mut heap);
+    heap.share(cell).expect("live");
+    assert!(take_only(&mut heap, cell).is_none());
+    heap.release(cell).expect("live");
+    assert!(push_alone(&mut heap, cell, small(1), End::Back));
+    assert!(take_only(&mut heap, cell).is_none());
+    heap.release(cell).expect("live");
+    assert_eq!(heap.live(), 0);
+    let (cell, _) = one(&mut heap);
+    let only = take_only(&mut heap, cell).expect("the one");
+    assert_eq!(text(&heap, only), "only");
+    assert_eq!(heap.live(), 1);
+    release(&mut heap, only).expect("live");
+    assert!(x.as_cell().is_some() && y.as_cell().is_some());
+    assert_eq!(heap.live(), 0);
+}

@@ -313,6 +313,8 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** bounce gains less than 5%.
 
+**What happened, the first commit.** It is built, and the geomean moved by a factor of 0.977 more, where 0.990 was expected for both: storage gains 17%, bounce 12%, closures 9.4%, nbody 5.2%, strings 2.4%, json 1.3% and richards 1.2%. Filling an array to 10 elements is 160 machine instructions a push where it was 209, and to 700 it is 159 (213). A step of `[h, ..t]` over 10 elements that something else holds is 131 (163), and over 700 166 (226). Neither function saves registers. A step whose first element nothing wants goes the long way.
+
 ### Step 14. Read a long array without looking at everything twice
 
 **Build.** When the short-array test of `ArrayGet` fails, `array_get` tests the array and the index again. Give the long case a function that makes no calls and shares step 10's walk.

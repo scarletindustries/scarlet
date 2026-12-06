@@ -407,26 +407,26 @@ pub(crate) fn push_alone(heap: &mut Heap, cell: Cell, x: Value, end: End) -> boo
     true
 }
 
-/// The first element, taken out of a short array.
-pub(crate) struct First {
-    pub(crate) value: Value,
-    /// Whether it was the only one. Its cell has none now, and is no array's.
-    pub(crate) only: bool,
-}
-
-/// Take the first element out. Its reference is the caller's.
+/// Take the first element out, where there are more. Its reference is the caller's.
 #[inline(always)]
-pub(crate) fn take_first(heap: &mut Heap, cell: Cell) -> Option<First> {
+pub(crate) fn take_first(heap: &mut Heap, cell: Cell) -> Option<Value> {
     let Alone { slots, last } = heap.flat_alone(cell)?;
     let window = Window(*last);
-    let left = window.len().checked_sub(1)?;
+    if window.len() < 2 {
+        return None;
+    }
     let word = slots.get_mut(window.place(0, slots.len()))?;
-    let value = std::mem::replace(word, Value::NIL.bits());
+    let first = std::mem::replace(word, Value::NIL.bits());
     *last = window.0.wrapping_add(ONE_ON).wrapping_sub(ONE_LONGER);
-    Some(First {
-        value: Value::from_bits(value),
-        only: left == 0,
-    })
+    Some(Value::from_bits(first))
+}
+
+/// Take the only element out, and free the cell. Its reference is the caller's.
+#[inline(always)]
+pub(crate) fn take_only(heap: &mut Heap, cell: Cell) -> Option<Value> {
+    let only = Flat::of(heap, cell).filter(|flat| flat.len() == 1)?;
+    let only = only.get(heap, 0)?;
+    heap.free_flat(cell).then_some(only)
 }
 
 /// Give up the first `n` elements, where there are more. Whether it did.
@@ -448,7 +448,7 @@ pub(super) fn drop_first(heap: &mut Heap, cell: Cell, n: usize) -> Result<bool, 
     *last = window.cut(plain, window.len().wrapping_sub(plain)).0;
     for _ in plain..n {
         if let Some(first) = take_first(heap, cell) {
-            super::release(heap, first.value)?;
+            super::release(heap, first)?;
         }
     }
     Ok(true)
@@ -1079,7 +1079,7 @@ pub(crate) fn uncons(
 /// The elements of `flat` but the first `n`, of which there are more, in a new cell. The caller
 /// keeps its reference to `flat`.
 #[inline(always)]
-pub(super) fn after(heap: &mut Heap, flat: Flat, n: usize) -> Result<Value, Fault> {
+pub(crate) fn after(heap: &mut Heap, flat: Flat, n: usize) -> Result<Value, Fault> {
     let left = flat.len().wrapping_sub(n);
     let (new, _) = copied(heap, flat, (n, left), (&[], &[]))?;
     heap.share_slots(new, 0..left)?;

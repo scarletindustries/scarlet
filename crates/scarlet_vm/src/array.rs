@@ -275,12 +275,15 @@ const FRONT: usize = usize::MAX;
 
 /// How many words a root has after its header.
 pub(crate) const ROOT: usize = 7;
-/// The bits of a root's fifth word that its small numbers are from: how many are in its head and
+/// Which of them has its small numbers.
+const LENS: usize = 4;
+/// The bits of that word that its small numbers are from: how many are in its head and
 /// in its tail, and how tall the tree is. The low byte is where it starts.
 const HEAD: u32 = 8;
 const TAIL: u32 = 16;
 const HEIGHT: u32 = 24;
-/// One more in the head and in the tail.
+/// A start one further on, and one more in the head and in the tail.
+const IN_START: u64 = 1;
 const IN_HEAD: u64 = 1 << HEAD;
 const IN_TAIL: u64 = 1 << TAIL;
 /// The bits of where it starts.
@@ -529,48 +532,52 @@ fn leaf_under<const ALONE: bool>(heap: &Heap, node: Value, shift: u32, at: usize
     Some(node)
 }
 
-/// A short array that a tree is made of, and which element of it was asked for, if it has that.
-struct Spot {
-    items: Value,
-    at: usize,
+/// Where an element of a tree is.
+enum Spot {
+    /// In this short array, at this index.
+    In(Value, usize),
+    /// Past the end of the tree.
+    Past,
+    /// It may be anywhere.
+    Other,
 }
 
-/// Where element `i` of the tree is whose root has `words`, unless it is past the end or in the
-/// root itself.
+/// Where element `i` of the tree is whose root has `words`. Every branch above it is `ALONE`, if that is
+/// asked for.
 #[inline(always)]
-fn spot<const ALONE: bool>(heap: &Heap, words: &[u64; ROOT], i: usize) -> Option<Spot> {
+fn spot<const ALONE: bool>(heap: &Heap, words: &[u64; ROOT], i: usize) -> Spot {
     let [_, head, tree, tail, lens, tree_len, first] = *words;
-    // One that is below 0 is this high. From where the array starts it could come to a place.
-    if i > to_usize(SMALL_INT_MAX.cast_unsigned()) {
-        return None;
-    }
-    let start = isize::from(low_byte(lens).cast_signed()).cast_unsigned();
-    let i = start.wrapping_add(i);
-    let in_head = usize::from(low_byte(lens >> HEAD));
-    let Some(behind) = i.checked_sub(in_head) else {
-        return Some(Spot {
-            items: Value::from_bits(head),
-            at: i,
-        });
+    let i = match lens & START {
+        0 => Some(i),
+        _ => from_start(lens, i),
     };
-    // The one in the root is past the end of the tail this way.
-    if let Some(at) = behind.checked_sub(to_usize(tree_len)) {
-        return Some(Spot {
-            items: Value::from_bits(tail),
-            at,
-        });
+    let Some(i) = i else {
+        return Spot::Other;
+    };
+    let Some(i) = i.checked_sub(usize::from(low_byte(lens >> HEAD))) else {
+        return Spot::In(Value::from_bits(head), i);
+    };
+    if let Some(i) = i.checked_sub(to_usize(tree_len)) {
+        return match i < usize::from(low_byte(lens >> TAIL)) {
+            true => Spot::In(Value::from_bits(tail), i),
+            false => Spot::Past,
+        };
     }
-    let place = to_usize(first).wrapping_add(behind);
-    let items = leaf_under::<ALONE>(
-        heap,
-        Value::from_bits(tree),
-        u32::from(low_byte(lens >> HEIGHT)),
-        place,
-    )?;
-    Some(Spot {
-        items,
-        at: place % B,
-    })
+    let at = to_usize(first).wrapping_add(i);
+    let height = u32::from(low_byte(lens >> HEIGHT));
+    match leaf_under::<ALONE>(heap, Value::from_bits(tree), height, at) {
+        Some(leaf) => Spot::In(leaf, at % B),
+        None => Spot::Other,
+    }
+}
+
+/// Which element element `i` is from the first of its head on, in a tree whose root says `lens`. It is
+/// `None` for one that is in the root, and for what is no place in any array.
+#[inline(always)]
+fn from_start(lens: u64, i: usize) -> Option<usize> {
+    let start = isize::from(low_byte(lens).cast_signed());
+    let most = to_usize(SMALL_INT_MAX.cast_unsigned());
+    (i <= most).then(|| i.checked_add_signed(start))?
 }
 
 /// A short array that a tree is made of, and which element of it was asked for.
@@ -1214,20 +1221,29 @@ pub(crate) fn set_alone(heap: &mut Heap, of: Value, index: Value, x: Value) -> N
     let Some(cell) = of.as_cell() else {
         return Near::Other;
     };
-    match flat::set_alone(heap, cell, i, x) {
-        Near::Past if index.small_int().is_none() => Near::Other,
-        Near::Other => set_tree_alone(heap, cell, i, x).map_or(Near::Other, Near::Found),
+    let found = match flat::set_alone(heap, cell, i, x) {
+        Near::Other => set_tree_alone(heap, cell, i, x),
         found @ (Near::Found(_) | Near::Past) => found,
+    };
+    match found {
+        Near::Past if index.small_int().is_none() => Near::Other,
+        Near::Found(_) | Near::Past | Near::Other => found,
     }
 }
 
 /// [`set_alone`] of a tree.
 #[inline(always)]
-fn set_tree_alone(heap: &mut Heap, array: Cell, i: usize, x: Value) -> Option<Value> {
-    let Spot { items, at } = spot::<true>(heap, heap.chunk_alone(array, Kind::ArrayRoot)?, i)?;
-    match flat::set_part_alone(heap, items.as_cell()?, at, x) {
-        Near::Found(old) => Some(old),
-        Near::Past | Near::Other => None,
+fn set_tree_alone(heap: &mut Heap, array: Cell, i: usize, x: Value) -> Near {
+    let Some(words) = heap.chunk_alone(array, Kind::ArrayRoot) else {
+        return Near::Other;
+    };
+    match spot::<true>(heap, words, i) {
+        Spot::In(items, at) => match items.as_cell() {
+            Some(cell) => flat::set_part_alone(heap, cell, at, x),
+            None => Near::Other,
+        },
+        Spot::Past => Near::Past,
+        Spot::Other => Near::Other,
     }
 }
 
@@ -1247,9 +1263,11 @@ pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: Value, j: Value) -> bool
 #[inline(always)]
 fn slots_in_tree(heap: &Heap, of: Value, [i, j]: [usize; 2]) -> Option<[Slot; 2]> {
     let words = heap.chunk_alone(of.as_cell()?, Kind::ArrayRoot)?;
-    let (a, b) = (spot::<true>(heap, words, i)?, spot::<true>(heap, words, j)?);
-    let slot = |spot: Spot| flat::slot_alone(heap, spot.items, spot.at);
-    Some([slot(a)?, slot(b)?])
+    let slot = |i| match spot::<true>(heap, words, i) {
+        Spot::In(items, at) => flat::slot_alone(heap, items, at),
+        Spot::Past | Spot::Other => None,
+    };
+    Some([slot(i)?, slot(j)?])
 }
 
 /// `array` with `x` at index `i`. An index the array does not have changes nothing.
@@ -1323,13 +1341,17 @@ fn own_at(heap: &mut Heap, array: Stored, i: usize) -> Result<Value, DeadCell> {
     heap.own(found.ok_or(DeadCell)?)
 }
 
-/// Put `x`, with its reference, at `end` of the tree `array`, when nothing else holds it or
-/// the short array there, and that has room. Whether it did.
-#[inline(never)]
-pub(crate) fn push_alone(heap: &mut Heap, array: Cell, x: Value, end: End) -> Result<bool, Fault> {
-    put_alone(heap, array, (1, end), |heap, edge| {
-        flat::push_alone(heap, edge, x, end)
-    })
+/// Put `x`, with its reference, at `end` of `of`, when that is an array that has a slot for it there and
+/// nothing else holds it or the part of it there. Whether it did.
+#[inline(always)]
+pub(crate) fn push_alone(heap: &mut Heap, of: Value, x: Value, end: End) -> bool {
+    let Some(cell) = of.as_cell() else {
+        return false;
+    };
+    flat::push_alone(heap, cell, x, end)
+        || put_alone(heap, cell, (1, end), |heap, edge| {
+            flat::push_alone(heap, edge, x, end)
+        })
 }
 
 /// Have `put` put `n` elements in the short array at `end` of the tree `array`, when nothing
@@ -1340,28 +1362,29 @@ fn put_alone(
     array: Cell,
     (n, end): (usize, End),
     put: impl FnOnce(&mut Heap, Cell) -> bool,
-) -> Result<bool, Fault> {
-    let Some(r) = tree_alone(heap, array) else {
-        return Ok(false);
+) -> bool {
+    let Some(words) = heap.chunk_alone::<ROOT>(array, Kind::ArrayRoot) else {
+        return false;
     };
+    let [_, head, _, tail, lens, _, _] = *words;
     let (edge, one) = match end {
-        End::Front => (r.head, IN_HEAD),
-        End::Back => (r.tail, IN_TAIL),
+        End::Front => (head, IN_HEAD),
+        End::Back => (tail, IN_TAIL),
     };
-    let Some(cell) = edge.items.as_cell() else {
-        return Ok(false);
+    let Some(cell) = Value::from_bits(edge).as_cell() else {
+        return false;
     };
-    if (end == End::Front && r.start != 0) || !put(heap, cell) {
-        return Ok(false);
+    if (end == End::Front && lens & START != 0) || !put(heap, cell) {
+        return false;
     }
     add_lens(heap, array, one.wrapping_mul(n as u64));
-    Ok(true)
+    true
 }
 
-/// Add `more` to how many the edges of the root `array` have.
+/// Add `more` to the small numbers of the root `array`.
 #[inline(always)]
 fn add_lens(heap: &mut Heap, array: Cell, more: u64) {
-    if let Some([_, _, _, _, lens, _, _]) = heap.chunk_mut(array, Kind::ArrayRoot) {
+    if let Some(lens) = heap.word_mut(array, LENS) {
         *lens = lens.wrapping_add(more);
     }
 }
@@ -1403,7 +1426,7 @@ pub(crate) fn extend(
 fn extend_tree(heap: &mut Heap, array: Cell, items: &[Value], end: End) -> Result<Value, Fault> {
     if put_alone(heap, array, (items.len(), end), |heap, edge| {
         flat::extend_alone(heap, edge, items, end)
-    })? {
+    }) {
         return Ok(Value::cell(array));
     }
     extend_apart(heap, array, items, end)
@@ -1712,7 +1735,7 @@ fn move_to_root(heap: &mut Heap, array: Cell, r: &Root) -> Result<Option<Root>, 
     left.head.len = r.head.len.saturating_sub(r.start).saturating_sub(1);
     let whole = Root {
         start: FRONT,
-        front: first.value,
+        front: first,
         ..left
     };
     write_root(heap, array, &whole);
@@ -1787,7 +1810,7 @@ pub(crate) fn take_first(heap: &mut Heap, array: Cell) -> Option<Value> {
     match flat::take_first(heap, head) {
         Some(first) => {
             add_lens(heap, array, IN_HEAD.wrapping_neg());
-            Some(first.value)
+            Some(first)
         }
         None => take_plain(heap, array, 0, r.head),
     }
@@ -1809,25 +1832,56 @@ fn take_plain(heap: &mut Heap, array: Cell, start: usize, head: Edge) -> Option<
     Some(first)
 }
 
-/// The first Int of the range `array`, when it is a small one, nothing else holds the range
-/// and there are more. It then starts at the next.
+/// The first element of the array `cell`, taken out, when nothing else holds the array and it has more.
+/// Of a tree, nothing else holds its head either, or the element is no cell and stays there. Of a range,
+/// it is a small Int. The array is then that of the others.
 #[inline(always)]
-pub(crate) fn next_of_range(heap: &mut Heap, array: Cell) -> Result<Option<Value>, DeadCell> {
-    let Some((start, end)) = range_at(heap, array) else {
-        return Ok(None);
-    };
-    let next = start.checked_add(1).filter(|next| *next < end);
-    let (Some(first), Some(next)) = (Value::int(start), next) else {
-        return Ok(None);
-    };
-    if !heap.unique(array)? {
-        return Ok(None);
+pub(crate) fn next(heap: &mut Heap, cell: Cell) -> Option<Value> {
+    if let Some(first) = flat::take_first(heap, cell) {
+        return Some(first);
     }
-    let [at, _] = heap.data_mut(array) else {
-        return Ok(None);
-    };
-    *at = next.cast_unsigned();
-    Ok(Some(first))
+    match heap.chunk_alone::<ROOT>(cell, Kind::ArrayRoot) {
+        Some([_, head, _, _, lens, _, _]) => {
+            let (head, lens) = (Value::from_bits(*head), *lens);
+            next_in_head(heap, cell, head, lens)
+        }
+        None => next_of_range(heap, cell),
+    }
+}
+
+/// [`next`] of a range.
+#[inline(always)]
+fn next_of_range(heap: &mut Heap, cell: Cell) -> Option<Value> {
+    let [start, end] = heap.chunk_alone_mut(cell, Kind::Range)?;
+    let next = start.cast_signed().checked_add(1)?;
+    let first = Value::int(start.cast_signed())?;
+    if next >= end.cast_signed() {
+        return None;
+    }
+    *start = next.cast_unsigned();
+    Some(first)
+}
+
+/// [`next`] of the tree `array`, whose root says `head` and `lens`.
+#[inline(always)]
+fn next_in_head(heap: &mut Heap, array: Cell, head: Value, lens: u64) -> Option<Value> {
+    let (start, len) = (low_byte(lens), low_byte(lens >> HEAD));
+    if start == 0
+        && let Some(first) = flat::take_first(heap, head.as_cell()?)
+    {
+        add_lens(heap, array, IN_HEAD.wrapping_neg());
+        return Some(first);
+    }
+    // An array whose first element is in its root starts past the end of every head here.
+    if start.saturating_add(1) >= len {
+        return None;
+    }
+    let first = flat::at(heap, head, usize::from(start))?;
+    if first.as_cell().is_some() {
+        return None;
+    }
+    add_lens(heap, array, IN_START);
+    Some(first)
 }
 
 /// What a step of a join came to.

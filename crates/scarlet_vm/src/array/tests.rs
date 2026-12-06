@@ -101,12 +101,28 @@ fn get(heap: &Heap, array: Value, i: usize) -> Option<Value> {
     }
 }
 
+// Each tries what an instruction tries first.
+
 pub(super) fn set(heap: &mut Heap, array: Value, i: usize, x: Value) -> Result<Value, Fault> {
+    if let Some(index) = i64::try_from(i).ok().and_then(Value::int)
+        && let Near::Found(old) = set_alone(heap, array, index, x)
+    {
+        release(heap, old)?;
+        return Ok(array);
+    }
     let array = stored(heap, array);
     super::set(heap, array, i, x)
 }
 
 pub(super) fn push(heap: &mut Heap, array: Value, x: Value, end: End) -> Result<Value, Fault> {
+    if push_alone(heap, array, x, end) {
+        return Ok(array);
+    }
+    if let Some(cell) = array.as_cell()
+        && let Some(new) = flat::push_doubled(heap, cell, x, end)
+    {
+        return Ok(Value::cell(new));
+    }
     let array = stored(heap, array);
     super::push(heap, array, x, end)
 }
@@ -170,6 +186,14 @@ fn joined(heap: &mut Heap, l: Value, r: Value) -> Result<Value, Fault> {
     concat(heap, l, r)
 }
 
+/// The first element, as an instruction tries to take it first, and whether it was the only one.
+fn stepped(heap: &mut Heap, cell: Cell) -> Option<(Value, bool)> {
+    if let Some(first) = next(heap, cell) {
+        return Some((first, false));
+    }
+    flat::take_only(heap, cell).map(|only| (only, true))
+}
+
 /// The first element and the others, as the instruction does it. When `taken`, the array's
 /// reference passes in.
 pub(super) fn uncons(
@@ -181,17 +205,12 @@ pub(super) fn uncons(
     let Some(cell) = array.as_cell() else {
         return Ok(None);
     };
-    if taken && let Some(first) = flat::take_first(heap, cell) {
-        let left = if first.only {
-            heap.discard(cell)?;
-            Value::EMPTY_ARRAY
-        } else {
-            array
-        };
+    if taken && let Some((first, only)) = stepped(heap, cell) {
+        let left = if only { Value::EMPTY_ARRAY } else { array };
         if !head {
-            release(heap, first.value)?;
+            release(heap, first)?;
         }
-        return Ok(Some((if head { first.value } else { Value::NIL }, left)));
+        return Ok(Some((if head { first } else { Value::NIL }, left)));
     }
     if taken && let Some(first) = super::take_first(heap, cell) {
         if !head {
@@ -1363,6 +1382,7 @@ fn whatever_is_done_to_a_freed_array_is_a_dead_cell() {
         if n > 32 {
             let cell = a.as_cell().expect("a tree");
             assert!(super::take_first(&mut heap, cell).is_none());
+            assert!(stepped(&mut heap, cell).is_none());
         }
         let cell = a.as_cell().expect("a cell");
         assert_eq!(heap.live(), cells, "{n}");
@@ -2217,6 +2237,7 @@ fn a_cell_of_no_elements_has_no_first_one() {
         assert!(matches!(flat::uncons(&mut heap, of, head), Ok(None)));
         assert!(flat::take_first(&mut heap, flat).is_none());
         assert!(super::take_first(&mut heap, cell).is_none());
+        assert!(stepped(&mut heap, cell).is_none() && stepped(&mut heap, flat).is_none());
     }
     assert_eq!(heap.unique(cell), Ok(true));
     assert_eq!(heap.unique(flat), Ok(true));

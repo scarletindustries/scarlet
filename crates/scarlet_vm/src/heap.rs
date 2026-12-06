@@ -893,6 +893,12 @@ impl Heap {
         }
     }
 
+    /// Whether `cell` has more than one holder.
+    #[inline(always)]
+    pub(crate) fn has_others(&self, cell: Cell) -> bool {
+        count(self.header(cell.index())) > 1
+    }
+
     /// Take a reference from `cell`, which has more than one holder. Nothing changes when it has not.
     #[inline(always)]
     pub(crate) fn count_one_less(&mut self, cell: Cell) {
@@ -1917,8 +1923,8 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn chunk<const N: usize>(&self, cell: Cell, kind: Kind) -> Option<&[u64; N]> {
         let (h, words) = self.arena.get(with_header::<N>(cell))?.split_first()?;
-        let like = Make::of(kind).header(N);
-        (*h >> 32 == like >> 32).then(|| words.first_chunk())?
+        let like = high_u32(Make::of(kind).header(N));
+        (high_u32(*h) == like).then(|| words.first_chunk())?
     }
 
     /// [`Self::chunk`], when `cell` has one holder too.
@@ -1937,8 +1943,8 @@ impl Heap {
     ) -> Option<&mut [u64; N]> {
         let words = self.arena.get_mut(with_header::<N>(cell))?;
         let (h, words) = words.split_first_mut()?;
-        let like = Make::of(kind).header(N);
-        (*h >> 32 == like >> 32).then(|| words.first_chunk_mut())?
+        let like = high_u32(Make::of(kind).header(N));
+        (high_u32(*h) == like).then(|| words.first_chunk_mut())?
     }
 
     /// [`Self::chunk_alone`], for its one holder to change.
@@ -1951,6 +1957,14 @@ impl Heap {
         let words = self.arena.get_mut(with_header::<N>(cell))?;
         let (h, words) = words.split_first_mut()?;
         (*h == Make::of(kind).header(N)).then(|| words.first_chunk_mut())?
+    }
+
+    /// Word `i` after the header of `cell`, which is in the arena and has as many, for its one holder to
+    /// change.
+    #[inline(always)]
+    pub(crate) fn word_mut(&mut self, cell: Cell, i: usize) -> Option<&mut u64> {
+        self.arena
+            .get_mut(cell.index().at().wrapping_add(1).wrapping_add(i))
     }
 
     /// Whether `cell` has one holder, who may then change it in place.
