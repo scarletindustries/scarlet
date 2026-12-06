@@ -18,6 +18,41 @@ fn relative_qualified() {
     run_project_outputs(&proj, "run", "main.sca", "\"hi\"\n");
 }
 
+/// An import goes up from the folder its file is in, whichever folder the command is run in and
+/// however the file is named.
+#[test]
+fn an_import_goes_up_past_where_the_command_is_run() {
+    let proj = Project::new("rel_up");
+    std::fs::create_dir_all(proj.dir.join("a/b")).expect("the folders");
+    proj.write("util.sca", UTIL_SRC);
+    proj.write(
+        "a/next.sca",
+        "import ../util\n\npub fn say() String {\n\tutil::quote(\"up\")\n}\n",
+    );
+    proj.write(
+        "a/b/main.sca",
+        "import ../../util\nimport ../next\n\npub fn main() {\n\tprintln(util::quote(\"hi\") + next::say())\n}\n",
+    );
+    let whole = proj.dir.join("a/b/main.sca");
+    let whole = whole.to_str().expect("a path");
+    for (from, file) in [
+        ("a/b", "main.sca"),
+        ("a/b", "./main.sca"),
+        ("a/b", "../b/main.sca"),
+        ("a", "b/main.sca"),
+        ("a", "./b/main.sca"),
+        (".", "a/b/main.sca"),
+        ("a/b", whole),
+    ] {
+        let out = common::scarlet_run(std::path::Path::new(file))
+            .current_dir(proj.dir.join(from))
+            .output()
+            .expect("run scarlet");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.stdout, b"\"hi\"\"up\"\n", "{file} in {from}: {stderr}");
+    }
+}
+
 #[test]
 fn labelled_args_on_a_qualified_call_take_declared_order() {
     // A qualified callee resolves through `resolve_qualified`, so its parameter

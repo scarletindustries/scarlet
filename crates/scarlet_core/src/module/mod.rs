@@ -1,7 +1,7 @@
 //! Where modules come from: resolving an import as written to the module it
 //! names, and the stdlib embedded in the compiler.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::ast::{ImportPath, RelSeg};
 
@@ -129,9 +129,7 @@ pub(crate) fn resolve_with(
         for seg in &path.leading {
             match seg {
                 RelSeg::CurrentDir => {}
-                RelSeg::ParentDir => {
-                    p.pop();
-                }
+                RelSeg::ParentDir => to_parent(&mut p),
             }
         }
         for name in &path.names {
@@ -153,6 +151,22 @@ pub(crate) fn resolve_with(
     }
 
     resolve_canonical_with(&path.names, stdlib_root)
+}
+
+/// Make `dir` the directory that it is in. A relative one may run out of names, as the `""` of
+/// `scarlet run main.sca` has none, and then its parent is a `..` more.
+fn to_parent(dir: &mut PathBuf) {
+    match dir.components().next_back() {
+        Some(Component::Normal(_)) => {
+            dir.pop();
+        }
+        Some(Component::CurDir) => {
+            dir.pop();
+            dir.push("..");
+        }
+        Some(Component::ParentDir) | None => dir.push(".."),
+        Some(Component::RootDir | Component::Prefix(_)) => {}
+    }
 }
 
 /// Resolve a canonical, non-relative module path: a [`file_module_path`]
