@@ -62,6 +62,7 @@ pub enum ProbeOp {
     ArrayGet,
     ArraySlice,
     ArraySet,
+    ArraySwap,                        // an array with two elements in each other's place
     ArrayUncons,                      // the first element, and the array of the others
     ArraySplit { len: u32, more: bool, from: u32 },
     MapGet,
@@ -107,7 +108,7 @@ join j0(%3:0) after
 
 A `Switch` goes to the arm that has the value's key, and to the default when none has. One with no default has an arm for every value there can be, because the checker saw to it that a match is exhaustive. Where a way through a tree is one no value takes, it ends in `NoArm`, which stops the run. No value's fields are read by a `Switch`: a field is a `Let` of a `Field`, on the ways that use it. `Open` reads fields out of a cell that is known to be of `variant` and gives the cell up, all in one. A field it does not name is given up with the cell.
 
-A `Probe` asks for something that may not be there: an element of an array, a slice of one, an array with another element, some of the elements of an array of some length, or what a map has for a key. Where it is there, `binds` has a place for each value that the op finds, and `hit` runs. Where it is not, `miss` runs, with nothing bound and every operand as it was. A place may be none, for a value that nothing reads, and then that value is not found. `ArraySet` always has its place: where nothing reads the array that it would give, `rc` makes it an `ArrayGet` that finds nothing, which asks only whether the array has the index. So `scarlet dis` shows `probe ArrayGet` for an `array::set` whose array is not used. The result of `array::put(%0, %1, %2)` is
+A `Probe` asks for something that may not be there: an element of an array, a slice of one, an array with another element or with two changed over, some of the elements of an array of some length, or what a map has for a key. Where it is there, `binds` has a place for each value that the op finds, and `hit` runs. Where it is not, `miss` runs, with nothing bound and every operand as it was. A place may be none, for a value that nothing reads, and then that value is not found. `ArraySet` always has its place: where nothing reads the array that it would give, `rc` makes it an `ArrayGet` that finds nothing, which asks only whether the array has the index. So `scarlet dis` shows `probe ArrayGet` for an `array::set` whose array is not used. `ArraySwap` is what `array::swap` is, and its hit is that the array has both indices. The result of `array::put(%0, %1, %2)` is
 
 ```
 join j0(%4:0) after

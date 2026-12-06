@@ -810,6 +810,9 @@ pub enum ProbeOp {
     /// An array with another element. Args: `xs`, `i`, `x`. It finds `xs` with `x` at
     /// index `i`, when `xs` has that index.
     ArraySet,
+    /// An array with two elements in each other's place. Args: `xs`, `i`, `j`. It finds `xs`
+    /// with those at the indices `i` and `j` changed over, when `xs` has both.
+    ArraySwap,
     /// The first element of an array and the array of the others. Args: `xs`. An
     /// array with no element has neither.
     ArrayUncons,

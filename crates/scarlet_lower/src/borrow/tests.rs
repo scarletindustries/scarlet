@@ -109,6 +109,16 @@ fn what_the_body_keeps_cannot_be_lent() {
         )
     };
     assert_eq!(lendable(set), one);
+    let swap = |t| {
+        probe(
+            ProbeOp::ArraySwap,
+            &[0, 2, 2],
+            Some(bind(3, t)),
+            ret(2),
+            ret(2),
+        )
+    };
+    assert_eq!(lendable(swap), one);
     let kept = |t| {
         probe(
             ProbeOp::ArraySet,

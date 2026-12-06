@@ -295,6 +295,12 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** fannkuch gains less than 10%.
 
+**What happened.** It is built in another form, and the geomean moved by a factor of 0.987 more, where 0.989 was expected: fannkuch gains 24%, and permute 0.9%. A turn that swaps is 130 machine instructions for a short array where it was 277 (and 345 before step 10), 225 at 700 elements (498), and 411 for 8 elements that something else holds (554).
+
+- **`array::swap` is a built-in, and no rule looks for two reads and two writes.** The Scarlet function calls `array__swap`, which the lowering makes a probe, as it does `array__put`. Its miss gives the array back, which is what the function did. The function is still there, so a trace still names it.
+- **A swap weighs eight nodes for the inliner** (`SWAP` in `callgraph.rs`), which is what its code weighed. When it weighed one, more functions were inlined, and handles that those held were closed earlier.
+- **A swap that nothing reads does half of it**, when the array ends there. That is what was left of the old code, whose second write was dead: the element that the first write put out was given up before the array was, and a handle in it was closed first.
+
 ### Step 13. Push and `[h, ..t]` through functions that make no calls
 
 **Build.** Give `array_push` and `array_uncons` the shape of step 10. As a second commit, make the edges of a tree cheaper: the next leaf becomes the head, and a full tail is hung on, without a scan.

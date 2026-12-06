@@ -20,6 +20,11 @@ pub(crate) struct Alone<'h> {
     pub(crate) last: &'h mut u64,
 }
 
+/// A slot of a short array's cell that has one holder, by where it is in the arena. It is that only
+/// until something is made or freed.
+#[derive(Clone, Copy)]
+pub(crate) struct Slot(usize);
+
 /// Some slots of a short array's cell: `n` of them from slot `at` on, and from the first on
 /// past the last.
 #[derive(Clone, Copy)]
@@ -120,6 +125,23 @@ impl Heap {
         let (slots, rest) = words.split_at_mut_checked(scan(*h))?;
         let last = rest.first_mut()?;
         Some(Alone { slots, last })
+    }
+
+    /// Slot `i` of `cell`, when it is a short array's, has the slot and has one holder.
+    #[inline(always)]
+    pub(crate) fn flat_slot_alone(&self, cell: Cell, i: usize) -> Option<Slot> {
+        let at = cell.index().at();
+        let h = *self.arena.get(at)?;
+        let alone = h & CLASS_AND_COUNT == ALONE && i < scan(h);
+        alone.then(|| Slot(at.wrapping_add(1).wrapping_add(i)))
+    }
+
+    /// Have each of two slots hold what the other does. They may be one.
+    #[inline(always)]
+    pub(crate) fn swap_slots(&mut self, Slot(a): Slot, Slot(b): Slot) {
+        if let Ok([a, b]) = self.arena.get_disjoint_mut([a, b]) {
+            std::mem::swap(a, b);
+        }
     }
 
     /// A new cell of `slots` slots, the first of which hold `values` and their

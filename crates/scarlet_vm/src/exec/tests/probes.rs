@@ -439,12 +439,15 @@ fn a_write_finds_the_array_or_goes_on_at_its_miss() {
         for at in indices(len) {
             for bits in 0..8u8 {
                 let [src, value, held] = [0, 1, 2].map(|i| bits >> i & 1 == 1);
-                for itself in [false, true] {
+                for (itself, space) in [(false, false), (false, true), (true, false), (true, true)]
+                {
                     for dst in [AWAY, FROM, AT, WITH] {
                         let what = format!(
-                            "{of:?}[{at}] to {dst:?}, takes {src} {value}, held {held}, itself {itself}"
+                            "{of:?}[{at}] to {dst:?}, takes {src} {value}, held {held}, itself {itself}, \
+                             space {space}"
                         );
-                        a_write_of(of, len, &at, [src, value, held, itself], dst, &what);
+                        let how = [src, value, held, itself, space];
+                        a_write_of(of, len, &at, how, dst, &what);
                     }
                 }
             }
@@ -456,7 +459,7 @@ fn a_write_of(
     of: Of,
     len: usize,
     at: &BigInt,
-    [src, value, held, itself]: [bool; 4],
+    [src, value, held, itself, space]: [bool; 5],
     dst: Reg,
     what: &str,
 ) {
@@ -489,6 +492,9 @@ fn a_write_of(
         if held {
             m.rest.globals.push(heap.own(xs).expect("live"));
         }
+        if space {
+            leave_space(heap, of);
+        }
         let regs = registers(&[(FROM, xs), (AT, i), (AWAY, old), (WITH, new)]);
         let made = heap.made();
         let stop = run_with(m, code, &regs);
@@ -519,6 +525,149 @@ fn a_write_of(
         }
         counted(m, what);
         all_given_up(m, what);
+    });
+}
+
+/// Free the cells of an array like those that a test makes, so that there is the space of freed cells
+/// for what is made of one.
+fn leave_space(heap: &mut Heap, of: Of) {
+    let of = match of {
+        // A range is made an array of its elements.
+        Of::Range(..) => Of::Both(len_of_kind(of)),
+        Of::Both(_) | Of::Front(_) | Of::Behind(_) => of,
+    };
+    for (spare, _) in [0; 2].map(|_| array_of_kind(heap, of)) {
+        if let Some(cell) = spare.as_cell() {
+            heap.release(cell).expect("live");
+        }
+    }
+}
+
+/// A swap finds the array with two elements in each other's place, which may be one, and nothing else
+/// changes, as with a write. One that nothing reads only asks whether the array has both.
+#[test]
+fn a_swap_finds_the_array_or_goes_on_at_its_miss() {
+    for of in ARRAYS {
+        let len = len_of_kind(of);
+        // One of the longest is enough.
+        if len > 100 && !matches!(of, Of::Behind(_)) {
+            continue;
+        }
+        // What there is at an end, what there is not, and one that is the other.
+        let n = BigInt::from(len);
+        let few = |at: &BigInt| [at.clone(), &n - 1, n.clone(), BigInt::from(1) << 70];
+        for at in indices(len) {
+            for other in few(&at) {
+                for bits in 0..8u8 {
+                    let how = [0, 1, 2].map(|i| bits >> i & 1 == 1);
+                    for dst in [Some(AWAY), Some(FROM), Some(TO), None] {
+                        a_swap_of(of, len, [&at, &other], how, dst);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A swap that nothing reads, of an array that ends there, gives up the first of its two elements
+/// before the array's others, whichever it is.
+#[test]
+fn a_swap_that_nothing_reads_gives_up_its_first_element_first() {
+    let code = asks(Ins::ArraySwap {
+        dst: MaybeHit::new(None),
+        src: Arg {
+            reg: FROM,
+            moved: true,
+        },
+        first: Src(AT).into(),
+        second: Src(TO).into(),
+        miss: miss(),
+    });
+    for len in [4, 40] {
+        for (i, j) in [(0, 1), (1, 0), (2, len - 1), (len - 1, 2)] {
+            on_a_machine(|m| {
+                let heap = &mut m.rest.heap;
+                let items: Vec<_> = (0..len).map(|n| a_cell(heap, n as u64)).collect();
+                let xs = array::from_values(heap, &items).expect("room");
+                let [at, to] = [i, j].map(|n| small(n as i64));
+                let stop = run_with(m, code, &registers(&[(FROM, xs), (AT, at), (TO, to)]));
+                assert!(found(&stop), "{len} {i} {j}");
+                // The space that was freed last is the first to be had again.
+                let mut first = None;
+                for _ in 0..len + 2 {
+                    let bits = a_cell(&mut m.rest.heap, 0).bits();
+                    first = items.iter().position(|v| v.bits() == bits).or(first);
+                }
+                assert_eq!(first, Some(i), "{len} {i} {j}");
+            });
+        }
+    }
+}
+
+fn a_swap_of(
+    of: Of,
+    len: usize,
+    at: [&BigInt; 2],
+    [src, held, space]: [bool; 3],
+    dst: Option<Reg>,
+) {
+    let what = format!("{of:?} {at:?} to {dst:?}, takes {src}, held {held}, space {space}");
+    let code = asks(Ins::ArraySwap {
+        dst: MaybeHit::new(dst),
+        src: Arg {
+            reg: FROM,
+            moved: src,
+        },
+        first: Src(AT).into(),
+        second: Src(TO).into(),
+        miss: miss(),
+    });
+    if dst.is_some_and(|dst| dst != AWAY && !may_write(code, dst)) {
+        return;
+    }
+    on_a_machine(|m| {
+        let heap = &mut m.rest.heap;
+        let (xs, mut items) = array_of_kind(heap, of);
+        let [i, j] = at.map(|n| number(heap, n));
+        let old = old_in(code, heap, AWAY);
+        if held {
+            m.rest.globals.push(heap.own(xs).expect("live"));
+        }
+        if space {
+            leave_space(heap, of);
+        }
+        let regs = registers(&[(FROM, xs), (AT, i), (TO, j), (AWAY, old)]);
+        let made = heap.made();
+        let stop = run_with(m, code, &regs);
+        let both = at.map(|n| index(n, len));
+        let both = both[0].zip(both[1]);
+        assert_eq!(found(&stop), both.is_some(), "{what}");
+        let wrote = dst.filter(|_| both.is_some());
+        let gone = (src && both.is_some()).then_some(FROM);
+        rest_is(m, &regs, wrote, gone.as_slice(), &what);
+        counted(m, &what);
+        let before = items.clone();
+        if let (Some(dst), Some((i, j))) = (wrote, both) {
+            let stored = !matches!(of, Of::Range(..));
+            // What is in the root is put in the head first.
+            let front = matches!(of, Of::Front(_)) && (i == 0 || j == 0);
+            let alone = src && !held && stored;
+            let same = m.rest.heap.made() == made;
+            assert!(same == alone || (front && alone), "{what}");
+            if let Of::Range(-3, 5) = of {
+                assert_eq!(m.rest.heap.made(), made + 1, "{what}");
+            }
+            items.swap(i, j);
+            let got = in_register(m, dst);
+            is_array(m, got, &items, &what);
+        } else {
+            assert_eq!(m.rest.heap.made(), made, "{what}");
+        }
+        if held || (!src && wrote != Some(FROM)) {
+            is_array(m, xs, &before, &what);
+        }
+        counted(m, &what);
+        all_given_up(m, &what);
     });
 }
 
@@ -624,6 +773,20 @@ fn a_probe_of_the_wrong_kind_stops() {
                     reg: WITH,
                     moved: dst,
                 },
+                miss: miss(),
+            },
+            Ins::ArraySwap {
+                dst: some(dst),
+                src: taken(dst),
+                first: index.into(),
+                second: Src(TO).into(),
+                miss: miss(),
+            },
+            Ins::ArraySwap {
+                dst: some(dst),
+                src: taken(dst),
+                first: Src(TO).into(),
+                second: index.into(),
                 miss: miss(),
             },
         ];
@@ -786,6 +949,13 @@ fn an_index_below_0_is_in_no_array_however_long() {
                         src,
                         start: index.into(),
                         end: index.into(),
+                        miss,
+                    },
+                    Ins::ArraySwap {
+                        dst: MaybeHit::new(Some(AWAY)),
+                        src,
+                        first: index.into(),
+                        second: index.into(),
                         miss,
                     },
                 ];

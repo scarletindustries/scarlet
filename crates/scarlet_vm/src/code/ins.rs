@@ -462,6 +462,10 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// index, nothing is written and nothing is taken, and the run continues at
     /// `miss`. When it takes `src` the write may change the array in place.
     ArraySet { dst: Hit<R>, src: Arg<R>, index: IntSrc<R>, value: Arg<R>, miss: R::To },
+    /// The array in `src` with the elements at `first` and `second` changed over. When the
+    /// array does not have both, nothing is taken and the run continues at `miss`. When it takes
+    /// `src` it may change the array in place.
+    ArraySwap { dst: MaybeHit<R>, src: Arg<R>, first: IntSrc<R>, second: IntSrc<R>, miss: R::To },
     /// Field `index` of the constructor in `src`, or element `index` of the
     /// tuple there.
     Field { dst: Dst<R>, src: Src<R>, index: u16 },

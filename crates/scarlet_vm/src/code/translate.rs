@@ -1121,6 +1121,13 @@ impl<'c, 'p> Translator<'c, 'p> {
                 value: self.arg(*x),
                 miss,
             },
+            (ProbeOp::ArraySwap, [xs, i, j], [bind]) => Ins::ArraySwap {
+                dst: MaybeHit::new(to(bind)),
+                src: self.arg(*xs),
+                first: int(*i),
+                second: int(*j),
+                miss,
+            },
             (ProbeOp::ArrayGet, [xs, i], [bind]) => Ins::ArrayGet {
                 dst: MaybeAnyHit::new(to(bind)),
                 src: src(*xs),
@@ -1164,6 +1171,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                 ProbeOp::ArrayGet
                 | ProbeOp::ArraySlice
                 | ProbeOp::ArraySet
+                | ProbeOp::ArraySwap
                 | ProbeOp::ArrayUncons
                 | ProbeOp::ArraySplit { .. }
                 | ProbeOp::MapGet,

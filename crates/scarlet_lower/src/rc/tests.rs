@@ -1136,8 +1136,9 @@ impl Maker {
                     (ProbeOp::ArrayGet, 2),
                     (ProbeOp::ArraySlice, 3),
                     (ProbeOp::ArraySet, 3),
+                    (ProbeOp::ArraySwap, 3),
                     (ProbeOp::MapGet, 2),
-                ][self.below(4)];
+                ][self.below(5)];
                 let args: Vec<u32> = (0..n).map(|_| self.any(scope)).collect();
                 let hit = self.expr(half, &with(&[found]), joins);
                 probe(op, &args, Some(found), hit, self.expr(half, scope, joins))

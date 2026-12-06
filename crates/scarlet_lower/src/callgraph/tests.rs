@@ -1,5 +1,5 @@
 use super::*;
-use crate::testkit::{bind, bound, func, iff, join, jump, local, ret, switch, tail_call};
+use crate::testkit::{bind, bound, func, iff, join, jump, local, probe, ret, switch, tail_call};
 use crate::typed_ir::RTy;
 use crate::{ConstId, GlobalSlot, PrimOp};
 use scarlet_ir::core_ir::ProbeOp;
@@ -70,6 +70,25 @@ fn what_gives_a_value_that_is_there_is_no_node() {
     assert_eq!(size(joined), both(4, 1));
     let nested = join(0, vec![], iff(0, jump(0, &[]), ret(0)), ret(0));
     assert_eq!(size(nested), both(4, 2));
+}
+
+/// A swap is as large as the two reads and the two writes that it is.
+#[test]
+fn a_swap_is_as_large_as_what_it_does() {
+    let found = |id| Some(bind(id, T));
+    let swap = probe(ProbeOp::ArraySwap, &[0, 0, 0], found(1), ret(1), ret(0));
+    let second = probe(ProbeOp::ArraySet, &[6, 0, 1], found(7), ret(7), ret(6));
+    let first = probe(
+        ProbeOp::ArraySet,
+        &[0, 0, 2],
+        found(5),
+        jump(0, &[5]),
+        jump(0, &[0]),
+    );
+    let writes = join(0, vec![bind(6, T)], second, first);
+    let reads = probe(ProbeOp::ArrayGet, &[0, 0], found(2), writes, ret(0));
+    let whole = probe(ProbeOp::ArrayGet, &[0, 0], found(1), reads, ret(0));
+    assert_eq!(body(vec![], swap).size, body(vec![], whole).size);
 }
 
 #[test]

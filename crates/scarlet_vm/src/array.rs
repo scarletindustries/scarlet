@@ -78,7 +78,7 @@
 //! asks a cell whether it is that one, and answers for no other.
 
 use crate::code::Length;
-use crate::heap::{Cell, DeadCell, Fault, Heap, Kind};
+use crate::heap::{Cell, DeadCell, Fault, Heap, Kind, Slot};
 use crate::value::{SMALL_INT_MAX, SMALL_INT_MIN, Value};
 use crate::word::{low_byte, low_u32, to_usize};
 
@@ -1231,6 +1231,27 @@ fn set_tree_alone(heap: &mut Heap, array: Cell, i: usize, x: Value) -> Option<Va
     }
 }
 
+/// Have elements `i` and `j` of the tree `of` change places, when it has both and nothing else holds
+/// it or any part of it on the way to them. Whether it did.
+#[inline(always)]
+pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: Value, j: Value) -> bool {
+    let at = [i, j].map(|v| to_usize(v.past_zero()));
+    let slots = slots_in_tree(heap, of, at);
+    if let Some([a, b]) = slots {
+        heap.swap_slots(a, b);
+    }
+    slots.is_some()
+}
+
+/// The slots of two elements of the tree `of`, as [`swap_alone`] asks for them.
+#[inline(always)]
+fn slots_in_tree(heap: &Heap, of: Value, [i, j]: [usize; 2]) -> Option<[Slot; 2]> {
+    let words = heap.chunk_alone(of.as_cell()?, Kind::ArrayRoot)?;
+    let (a, b) = (spot::<true>(heap, words, i)?, spot::<true>(heap, words, j)?);
+    let slot = |spot: Spot| flat::slot_alone(heap, spot.items, spot.at);
+    Some([slot(a)?, slot(b)?])
+}
+
 /// `array` with `x` at index `i`. An index the array does not have changes nothing.
 #[inline(always)]
 pub(crate) fn set(heap: &mut Heap, array: Stored, i: usize, x: Value) -> Result<Value, Fault> {
@@ -1271,6 +1292,35 @@ fn set_in_tree(heap: &mut Heap, array: Cell, i: usize, x: Value) -> Result<Value
         r.tree = with_leaf(heap, r.tree, r.shift, at, edit)?;
     }
     close(heap, cell, r)
+}
+
+/// `array` with its elements `i` and `j`, both of which it has, changed over.
+pub(crate) fn swapped(heap: &mut Heap, array: Stored, i: usize, j: usize) -> Result<Value, Fault> {
+    let x = own_at(heap, array, i)?;
+    let one = half_swapped(heap, array, i, j).map_err(|why| refused(heap, why, &[x]))?;
+    let one = seq(heap, one).and_then(Seq::stored).ok_or(DeadCell)?;
+    set(heap, one, j, x)
+}
+
+/// The same with only `i` written, so that element `j` is in both places.
+pub(crate) fn half_swapped(
+    heap: &mut Heap,
+    array: Stored,
+    i: usize,
+    j: usize,
+) -> Result<Value, Fault> {
+    let y = own_at(heap, array, j)?;
+    set(heap, array, i, y)
+}
+
+/// Element `i` of `array`, which has it, with a reference of its own.
+fn own_at(heap: &mut Heap, array: Stored, i: usize) -> Result<Value, DeadCell> {
+    let found = match array {
+        Stored::Empty => None,
+        Stored::Flat(flat) => flat.get(heap, i),
+        Stored::Tree(cell) => get(heap, cell, i),
+    };
+    heap.own(found.ok_or(DeadCell)?)
 }
 
 /// Put `x`, with its reference, at `end` of the tree `array`, when nothing else holds it or

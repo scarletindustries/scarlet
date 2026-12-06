@@ -44,4 +44,6 @@ fn a_probe_whose_type_holds_nothing_is_refused() {
     assert_eq!(made(slice(two)), (one, Gives::Result { nil: plain }));
     let put = built_in(&pool, Intrinsic::ArrayPut, Vec::new(), one);
     assert_eq!(made(put), (one, Gives::OrFirst));
+    let swap = built_in(&pool, Intrinsic::ArraySwap, Vec::new(), one);
+    assert_eq!(made(swap), (one, Gives::OrFirst));
 }

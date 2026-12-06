@@ -179,6 +179,24 @@ fn set_up_in(m: &mut Machine<'_, '_>, case: Case) -> (Vec<Value>, Vec<Result<Val
     (registers(&[(FROM, whole)]), items)
 }
 
+/// Do `check` where nothing has been freed, and where [`leave_space`] may be called.
+fn for_each_space(mut check: impl FnMut(&mut Machine<'_, '_>, bool)) {
+    for space in [false, true] {
+        on_a_machine(|m| check(m, space));
+    }
+}
+
+/// Free two cells of each number of slots that a short array has, so that there is the space of a freed
+/// cell for what is made.
+fn leave_space(heap: &mut Heap) {
+    for items in [4, 8, 16, 32].map(|n| vec![small(1); n]) {
+        for spare in [0; 2].map(|_| array::from_values(heap, &items).expect("room")) {
+            heap.release(spare.as_cell().expect("a cell"))
+                .expect("live");
+        }
+    }
+}
+
 /// What a taken array and what is found leave: every register as it was but those
 /// written, and the kept array as it was.
 fn checked(
@@ -228,9 +246,12 @@ fn an_array_is_taken_apart_into_its_first_element_and_the_others() {
                     },
                     miss: miss(),
                 });
-                on_a_machine(|m| {
-                    let what = format!("{case:?} {head:?} {tail:?}");
+                for_each_space(|m, space| {
+                    let what = format!("{case:?} {head:?} {tail:?} {space}");
                     let (before, items) = set_up(m, code, case);
+                    if space {
+                        leave_space(&mut m.rest.heap);
+                    }
                     let made = m.rest.heap.made();
                     let in_root = has_front(&m.rest.heap, before[usize::from(FROM.0)]);
                     let stop = run_with(m, code, &before);
@@ -695,9 +716,12 @@ fn an_item_is_pushed_at_either_end() {
                 };
                 let body = vec![ins, Ins::Bad { why: WhyId(0) }];
                 let code = function_of(ReadsClosure::Nothing, 0, 20, body, lists, ctors().0);
-                on_a_machine(|m| {
-                    let what = format!("{case:?} {ins:?}");
+                for_each_space(|m, space| {
+                    let what = format!("{case:?} {ins:?} {space}");
                     let (mut before, mut items) = set_up(m, code, case);
+                    if space {
+                        leave_space(&mut m.rest.heap);
+                    }
                     let x = a_cell(&mut m.rest.heap, 5);
                     before[usize::from(WITH.0)] = x;
                     let away = a_cell(&mut m.rest.heap, 77);
@@ -1066,6 +1090,14 @@ fn an_instruction_with_no_room_leaves_every_register_right() {
                         miss: miss(),
                     };
                     all.push((slice(Some(TAIL)), Lists::default()));
+                    let swap = Ins::ArraySwap {
+                        dst: MaybeHit::new(Some(TAIL)),
+                        src,
+                        first: Src(AT).into(),
+                        second: Src(UNTIL).into(),
+                        miss: miss(),
+                    };
+                    all.push((swap, Lists::default()));
                     let joins = [(FROM, SHORT), (SHORT, FROM), (FROM, SAME)];
                     for (a, b) in joins.into_iter().filter(|_| moved) {
                         let join = Ins::ArrayJoin {

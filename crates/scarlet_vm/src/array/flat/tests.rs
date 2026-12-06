@@ -958,6 +958,7 @@ enum Held {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
     Set(usize),
+    Swap(usize, usize),
     Push(End),
     Uncons,
 }
@@ -990,6 +991,7 @@ fn read(heap: &Heap, array: Value) -> VecDeque<String> {
 fn changed(heap: &mut Heap, cell: Cell, change: Change, x: Value) -> Twin {
     match change {
         Change::Set(i) => set_twin(heap, cell, i, x),
+        Change::Swap(i, j) => swap_twin(heap, cell, i, j),
         Change::Push(end) => push_twin(heap, cell, x, end),
         Change::Uncons => uncons_twin(heap, cell),
     }
@@ -1002,6 +1004,7 @@ fn changed_cells(heap: &mut Heap, cell: Cell, change: Change, x: Value) -> Twin 
             release(heap, old).expect("live");
             new
         }),
+        Change::Swap(i, j) => swap_cells(heap, cell, i, j),
         Change::Push(end) => push_cells(heap, cell, x, end),
         Change::Uncons => uncons_cells(heap, cell),
     };
@@ -1020,6 +1023,10 @@ fn changed_slowly(
     let flat = flat_at(&heap, array);
     let new = match change {
         Change::Set(i) => set_held(&mut heap, flat, i, x),
+        Change::Swap(i, j) => {
+            let new = set_held(&mut heap, flat, i, small(j as i64)).expect("room");
+            set(&mut heap, new, j, small(i as i64))
+        }
         Change::Push(end) => grown(&mut heap, flat, &[x], end),
         Change::Uncons => after(&mut heap, flat, 1),
     };
@@ -1039,6 +1046,10 @@ fn a_changed_copy_is_made_in_a_freed_cell() {
                 for held in [Held::Numbers, Held::OneString, Held::Strings] {
                     let sets = [0, len / 2, len - 1, len, usize::MAX].map(Change::Set);
                     let others = [
+                        Change::Swap(0, len - 1),
+                        Change::Swap(len / 2, len / 2),
+                        Change::Swap(len, 0),
+                        Change::Swap(0, usize::MAX),
                         Change::Push(End::Front),
                         Change::Push(End::Back),
                         Change::Uncons,
@@ -1075,9 +1086,10 @@ fn copied_once(shape: (usize, usize, usize), held: Held, change: Change, freed: 
     let (words, cells) = (heap.words_carved(), heap.made());
     let after = match change {
         Change::Set(i) if i < len => len,
+        Change::Swap(i, j) if i < len && j < len => len,
         Change::Push(_) if len < slots => len + 1,
         Change::Uncons if len > 1 => len - 1,
-        Change::Set(_) | Change::Push(_) | Change::Uncons => 0,
+        Change::Set(_) | Change::Swap(..) | Change::Push(_) | Change::Uncons => 0,
     };
     let want = freed && after > 0 && slots_for(after) == slots;
     let first = changed(&mut heap, cell, change, x);
@@ -1106,6 +1118,7 @@ fn copied_once(shape: (usize, usize, usize), held: Held, change: Change, freed: 
     let added = read_one(&heap, x);
     match change {
         Change::Set(i) => reads[i] = added,
+        Change::Swap(i, j) => reads.swap(i, j),
         Change::Push(End::Front) => reads.push_front(added),
         Change::Push(End::Back) => reads.push_back(added),
         Change::Uncons => {
@@ -1115,7 +1128,7 @@ fn copied_once(shape: (usize, usize, usize), held: Held, change: Change, freed: 
         }
     }
     // What goes in went with its reference.
-    if change != Change::Uncons {
+    if !matches!(change, Change::Uncons | Change::Swap(..)) {
         roots.remove(1);
     }
     roots.push(new);

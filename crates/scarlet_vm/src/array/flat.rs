@@ -19,7 +19,7 @@
 //! makes a new cell of as few slots as the elements fit in.
 
 use super::{End, Near, Stored};
-use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Kind, Run, Slots};
+use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Kind, Run, Slot, Slots};
 use crate::value::Value;
 use crate::word::{low_u32, to_usize};
 
@@ -339,6 +339,34 @@ pub(crate) fn set_alone(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Near
         Some(word) => Near::Found(Value::from_bits(std::mem::replace(word, x.bits()))),
         None => Near::Other,
     }
+}
+
+/// Have elements `i` and `j` of `of` change places. It is `None` when that is no such array, and `false`
+/// when it does not have both.
+#[inline(always)]
+pub(crate) fn swap_alone(heap: &mut Heap, of: Value, i: Value, j: Value) -> Option<bool> {
+    let Alone { slots, last } = heap.flat_alone(of.as_cell()?)?;
+    let window = Window(*last);
+    let [i, j] = [i, j].map(|v| to_usize(v.past_zero()));
+    if i >= window.len() || j >= window.len() {
+        return Some(false);
+    }
+    let places = [i, j].map(|i| window.place(i, slots.len()));
+    // One that changes places with itself stays.
+    if let Ok([a, b]) = slots.get_disjoint_mut(places) {
+        std::mem::swap(a, b);
+    }
+    Some(true)
+}
+
+/// The slot of element `i` of `of`, for [`Heap::swap_slots`].
+#[inline(always)]
+pub(super) fn slot_alone(heap: &Heap, of: Value, i: usize) -> Option<Slot> {
+    let cell = of.as_cell()?;
+    let (slots, last) = heap.flat(cell)?;
+    let window = Window(last);
+    let place = (i < window.len()).then(|| window.place(i, slots.len()))?;
+    heap.flat_slot_alone(cell, place)
 }
 
 /// [`set_alone`], for a part of a tree. It has as many slots as there are, or is asked again.
@@ -727,6 +755,48 @@ pub(crate) fn set_cells(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Opti
         Near::Found(old) => Some((new, old)),
         Near::Past | Near::Other => None,
     }
+}
+
+struct Swap {
+    i: usize,
+    j: usize,
+}
+
+impl Edit for Swap {
+    #[inline(always)]
+    fn fits(&self, len: usize, slots: usize) -> bool {
+        self.i < len && self.j < len && fills(len, slots)
+    }
+
+    #[inline(always)]
+    fn turn(&self, _: usize) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    fn edit(&self, len: usize, slots: &mut [u64]) -> Window {
+        // One that changes places with itself stays.
+        if let Ok([a, b]) = slots.get_disjoint_mut([self.i, self.j]) {
+            std::mem::swap(a, b);
+        }
+        Window::of(len)
+    }
+}
+
+/// A copy of `cell` with elements `i` and `j` changed over.
+#[inline(always)]
+pub(crate) fn swap_twin(heap: &mut Heap, cell: Cell, i: usize, j: usize) -> Twin {
+    twin(heap, cell, &Swap { i, j })
+}
+
+/// The same of any elements.
+#[inline(never)]
+pub(crate) fn swap_cells(heap: &mut Heap, cell: Cell, i: usize, j: usize) -> Option<Cell> {
+    let swap = Swap { i, j };
+    let new = whole(heap, cell, &swap)?;
+    let Alone { slots, last } = heap.flat_alone(new)?;
+    *last = swap.edit(Window(*last).len(), slots).0;
+    Some(new)
 }
 
 struct Push {

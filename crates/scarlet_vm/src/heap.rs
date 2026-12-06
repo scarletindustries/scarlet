@@ -75,7 +75,7 @@ mod flat;
 pub(crate) use audit::{AuditFailure, AuditFault};
 use ctors::Class;
 pub(crate) use ctors::{Ctor, Ctors, Layout, Numbering, TooManyCtors};
-pub(crate) use flat::{Alone, Run, Slots};
+pub(crate) use flat::{Alone, Run, Slot, Slots};
 
 /// The most words a heap holds: the arena's and the boxes' together, which
 /// is 16 GiB. A cell's index then fits in the 31 bits below [`DYING`].

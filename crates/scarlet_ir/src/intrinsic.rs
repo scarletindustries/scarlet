@@ -114,6 +114,7 @@ intrinsics! {
         ArrayLength = "array__length",
         ArraySet = "array__set",
         ArrayPut = "array__put",
+        ArraySwap = "array__swap",
         ArrayPushCopies = "array__push_copies",
         BinaryFromString = "binary__from_string",
         BinaryToString = "binary__to_string",

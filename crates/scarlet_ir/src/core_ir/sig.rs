@@ -91,7 +91,7 @@ impl ProbeOp {
     pub fn takes(self, i: usize) -> Takes {
         match self {
             ProbeOp::ArrayGet | ProbeOp::MapGet => Looks,
-            ProbeOp::ArraySlice => first(i, Keeps),
+            ProbeOp::ArraySlice | ProbeOp::ArraySwap => first(i, Keeps),
             ProbeOp::ArraySet => match i {
                 0 | 2 => Keeps,
                 _ => Looks,
@@ -227,7 +227,10 @@ impl Intrinsic {
             | Intrinsic::JsonBool
             | Intrinsic::JsonEncode => Looks,
             // These are a `ProbeOp` in Core IR, and the VM runs no call of one.
-            Intrinsic::ArraySet | Intrinsic::ArrayPut | Intrinsic::MapGet => Looks,
+            Intrinsic::ArraySet
+            | Intrinsic::ArrayPut
+            | Intrinsic::ArraySwap
+            | Intrinsic::MapGet => Looks,
             // The VM runs none of these yet, and stops before it does anything.
             Intrinsic::PortSpawn
             | Intrinsic::PortRead

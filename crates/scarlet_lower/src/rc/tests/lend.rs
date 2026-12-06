@@ -457,6 +457,7 @@ impl Maker {
                     (ProbeOp::ArrayGet, 2),
                     (ProbeOp::ArraySlice, 3),
                     (ProbeOp::ArraySet, 3),
+                    (ProbeOp::ArraySwap, 3),
                 ]);
                 let args: Vec<u32> = (0..n).map(|_| *self.dice.pick(scope)).collect();
                 let bind = self.bind(self.heap);

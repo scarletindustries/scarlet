@@ -663,6 +663,17 @@ fn a_probe_takes_what_it_keeps_on_a_hit() {
         wrong(&[CELL], probe(op, args, &[Some(4)], ret(4), ret(0)))
     };
     assert_eq!(slice(&[give(0), lend(0), lend(0)]), ended);
+    let swap = |args: &[Use], found: &[Option<u32>]| {
+        let op = ProbeOp::ArraySwap;
+        wrong(&[CELL, WORD], probe(op, args, found, ret(4), ret(0)))
+    };
+    let (xs, at) = (give(0), lend(1));
+    assert_eq!(swap(&[xs, at, at], &[Some(4)]), None);
+    let marked = Some(Wrong::Marked(lend(0), Takes::Keeps));
+    assert_eq!(swap(&[lend(0), at, at], &[Some(4)]), marked);
+    let odd = Some(Wrong::Probe(ProbeOp::ArraySwap));
+    assert_eq!(swap(&[xs, at], &[Some(4)]), odd);
+    assert_eq!(swap(&[xs, at, at], &[Some(4), None]), odd);
     let (op, args) = (ProbeOp::ArrayGet, [lend(0), lend(1)]);
     let get = |found: &[Option<u32>]| probe(op, &args, found, drop(&[0], ret(1)), ret(0));
     assert_eq!(wrong(&[CELL, WORD], get(&[None])), None);

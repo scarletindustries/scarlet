@@ -138,7 +138,11 @@ fn finds(
     let more = match op {
         ProbeOp::ArrayUncons => true,
         ProbeOp::ArraySplit { more, .. } => more,
-        ProbeOp::ArrayGet | ProbeOp::ArraySlice | ProbeOp::ArraySet | ProbeOp::MapGet => {
+        ProbeOp::ArrayGet
+        | ProbeOp::ArraySlice
+        | ProbeOp::ArraySet
+        | ProbeOp::ArraySwap
+        | ProbeOp::MapGet => {
             return None;
         }
     };

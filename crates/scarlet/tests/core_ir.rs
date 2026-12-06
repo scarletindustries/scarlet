@@ -1537,6 +1537,25 @@ fn a_put_is_a_probe_whose_miss_is_the_array() {
     assert_eq!(depths, [2, 2], "{f}");
 }
 
+/// `array::swap` is one probe, which gives the array back where it does not have both.
+#[test]
+fn a_swap_is_a_probe_whose_miss_is_the_array() {
+    let f = f_of(
+        "import scarlet/array\n\
+         fn f(xs Array(Int), i Int, j Int) Array(Int) {\n\
+         \tif i < j {\n\
+         \t\tf(array::swap(xs, i, j), i + 1, j - 1)\n\
+         \t} else {\n\
+         \t\txs\n\
+         \t}\n\
+         }\n\
+         pub fn main() { println(f([1, 2, 3], 0, 2)) }\n",
+    );
+    assert_eq!(f.matches("probe ArraySwap(%0, %1, %2)").count(), 1, "{f}");
+    assert_eq!(f.matches("probe").count(), 1, "{f}");
+    assert!(f.contains("| miss ->\n          jump j0(%0)"), "{f}");
+}
+
 /// A built-in that asks a probe is one as a function value too, and a function of the
 /// program's own with such a name is a call.
 #[test]

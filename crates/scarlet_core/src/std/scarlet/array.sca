@@ -193,14 +193,13 @@ pub fn put(xs Array(a), i Int, x a) Array(a)
 // The array with the elements at `i` and `j` changed over. An index outside
 // the array changes nothing.
 pub fn swap(xs Array(a), i Int, j Int) Array(a) {
-	match xs[i] {
-		None -> xs
-		Some(x) -> match xs[j] {
-			None -> xs
-			Some(y) -> xs |> put(i, y) |> put(j, x)
-		}
-	}
+	swapped(xs, i, j)
 }
+
+// When nothing else holds `xs` and nothing reads it after the call, it is changed
+// in place and nothing is copied.
+@vm(array__swap)
+fn swapped(xs Array(a), i Int, j Int) Array(a)
 
 pub fn contains(xs Array(a), target a) Bool {
 	contains_from(xs, target, 0)

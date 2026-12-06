@@ -653,6 +653,15 @@ fn rows() -> Vec<(Op, Vec<Vec<&'static str>>)> {
                 &[xs, "two", "string"],
             ],
         );
+        add(
+            Op::Probe(ProbeOp::ArraySwap, 1),
+            &[
+                &[xs, "zero", "two"],
+                &[xs, "two", "two"],
+                &[xs, "zero", "less"],
+                &[xs, "big", "zero"],
+            ],
+        );
         add(Op::Probe(ProbeOp::ArrayUncons, 2), &[&[xs]]);
         for (len, more, from, binds) in [
             (3, false, 0, 3),
@@ -1039,8 +1048,8 @@ fn run_each(
             }
         }
     }
-    // Six probes hit and miss.
-    assert_eq!(ways.len(), 12, "{ways:?}");
+    // Seven probes hit and miss.
+    assert_eq!(ways.len(), 14, "{ways:?}");
     shared
 }
 
@@ -1062,13 +1071,15 @@ fn all_are_listed(cases: &[Case]) {
     let built = built.lines().filter_map(|l| l.trim().split_once(" = "));
     let built = built.map(|(name, _)| name);
     // Those that are probes by the time there is Core IR.
-    let built = built.filter(|name| !["MapGet", "ArraySet", "ArrayPut"].contains(name));
+    let built =
+        built.filter(|name| !["MapGet", "ArraySet", "ArrayPut", "ArraySwap"].contains(name));
     // Nothing is behind it that could read a count.
     let built = built.filter(|name| *name != "OsExit");
     let probes = [
         "ArrayGet",
         "ArraySlice",
         "ArraySet",
+        "ArraySwap",
         "ArrayUncons",
         "ArraySplit",
         "MapGet",

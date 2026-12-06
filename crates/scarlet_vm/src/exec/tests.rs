@@ -1916,6 +1916,20 @@ fn what_an_instruction_takes_leaves_its_register() {
             end: n.into(),
             miss: pc(3),
         },
+        Ins::ArraySwap {
+            dst: MaybeHit::new(Some(dst.0)),
+            src: whole,
+            first: n.into(),
+            second: n.into(),
+            miss: pc(3),
+        },
+        Ins::ArraySwap {
+            dst: MaybeHit::new(None),
+            src: whole,
+            first: n.into(),
+            second: Src(r(4)).into(),
+            miss: pc(3),
+        },
         Ins::ArrayWide {
             dst,
             elements: args,

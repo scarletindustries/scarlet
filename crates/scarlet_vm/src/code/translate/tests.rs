@@ -2670,10 +2670,11 @@ fn probe(
 }
 
 /// How many operands each probe has.
-const PROBES: [(ProbeOp, usize); 4] = [
+const PROBES: [(ProbeOp, usize); 5] = [
     (ProbeOp::ArrayGet, 2),
     (ProbeOp::ArraySlice, 3),
     (ProbeOp::ArraySet, 3),
+    (ProbeOp::ArraySwap, 3),
     (ProbeOp::MapGet, 2),
 ];
 
@@ -2708,6 +2709,8 @@ fn a_probe_is_one_instruction() {
             "9 ArraySlice 0 1 2",
         ),
         (ProbeOp::ArraySet, &[0, 1, 2], Some(9), "9 ArraySet 0 1 2"),
+        (ProbeOp::ArraySwap, &[0, 1, 2], Some(9), "9 ArraySwap 0 1 2"),
+        (ProbeOp::ArraySwap, &[0, 1, 1], None, "ArraySwap 0 1 1"),
         (ProbeOp::MapGet, &[0, 1], Some(9), "9 MapGet 0 1"),
         (ProbeOp::ArrayGet, &[2, 2], Some(9), "9 ArrayGet 2 2"),
         (ProbeOp::ArrayGet, &[0, 1], None, "ArrayGet 0 1"),
@@ -2783,6 +2786,7 @@ fn a_built_in_that_is_a_probe_is_no_call() {
         (Intrinsic::MapGet, 2),
         (Intrinsic::ArraySet, 3),
         (Intrinsic::ArrayPut, 3),
+        (Intrinsic::ArraySwap, 3),
     ] {
         let args = (0..n).map(copied).collect();
         let core = function(3, returning(Atom::Intrinsic { intrinsic, args }));
@@ -3230,7 +3234,12 @@ fn what_runs_is_what_the_compiler_is_told() {
     for (key, n) in all {
         let intrinsic = Intrinsic::from_key(&key).expect("a built-in");
         // These are probes by the time there is Core IR.
-        let probes = [Intrinsic::MapGet, Intrinsic::ArraySet, Intrinsic::ArrayPut];
+        let probes = [
+            Intrinsic::MapGet,
+            Intrinsic::ArraySet,
+            Intrinsic::ArrayPut,
+            Intrinsic::ArraySwap,
+        ];
         if probes.contains(&intrinsic) {
             continue;
         }

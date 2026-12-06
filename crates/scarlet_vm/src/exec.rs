@@ -1589,6 +1589,28 @@ fn steps_in<'c>(
                     }
                 }
             }
+            Ins::ArraySwap {
+                ref dst,
+                src,
+                ref first,
+                ref second,
+                ref miss,
+            } => {
+                let near = match dst.hit().filter(|_| src.moved) {
+                    Some(to) => {
+                        let (of, i, j) =
+                            (win.get(src.reg), win.look_int(first), win.look_int(second));
+                        swap_near(win.lend(), &mut rest.heap, *to, of, (i, j), src)
+                    }
+                    None => false,
+                };
+                if !near
+                    && !swap_held(win.lend(), &mut rest.heap, i)
+                    && !or_stop!(pc, base, array_swap(win.lend(), rest, i))
+                {
+                    pc = miss.index();
+                }
+            }
             Ins::ArrayGet {
                 ref dst,
                 src,
@@ -3742,6 +3764,130 @@ fn set_apart(mut win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Re
     };
     let written = array::set(&mut rest.heap, array, i, x).map_err(fault)?;
     win.hit(*dst, written);
+    Ok(true)
+}
+
+/// Have two elements of `of` change places, and put that in `dst`, when it is an array that has both
+/// and that nothing else holds. It is what `gives` hands over. Whether it did.
+// There is no call in this, as in [`set_near`].
+#[inline(never)]
+fn swap_near(
+    mut win: Window<'_>,
+    heap: &mut Heap,
+    dst: Hit<Reg>,
+    of: Value,
+    (i, j): (Value, Value),
+    gives: Arg<Reg>,
+) -> bool {
+    match flat::swap_alone(heap, of, i, j) {
+        Some(true) => {
+            win.handed(gives);
+            win.hit(dst, of);
+            true
+        }
+        Some(false) => false,
+        None => swap_in_tree(win, heap, dst, of, (i, j), gives),
+    }
+}
+
+/// [`swap_near`] of a tree.
+#[inline(never)]
+fn swap_in_tree(
+    mut win: Window<'_>,
+    heap: &mut Heap,
+    dst: Hit<Reg>,
+    of: Value,
+    (i, j): (Value, Value),
+    gives: Arg<Reg>,
+) -> bool {
+    let did = array::swap_alone(heap, of, i, j);
+    if did {
+        win.handed(gives);
+        win.hit(dst, of);
+    }
+    did
+}
+
+/// What the `ArraySwap` that `swap` is does to a short array that something else holds too, as
+/// [`set_held`] does a write.
+#[inline(never)]
+fn swap_held(mut win: Window<'_>, heap: &mut Heap, swap: &Ins<Reg>) -> bool {
+    let Ins::ArraySwap {
+        ref dst,
+        src,
+        ref first,
+        ref second,
+        ..
+    } = *swap
+    else {
+        return false;
+    };
+    let (Some(to), Some(cell)) = (dst.hit(), win.get(src.reg).as_cell()) else {
+        return false;
+    };
+    let [i, j] = [first, second].map(|r| to_usize(win.look_int(r).past_zero()));
+    let new = match flat::swap_twin(heap, cell, i, j) {
+        flat::Twin::Made(new) => new,
+        flat::Twin::Cells => match flat::swap_cells(heap, cell, i, j) {
+            Some(new) => new,
+            None => return false,
+        },
+        flat::Twin::Not => return false,
+    };
+    if src.moved {
+        heap.count_one_less(cell);
+        win.handed(src);
+    }
+    win.hit(*to, Value::cell(new));
+    true
+}
+
+/// What the `ArraySwap` that `swap` is does, where [`swap_near`] was not asked or did not do it.
+/// Whether the array has both elements. Where it has not, this has read the registers and changed
+/// nothing.
+#[inline(never)]
+fn array_swap(mut win: Window<'_>, rest: &mut Rest<'_, '_>, swap: &Ins<Reg>) -> Result<bool, Stop> {
+    let Ins::ArraySwap {
+        ref dst,
+        src,
+        ref first,
+        ref second,
+        ..
+    } = *swap
+    else {
+        return Err(Stop::broken(Broken::NoPlace));
+    };
+    let of = win.get(src.reg);
+    let s = rest.seq(of)?;
+    let len = s.len(&rest.heap);
+    let (i, j) = (win.look_int(first), win.look_int(second));
+    let (i, j) = (rest.position_in(i)?, rest.position_in(j)?);
+    let has = |i: Option<usize>| i.filter(|i| (*i as u64) < len);
+    let both = has(i).zip(has(j));
+    win.end_rare(&mut rest.heap, &[first, second], both.is_some())?;
+    let Some((i, j)) = both else {
+        return Ok(false);
+    };
+    let Some(to) = dst.hit() else {
+        // An array that ends here gives up the first of the two before its others, and a handle among
+        // them is closed in that order.
+        let ends = match s {
+            Seq::Flat(flat) => src.moved && rest.heap.unique(flat.cell())?,
+            Seq::Tree(cell) => src.moved && rest.heap.unique(cell)?,
+            Seq::Empty | Seq::Range { .. } => false,
+        };
+        if ends {
+            let array = to_change(&mut win, rest, src, s)?;
+            let left = array::half_swapped(&mut rest.heap, array, i, j).map_err(fault)?;
+            rest.release(left)?;
+        } else {
+            let_go(&mut win, rest, src)?;
+        }
+        return Ok(true);
+    };
+    let array = to_change(&mut win, rest, src, s)?;
+    let written = array::swapped(&mut rest.heap, array, i, j).map_err(fault)?;
+    win.hit(*to, written);
     Ok(true)
 }
 

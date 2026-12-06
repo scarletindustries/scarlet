@@ -1220,7 +1220,7 @@ fn once_each<K: Copy + Ord, E>(arms: &Arms<K, E>) -> Option<Vec<K>> {
 fn probe_fits(op: ProbeOp, args: usize, binds: usize) -> bool {
     match op {
         ProbeOp::ArrayGet | ProbeOp::MapGet => args == 2 && binds == 1,
-        ProbeOp::ArraySlice | ProbeOp::ArraySet => args == 3 && binds == 1,
+        ProbeOp::ArraySlice | ProbeOp::ArraySet | ProbeOp::ArraySwap => args == 3 && binds == 1,
         ProbeOp::ArrayUncons => args == 1 && binds == 2,
         ProbeOp::ArraySplit { len, more, from } => {
             let found = u32::try_from(binds).ok();

@@ -77,6 +77,18 @@ const FORMS: &[(&str, &str, &str, &str)] = &[
         "ArraySet",
     ),
     (
+        "array::length(array::swap(xs, 3, 5))",
+        "0..100",
+        "Array(Int)",
+        "ArraySwap",
+    ),
+    (
+        "array::length(array::swap(xs, 0, 2)) + array::length(xs)",
+        "[1, 2, 3]",
+        "Array(Int)",
+        "ArraySwap",
+    ),
+    (
         "match xs {\n[a, b, c, d, ..] -> { a + b + c + d } % 7\n_ -> 0\n}",
         "1125899906842625..1125899906842634",
         "Array(Int)",

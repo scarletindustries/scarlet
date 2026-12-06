@@ -183,19 +183,26 @@ fn built_in(
     } else if intrinsic == Intrinsic::ArraySet {
         as_result(pool, ProbeOp::ArraySet, args, ty)
     } else if intrinsic == Intrinsic::ArrayPut {
-        Ok(TypedExpr::Probe {
-            ty,
-            op: ProbeOp::ArraySet,
-            args,
-            found: ty,
-            gives: Gives::OrFirst,
-        })
+        Ok(or_first(ProbeOp::ArraySet, args, ty))
+    } else if intrinsic == Intrinsic::ArraySwap {
+        Ok(or_first(ProbeOp::ArraySwap, args, ty))
     } else {
         Ok(TypedExpr::Call {
             ty,
             callee: TypedCallee::Builtin { intrinsic },
             args,
         })
+    }
+}
+
+/// `op` of `args`, or else the first of them. Both are a `ty`.
+fn or_first(op: ProbeOp, args: Vec<TypedExpr>, ty: RTy) -> TypedExpr {
+    TypedExpr::Probe {
+        ty,
+        op,
+        args,
+        found: ty,
+        gives: Gives::OrFirst,
     }
 }
 

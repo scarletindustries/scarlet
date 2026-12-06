@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use scarlet_ir::core_ir::{CaptureIdx, FuncIdx, Load, LocalId};
+use scarlet_ir::core_ir::{CaptureIdx, FuncIdx, Load, LocalId, ProbeOp};
 use scarlet_ir::rty::RTy;
 use scarlet_ir::tivec::Idx;
 
@@ -78,6 +78,13 @@ pub(crate) struct Size {
     pub height: u32,
 }
 
+/// The size of a swap but for its two ends. It is that of the two reads and the two writes that it is, so
+/// a function with one is put in others as often as one that has those.
+const SWAP: Size = Size {
+    nodes: 8,
+    height: 4,
+};
+
 impl Size {
     /// The same with so many nodes more.
     pub(crate) fn with(self, nodes: u32) -> Size {
@@ -150,6 +157,13 @@ impl Outline {
                 | CoreExpr::Probe {
                     hit: a, miss: b, ..
                 } => {
+                    if let CoreExpr::Probe { op, .. } = e
+                        && *op == ProbeOp::ArraySwap
+                    {
+                        node = SWAP.nodes;
+                        let deepest = depth.saturating_add(SWAP.height);
+                        out.size.height = out.size.height.max(deepest);
+                    }
                     let halves = halves.saturating_add(1);
                     work.extend([(&**a, inner, halves), (&**b, inner, halves)]);
                 }

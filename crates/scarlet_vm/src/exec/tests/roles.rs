@@ -714,7 +714,8 @@ fn asks(xs Array(Int), n Int) Int {
 		m = map::set(map::new(), 1, 6)
 		e = map::get(m, big(n)) or 7
 		f = map::size(map::delete(m, big(n)))
-		a + b + c + d + e + f
+		g = array::length(array::swap(xs, big(n), big(n)))
+		a + b + c + d + e + f + g
 	}
 }
 
@@ -908,6 +909,7 @@ fn each_instruction_does_to_its_registers_what_it_says() {
         "ArrayGet",
         "ArraySet",
         "ArraySlice",
+        "ArraySwap",
         "ByteAt",
         "JumpUnlessInt",
         "MapDelete",
