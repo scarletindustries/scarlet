@@ -217,7 +217,9 @@ impl Infer<'_, '_> {
                         self.define(*b, LocalScheme::mono(t));
                     }
                     let body = self.expr(body, ctx);
-                    self.unify(*ret, body.ty, *body_span);
+                    if self.unify(*ret, body.ty, *body_span) && self.env.is_main(&decl.name) {
+                        self.main_returns_nil(*ret, decl.span);
+                    }
                     bindings.push(Binding::Value);
                     functions.push((
                         *d,
@@ -384,6 +386,14 @@ impl Infer<'_, '_> {
             UnifyError::Recursive => CheckError::InfiniteType,
             UnifyError::NotInEngine(e) => e.into(),
         })
+    }
+
+    /// Nothing reads what `main` returns, so a failure in it would be lost.
+    fn main_returns_nil(&mut self, ret: Ty, span: Span) {
+        let nil = self.e.nil();
+        if self.e.unify(nil, ret).is_err() {
+            self.report_ty(span, ret, CheckError::MainReturns);
+        }
     }
 
     /// What `t` is now. `None` means a checker bug, already reported at

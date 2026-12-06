@@ -11,11 +11,12 @@ fn main.area(%0:t0) -> :t1
       let %7:t1 = IntMul(give %5, give %6)
       ret %7
 
-fn main.main() -> :t1
+fn main.main() -> :t2
   let %0:t1 = c1
   let %1:t1 = c2
-  let %9:t1 = IntMul(give %0, give %1)
-  ret %9
+  let %11:t1 = IntMul(give %0, give %1)
+  let %4:t2 = Println(give %11)
+  ret %4
 
 toplevel:
 fn main.__main__() -> :t2

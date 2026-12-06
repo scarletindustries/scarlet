@@ -19,9 +19,10 @@ fn main.f(%0:t2) -> :t1
       jump j0(%4)
   tail call fn#0(%5)
 
-fn main.main() -> :t1
-  let %1:t1 = c1
-  ret %1
+fn main.main() -> :t3
+  let %3:t1 = c1
+  let %2:t3 = Println(give %3)
+  ret %2
 
 toplevel:
 fn main.__main__() -> :t3

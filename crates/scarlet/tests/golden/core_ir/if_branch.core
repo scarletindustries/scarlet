@@ -8,9 +8,10 @@ fn main.abs(%0:t0) -> :t0
   else
     ret %0
 
-fn main.main() -> :t0
-  let %6:t0 = c1
-  ret %6
+fn main.main() -> :t2
+  let %8:t0 = c1
+  let %4:t2 = Println(give %8)
+  ret %4
 
 toplevel:
 fn main.__main__() -> :t2

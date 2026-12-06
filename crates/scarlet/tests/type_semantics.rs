@@ -208,7 +208,7 @@ ok_case! {
         "type Tree(a) {\n\tLeaf\n\tNode(l Tree(a), v a, r Tree(a))\n}\n\
          pub fn main() {\n\
          \tt Tree(Int) = Node(l: Leaf, v: 1, r: Leaf)\n\
-         \tt\n\
+         \t_ = t\n\
          }\n",
     ),
 }

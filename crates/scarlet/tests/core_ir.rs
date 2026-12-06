@@ -205,7 +205,7 @@ core_golden!(
      \ty - x\n\
      }\n\
      pub fn main() {\n\
-     \tf(1)\n\
+     \tprintln(f(1))\n\
      }\n"
 );
 
@@ -216,7 +216,7 @@ core_golden!(
      \tif n < 0 { 0 - n } else { n }\n\
      }\n\
      pub fn main() {\n\
-     \tabs(0 - 5)\n\
+     \tprintln(abs(0 - 5))\n\
      }\n"
 );
 
@@ -230,7 +230,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tstep(7)\n\
+     \tprintln(step(7))\n\
      }\n"
 );
 
@@ -248,7 +248,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tarea(Rect(4, 5))\n\
+     \tprintln(area(Rect(4, 5)))\n\
      }\n"
 );
 
@@ -262,7 +262,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tcount(3, 0)\n\
+     \tprintln(count(3, 0))\n\
      }\n"
 );
 
@@ -272,7 +272,7 @@ core_golden!(
     "fn sq(x Int) Int { x * x }\n\
      fn hyp2(a Int, b Int) Int { sq(a) + sq(b) }\n\
      pub fn main() {\n\
-     \thyp2(3, 4)\n\
+     \tprintln(hyp2(3, 4))\n\
      }\n"
 );
 
@@ -290,7 +290,7 @@ core_golden!(
      \tat * 10 + speed\n\
      }\n\
      pub fn main() {\n\
-     \tstep(Ball(8, 2))\n\
+     \tprintln(step(Ball(8, 2)))\n\
      }\n"
 );
 
@@ -301,7 +301,7 @@ core_golden!(
      fn at(x Int) Point { Point(x: x, y: 2) }\n\
      pub fn main() {\n\
      \tp = at(1)\n\
-     \tp.x + p.y\n\
+     \tprintln(p.x + p.y)\n\
      }\n"
 );
 
@@ -315,7 +315,7 @@ core_golden!(
      \tState(..s, v: [..s.v, n])\n\
      }\n\
      pub fn main() {\n\
-     \tpush(State([], 0, 0), 1).count\n\
+     \tprintln(push(State([], 0, 0), 1).count)\n\
      }\n"
 );
 
@@ -330,7 +330,7 @@ core_golden!(
      \tP(a: n + 1, ..make(n), c: n + 2)\n\
      }\n\
      pub fn main() {\n\
-     \tf(1).b\n\
+     \tprintln(f(1).b)\n\
      }\n"
 );
 
@@ -344,7 +344,7 @@ core_golden!(
      \tP(a: [n], ..make(n), c: [..xs, n])\n\
      }\n\
      pub fn main() {\n\
-     \tf(1, []).b\n\
+     \tprintln(f(1, []).b)\n\
      }\n"
 );
 
@@ -703,7 +703,7 @@ fn record_update_of_a_name_lowers_the_same_wherever_the_spread_is() {
              \t{update}\n\
              }}\n\
              pub fn main() {{\n\
-             \tpush(State([], 0, 0), 1).count\n\
+             \tprintln(push(State([], 0, 0), 1).count)\n\
              }}\n"
         ));
         fn_body(&core, 0)
@@ -738,7 +738,7 @@ fn record_update_of_a_path_lowers_the_same_wherever_the_spread_is() {
              \t{update}\n\
              }}\n\
              pub fn main() {{\n\
-             \tpush({arg}, 1).tag\n\
+             \tprintln(push({arg}, 1).tag)\n\
              }}\n"
         ));
         fn_body(&core, 1)
@@ -782,7 +782,7 @@ core_golden!(
      \tg(x) + g(y)\n\
      }\n\
      pub fn main() {\n\
-     \tf(P(LNil, LNil))\n\
+     \tprintln(f(P(LNil, LNil)))\n\
      }\n"
 );
 
@@ -802,7 +802,7 @@ core_golden!(
      \tg(x) + g(y)\n\
      }\n\
      pub fn main() {\n\
-     \tf((LNil, LNil))\n\
+     \tprintln(f((LNil, LNil)))\n\
      }\n"
 );
 
@@ -821,7 +821,7 @@ core_golden!(
      \tg(if c { Cons(1, LNil) } else { LNil })\n\
      }\n\
      pub fn main() {\n\
-     \tf(True)\n\
+     \tprintln(f(True))\n\
      }\n"
 );
 
@@ -838,7 +838,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tf(LNil, Cons(1, LNil), 0)\n\
+     \tprintln(f(LNil, Cons(1, LNil), 0))\n\
      }\n"
 );
 
@@ -851,7 +851,7 @@ core_golden!(
      const picked = if base > 3 { pair.1 } else { [] }\n\
      fn f(i Int) Int { picked[i] or base }\n\
      pub fn main() {\n\
-     \tf(1)\n\
+     \tprintln(f(1))\n\
      }\n"
 );
 
@@ -883,7 +883,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tpick(yes(same(True))) + unit(Nil)\n\
+     \tprintln(pick(yes(same(True))) + unit(Nil))\n\
      }\n"
 );
 
@@ -907,7 +907,7 @@ core_golden!(
      \t1 + n\n\
      }\n\
      pub fn main() {\n\
-     \tf(True)\n\
+     \tprintln(f(True))\n\
      }\n"
 );
 
@@ -929,7 +929,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tf()\n\
+     \tprintln(f())\n\
      }\n"
 );
 
@@ -955,7 +955,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tto_method(<<\"PUT\">>)\n\
+     \tprintln(to_method(<<\"PUT\">>))\n\
      }\n"
 );
 
@@ -971,7 +971,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tclamp(5, 0, 10)\n\
+     \tprintln(clamp(5, 0, 10))\n\
      }\n"
 );
 
@@ -986,7 +986,7 @@ core_golden!(
      \t}\n\
      }\n\
      pub fn main() {\n\
-     \tsmall(3)\n\
+     \tprintln(small(3))\n\
      }\n"
 );
 
@@ -1038,7 +1038,7 @@ fn ctor_destructure_ends_each_heap_field() {
          \tg(x) + g(y)\n\
          }}\n\
          pub fn main() {{\n\
-         \tf(P(LNil, LNil))\n\
+         \tprintln(f(P(LNil, LNil)))\n\
          }}\n"
     ));
     let body = fn_body(&core, 1);
@@ -1060,7 +1060,7 @@ fn tuple_destructure_ends_each_heap_element() {
          \tg(x) + g(y)\n\
          }}\n\
          pub fn main() {{\n\
-         \tf((LNil, LNil))\n\
+         \tprintln(f((LNil, LNil)))\n\
          }}\n"
     ));
     let body = fn_body(&core, 1);
@@ -1078,7 +1078,7 @@ fn tuple_destructure_ends_each_heap_element() {
 fn destructure_binding_matches_match_spelling() {
     let mk = |body: &str| {
         lower(&format!(
-            "{HEAP_PAIR_SRC}fn f(p P) Int {{\n{body}}}\npub fn main() {{\n\tf(P(LNil, LNil))\n}}\n"
+            "{HEAP_PAIR_SRC}fn f(p P) Int {{\n{body}}}\npub fn main() {{\n\tprintln(f(P(LNil, LNil)))\n}}\n"
         ))
     };
     let binding = mk("\tP(x, y) = p\n\tg(x) + g(y)\n");
@@ -1174,7 +1174,7 @@ fn binary_match_arm_bodies_lowered_once() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tcode(<<\"HEAD\">>)\n\
+         \tprintln(code(<<\"HEAD\">>))\n\
          }\n",
         &[101, 202, 303, 404, 505, 606],
     );
@@ -1193,7 +1193,7 @@ fn guarded_match_arm_bodies_lowered_once() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tband(1, 2)\n\
+         \tprintln(band(1, 2))\n\
          }\n",
         &[101, 202, 303],
     );
@@ -1283,7 +1283,7 @@ fn an_arm_that_matches_in_one_place_takes_no_names() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tf(A(1), [], <<>>)\n\
+         \tprintln(f(A(1), [], <<>>))\n\
          }\n",
     );
     let body = fn_body(&core, 0);
@@ -1580,7 +1580,7 @@ fn or_pattern_arm_bodies_lowered_once() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tcls(3)\n\
+         \tprintln(cls(3))\n\
          }\n",
         &[101, 202, 303],
     );
@@ -1599,7 +1599,7 @@ fn discarded_alternative_leaves_no_unreachable_continuation() {
              \t}}\n\
              }}\n\
              pub fn main() {{\n\
-             \tg(<<1>>, 8)\n\
+             \tprintln(g(<<1>>, 8))\n\
              }}\n"
         ))
     };
@@ -1663,7 +1663,7 @@ fn exhaustive_enum_match_stays_flat() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tarea(Circle(2))\n\
+         \tprintln(area(Circle(2)))\n\
          }\n",
         0,
     );
@@ -1679,7 +1679,7 @@ fn single_irrefutable_arm_stays_flat() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tsingle((1, 2))\n\
+         \tprintln(single((1, 2)))\n\
          }\n",
         0,
     );
@@ -1699,7 +1699,7 @@ fn literal_ladder_stays_flat() {
          \t}\n\
          }\n\
          pub fn main() {\n\
-         \tlits(1)\n\
+         \tprintln(lits(1))\n\
          }\n",
         0,
     );
@@ -1804,7 +1804,7 @@ mod unlowerable {
     /// that starts at `main`.
     #[test]
     fn the_same_program_without_the_error_node_compiles() {
-        let expr = crate::common::parse("pub fn main() {\n\t1 + 1\n}\n");
+        let expr = crate::common::parse("pub fn main() {\n\tprintln(1 + 1)\n}\n");
         let r = compile(expr, true);
         assert!(r.success(), "{:?}", r.diagnostics());
         let program = r.into_runnable().expect("a successful compile is runnable");

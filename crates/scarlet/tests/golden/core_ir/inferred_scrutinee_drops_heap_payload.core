@@ -21,9 +21,10 @@ fn main.f() -> :t0
       let %7:t0 = IntAdd(give %5, give %6)
       ret %7
 
-fn main.main() -> :t0
-  let %7:t0 = c3
-  ret %7
+fn main.main() -> :t5
+  let %9:t0 = c3
+  let %1:t5 = Println(give %9)
+  ret %1
 
 toplevel:
 fn main.__main__() -> :t5

@@ -11,9 +11,10 @@ fn main.f(%0:t0) -> :t1
   let %6:t1 = update 10.0(..%3, 0: %2, 2: %5)
   ret %6
 
-fn main.main() -> :t0
+fn main.main() -> :t2
   let %0:t0 = c0
-  ret %0
+  let %3:t2 = Println(give %0)
+  ret %3
 
 toplevel:
 fn main.__main__() -> :t2

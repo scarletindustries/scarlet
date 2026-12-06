@@ -27,13 +27,14 @@ fn main.step(%0:t0) -> :t1
   let %23:t1 = IntAdd(give %22, give %25)
   ret %23
 
-fn main.main() -> :t1
-  let %13:t1 = c0
-  let %15:t1 = c3
-  let %23:t1 = c2
-  let %24:t1 = IntMul(give %13, give %23)
-  let %25:t1 = IntAdd(give %24, give %15)
-  ret %25
+fn main.main() -> :t3
+  let %15:t1 = c0
+  let %17:t1 = c3
+  let %25:t1 = c2
+  let %26:t1 = IntMul(give %15, give %25)
+  let %27:t1 = IntAdd(give %26, give %17)
+  let %4:t3 = Println(give %27)
+  ret %4
 
 toplevel:
 fn main.__main__() -> :t3

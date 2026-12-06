@@ -21,9 +21,10 @@ fn main.unit(%0:t2) -> :t1
 fn main.same(%0:t0) -> :t0
   ret %0
 
-fn main.main() -> :t1
+fn main.main() -> :t2
   let %6:t1 = c2
-  ret %6
+  let %7:t2 = Println(give %6)
+  ret %7
 
 toplevel:
 fn main.__main__() -> :t2

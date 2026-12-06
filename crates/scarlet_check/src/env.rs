@@ -59,6 +59,11 @@ impl<'a> Env<'a> {
         module_path::is_stdlib(&self.path)
     }
 
+    /// Whether the module's own function `name` is where a program starts.
+    pub fn is_main(&self, name: &str) -> bool {
+        name == "main" && self.input.role == crate::Role::Entry
+    }
+
     pub fn is_prelude(&self) -> bool {
         self.key == prelude_key()
     }

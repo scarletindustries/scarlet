@@ -148,7 +148,7 @@ pub(crate) fn declare<'a>(
                 }
                 ast::Declaration::Function(fd) => {
                     validate_attributes(&fd.attributes, in_stdlib, AttrTarget::Function, report);
-                    if fd.identifier.name == "main" && env.input.role == Role::Entry {
+                    if env.is_main(&fd.identifier.name) {
                         main_rules(fd, *public, report);
                     }
                     if duplicate(&mut seen_values, &fd.identifier, report) {

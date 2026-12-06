@@ -135,6 +135,8 @@ pub enum CheckError {
     StatementInEntry,
     MainNotPublic,
     MainTakesParameters,
+    /// `main` returns this, and not `Nil`.
+    MainReturns(Type),
     VmOutsideStdlib,
     VmOnNonFunction,
     CovariantOutsideStdlib,
@@ -419,6 +421,7 @@ impl fmt::Display for CheckError {
                 f,
                 "`main` takes no parameters. Read the program's arguments with `os.argv()` instead"
             ),
+            E::MainReturns(ty) => write!(f, "`main` must return Nil, but it returns '{ty}'"),
             E::VmOutsideStdlib => write!(f, "'@vm' is only allowed in the standard library"),
             E::VmOnNonFunction => write!(f, "'@vm' may only be used on functions"),
             E::CovariantOutsideStdlib => {

@@ -13,8 +13,9 @@ fn main.small(%0:t0) -> :t0
       let %3:t0 = c2
       ret %3
 
-fn main.main() -> :t0
-  let %2:t0 = c1
+fn main.main() -> :t1
+  let %4:t0 = c1
+  let %2:t1 = Println(give %4)
   ret %2
 
 toplevel:

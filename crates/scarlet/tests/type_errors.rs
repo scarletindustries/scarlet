@@ -140,6 +140,14 @@ reject_case! {
         "pub fn main(args Array(String)) {\n\tprintln(args)\n}\n",
         "`main` takes no parameters. Read the program's arguments with `os.argv()` instead",
     ),
+    main_that_returns_a_failure_is_error: (
+        "pub fn main() {\n\tif 1 > 0 {\n\t\tOk(Nil)\n\t} else {\n\t\tErr(\"no\")\n\t}\n}\n",
+        "`main` must return Nil, but it returns 'Result(Nil, String)'",
+    ),
+    main_that_says_it_returns_an_int_is_error: (
+        "pub fn main() Int {\n\t1\n}\n",
+        "`main` must return Nil, but it returns 'Int'",
+    ),
 }
 
 run_reject_case! {

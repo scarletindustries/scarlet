@@ -15,23 +15,26 @@ fn main.step(%0:t0) -> :t0
       let %8:t0 = IntAdd(give %6, give %7)
       ret %8
 
-fn main.main() -> :t0
+fn main.main() -> :t1
   let %0:t0 = c3
-  let %1:t0 = c0
-  let %2:t0 = IntRem(%0, give %1)
-  switch %2
-    | 0 ->
-      drop %2
-      let %3:t0 = c0
-      let %4:t0 = IntDiv(give %0, give %3)
-      ret %4
-    | _ ->
-      drop %2
-      let %5:t0 = c1
-      let %6:t0 = IntMul(give %5, give %0)
-      let %7:t0 = c2
-      let %8:t0 = IntAdd(give %6, give %7)
-      ret %8
+  join j0(%1:t0) after
+    let %3:t0 = c0
+    let %4:t0 = IntRem(%0, give %3)
+    switch %4
+      | 0 ->
+        drop %4
+        let %5:t0 = c0
+        let %6:t0 = IntDiv(give %0, give %5)
+        jump j0(%6)
+      | _ ->
+        drop %4
+        let %7:t0 = c1
+        let %8:t0 = IntMul(give %7, give %0)
+        let %9:t0 = c2
+        let %10:t0 = IntAdd(give %8, give %9)
+        jump j0(%10)
+  let %2:t1 = Println(give %1)
+  ret %2
 
 toplevel:
 fn main.__main__() -> :t1

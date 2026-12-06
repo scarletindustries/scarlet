@@ -10,10 +10,12 @@ fn main.count(%0:t0, %1:t0) -> :t0
       let %5:t0 = IntAdd(give %1, give %4)
       tail call self(%3, %5)
 
-fn main.main() -> :t0
+fn main.main() -> :t1
   let %0:t0 = c1
   let %1:t0 = c2
-  tail call fn#0(%0, %1)
+  let %2:t0 = call fn#0(%0, %1)
+  let %3:t1 = Println(give %2)
+  ret %3
 
 toplevel:
 fn main.__main__() -> :t1

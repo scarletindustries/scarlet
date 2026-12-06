@@ -9,17 +9,20 @@ fn main.f(%0:t0) -> :t0
       let %3:t0 = global1
       ret %3
 
-fn main.main() -> :t0
+fn main.main() -> :t2
   let %0:t0 = c0
-  let %1:t1 = global0
-  probe ArrayGet(%1, %0)
-    | hit(%2:t0) ->
-      drop %0, %1
-      ret %2
-    | miss ->
-      drop %0, %1
-      let %3:t0 = global1
-      ret %3
+  join j0(%1:t0) after
+    let %3:t1 = global0
+    probe ArrayGet(%3, %0)
+      | hit(%4:t0) ->
+        drop %0, %3
+        jump j0(%4)
+      | miss ->
+        drop %0, %3
+        let %5:t0 = global1
+        jump j0(%5)
+  let %2:t2 = Println(give %1)
+  ret %2
 
 toplevel:
 fn main.__main__() -> :t2

@@ -6,12 +6,13 @@ fn main.f(%0:t0) -> :t0
   let %5:t0 = IntSub(give %4, give %2)
   ret %5
 
-fn main.main() -> :t0
-  let %2:t0 = c1
-  let %3:t0 = c1
-  let %4:t0 = IntMul(%2, give %3)
-  let %5:t0 = IntSub(give %4, give %2)
-  ret %5
+fn main.main() -> :t1
+  let %4:t0 = c1
+  let %5:t0 = c1
+  let %6:t0 = IntMul(%4, give %5)
+  let %7:t0 = IntSub(give %6, give %4)
+  let %2:t1 = Println(give %7)
+  ret %2
 
 toplevel:
 fn main.__main__() -> :t1
