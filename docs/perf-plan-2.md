@@ -252,6 +252,14 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **It did not pay if** the function still saves more than two registers, or sieve gains less than 8%.
 
+**What happened.** It is built, and the geomean moved by a factor of 0.978, where 0.983 was expected: sieve gains 22%, fannkuch 12%, permute 9.8% and spectral_norm 2.1%. queens, which writes to arrays that something else holds, lost 1.5% until step 11. A turn of a loop that writes to a short array is 113 machine instructions where it was 149, to one of 700 elements 174 (272), and of 5,000 190 (294). 43 of each are the loop. `set_near` saves no registers.
+
+- **An old element that has to be freed is not far.** `set_near` gives it back, and the loop frees it.
+- **It puts the array in its register itself.** The loop would have to keep the array over the call to do that.
+- **A value that stays in its register as well is far**, because it needs a reference. Such a write is 4% dearer, and 9% from step 11 on.
+
+**What the steps behind this one should know.** A function saves no registers only if there is no call in it at all, also on ways that are never taken. So what needs a call is a function of its own, which the loop asks next. That one is handed the instruction (`&Ins`) and not its operands, because the loop would have to keep those over the first call. References to the operands do not help, because the Rust compiler makes values of them.
+
 ### Step 11. One fast path for copying a short array
 
 **Build.** In the flat array code, write a copy for 4, 8, 16 and 32 slots that takes a freed cell, copies the words as a local array so that no library copy is called, counts up elements that are cells in the same pass, and makes the edit. Call it from step 10's function, from the push that outgrows its cell, and from `[h, ..t]` on an array that is held elsewhere. Where nothing else holds the old array, its references move and its cell goes straight on the free list. A refused copy must give up nothing that it was not handed.

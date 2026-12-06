@@ -1597,7 +1597,6 @@ fn a_write_in_place_asks_every_node_on_the_way() {
             for held in 0..6 {
                 let mut heap = Heap::default();
                 let a = array_of(&mut heap, 0..n);
-                let cell = a.as_cell().expect("a tree");
                 let r = root(&heap, a);
                 let way = match r.place(i).expect("an element") {
                     Place::Front(_) => panic!("a front"),
@@ -1621,12 +1620,16 @@ fn a_write_in_place_asks_every_node_on_the_way() {
                 if let Some(keeps) = keeps {
                     heap.own(keeps).expect("live");
                 }
-                let wrote = set_alone(&mut heap, cell, i as i64, small(-1)).expect("live");
+                let wrote = set_alone(&mut heap, a, small(i as i64), small(-1));
                 let mut want = all.clone();
                 match keeps {
-                    Some(_) => assert!(matches!(wrote, Wrote::Other), "{n} {i} {held}"),
+                    Some(_) => assert!(matches!(wrote, Near::Other), "{n} {i} {held}"),
                     None => {
-                        assert!(matches!(wrote, Wrote::Done), "{n} {i} {held}");
+                        let found = match wrote {
+                            Near::Found(old) => int(old),
+                            Near::Past | Near::Other => None,
+                        };
+                        assert_eq!(found, Some(i as i64), "{n} {i} {held}");
                         want[i] = -1;
                     }
                 }

@@ -20,7 +20,7 @@
 
 use scarlet_ir::core_ir::{GlobalSlot, MAX_PARAMS, MAX_PARTS};
 
-use crate::array::{self, End, Flat, Joined, Seq, Stored, Wrote, flat};
+use crate::array::{self, End, Flat, Joined, Seq, Stored, flat};
 use crate::bigint;
 use crate::binary;
 use crate::code::CallArg;
@@ -44,7 +44,6 @@ use crate::ops::{Arith, Compare, Order};
 use crate::stop::{BadProgram, Broken, Missing, Stopped, Trace, fault};
 use crate::text::{self, Behind, Sole};
 use crate::value::{Float, IntCase, Value};
-use crate::word::to_usize;
 use crate::{Audit, Stop};
 
 mod fetch;
@@ -1563,12 +1562,28 @@ fn steps_in<'c>(
                 value,
                 ref miss,
             } => {
-                if !or_stop!(
-                    pc,
-                    base,
-                    array_set(win.lend(), rest, dst, src, index, value)
-                ) {
-                    pc = miss.index();
+                let x = win.get(value.reg);
+                let near = src.moved && (value.moved || x.as_cell().is_none());
+                let found = match near {
+                    true => {
+                        let (of, at) = (win.get(src.reg), win.look_int(index));
+                        let gives = [value, src];
+                        set_near(win.lend(), &mut rest.heap, *dst, of, at, x, gives)
+                    }
+                    false => array::Near::Other,
+                };
+                match found {
+                    array::Near::Found(old) => {
+                        if let Some(old) = old.as_cell() {
+                            rest.heap.release_apart(old)?;
+                        }
+                    }
+                    array::Near::Past => pc = miss.index(),
+                    array::Near::Other => {
+                        if !or_stop!(pc, base, array_set(win.lend(), rest, i)) {
+                            pc = miss.index();
+                        }
+                    }
                 }
             }
             Ins::ArrayGet {
@@ -3482,51 +3497,61 @@ fn array_get_apart(
     }
 }
 
-/// The array in `src` with the value in `value` at the index in `index`, into `dst`. Whether
-/// the array has the index. Where it has not, this has read the registers and changed
-/// nothing. A write to an array that `src` gives up and nothing else holds is made in
-/// place.
+/// Put `x`, with its reference, at `index` of `of`, and that in `dst`, when it is an array that has
+/// the index and that nothing else holds. They are what `gives` hands over. Finds what was there,
+/// whose reference is the caller's. Where it finds nothing it has changed nothing.
+// There is no call in this, so it saves no registers, and what it finds comes back in two.
 #[inline(never)]
-fn array_set(
+fn set_near(
     mut win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Hit<Reg>,
-    src: Arg<Reg>,
-    index: &IntSrc<Reg>,
-    value: Arg<Reg>,
-) -> Result<bool, Stop> {
-    let v = win.get(src.reg);
+    heap: &mut Heap,
+    dst: Hit<Reg>,
+    of: Value,
+    index: Value,
+    x: Value,
+    gives: [Arg<Reg>; 2],
+) -> array::Near {
+    let found = array::set_alone(heap, of, index, x);
+    if let array::Near::Found(_) = found {
+        for a in gives {
+            win.handed(a);
+        }
+        win.hit(dst, of);
+    }
+    found
+}
+
+/// What the `ArraySet` that `set` is does, where [`set_near`] was not asked or did not do it.
+/// Whether the array has the index. Where it has not, this has read the registers and changed
+/// nothing.
+// It is given the instruction. The loop would have to keep its operands over the call of
+// `set_near` to give it those.
+#[inline(never)]
+fn array_set(mut win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Result<bool, Stop> {
+    let Ins::ArraySet {
+        ref dst,
+        src,
+        ref index,
+        value,
+        ..
+    } = *set
+    else {
+        return Err(Stop::broken(Broken::NoPlace));
+    };
+    let (of, x) = (win.get(src.reg), win.get(value.reg));
     if src.moved
-        && let (Some(cell), Some(i)) = (v.as_cell(), win.look_int(index).small_int())
+        && !value.moved
+        && let Some(cell) = x.as_cell()
     {
-        win.add(&mut rest.heap, value)?;
-        let x = win.get(value.reg);
-        // One below 0 is past the end of a short array this way.
-        let found = flat::set_alone(&mut rest.heap, cell, to_usize(i.cast_unsigned()), x);
+        rest.heap.share(cell)?;
+        let found = array::set_alone(&mut rest.heap, of, win.look_int(index), x);
         if let array::Near::Found(old) = found {
-            win.handed(value);
             win.handed(src);
-            if let Some(old) = old.as_cell() {
-                rest.heap.release(old)?;
-            }
-            win.hit(*dst, v);
+            win.hit(*dst, of);
+            rest.release(old)?;
             return Ok(true);
         }
-        if let array::Near::Past = found {
-            win.take_back(&mut rest.heap, value)?;
-            return Ok(false);
-        }
-        let wrote = array::set_alone(&mut rest.heap, cell, i, x);
-        if let Ok(Wrote::Done) = wrote {
-            win.handed(value);
-            win.handed(src);
-            win.hit(*dst, v);
-            return Ok(true);
-        }
-        win.take_back(&mut rest.heap, value)?;
-        if let Wrote::Past = wrote.map_err(fault)? {
-            return Ok(false);
-        }
+        rest.heap.release(cell)?;
     }
     set_apart(win, rest, dst, src, index, value)
 }

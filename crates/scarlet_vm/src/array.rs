@@ -509,14 +509,14 @@ fn item(heap: &Heap, r: &Root, i: usize) -> Option<Value> {
 /// The leaf that element `i` of the leaves of `r` is in.
 #[inline(always)]
 fn leaf(heap: &Heap, r: &Root, i: usize) -> Option<Value> {
-    leaf_under::<false>(heap, r, i)
+    leaf_under::<false>(heap, r.tree, r.shift, r.first.wrapping_add(i))
 }
 
-/// [`leaf`], when every branch above it is `ALONE`, if that is asked for.
+/// The leaf at place `at` under `node`, which is `shift` bits tall, when every branch above it is
+/// `ALONE`, if that is asked for.
 #[inline(always)]
-fn leaf_under<const ALONE: bool>(heap: &Heap, r: &Root, i: usize) -> Option<Value> {
-    let at = r.first.wrapping_add(i);
-    let (mut node, mut shift) = (r.tree, r.shift);
+fn leaf_under<const ALONE: bool>(heap: &Heap, node: Value, shift: u32, at: usize) -> Option<Value> {
+    let (mut node, mut shift) = (node, shift);
     while shift > 0 {
         let branch = node.as_cell()?;
         let children: &[u64; B] = match ALONE {
@@ -527,6 +527,50 @@ fn leaf_under<const ALONE: bool>(heap: &Heap, r: &Root, i: usize) -> Option<Valu
         shift = shift.saturating_sub(BITS);
     }
     Some(node)
+}
+
+/// A short array that a tree is made of, and which element of it was asked for, if it has that.
+struct Spot {
+    items: Value,
+    at: usize,
+}
+
+/// Where element `i` of the tree is whose root has `words`, unless it is past the end or in the
+/// root itself.
+#[inline(always)]
+fn spot<const ALONE: bool>(heap: &Heap, words: &[u64; ROOT], i: usize) -> Option<Spot> {
+    let [_, head, tree, tail, lens, tree_len, first] = *words;
+    // One that is below 0 is this high. From where the array starts it could come to a place.
+    if i > to_usize(SMALL_INT_MAX.cast_unsigned()) {
+        return None;
+    }
+    let start = isize::from(low_byte(lens).cast_signed()).cast_unsigned();
+    let i = start.wrapping_add(i);
+    let in_head = usize::from(low_byte(lens >> HEAD));
+    let Some(behind) = i.checked_sub(in_head) else {
+        return Some(Spot {
+            items: Value::from_bits(head),
+            at: i,
+        });
+    };
+    // The one in the root is past the end of the tail this way.
+    if let Some(at) = behind.checked_sub(to_usize(tree_len)) {
+        return Some(Spot {
+            items: Value::from_bits(tail),
+            at,
+        });
+    }
+    let place = to_usize(first).wrapping_add(behind);
+    let items = leaf_under::<ALONE>(
+        heap,
+        Value::from_bits(tree),
+        u32::from(low_byte(lens >> HEIGHT)),
+        place,
+    )?;
+    Some(Spot {
+        items,
+        at: place % B,
+    })
 }
 
 /// A short array that a tree is made of, and which element of it was asked for.
@@ -1161,51 +1205,27 @@ pub(crate) fn stored(heap: &mut Heap, items: &[Value]) -> Result<Stored, Fault> 
     })
 }
 
-/// What became of a write in place.
-pub(crate) enum Wrote {
-    Done,
-    /// The array has no such index.
-    Past,
-    /// It is not an array that is written in place, and may have the index.
-    Other,
-}
-
-/// Put `x`, with its reference, at index `i` of `array`, when it is a tree that has the
-/// index and nothing else holds any node on the way there.
+/// Put `x`, with its reference, at `index` of `of`, when that is an array that has the index and
+/// nothing else holds it or any part of it on the way there. Finds what was there, whose reference
+/// is the caller's. Where it finds nothing it has changed nothing.
 #[inline(always)]
-pub(crate) fn set_alone(heap: &mut Heap, array: Cell, i: i64, x: Value) -> Result<Wrote, Fault> {
-    match heap.is(array, Kind::ArrayRoot) {
-        true => set_tree_alone(heap, array, i, x),
-        false => Ok(Wrote::Other),
+pub(crate) fn set_alone(heap: &mut Heap, of: Value, index: Value, x: Value) -> Near {
+    let i = to_usize(index.past_zero());
+    let Some(cell) = of.as_cell() else {
+        return Near::Other;
+    };
+    match flat::set_alone(heap, cell, i, x) {
+        Near::Past if index.small_int().is_none() => Near::Other,
+        Near::Other => set_tree_alone(heap, cell, i, x).map_or(Near::Other, Near::Found),
+        found @ (Near::Found(_) | Near::Past) => found,
     }
 }
 
-#[inline(never)]
-fn set_tree_alone(heap: &mut Heap, array: Cell, i: i64, x: Value) -> Result<Wrote, Fault> {
-    let Some(r) = tree_alone(heap, array) else {
-        return Ok(Wrote::Other);
-    };
-    // One below 0 is past the end this way.
-    let Some(place) = r.place(to_usize(i.cast_unsigned())) else {
-        return Ok(Wrote::Past);
-    };
-    match write_alone(heap, &r, place, x) {
-        Some(old) => {
-            release(heap, old)?;
-            Ok(Wrote::Done)
-        }
-        None => Ok(Wrote::Other),
-    }
-}
-
+/// [`set_alone`] of a tree.
 #[inline(always)]
-fn write_alone(heap: &mut Heap, r: &Root, place: Place, x: Value) -> Option<Value> {
-    let (items, i) = match place {
-        Place::Edge(items, i) => (items, i),
-        Place::Leaf(i) => (leaf_under::<true>(heap, r, i)?, i % B),
-        Place::Front(_) => return None,
-    };
-    match flat::set_alone(heap, items.as_cell()?, i, x) {
+fn set_tree_alone(heap: &mut Heap, array: Cell, i: usize, x: Value) -> Option<Value> {
+    let Spot { items, at } = spot::<true>(heap, heap.chunk_alone(array, Kind::ArrayRoot)?, i)?;
+    match flat::set_part_alone(heap, items.as_cell()?, at, x) {
         Near::Found(old) => Some(old),
         Near::Past | Near::Other => None,
     }

@@ -19,7 +19,7 @@
 //! makes a new cell of as few slots as the elements fit in.
 
 use super::{End, Near, Stored};
-use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Run};
+use crate::heap::{Alone, Cell, DeadCell, Fault, Heap, Kind, Run};
 use crate::value::Value;
 use crate::word::{low_u32, to_usize};
 
@@ -336,6 +336,24 @@ pub(crate) fn set_alone(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Near
         return Near::Past;
     }
     match slots.get_mut(window.place(i, slots.len())) {
+        Some(word) => Near::Found(Value::from_bits(std::mem::replace(word, x.bits()))),
+        None => Near::Other,
+    }
+}
+
+/// [`set_alone`], for a part of a tree. It has as many slots as there are, or is asked again.
+#[inline(always)]
+pub(super) fn set_part_alone(heap: &mut Heap, cell: Cell, i: usize, x: Value) -> Near {
+    let Some([slots @ .., last]) = heap.chunk_alone_mut::<{ MOST + 1 }>(cell, Kind::ArrayFlat)
+    else {
+        return set_alone(heap, cell, i, x);
+    };
+    let slots: &mut [u64; MOST] = slots;
+    let window = Window(*last);
+    if i >= window.len() {
+        return Near::Past;
+    }
+    match slots.get_mut(window.place(i, MOST)) {
         Some(word) => Near::Found(Value::from_bits(std::mem::replace(word, x.bits()))),
         None => Near::Other,
     }

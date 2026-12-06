@@ -1902,36 +1902,45 @@ impl Heap {
         })
     }
 
-    /// The first `N` words of `cell` after its header, when it is a cell of `kind` in
-    /// the arena and has as many.
+    /// The `N` words of `cell` after its header, when it is a cell of `kind` in the arena and has
+    /// as many.
     #[inline(always)]
     pub(crate) fn chunk<const N: usize>(&self, cell: Cell, kind: Kind) -> Option<&[u64; N]> {
-        let onward = self.arena.get(cell.index().at()..)?;
-        let (h, words) = onward.split_first()?;
-        let fits = class(*h).is(kind) && size(*h) > N;
-        fits.then(|| words.first_chunk()).flatten()
+        let (h, words) = self.arena.get(with_header::<N>(cell))?.split_first()?;
+        let like = Make::of(kind).header(N);
+        (*h >> 32 == like >> 32).then(|| words.first_chunk())?
     }
 
     /// [`Self::chunk`], when `cell` has one holder too.
     #[inline(always)]
     pub(crate) fn chunk_alone<const N: usize>(&self, cell: Cell, kind: Kind) -> Option<&[u64; N]> {
-        let (h, words) = self.arena.get(cell.index().at()..)?.split_first()?;
-        let alone = *h & CLASS_AND_COUNT == with_class(1, Class::of(kind));
-        (alone && size(*h) > N)
-            .then(|| words.first_chunk())
-            .flatten()
+        let (h, words) = self.arena.get(with_header::<N>(cell))?.split_first()?;
+        (*h == Make::of(kind).header(N)).then(|| words.first_chunk())?
     }
 
-    /// [`Self::chunk`], for its one holder to change.
+    /// [`Self::chunk`], for the caller to change.
     #[inline(always)]
     pub(crate) fn chunk_mut<const N: usize>(
         &mut self,
         cell: Cell,
         kind: Kind,
     ) -> Option<&mut [u64; N]> {
-        let (h, words) = self.arena.get_mut(cell.index().at()..)?.split_first_mut()?;
-        let fits = class(*h).is(kind) && size(*h) > N;
-        fits.then(|| words.first_chunk_mut()).flatten()
+        let words = self.arena.get_mut(with_header::<N>(cell))?;
+        let (h, words) = words.split_first_mut()?;
+        let like = Make::of(kind).header(N);
+        (*h >> 32 == like >> 32).then(|| words.first_chunk_mut())?
+    }
+
+    /// [`Self::chunk_alone`], for its one holder to change.
+    #[inline(always)]
+    pub(crate) fn chunk_alone_mut<const N: usize>(
+        &mut self,
+        cell: Cell,
+        kind: Kind,
+    ) -> Option<&mut [u64; N]> {
+        let words = self.arena.get_mut(with_header::<N>(cell))?;
+        let (h, words) = words.split_first_mut()?;
+        (*h == Make::of(kind).header(N)).then(|| words.first_chunk_mut())?
     }
 
     /// Whether `cell` has one holder, who may then change it in place.
@@ -2206,6 +2215,13 @@ fn shelve(head: &mut u32, h: &mut u64, next: &mut u64, index: Index, space: usiz
     *h = FREED;
     *next = free_link(space, *head);
     *head = index.0;
+}
+
+/// Where `cell` is in the arena, with `N` words after its header.
+#[inline(always)]
+fn with_header<const N: usize>(cell: Cell) -> std::ops::Range<usize> {
+    let at = cell.index().at();
+    at..at.wrapping_add(N).wrapping_add(1)
 }
 
 /// Which of a closure cell's values capture `i` is. The first is its function.

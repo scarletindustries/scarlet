@@ -496,6 +496,96 @@ fn formed(heap: &mut Heap, items: &[Value], form: Form) -> (Value, Option<Value>
     (array, kept.then_some(other))
 }
 
+/// Words that are no place in an array: small Ints below 0 and past every end, and what is no
+/// small Int.
+fn no_places() -> Vec<Value> {
+    let mut words: Vec<Value> = (1..70).map(|n| small(-n)).collect();
+    words.extend([SMALL_INT_MIN, SMALL_INT_MAX, 1 << 40].map(small));
+    words.extend([Value::NIL, Value::EMPTY_ARRAY, Value::bool(true)]);
+    words.extend([0.0, -0.0, 1.0, -1.0, f64::MAX].map(Value::float));
+    words
+}
+
+/// A write in place is to the element that a read finds, in every form of a tree. What is no place
+/// in the array is none in what it has lost either.
+#[test]
+fn a_write_in_place_is_where_a_read_is() {
+    let sizes = [33usize, 40, 64, 97, 1060, 5000].map(|n| FORMS.map(|form| (n, form)));
+    for (n, form) in sizes.into_iter().flatten() {
+        let mut heap = Heap::default();
+        let mut items = vec![holder(&mut heap, "first")];
+        items.extend((1..n as i64).map(small));
+        let (array, twin) = formed(&mut heap, &items, form);
+        let r = root(&heap, array);
+        let ends = (0..70).chain(n.saturating_sub(70)..n + 70);
+        let mut places: Vec<usize> = ends.chain((0..n).step_by(37)).collect();
+        places.sort_unstable();
+        places.dedup();
+        let words = places.iter().map(|i| small(*i as i64)).chain(no_places());
+        for index in words {
+            let before: Vec<u64> = elements(&heap, array).iter().map(|v| v.bits()).collect();
+            let place = int(index).and_then(|i| usize::try_from(i).ok());
+            let place = place.filter(|i| *i < n);
+            // What is in the root, or is shared with another array, is not written in place.
+            let far = twin.is_some() || (r.start == FRONT && place == Some(0));
+            let mut want = before.clone();
+            match (set_alone(&mut heap, array, index, small(-7)), place) {
+                (Near::Found(old), Some(i)) => {
+                    assert!(!far, "{n} {form:?} {index:?}");
+                    assert_eq!(old.bits(), before[i], "{n} {form:?} {index:?}");
+                    release(&mut heap, old).expect("live");
+                    want[i] = small(-7).bits();
+                }
+                (Near::Other, _) => assert!(place.is_none() || far, "{n} {form:?} {index:?}"),
+                (Near::Found(_) | Near::Past, _) => panic!("{n} {form:?} {index:?}"),
+            }
+            let after: Vec<u64> = elements(&heap, array).iter().map(|v| v.bits()).collect();
+            assert_eq!(after, want, "{n} {form:?} {index:?}");
+        }
+        check(&heap, array);
+        for v in [Some(array), twin].into_iter().flatten() {
+            release(&mut heap, v).expect("live");
+        }
+        assert_eq!(heap.live(), 0);
+    }
+}
+
+/// The same of a short array, which says of an Int that it is past the end.
+#[test]
+fn a_write_in_place_to_a_short_array_is_where_a_read_is() {
+    for n in [1usize, 3, 4, 5, 8, 9, 16, 17, 31, 32] {
+        for turned in [false, true] {
+            let mut heap = Heap::default();
+            let mut array = Value::EMPTY_ARRAY;
+            let end = if turned { End::Front } else { End::Back };
+            for i in 0..n as i64 {
+                array = push(&mut heap, array, small(i), end).expect("room");
+            }
+            let words = (0..80).map(small).chain(no_places());
+            for index in words {
+                let mut want = ints(&heap, array);
+                let place = int(index).and_then(|i| usize::try_from(i).ok());
+                match set_alone(&mut heap, array, index, small(-7)) {
+                    Near::Found(old) => {
+                        let i = place.expect("a place");
+                        assert_eq!(int(old), Some(want[i]));
+                        want[i] = -7;
+                    }
+                    Near::Past => assert!(int(index).is_some() && place.is_none_or(|i| i >= n)),
+                    Near::Other => assert_eq!(int(index), None),
+                }
+                assert_eq!(ints(&heap, array), want, "{n} {index:?}");
+            }
+            heap.own(array).expect("live");
+            let found = set_alone(&mut heap, array, small(0), small(-8));
+            assert!(matches!(found, Near::Other));
+            release(&mut heap, array).expect("live");
+            release(&mut heap, array).expect("live");
+            assert_eq!(heap.live(), 0);
+        }
+    }
+}
+
 /// With no room for what it makes, everything that changes a tree gives up what it was handed,
 /// at whichever step that is, and what something else holds is as it was.
 #[test]
