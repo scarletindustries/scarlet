@@ -3008,7 +3008,10 @@ fn push_grown(
     gives: [Arg<Reg>; 2],
 ) -> bool {
     let made = match of.as_cell() {
-        Some(cell) => flat::push_doubled(heap, cell, x, end),
+        Some(cell) => match flat::push_doubled(heap, cell, x, end) {
+            Some(new) => Some(new),
+            None => return push_past_edge(win, heap, dst, of, x, end, gives),
+        },
         None if of.bits() == Value::EMPTY_ARRAY.bits() => flat::one_in_freed(heap, x),
         None => None,
     };
@@ -3019,6 +3022,28 @@ fn push_grown(
         win.handed(a);
     }
     win.put(dst, Value::cell(made));
+    true
+}
+
+/// [`push_near`] of a tree whose edge there is full.
+#[inline(never)]
+fn push_past_edge(
+    mut win: Window<'_>,
+    heap: &mut Heap,
+    dst: Dst<Reg>,
+    of: Value,
+    x: Value,
+    end: End,
+    gives: [Arg<Reg>; 2],
+) -> bool {
+    let cell = of.as_cell();
+    if !cell.is_some_and(|cell| array::push_past_edge(heap, cell, x, end)) {
+        return false;
+    }
+    for a in gives {
+        win.handed(a);
+    }
+    win.put(dst, of);
     true
 }
 
@@ -3181,7 +3206,7 @@ fn uncons_near(
     Tried::Done
 }
 
-/// [`uncons_near`] of a short array that has one element.
+/// [`uncons_near`] of a short array that has one element, and of a tree that has one in its head.
 #[inline(never)]
 fn uncons_edge(
     mut win: Window<'_>,
@@ -3197,12 +3222,16 @@ fn uncons_edge(
     if heap.has_others(cell) {
         return uncons_taken(win, heap, head, tail, cell, gives);
     }
-    let Some(only) = flat::take_only(heap, cell) else {
-        return Tried::Long;
+    let (first, left) = match flat::take_only(heap, cell) {
+        Some(first) => (first, Value::EMPTY_ARRAY),
+        None => match array::next_past_edge(heap, cell) {
+            Some(first) => (first, of),
+            None => return Tried::Long,
+        },
     };
     win.handed(gives);
-    win.hit(head, only);
-    win.hit(tail, Value::EMPTY_ARRAY);
+    win.hit(head, first);
+    win.hit(tail, left);
     Tried::Done
 }
 

@@ -1389,6 +1389,139 @@ fn add_lens(heap: &mut Heap, array: Cell, more: u64) {
     }
 }
 
+// The edges of a tree that nothing else holds. One push in 32 finds its edge full, and one step in 32
+// takes the last element of its head, and the next one the first of a leaf. These are for where no more
+// changes then than the branch that is above that leaf.
+
+/// Put `x`, with its reference, at `end` of the tree `array`, where the edge there is full. That becomes
+/// a leaf, and `x` an edge, in the space of a freed cell. Whether it did. Otherwise nothing has changed.
+#[inline(always)]
+pub(crate) fn push_past_edge(heap: &mut Heap, array: Cell, x: Value, end: End) -> bool {
+    hang_edge(heap, array, x, end).is_some()
+}
+
+#[inline(always)]
+fn hang_edge(heap: &mut Heap, array: Cell, x: Value, end: End) -> Option<()> {
+    let mut r = tree_alone(heap, array)?;
+    let full = *r.edge(end);
+    let starts = end == End::Back || r.start == 0;
+    if full.len != B || !starts || r.tree_len == room(r.shift) {
+        return None;
+    }
+    let at = match end {
+        End::Back => r.first.wrapping_add(r.tree_len),
+        End::Front => round(r.first.wrapping_sub(B), r.shift),
+    };
+    let above = branch_above(heap, &r, at)?;
+    let new = flat::one_with_room(heap, x)?;
+    match above {
+        Some(branch) => *heap.word_mut(branch, place_of(at))? = full.items.bits(),
+        None => r.tree = full.items,
+    }
+    *r.edge(end) = Edge {
+        items: Value::cell(new),
+        len: 1,
+    };
+    if end == End::Front {
+        r.first = at;
+    }
+    r.tree_len = r.tree_len.wrapping_add(B);
+    write_root(heap, array, &r);
+    Some(())
+}
+
+/// The first element of the tree `array`, taken out, where it is the only one in its head, or where it has
+/// no head. Where it is `None` nothing has changed.
+#[inline(always)]
+pub(crate) fn next_past_edge(heap: &mut Heap, array: Cell) -> Option<Value> {
+    let mut r = tree_alone(heap, array)?;
+    let first = match r.head.len {
+        0 => next_in_leaf(heap, &mut r)?,
+        _ => last_in_head(heap, &mut r)?,
+    };
+    write_root(heap, array, &r);
+    Some(first)
+}
+
+/// [`next_past_edge`] of the last element in its head, where there are leaves. It has no head then.
+#[inline(always)]
+fn last_in_head(heap: &mut Heap, r: &mut Root) -> Option<Value> {
+    if r.start.wrapping_add(1) != r.head.len || r.tree_len == 0 {
+        return None;
+    }
+    let first = flat::at(heap, r.head.items, r.start)?;
+    let head = r.head.items.as_cell()?;
+    match (heap.is_alone(head, Kind::ArrayFlat), first.as_cell()) {
+        (true, _) if r.start == 0 => heap.discard(head).ok()?,
+        (false, None) => heap.count_one_less(head),
+        // What it has lost would have to be given up, or what it has would need a reference.
+        (true, _) | (false, Some(_)) => return None,
+    }
+    (r.start, r.head) = (0, Edge::NONE);
+    Some(first)
+}
+
+/// [`next_past_edge`] of the first element of the first leaf, which is the head then. The tree is as tall
+/// without it.
+#[inline(always)]
+fn next_in_leaf(heap: &mut Heap, r: &mut Root) -> Option<Value> {
+    let left = r.tree_len.checked_sub(B)?;
+    if left == 0 && r.tail.len == 0 {
+        return None;
+    }
+    let (above, place) = (branch_above(heap, r, r.first)?, place_of(r.first));
+    let leaf = match above {
+        None => r.tree,
+        // The last of a branch may leave it with none.
+        Some(_) if place == B - 1 || left <= room(r.shift.saturating_sub(BITS)) => return None,
+        Some(branch) => Value::from_bits(*heap.word_mut(branch, place)?),
+    };
+    // What something else has the leaf of stays in it, when that is no cell.
+    let (first, start, len) = match flat::take_first(heap, leaf.as_cell()?) {
+        Some(first) => (first, 0, B - 1),
+        None => {
+            let first = flat::at(heap, leaf, 0).filter(|v| v.as_cell().is_none())?;
+            (first, 1, B)
+        }
+    };
+    if let Some(branch) = above {
+        *heap.word_mut(branch, place)? = Value::NIL.bits();
+    }
+    r.start = start;
+    r.head = Edge { items: leaf, len };
+    r.tree_len = left;
+    (r.tree, r.first) = match left {
+        0 => (Value::NIL, 0),
+        _ => (r.tree, round(r.first.wrapping_add(B), r.shift)),
+    };
+    Some(first)
+}
+
+/// The branch above the leaf at place `at` of `r`, when nothing else holds it or any branch on the way
+/// there. There is none above the leaf of a tree that is one leaf.
+#[inline(always)]
+fn branch_above(heap: &Heap, r: &Root, at: usize) -> Option<Option<Cell>> {
+    let (mut node, mut shift) = (r.tree, r.shift);
+    if shift == 0 {
+        return Some(None);
+    }
+    loop {
+        let branch = node.as_cell()?;
+        let children: &[u64; B] = heap.chunk_alone(branch, Kind::ArrayBranch)?;
+        if shift <= BITS {
+            return Some(Some(branch));
+        }
+        node = Value::from_bits(*children.get(at.wrapping_shr(shift) % B)?);
+        shift = shift.wrapping_sub(BITS);
+    }
+}
+
+/// Which place of the branch above it the leaf at place `at` has.
+#[inline(always)]
+fn place_of(at: usize) -> usize {
+    (at / B) % B
+}
+
 /// `array` with `x` added at `end`.
 #[inline(always)]
 pub(crate) fn push(heap: &mut Heap, array: Stored, x: Value, end: End) -> Result<Value, Fault> {

@@ -901,6 +901,12 @@ pub(crate) fn one_in_freed(heap: &mut Heap, x: Value) -> Option<Cell> {
     heap.flat_with([x.bits(), nil, nil, nil, Window::of(1).0])
 }
 
+/// The same with as many slots as there may be.
+#[inline(always)]
+pub(super) fn one_with_room(heap: &mut Heap, x: Value) -> Option<Cell> {
+    heap.flat_of_one::<{ MOST + 1 }>(x, Window::of(1).0)
+}
+
 /// The short array `cell`, which nothing else holds and which has no slot left, with `x` and its
 /// reference at `end`, in the space of a freed cell of twice the slots. Where it is `None` nothing
 /// has changed.

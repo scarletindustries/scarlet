@@ -176,6 +176,23 @@ impl Heap {
         Some(cell)
     }
 
+    /// A new cell of `W` words: `x` and its reference in its first slot, `Nil` in the others, and `last`
+    /// behind them. It is in the space of a freed one.
+    #[inline(always)]
+    pub(crate) fn flat_of_one<const W: usize>(&mut self, x: Value, last: u64) -> Option<Cell> {
+        let (cell, to) = self.freed(FLAT, W)?;
+        let to: &mut [u64; W] = to.first_chunk_mut()?;
+        let (behind, slots) = to.split_last_mut()?;
+        *behind = last;
+        let nil = Value::NIL.bits();
+        // As in `fill_nil`, a loop of one store would be a call.
+        for four in slots.as_chunks_mut::<4>().0 {
+            *four = [nil, nil, nil, nil];
+        }
+        *slots.first_mut()? = x.bits();
+        Some(cell)
+    }
+
     /// The same of values, at the arena's end. One that is refused has asked `values` for nothing.
     #[inline(always)]
     pub(crate) fn flat_at_end(

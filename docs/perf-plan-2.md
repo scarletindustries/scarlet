@@ -315,6 +315,11 @@ A file of nothing but 400 rings of three functions takes twice the machine instr
 
 **What happened, the first commit.** It is built, and the geomean moved by a factor of 0.977 more, where 0.990 was expected for both: storage gains 17%, bounce 12%, closures 9.4%, nbody 5.2%, strings 2.4%, json 1.3% and richards 1.2%. Filling an array to 10 elements is 160 machine instructions a push where it was 209, and to 700 it is 159 (213). A step of `[h, ..t]` over 10 elements that something else holds is 131 (163), and over 700 166 (226). Neither function saves registers. A step whose first element nothing wants goes the long way.
 
+**What happened, the second commit.** It is built, and the geomean moved by a factor of 0.996 more: closures gains 5.3%, bounce 3.2% and storage 0.5%, and no row loses more than 0.4%. A step over 5,000 elements is 137 machine instructions where it was 175, and a push 148 (164). A step over 3 elements that something else holds is 4% dearer, and over 10 2%.
+
+- **The next leaf becomes the head in two steps, as it did.** The last element of the head leaves the array with no head, and the step after that takes the leaf. To do both at once copied more branches of a tree that something else held.
+- **A leaf that something else has too becomes the head as it is**, where it was copied. That makes a cell less. A program that goes on to change such an array in more than one way may make a cell or two more. Fewer than one in 500 generated programs did, and all of them together made fewer.
+
 ### Step 14. Read a long array without looking at everything twice
 
 **Build.** When the short-array test of `ArrayGet` fails, `array_get` tests the array and the index again. Give the long case a function that makes no calls and shares step 10's walk.

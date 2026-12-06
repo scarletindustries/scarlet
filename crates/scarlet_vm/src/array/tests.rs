@@ -123,6 +123,11 @@ pub(super) fn push(heap: &mut Heap, array: Value, x: Value, end: End) -> Result<
     {
         return Ok(Value::cell(new));
     }
+    if let Some(cell) = array.as_cell()
+        && push_past_edge(heap, cell, x, end)
+    {
+        return Ok(array);
+    }
     let array = stored(heap, array);
     super::push(heap, array, x, end)
 }
@@ -191,7 +196,10 @@ fn stepped(heap: &mut Heap, cell: Cell) -> Option<(Value, bool)> {
     if let Some(first) = next(heap, cell) {
         return Some((first, false));
     }
-    flat::take_only(heap, cell).map(|only| (only, true))
+    match flat::take_only(heap, cell) {
+        Some(only) => Some((only, true)),
+        None => next_past_edge(heap, cell).map(|first| (first, false)),
+    }
 }
 
 /// The first element and the others, as the instruction does it. When `taken`, the array's

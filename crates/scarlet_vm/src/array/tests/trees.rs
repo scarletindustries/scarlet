@@ -695,6 +695,260 @@ fn words(heap: &Heap, array: Value) -> Vec<u64> {
     elements(heap, array).iter().map(|v| v.bits()).collect()
 }
 
+/// What something else holds too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Also {
+    Nothing,
+    Root,
+    /// The top of the tree.
+    Top,
+    Edge,
+}
+
+const ALSO: [Also; 4] = [Also::Nothing, Also::Root, Also::Top, Also::Edge];
+
+impl Also {
+    fn part(self, array: Value, r: &Root, edge: Edge) -> Option<Value> {
+        let part = match self {
+            Also::Nothing => return None,
+            Also::Root => array,
+            Also::Top => r.tree,
+            Also::Edge => edge.items,
+        };
+        part.as_cell().map(|_| part)
+    }
+}
+
+/// An array of `n` with `front` of them in its head, all of them numbers but the first.
+fn with_head(heap: &mut Heap, n: usize, front: usize) -> Value {
+    let mut array = Value::EMPTY_ARRAY;
+    for i in front..n {
+        array = push(heap, array, small(i as i64), End::Back).expect("room");
+    }
+    for i in (1..front).rev() {
+        array = push(heap, array, small(i as i64), End::Front).expect("room");
+    }
+    let first = holder(heap, "0");
+    push(heap, array, first, End::Front).expect("room")
+}
+
+/// Leave the space of a freed cell of 32 slots.
+fn free_one(heap: &mut Heap) {
+    let spare = from_values(heap, &[small(0); B]).expect("room");
+    release(heap, spare).expect("live");
+}
+
+/// A push where the edge of a tree is full hangs that on, with one branch changed, when nothing else
+/// holds that or what is above it, and there is a place for it and a freed cell. Otherwise nothing
+/// changes.
+#[test]
+fn a_full_edge_is_hung_on_in_place() {
+    let mut hung = 0;
+    for end in [End::Front, End::Back] {
+        for leaves in [0usize, 1, 2, 5, 31, 32, 33, 40, 1023, 1024, 1030] {
+            for (also, freed) in ALSO.into_iter().flat_map(|a| [(a, true), (a, false)]) {
+                let what = format!("{end:?} {leaves} {also:?} {freed}");
+                let mut heap = Heap::default();
+                // The head and the tail are full, and what is between them are leaves.
+                let items: Vec<Value> = (0..(leaves + 2) * B).map(|i| small(i as i64)).collect();
+                let array = from_values(&mut heap, &items).expect("room");
+                let cell = array.as_cell().expect("a tree");
+                let mut r = root(&heap, array);
+                assert_eq!((r.head.len, r.tail.len, r.tree_len), (B, B, leaves * B));
+                let edge = *r.edge(end);
+                let mut roots = vec![array];
+                roots.extend(also.part(array, &r, edge));
+                for part in roots.iter().skip(1) {
+                    heap.own(*part).expect("live");
+                }
+                if freed {
+                    free_one(&mut heap);
+                }
+                let was = words(&heap, array);
+                let (made, carved) = (heap.made(), heap.words_carved());
+                let x = holder(&mut heap, "x");
+                let held = match also {
+                    Also::Nothing | Also::Edge => false,
+                    Also::Root => true,
+                    Also::Top => r.shift > 0,
+                };
+                // Where it goes there is a branch when another leaf is under that.
+                let all = room(r.shift);
+                let at = match end {
+                    End::Front => (r.first + all - B) % all,
+                    End::Back => (r.first + r.tree_len) % all,
+                };
+                let mut there = (0..leaves).map(|i| (r.first + i * B) % all);
+                let branch = r.shift == 0 || there.any(|p| p / (B * B) == at / (B * B));
+                let want = freed && !held && branch && r.tree_len < all;
+                let did = push_past_edge(&mut heap, cell, x, end);
+                assert_eq!(did, want, "{what}");
+                let made = heap.made() - made;
+                let mut now = was.clone();
+                if did {
+                    hung += 1;
+                    assert_eq!(made, 4, "{what}: the edge, and the three of `x`");
+                    match end {
+                        End::Front => now.insert(0, x.bits()),
+                        End::Back => now.push(x.bits()),
+                    }
+                } else {
+                    roots.push(x);
+                    assert_eq!(made, 3, "{what}");
+                }
+                assert!(heap.words_carved() >= carved, "{what}");
+                assert_eq!(words(&heap, array), now, "{what}");
+                check(&heap, array);
+                assert_eq!(heap.audit(roots.iter().copied()), Ok(()), "{what}");
+                for v in roots {
+                    release(&mut heap, v).expect("live");
+                }
+                assert_eq!(heap.live(), 0);
+            }
+        }
+    }
+    assert!(hung > 20, "{hung}");
+}
+
+/// A step that takes the last element of a tree's head leaves it with none, when nothing else holds that.
+/// The next one takes the first of the first leaf, which is then the head, with one branch changed, when
+/// nothing else holds that or what is above it, and the tree stays as it is otherwise. If not nothing
+/// changes.
+#[test]
+fn the_first_leaf_becomes_the_head_in_place() {
+    let (mut heads, mut leafs) = (0, 0);
+    for leaves in [0usize, 1, 2, 3, 31, 32, 33, 34, 64, 1025, 1030] {
+        for (tail, also) in [0usize, 1, 32]
+            .into_iter()
+            .flat_map(|t| ALSO.map(|a| (t, a)))
+        {
+            for in_leaf in [false, true] {
+                let what = format!("{leaves} {tail} {also:?} {in_leaf}");
+                let mut heap = Heap::default();
+                let mut array = with_head(&mut heap, 1 + leaves * B + tail, 1);
+                let is_tree = |heap: &Heap, v| matches!(stored(heap, v), Stored::Tree(_));
+                if in_leaf {
+                    let left = uncons(&mut heap, array, false, true).expect("room");
+                    array = left.expect("an element").1;
+                }
+                if !is_tree(&heap, array) {
+                    release(&mut heap, array).expect("live");
+                    continue;
+                }
+                let cell = array.as_cell().expect("a tree");
+                let r = root(&heap, array);
+                let mut roots = vec![array];
+                roots.extend(also.part(array, &r, r.head));
+                for part in roots.iter().skip(1) {
+                    heap.own(*part).expect("live");
+                }
+                let was = words(&heap, array);
+                let made = heap.made();
+                let found = next_past_edge(&mut heap, cell);
+                let want = match r.head.len {
+                    0 => {
+                        // Where the tree is one leaf that something else holds, a number stays there.
+                        let held = roots.len() > 1 && !(also == Also::Top && r.shift == 0);
+                        let stays = r.shift == 0 || r.tree_len - B > room(r.shift - BITS);
+                        let more = r.tree_len > B || r.tail.len > 0;
+                        let last = r.shift > 0 && place_of(r.first) == B - 1;
+                        !held && stays && more && !last
+                    }
+                    // Its one element is a cell, so a head that something else holds keeps it.
+                    1 => {
+                        r.tree_len > 0 && also.part(array, &r, r.head).is_none()
+                            || r.tree_len > 0 && also == Also::Top
+                    }
+                    _ => false,
+                };
+                assert_eq!(found.is_some(), want, "{what}");
+                assert_eq!(heap.made(), made, "{what}");
+                let mut now = was;
+                if let Some(first) = found {
+                    assert_eq!(first.bits(), now.remove(0), "{what}");
+                    roots.push(first);
+                    let head = root(&heap, array).head.len;
+                    match r.head.len {
+                        0 => {
+                            leafs += 1;
+                            assert!(head >= B - 1, "{what}");
+                        }
+                        _ => {
+                            heads += 1;
+                            assert_eq!(head, 0, "{what}");
+                        }
+                    }
+                }
+                assert_eq!(words(&heap, array), now, "{what}");
+                check(&heap, array);
+                assert_eq!(heap.audit(roots.iter().copied()), Ok(()), "{what}");
+                for v in roots {
+                    release(&mut heap, v).expect("live");
+                }
+                assert_eq!(heap.live(), 0);
+            }
+        }
+    }
+    assert!(heads > 5 && leafs > 5, "{heads} {leafs}");
+}
+
+/// The same where another array has the head, which is how an array that is held is walked. A number
+/// stays there, and the head loses a holder. What has been lost is given up, also where the other array
+/// goes first.
+#[test]
+fn the_first_leaf_becomes_the_head_of_an_array_that_is_walked() {
+    for (n, ends) in [70usize, 200, 1100]
+        .into_iter()
+        .flat_map(|n| [(n, n), (n, 5), (n, 40)])
+    {
+        for texts in [false, true] {
+            let what = format!("{n} {ends} {texts}");
+            let mut heap = Heap::default();
+            let item = |heap: &mut Heap, i| match texts && i % 4 < 2 {
+                true => string(heap, &format!("text {i}")),
+                false => small(i),
+            };
+            let items: Vec<Value> = (0..n as i64).map(|i| item(&mut heap, i)).collect();
+            let whole = from_values(&mut heap, &items).expect("room");
+            let was = words(&heap, whole);
+            let found = uncons(&mut heap, whole, true, false).expect("room");
+            let (first, mut left) = found.expect("an element");
+            let mut held = vec![whole, first];
+            let (mut at, mut past) = (1, 0);
+            while let Some(cell) = left.as_cell() {
+                if at == ends {
+                    release(&mut heap, held.remove(0)).expect("live");
+                }
+                let (first, rest) = match next(&mut heap, cell) {
+                    Some(first) => (first, left),
+                    None => match next_past_edge(&mut heap, cell) {
+                        Some(first) => {
+                            past += 1;
+                            (first, left)
+                        }
+                        None => uncons(&mut heap, left, true, true)
+                            .expect("room")
+                            .expect("an element"),
+                    },
+                };
+                assert_eq!(first.bits(), was[at], "{what} {at}");
+                held.push(first);
+                (left, at) = (rest, at + 1);
+                check(&heap, left);
+                assert_eq!(words(&heap, left), was[at..], "{what} {at}");
+                let roots = held.iter().copied().chain([left]);
+                assert_eq!(heap.audit(roots), Ok(()), "{what} {at}");
+            }
+            assert_eq!(at, n, "{what}");
+            assert!(n < 200 || past > 0, "{what}");
+            for v in held {
+                release(&mut heap, v).expect("live");
+            }
+            assert_eq!(heap.live(), 0, "{what}");
+        }
+    }
+}
+
 /// A root that counts one more than its tail has finds nothing there, and writes nothing.
 #[test]
 fn what_a_root_counts_and_is_not_there_is_not_found() {
