@@ -127,6 +127,21 @@ fn group_onto(acc map::Map(k, Array(a)), xs Array(a), key fn(a) k) map::Map(k, A
 	}
 }
 
+// How many times each element is in the array.
+pub fn frequencies(xs Array(a)) map::Map(a, Int) {
+	frequencies_onto(map::new(), xs)
+}
+
+fn frequencies_onto(acc map::Map(a, Int), xs Array(a)) map::Map(a, Int) {
+	match xs {
+		[] -> acc
+		[x, ..rest] -> {
+			n = map::get(acc, x) or 0
+			frequencies_onto(map::set(acc, x, n + 1), rest)
+		}
+	}
+}
+
 // Folds from the first element to the last.
 pub fn fold(xs Array(a), init b, f fn(b, a) b) b {
 	match xs {

@@ -223,6 +223,20 @@ fn stdlib_array_sort() {
 }
 
 #[test]
+fn stdlib_array_frequencies() {
+    run_outputs(
+        "import scarlet/array\n\
+         import scarlet/map\n\
+         pub fn main() {\n\
+         \tm = array::frequencies([\"a\", \"b\", \"a\", \"a\"])\n\
+         \tprintln([map::get(m, \"a\") or 0, map::get(m, \"b\") or 0, map::size(m)])\n\
+         \tprintln(map::size(array::frequencies([])))\n\
+         }\n",
+        "[3, 1, 2]\n0\n",
+    );
+}
+
+#[test]
 fn stdlib_array_group() {
     run_outputs(
         "import scarlet/array\n\
