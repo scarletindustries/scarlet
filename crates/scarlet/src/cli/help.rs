@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
+use clap::error::{ContextKind, ContextValue};
 use clap::{Arg, ArgAction, Command};
 
 use scarlet_core::term::Palette;
@@ -371,9 +372,16 @@ pub fn error(err: &clap::Error) {
         parts.join(" ")
     };
 
+    // clap suggests a command that is spelt like the wrong one, and this one is not near enough.
+    let update = ContextValue::String("update".into());
+    let (try_this, why) = if err.get(ContextKind::InvalidSubcommand) == Some(&update) {
+        ("scarlet upgrade", "to get the newest version")
+    } else {
+        ("scarlet --help", "for usage")
+    };
     eprintln!("\n  {}error{}  {msg}", p.error, p.reset);
     eprintln!(
-        "  {}run {}scarlet --help{}{} for usage{}\n",
+        "  {}run {}{try_this}{}{} {why}{}\n",
         p.dim, p.bold, p.reset, p.dim, p.reset
     );
 }
