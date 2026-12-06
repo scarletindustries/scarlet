@@ -156,6 +156,7 @@ intrinsics! {
         OsArgv = "os__argv",
         OsEnv = "os__env",
         OsTerminalSize = "os__terminal_size",
+        OsExit = "os__exit",
         MapGet = "map__get",
         MapHas = "map__has",
         MapKeys = "map__keys",

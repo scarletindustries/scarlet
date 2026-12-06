@@ -5,7 +5,7 @@ use scarlet_vm::{Stop, Stopped};
 
 /// Says why `stopped` ended the run and which functions it was in, or `None` when there is nothing
 /// to say. Closed output, like a pipe into `head`, means the reader has left, and that isn't a
-/// failure.
+/// failure. A program that exits has said what it wants to itself.
 pub fn message(stopped: &Stopped) -> Option<String> {
     let why = why(&stopped.stop)?;
     Some(format!("{why}{}", stopped.trace))
@@ -13,7 +13,7 @@ pub fn message(stopped: &Stopped) -> Option<String> {
 
 fn why(stop: &Stop) -> Option<String> {
     match stop {
-        Stop::OutputClosed => None,
+        Stop::OutputClosed | Stop::Exit(_) => None,
         Stop::NotBuiltYet(what) => Some(format!("cannot run: the new VM does not run {what} yet")),
         Stop::HeapFull => Some("the program ran out of heap".into()),
         Stop::StackFull => Some("the program ran out of stack".into()),

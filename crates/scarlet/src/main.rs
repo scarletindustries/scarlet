@@ -417,7 +417,7 @@ fn main() -> process::ExitCode {
             help::home(&cmd);
         }
         Some(Commands::Repl) => {
-            scarlet::repl::run(VERSION.trim());
+            return scarlet::repl::run(VERSION.trim()).into();
         }
         Some(Commands::Lsp) => {
             let mut server = lsp::new_server();
@@ -548,8 +548,11 @@ fn cmd_run(args: RunArgs) {
             }
         }
         Ok(None) => {}
-        Err(stop) => {
-            if let Some(why) = scarlet::stop::message(&stop) {
+        Err(stopped) => {
+            if let scarlet_vm::Stop::Exit(code) = stopped.stop {
+                process::exit(code.into());
+            }
+            if let Some(why) = scarlet::stop::message(&stopped) {
                 die(why);
             }
         }

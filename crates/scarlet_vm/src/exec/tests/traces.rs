@@ -298,6 +298,7 @@ fn a_mistake_has_no_trace() {
             (Stop::HeapFull, true),
             (Stop::StackFull, true),
             (Stop::OutputClosed, false),
+            (Stop::Exit(3), false),
             (Stop::missing(Missing::Printing), true),
         ] {
             let after = At { pc: 2, base: 0 };

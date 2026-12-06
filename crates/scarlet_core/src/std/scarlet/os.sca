@@ -1,5 +1,5 @@
 /**
- * The program's command-line arguments and environment. Scarlet's own
+ * The program's command-line arguments, environment and exit code. Scarlet's own
  * processes are in scarlet/process.
  */
 import scarlet/map
@@ -19,6 +19,12 @@ pub fn env() map::Map(String, String)
 // or a file.
 @vm(os__terminal_size)
 pub fn terminal_size() Result((Int, Int), Nil)
+
+// Ends the program with an exit code from 0 to 255. Any other code is 255. What
+// was printed before is still written. It never returns, so it can stand where a
+// value of any type is needed.
+@vm(os__exit)
+pub fn exit(code Int) never
 
 pub fn get_env(key String) Option(String) {
 	map::get(env(), key)

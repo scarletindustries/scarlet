@@ -271,7 +271,7 @@ impl Halted {
     #[inline(never)]
     fn at(after: At, stop: Stop) -> Halted {
         let after = match stop {
-            Stop::BadProgram(_) | Stop::OutputClosed => None,
+            Stop::BadProgram(_) | Stop::OutputClosed | Stop::Exit(_) => None,
             Stop::NotBuiltYet(_)
             | Stop::HeapFull
             | Stop::StackFull

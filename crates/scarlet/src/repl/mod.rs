@@ -33,14 +33,15 @@ use names::{Accepted, AcceptedEntry};
 /// replayed source has no file.
 const ORIGIN: &str = "<repl>";
 
-pub fn run(version: &str) {
+/// Runs a session to its end, and gives the code to exit with.
+pub fn run(version: &str) -> u8 {
     let palette = Palette::for_stdout();
     let accepted = Rc::new(RefCell::new(Accepted::default()));
     let mut editor = match new_editor(palette, Rc::clone(&accepted)) {
         Ok(editor) => editor,
         Err(e) => {
             eprintln!("Failed to initialise readline: {e}");
-            return;
+            return 0;
         }
     };
     let history = history_path();
@@ -50,6 +51,7 @@ pub fn run(version: &str) {
     banner(version, &palette);
 
     let mut session = Session::new(palette, accepted);
+    let mut code = 0;
     loop {
         let line = match editor.readline(">>> ") {
             Ok(line) => line,
@@ -74,17 +76,21 @@ pub fn run(version: &str) {
         if matches!(line.trim(), "exit" | "quit") {
             break;
         }
-        match command::parse(&line) {
-            Some(cmd) => match command::execute(cmd, &mut session) {
-                Flow::Continue => {}
-                Flow::Clear => {
-                    if let Err(e) = editor.clear_screen() {
-                        eprintln!("cannot clear the screen: {e}");
-                    }
-                }
-                Flow::Quit => break,
-            },
+        let flow = match command::parse(&line) {
+            Some(cmd) => command::execute(cmd, &mut session),
             None => session.eval(&line),
+        };
+        match flow {
+            Flow::Continue => {}
+            Flow::Clear => {
+                if let Err(e) = editor.clear_screen() {
+                    eprintln!("cannot clear the screen: {e}");
+                }
+            }
+            Flow::Quit(with) => {
+                code = with;
+                break;
+            }
         }
     }
 
@@ -94,6 +100,7 @@ pub fn run(version: &str) {
         }
         let _ = editor.save_history(path);
     }
+    code
 }
 
 fn new_editor(
@@ -210,18 +217,19 @@ impl Session {
     /// unless it's `Nil` (a definition, or a call that ran only for its output). An entry joins
     /// the session only if it ran. Its definitions are replayed ahead of every later entry, so one
     /// that stopped would stop each of them too.
-    fn eval(&mut self, input: &str) {
+    fn eval(&mut self, input: &str) -> Flow {
         // A module's name on its own isn't a value, but at a prompt it's a fair way to ask what's
         // in it.
         let name = input.trim();
         if self.accepted.borrow().is_module(name) {
-            return self.list_module(name);
+            self.list_module(name);
+            return Flow::Continue;
         }
         let program = match entry::parse(input) {
             Entry::Accepted(program) => program,
             Entry::Incomplete(diagnostics) | Entry::Rejected(diagnostics) => {
                 diagnostic::print_diagnostics(&diagnostics, input, ORIGIN);
-                return;
+                return Flow::Continue;
             }
         };
         // The entry's own imports join the session's ahead of every definition, so `import` works
@@ -231,19 +239,19 @@ impl Session {
         let combined = build::parse(&combined_src);
         if diagnostic::has_errors(&combined.diagnostics) {
             self.report(&combined.diagnostics, &combined_src);
-            return;
+            return Flow::Continue;
         }
         let result = self.compile(&combined_src, combined);
         if !result.diagnostics().is_empty() {
             self.report(result.diagnostics(), &combined_src);
             if !result.success() {
-                return;
+                return Flow::Continue;
             }
         }
         let Some(runnable) = result.into_runnable() else {
             // A successful compile that isn't a check always produces a program, so getting here
             // means the stdlib seed failed and was already reported.
-            return;
+            return Flow::Continue;
         };
         let mut host =
             scarlet_vm::OsHost::of_this_process(Vec::new(), crate::output::ProgramOut::stdout());
@@ -255,17 +263,21 @@ impl Session {
             // entry.
             Ok(Some(shown)) if !parts.expressions.trim().is_empty() => println!("{shown}"),
             Ok(_) => {}
-            Err(stop) => {
-                if let Some(why) = crate::stop::message(&stop) {
+            Err(stopped) => {
+                if let scarlet_vm::Stop::Exit(code) = stopped.stop {
+                    return Flow::Quit(code);
+                }
+                if let Some(why) = crate::stop::message(&stopped) {
                     eprintln!("{why}");
                 }
-                return;
+                return Flow::Continue;
             }
         }
 
         self.accepted
             .borrow_mut()
             .accept(AcceptedEntry::new(input, &program));
+        Flow::Continue
     }
 
     /// Lists what the imported module `alias` offers: its first few public names, and how to see
@@ -364,10 +376,13 @@ impl Session {
     }
 
     /// Evaluates a file as one entry, so its definitions join the session.
-    fn load(&mut self, path: &Path) {
+    fn load(&mut self, path: &Path) -> Flow {
         match std::fs::read_to_string(path) {
             Ok(source) => self.eval(source.trim_end()),
-            Err(e) => eprintln!("cannot read {}: {e}", path.display()),
+            Err(e) => {
+                eprintln!("cannot read {}: {e}", path.display());
+                Flow::Continue
+            }
         }
     }
 

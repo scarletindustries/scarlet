@@ -672,6 +672,11 @@ impl<'c> Rest<'c, '_> {
                 }
                 None => self.err_nil(),
             },
+            // A process's exit code is a byte.
+            Intrinsic::OsExit => Err(Stop::Exit(match self.int_of(v)? {
+                Int::Small(n) => u8::try_from(n).unwrap_or(u8::MAX),
+                Int::Big(_) => u8::MAX,
+            })),
             Intrinsic::MapNew => Ok(Value::cell(map::empty(&mut self.heap).map_err(fault)?)),
             Intrinsic::MapHas => {
                 let m = self.map(v)?;

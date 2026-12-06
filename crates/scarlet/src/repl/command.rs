@@ -94,7 +94,8 @@ pub enum Command<'a> {
 pub enum Flow {
     Continue,
     Clear,
-    Quit,
+    /// The session ends, with this exit code.
+    Quit(u8),
 }
 
 /// The command `line` names, or `None` if the line is Scarlet source.
@@ -123,7 +124,7 @@ pub fn parse(line: &str) -> Option<Command<'_>> {
 pub fn execute(cmd: Command<'_>, session: &mut Session) -> Flow {
     match cmd {
         Command::Help => print_help(session.palette()),
-        Command::Quit => return Flow::Quit,
+        Command::Quit => return Flow::Quit(0),
         Command::Clear => return Flow::Clear,
         // Say something, because silence would look the same as the command not running.
         Command::Reset => {
@@ -142,7 +143,7 @@ pub fn execute(cmd: Command<'_>, session: &mut Session) -> Flow {
         }
         Command::Load(path) => {
             if let Some(path) = require_arg("load", path) {
-                session.load(path.as_ref());
+                return session.load(path.as_ref());
             }
         }
         Command::Save(path) => {

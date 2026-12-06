@@ -1063,6 +1063,8 @@ fn all_are_listed(cases: &[Case]) {
     let built = built.map(|(name, _)| name);
     // Those that are probes by the time there is Core IR.
     let built = built.filter(|name| !["MapGet", "ArraySet", "ArrayPut"].contains(name));
+    // Nothing is behind it that could read a count.
+    let built = built.filter(|name| *name != "OsExit");
     let probes = [
         "ArrayGet",
         "ArraySlice",

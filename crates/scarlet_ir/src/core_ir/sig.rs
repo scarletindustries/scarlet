@@ -206,6 +206,7 @@ impl Intrinsic {
             | Intrinsic::OsArgv
             | Intrinsic::OsEnv
             | Intrinsic::OsTerminalSize
+            | Intrinsic::OsExit
             | Intrinsic::MapHas
             | Intrinsic::MapKeys
             | Intrinsic::MapValues

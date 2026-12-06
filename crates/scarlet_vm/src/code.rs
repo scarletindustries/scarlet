@@ -572,6 +572,7 @@ fn built(i: Intrinsic, argc: usize) -> bool {
         | Intrinsic::OsTerminalSize => 0,
         Intrinsic::CryptoRandomBytes
         | Intrinsic::ProcessSleep
+        | Intrinsic::OsExit
         | Intrinsic::IoReadFile
         | Intrinsic::CryptoSha1
         | Intrinsic::CryptoSha256
