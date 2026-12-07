@@ -73,11 +73,11 @@ mod verify;
 pub(crate) use forms::{Built, CtorOf};
 pub(crate) use ins::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, Back, BitsOp, BlockId, CallArg,
-    CallArgs, CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList,
-    Hands, Hit, HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList,
-    Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Parts, Pc,
-    PlaceList, Reg, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, TakenList,
-    Takens, Uncounted, Uncounted4, WhyId,
+    CallArgs, CallList, CaptureAt, Dead, DeadList, Dst, DstList, Elements, EntryPc, FieldAt,
+    Fields, Gone, GoneList, Hands, Hit, HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Leaves,
+    Length, Lists, LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op,
+    Over, Parts, Pc, PlaceList, Reg, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken,
+    TakenList, Takens, Uncounted, Uncounted4, WhyId,
 };
 pub(crate) use regset::RegSet;
 pub(crate) use verify::{Checked, Unchecked};

@@ -412,6 +412,12 @@ The rest of what moved is arms that nothing was done to and that came out of the
 
 **It did not pay if** the arm's path is not at least 2 shorter in the disassembly.
 
+**What happened.** It is built, and the geomean is 0.994 of what it was, where 0.995 was expected. On its straight way a `Field` is 22 machine instructions where it was 25, a `FieldLent` 19 where it was 22 and a `GetCapture` 21 where it was 25. The 34 above is from before steps 1 to 16.
+
+One bounds check in the place of two is only part of that. The header's scan is now its top byte, so asking whether a field is there is one compare of the whole header. And the instruction says which word of the cell the field is in, so nothing is added up. The class is in the middle of the header for that, and a test of it costs one more. `ArrayGet` is 33 where it was 32 and `ByteAt` 47 where it was 46. Spectral_norm reads a long array 20 million times and is 0.8% dearer, which is three for each read. Sieve reads a short array and is 0.1% dearer. Loops that do little but read an array are 1.7% dearer for a long one and 0.7% for a short one.
+
+We looked for a way round that and found none that is clean. A class at the top of the header is tested with a shift and a compare. In the middle, the Rust compiler makes it a mask, a constant and a compare. Two other numberings of the classes should cost no more than before, and neither was built. One halves how many constructors a program may have. The other gives short arrays the class that a freed cell has.
+
 ### Step 18. Take what is not work out of making cells and taking them apart
 
 **Build.** One commit each in `heap.rs` and `exec.rs`:

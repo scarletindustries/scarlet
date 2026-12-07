@@ -30,7 +30,7 @@ unmarked! {
     [R: Names] R => MaybeHit<R>, [R: Names] R => DstList, [R: Names] R => DeadList,
     [R: Names] R => LookList, [R: Names] R => HitList, [R: Names] R => PlaceList,
     [R: Names, const N: usize] R => Parts<R, N>, [R: Names, const N: usize] R => Takens<R, N>,
-    [R: Names] R => TakenList,
+    [R: Names] R => TakenList, [R: Names] R => FieldAt, [R: Names] R => CaptureAt,
     [R: Names] R => Table, [R: Names] R => IntTable,
     [] VReg => Label, [] VReg => Callee, [] VReg => OwnEntry, [] VReg => OwnRoom, [] VReg => OwnBack,
     [] VReg => RetGives, [] VReg => TailGives,
@@ -176,13 +176,13 @@ macro_rules! marks {
                         let dst = Dst(dst);
                         *self = Ins::Move { dst, src };
                     }
-                    Ins::Field { dst: Dst(dst), src, index } if over(dst, false) => {
+                    Ins::Field { dst: Dst(dst), src, at } if over(dst, false) => {
                         let dst = Over(dst);
-                        *self = Ins::FieldOver { dst, src, index };
+                        *self = Ins::FieldOver { dst, src, at };
                     }
-                    Ins::FieldOver { dst: Over(dst), src, index } if !over(dst, true) => {
+                    Ins::FieldOver { dst: Over(dst), src, at } if !over(dst, true) => {
                         let dst = Dst(dst);
-                        *self = Ins::Field { dst, src, index };
+                        *self = Ins::Field { dst, src, at };
                     }
                     _ => {}
                 }

@@ -29,10 +29,11 @@ use crate::binary;
 use crate::code::{self, Code, Entry, Ins, Reg};
 use crate::code::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, Back, BitsOp, BlockId, CallArg,
-    CallArgs, CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit,
-    HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks, Makes,
-    MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Over, Parts, Pc, PlaceList, Room, Sets,
-    Shared, Slot, Split, Src, Table, Taken, TakenList, Takens, Uncounted, Uncounted4, Why, WhyId,
+    CallArgs, CallList, CaptureAt, Dead, DeadList, Dst, DstList, EntryPc, FieldAt, Fields, Gone,
+    GoneList, Hit, HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks,
+    Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Over, Parts, Pc, PlaceList, Room,
+    Sets, Shared, Slot, Split, Src, Table, Taken, TakenList, Takens, Uncounted, Uncounted4, Why,
+    WhyId,
 };
 use crate::frame::{self, FIRST};
 use crate::frozen::{Lit, LitKind};
@@ -740,6 +741,18 @@ macro_rules! debugged {
 }
 
 debugged!(BitsOp, End, Intrinsic, Makes);
+
+impl Show for FieldAt {
+    fn show(self, line: &mut Line<'_>) {
+        self.index().show(line);
+    }
+}
+
+impl Show for CaptureAt {
+    fn show(self, line: &mut Line<'_>) {
+        self.index().show(line);
+    }
+}
 
 impl Show for Slot {
     fn show(self, line: &mut Line<'_>) {

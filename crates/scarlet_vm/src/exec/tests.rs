@@ -2,9 +2,9 @@ use super::*;
 use crate::OsHost;
 use crate::bigint;
 use crate::code::{
-    Args, CallArg, CallArgs, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeAnyHit,
-    MaybeHit, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Start, Table,
-    Takens, Uncounted, Uncounted4, Why, WhyId,
+    Args, CallArg, CallArgs, CaptureAt, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists,
+    MaybeAnyHit, MaybeHit, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide,
+    Start, Table, Takens, Uncounted, Uncounted4, Why, WhyId,
 };
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
@@ -1167,8 +1167,22 @@ fn a_lent_field_gets_no_reference() {
         // The last is out of the interpreter's reach, and the wide one is in a box.
         for (fields, index) in [(1, 0), (3, 1), (3, 2), (270, 4), (270, 269), (9000, 8999)] {
             let (held, lent) = (
-                stores(Ins::Field { dst, src, index }, 1),
-                stores(Ins::FieldLent { dst, src, index }, 1),
+                stores(
+                    Ins::Field {
+                        dst,
+                        src,
+                        at: FieldAt::new(index),
+                    },
+                    1,
+                ),
+                stores(
+                    Ins::FieldLent {
+                        dst,
+                        src,
+                        at: FieldAt::new(index),
+                    },
+                    1,
+                ),
             );
             let heap = &mut m.rest.heap;
             let part = heap.tuple(&[Value::NIL]).expect("room");
@@ -1199,12 +1213,12 @@ fn a_field_that_is_not_there_stops_the_run() {
         let field = Ins::Field {
             dst: Dst(r(1)),
             src: Src(r(0)),
-            index,
+            at: FieldAt::new(index),
         };
         let lent = Ins::FieldLent {
             dst: Dst(r(1)),
             src: Src(r(0)),
-            index,
+            at: FieldAt::new(index),
         };
         [stores(field, 1), stores(lent, 1)]
     };
@@ -1246,7 +1260,7 @@ fn a_capture_that_is_not_there_stops_the_run() {
     for index in [0, 3, 4, 5, 251, 252, 253, 298, 299, 300, 70_000, u32::MAX] {
         let read = Ins::GetCapture {
             dst: Dst(r(0)),
-            index,
+            at: CaptureAt::new(index),
         };
         let code = stores(read, 0);
         on_a_machine(|m| {
@@ -2527,7 +2541,11 @@ fn a_literal_is_taken_for_nothing_else() {
                 Stop::broken(Broken::RangeEnd(view)),
             ),
             (
-                Ins::Field { dst, src, index: 0 },
+                Ins::Field {
+                    dst,
+                    src,
+                    at: FieldAt::new(0),
+                },
                 Stop::broken(Broken::NoField { index: 0 }),
             ),
             (
@@ -4580,7 +4598,7 @@ fn a_read_of_a_capture_that_is_not_there_stops() {
         for call in calls_of_a_value() {
             let read = Ins::GetCapture {
                 dst: Dst(r(3)),
-                index,
+                at: CaptureAt::new(index),
             };
             let code = runs_twice(reads, &[call, back(reads, 2)], &[read, back(reads, 3)]);
             on_a_new_machine(code, make, |m, _, got| {

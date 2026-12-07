@@ -17,13 +17,16 @@
 //! | bits     | what it is                                                  |
 //! |----------|-------------------------------------------------------------|
 //! | 0 to 31  | the cell's count                                            |
-//! | 32 to 39 | its scan: how many of the words after the header are values |
-//! | 40 to 47 | its size in words, the header's among them, or 0 for a cell |
+//! | 32 to 47 | its class: one of the kinds ([`Kind`]), or one of the       |
+//! |          | program's constructors ([`Ctors`])                          |
+//! | 48 to 55 | its size in words, the header's among them, or 0 for a cell |
 //! |          | whose words are in a box. Some of a string's, a big Int's   |
 //! |          | or a binary's may be spare ([`rounded`]), and some of a     |
 //! |          | string's or a binary's in a box ([`grown`])                 |
-//! | 48 to 63 | its class: one of the kinds ([`Kind`]), or one of the       |
-//! |          | program's constructors ([`Ctors`])                          |
+//! | 56 to 63 | its scan: how many of the words after the header are values |
+//!
+//! The scan is on top so that the read of a field can compare the whole header
+//! with the least one that has the field ([`CellWord`]).
 //!
 //! Where the scan is above 0, that many of the cell's words are values and the
 //! rest are not. Where it is 0 the kind says which are ([`held`]): the cell
@@ -283,6 +286,33 @@ impl Scan {
     }
 }
 
+/// The word of a cell in the arena that one of its values is in. The header is word 0, so it
+/// is never that. The last one there is, which no such cell has, stands for every one that is
+/// further on too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CellWord(u8);
+
+const _: () = assert!(ARENA_CELL_WORDS <= u8::MAX as usize);
+
+impl CellWord {
+    /// The word of value `i`, as [`Heap::field`] numbers them.
+    #[inline(always)]
+    pub(crate) fn of_value(i: usize) -> CellWord {
+        CellWord(u8::try_from(i.saturating_add(1)).unwrap_or(u8::MAX))
+    }
+
+    /// The word of capture `i` of a closure.
+    pub(crate) fn of_capture(i: u32) -> CellWord {
+        CellWord::of_value(capture_at(i))
+    }
+
+    /// The lowest header whose scan says that the word is a value.
+    #[inline(always)]
+    fn least_header(self) -> u64 {
+        u64::from(self.0) << SCAN_SHIFT
+    }
+}
+
 /// What a new cell's header says, but for its length.
 #[derive(Clone, Copy)]
 struct Make {
@@ -318,7 +348,7 @@ impl Make {
     #[inline(always)]
     fn header(self, n: usize) -> u64 {
         let size = n.saturating_add(1) as u64;
-        self.stub() | (self.scan.of(n) as u64) << 32 | size << 40
+        self.stub() | (self.scan.of(n) as u64) << SCAN_SHIFT | size << SIZE_SHIFT
     }
 
     /// The header of a new cell whose words are in a box.
@@ -1778,20 +1808,19 @@ impl Heap {
     /// a slice is of, or a closure's function and then its captures. Reading it
     /// adds no reference.
     pub(crate) fn field(&self, cell: Cell, i: usize) -> Option<Value> {
-        self.near_field(cell, i)
+        self.near_field(cell, CellWord::of_value(i))
             .or_else(|| self.boxed_field(cell, i))
     }
 
-    /// [`Self::field`] of a cell in the arena. It is `None` for a long cell.
+    /// [`Self::field`] of a cell in the arena, by the word it is in. It is `None` for a
+    /// long cell.
     #[inline(always)]
-    pub(crate) fn near_field(&self, cell: Cell, i: usize) -> Option<Value> {
+    pub(crate) fn near_field(&self, cell: Cell, word: CellWord) -> Option<Value> {
         let at = cell.index().at();
-        if i >= scan(*self.arena.get(at)?) {
-            return None;
-        }
-        // A scan is less than a cell's size, so the index is exact.
-        let field = self.arena.get(at.wrapping_add(1).wrapping_add(i))?;
-        Some(Value::from_bits(*field))
+        // The header is in front of the field, so the one that is there says the other is.
+        let field = self.arena.get(at.wrapping_add(usize::from(word.0)))?;
+        let h = self.arena.get(at)?;
+        (*h >= word.least_header()).then(|| Value::from_bits(*field))
     }
 
     /// [`Self::field`] of a long cell, which has one only when all of its words
@@ -1863,12 +1892,6 @@ impl Heap {
     /// no reference.
     pub(crate) fn capture(&self, cell: Cell, i: u32) -> Option<Value> {
         self.field(cell, capture_at(i))
-    }
-
-    /// [`Self::capture`] of a cell in the arena. It is `None` for a long cell.
-    #[inline(always)]
-    pub(crate) fn near_capture(&self, cell: Cell, i: u32) -> Option<Value> {
-        self.near_field(cell, capture_at(i))
     }
 
     /// Every capture of a closure cell, in order. Reading one adds no
@@ -2171,16 +2194,18 @@ fn count(h: u64) -> i32 {
     low_u32(h).cast_signed()
 }
 
-/// How far up a header its class is.
-const CLASS_SHIFT: u32 = 48;
+/// How far up a header its class, its size and its scan are.
+const CLASS_SHIFT: u32 = 32;
+const SIZE_SHIFT: u32 = 48;
+const SCAN_SHIFT: u32 = 56;
 
 fn scan(h: u64) -> usize {
-    usize::from(low_byte(h >> 32))
+    usize::from(low_byte(h >> SCAN_SHIFT))
 }
 
 /// A cell's words in the arena, or 0 for a long cell and a freed one.
 fn size(h: u64) -> usize {
-    usize::from(low_byte(h >> 40))
+    usize::from(low_byte(h >> SIZE_SHIFT))
 }
 
 fn class(h: u64) -> Class {
@@ -2191,7 +2216,7 @@ fn class(h: u64) -> Class {
 const CLASS_AND_COUNT: u64 = with_class(COUNT, Class(0xFFFF));
 
 /// The bits of a header that say how many words its cell has in the arena.
-const SIZE: u64 = 0xFF << 40;
+const SIZE: u64 = 0xFF << SIZE_SHIFT;
 
 /// The header `h`, of a cell of `class` instead.
 const fn with_class(h: u64, class: Class) -> u64 {

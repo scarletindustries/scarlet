@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use super::super::alloc::allocate;
 use super::super::ins::{
-    Back, BlockId, Dead, DeadList, Dst, DstList, Fields, Gone, GoneList, IntTable, Leaves, Lists,
-    MaybeAnyHit, MaybeDst, On, Over, Parts, PlaceList, Room, Src, Taken, TakenList, Takens,
+    Back, BlockId, CaptureAt, Dead, DeadList, Dst, DstList, FieldAt, Fields, Gone, GoneList,
+    IntTable, Leaves, Lists, MaybeAnyHit, MaybeDst, On, Over, Parts, PlaceList, Room, Src, Taken,
+    TakenList, Takens,
 };
 use super::super::layout::lay_out;
 use super::super::live::settle;
@@ -954,32 +955,32 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
         Ins::Drop { reg } => {
             out.extend(others(reg.0).map(|reg| Ins::Drop { reg: Dead(reg) }));
         }
-        Ins::Field { dst, src, index } => {
-            out.push(Ins::FieldLent { dst, src, index });
+        Ins::Field { dst, src, at } => {
+            out.push(Ins::FieldLent { dst, src, at });
             out.extend(others(src.0).map(|reg| Ins::Field {
                 dst,
                 src: Src(reg),
-                index,
+                at,
             }));
             out.extend(others(dst.0).map(|reg| Ins::Field {
                 dst: Dst(reg),
                 src,
-                index,
+                at,
             }));
         }
-        Ins::FieldLent { dst, src, index } => {
+        Ins::FieldLent { dst, src, at } => {
             let src_of = |reg| Ins::FieldLent {
                 dst,
                 src: Src(reg),
-                index,
+                at,
             };
             out.extend(others(src.0).map(src_of));
             out.extend(others(dst.0).map(|reg| Ins::FieldLent {
                 dst: Dst(reg),
                 src,
-                index,
+                at,
             }));
-            out.push(Ins::Field { dst, src, index });
+            out.push(Ins::Field { dst, src, at });
         }
         Ins::Call1Share { back, to, a } => {
             let of = |a| Ins::Call1Share { back, to, a };
@@ -1286,7 +1287,7 @@ fn each_rule_refuses_what_breaks_it() {
     assert_eq!(wrong(&past), Err((1, Wrong::NoPlace(r(6)))));
     let captures = Ins::GetCapture {
         dst: Dst(r(4)),
-        index: 0,
+        at: CaptureAt::new(0),
     };
     let reads = [captures, give_back(4, &[2, 3])];
     assert_eq!(wrong(&reads), Err((0, Wrong::Closure)));
@@ -1347,7 +1348,7 @@ fn each_rule_refuses_what_breaks_it() {
     let field = Ins::Field {
         dst: Dst(r(4)),
         src: Src(r(3)),
-        index: 0,
+        at: FieldAt::new(0),
     };
     assert_eq!(wrong(&[field, jump(0)]), Err((1, Wrong::Left(r(4)))));
     assert_eq!(wrong(&[drop(2), jump(0)]), Err((1, Wrong::Read(r(2)))));
@@ -1372,12 +1373,12 @@ fn field(to: u8, over: bool) -> Ins<Reg> {
         true => Ins::FieldOver {
             dst: Over(Reg(to)),
             src,
-            index,
+            at: FieldAt::new(index),
         },
         false => Ins::Field {
             dst: Dst(Reg(to)),
             src,
-            index,
+            at: FieldAt::new(index),
         },
     }
 }
@@ -1902,7 +1903,7 @@ fn part(dst: u8, src: u8) -> Ins<Reg> {
     Ins::FieldLent {
         dst: Dst(Reg(dst)),
         src: Src(Reg(src)),
-        index: 0,
+        at: FieldAt::new(0),
     }
 }
 
@@ -2008,7 +2009,7 @@ fn only_a_part_of_what_is_lent_is_lent() {
     let field = Ins::Field {
         dst: Dst(r(4)),
         src: Src(r(2)),
-        index: 0,
+        at: FieldAt::new(0),
     };
     assert_eq!(wrong_lent(&[field, give_back(4, &[3])]), Ok(()));
     let left = wrong_lent(&[field, give_back(3, &[])]);

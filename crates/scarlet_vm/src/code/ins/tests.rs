@@ -318,7 +318,14 @@ fn an_instruction_says_when_it_makes_no_cell() {
         ),
         (Ins::StackDepth { dst }, Makes::Int),
         (Ins::Neg { dst: dst.into(), a }, Makes::Any),
-        (Ins::Field { dst, src, index: 0 }, Makes::Any),
+        (
+            Ins::Field {
+                dst,
+                src,
+                at: FieldAt::new(0),
+            },
+            Makes::Any,
+        ),
         (
             Ins::Concat {
                 dst: dst.into(),
@@ -326,7 +333,13 @@ fn an_instruction_says_when_it_makes_no_cell() {
             },
             Makes::Any,
         ),
-        (Ins::GetCapture { dst, index: 0 }, Makes::Any),
+        (
+            Ins::GetCapture {
+                dst,
+                at: CaptureAt::new(0),
+            },
+            Makes::Any,
+        ),
         (
             Ins::Num {
                 dst: dst.into(),
@@ -1317,7 +1330,11 @@ fn what_is_written_over_is_said_by_the_kinds_that_can() {
             dst,
             src: Arg::moved(VReg(1)),
         },
-        Ins::Field { dst, src, index: 1 },
+        Ins::Field {
+            dst,
+            src,
+            at: FieldAt::new(1),
+        },
         Ins::Bits {
             dst: any,
             op: BitsOp::Concat,

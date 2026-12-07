@@ -35,11 +35,11 @@ mod fields;
 
 pub(crate) use fields::{
     AnyDst, AnyHit, Arg, ArgList, Args, Assign, AssignList, Back, BitsOp, BlockId, CallArg,
-    CallArgs, CallList, Dead, DeadList, Dst, DstList, Elements, EntryPc, Fields, Gone, GoneList,
-    Hands, Hit, HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList,
-    Looks, MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Parts, Pc, Place,
-    PlaceList, Places, Reg, Role, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken,
-    TakenList, Takens, Uncounted, Uncounted4, Unplaced, VReg, WhyId,
+    CallArgs, CallList, CaptureAt, Dead, DeadList, Dst, DstList, Elements, EntryPc, FieldAt,
+    Fields, Gone, GoneList, Hands, Hit, HitList, Hits, How, IntSrc, IntTable, Joins, Leaves,
+    Length, Lists, LookList, Looks, MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On,
+    Over, Part, Parts, Pc, Place, PlaceList, Places, Reg, Role, Room, Sets, Shared, Slot, Split,
+    SplitWide, Src, Table, Taken, TakenList, Takens, Uncounted, Uncounted4, Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, OwnBack, OwnEntry, OwnRoom, RetGives, TailGives};
 
@@ -339,8 +339,8 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// captures needs no cell, so it is an [`Ins::Const`] instead.
     Closure { dst: Dst<R>, func: FuncIdx, captures: Args<R, 8> },
     ClosureWide { dst: Dst<R>, func: FuncIdx, captures: ArgList },
-    /// Capture `index` of the closure running now.
-    GetCapture { dst: Dst<R>, index: u32 },
+    /// Capture `at` of the closure running now.
+    GetCapture { dst: Dst<R>, at: CaptureAt },
     /// The closure running now, as a value.
     GetSelf { dst: Dst<R> },
     /// The value in `src`, for the caller.
@@ -467,11 +467,11 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// `src` it may change the array in place. With no `dst` it gives up what it takes, the element
     /// at `first` before the others.
     ArraySwap { dst: MaybeHit<R>, src: Arg<R>, first: IntSrc<R>, second: IntSrc<R>, miss: R::To },
-    /// Field `index` of the constructor in `src`, or element `index` of the
-    /// tuple there.
-    Field { dst: Dst<R>, src: Src<R>, index: u16 },
+    /// Field `at` of the constructor in `src`, or element `at` of the tuple
+    /// there.
+    Field { dst: Dst<R>, src: Src<R>, at: FieldAt },
     /// The same over what ends there, which is most often `src`.
-    FieldOver { dst: Over<R>, src: Src<R>, index: u16 },
+    FieldOver { dst: Over<R>, src: Src<R>, at: FieldAt },
     // Where an instruction is in this list says where the compiler puts its handler, and that says
     // which of the handlers ends in one jump more. Beside the other calls these three cost `Call3`,
     // `FieldLent` and `JumpUnlessInt` one.
@@ -483,7 +483,7 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     TailCallValueFew { callee: Arg<R>, args: Args<R, 2>, gone: R::GoneList } => ends,
     /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
     /// reference.
-    FieldLent { dst: Dst<R>, src: Src<R>, index: u16 },
+    FieldLent { dst: Dst<R>, src: Src<R>, at: FieldAt },
     /// Put the value in `src` in slot `to` of the frame. Only a function that holds more than a window does has these ([`super::spill`]).
     Spill { own: R::Own, to: Slot, src: Taken<R> },
     /// `dst` gets the value in slot `from`.
@@ -560,11 +560,11 @@ impl Ins<VReg> {
             *self = Ins::MoveOver { dst, src };
             return true;
         }
-        if let Ins::Field { dst, src, index } = *self
+        if let Ins::Field { dst, src, at } = *self
             && dst.0 == v
         {
             let dst = Over(v);
-            *self = Ins::FieldOver { dst, src, index };
+            *self = Ins::FieldOver { dst, src, at };
             return true;
         }
         self.write_over(v)

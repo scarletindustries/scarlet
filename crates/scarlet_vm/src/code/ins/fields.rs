@@ -11,7 +11,7 @@ use crate::array::End;
 use crate::code::RegSet;
 use crate::frame::FIRST;
 use crate::frozen::Lit;
-use crate::heap::{Ctor, Layout};
+use crate::heap::{CellWord, Ctor, Layout};
 use crate::ops::NumOp;
 use crate::value::{Amount, Float, IntCase, IntWord, SmallInt, Tag, Value};
 use crate::word::{low_byte, low_u16};
@@ -1904,6 +1904,53 @@ pub(crate) enum BitsOp {
     ReadInt,
 }
 
+/// Which field of a constructor, or element of a tuple, is read: its number, and the word that it
+/// is in, for the quick way to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FieldAt {
+    word: CellWord,
+    index: u16,
+}
+
+impl FieldAt {
+    pub(crate) fn new(index: u16) -> FieldAt {
+        let word = CellWord::of_value(index.into());
+        FieldAt { word, index }
+    }
+
+    #[inline(always)]
+    pub(crate) fn word(&self) -> CellWord {
+        self.word
+    }
+
+    pub(crate) fn index(self) -> u16 {
+        self.index
+    }
+}
+
+/// The same of a closure's captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureAt {
+    word: CellWord,
+    index: u32,
+}
+
+impl CaptureAt {
+    pub(crate) fn new(index: u32) -> CaptureAt {
+        let word = CellWord::of_capture(index);
+        CaptureAt { word, index }
+    }
+
+    #[inline(always)]
+    pub(crate) fn word(&self) -> CellWord {
+        self.word
+    }
+
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
+}
+
 /// The fields that name no register and no place in the code.
 macro_rules! plain {
     ($($ty:ty),* $(,)?) => {$(
@@ -1921,5 +1968,5 @@ macro_rules! plain {
 plain! {
     Newline, u16, u32, i64, f64, Value, SmallInt, IntWord, IntCase, Amount, Float, Tag, Ctor, Layout, Lit, WhyId,
     BlockId, BitsOp, End, Length, Near, Makes, NumOp, Intrinsic, FuncIdx, ConstId, GlobalSlot,
-    Slot, Leaves,
+    Slot, Leaves, FieldAt, CaptureAt,
 }

@@ -35,11 +35,11 @@ use scarlet_ir::tivec::Idx;
 
 use super::forms::Form;
 use super::ins::{
-    AnyDst, Arg, ArgList, Args, Assign, AssignList, BitsOp, CallArg, CallArgs, CallList, Dead, Dst,
-    DstList, Fields, Hit, HitList, Hits, Ins, IntSrc, IntTable, Joins, Label, Length, Lists,
-    LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnBack, OwnEntry,
-    OwnRoom, Parts, PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table,
-    TailGives, Taken, TakenList, Takens, Uncounted4, VReg,
+    AnyDst, Arg, ArgList, Args, Assign, AssignList, BitsOp, CallArg, CallArgs, CallList, CaptureAt,
+    Dead, Dst, DstList, FieldAt, Fields, Hit, HitList, Hits, Ins, IntSrc, IntTable, Joins, Label,
+    Length, Lists, LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On,
+    OwnBack, OwnEntry, OwnRoom, Parts, PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide,
+    Src, Table, TailGives, Taken, TakenList, Takens, Uncounted4, VReg,
 };
 use super::{
     Arms, Atom, Callee, Cases, CoreExpr, CoreFn, ReadsClosure, Source, Tables, Unfit, Why, add,
@@ -1359,7 +1359,8 @@ impl<'c, 'p> Translator<'c, 'p> {
                 }
             };
             let src = Src(cell);
-            self.push(Ins::Field { dst, src, index });
+            let at = FieldAt::new(index);
+            self.push(Ins::Field { dst, src, at });
         }
         for of in std::iter::once(cell).chain(unread) {
             let reg = Dead(of);
@@ -1700,7 +1701,10 @@ impl<'c, 'p> Translator<'c, 'p> {
             Atom::Bool(b) => constant(Value::bool(*b)),
             Atom::Load(Load::Global(slot)) => Ins::GetGlobal { dst, slot: *slot },
             Atom::Load(Load::Capture(i)) => match (self.this, u32::try_from(i.0)) {
-                (Some(_), Ok(index)) => Ins::GetCapture { dst, index },
+                (Some(_), Ok(index)) => {
+                    let at = CaptureAt::new(index);
+                    Ins::GetCapture { dst, at }
+                }
                 (Some(_), Err(_)) => self.broken(Broken::NegativeCapture)?,
                 (None, _) => self.broken(Broken::ToplevelCapture)?,
             },
@@ -2108,14 +2112,15 @@ impl<'c, 'p> Translator<'c, 'p> {
             }),
             PrimOp::TupleField(index) | PrimOp::Field(index) => {
                 let src = one()?;
+                let at = FieldAt::new(index);
                 let lent = args.iter().any(|x| x.pass == Pass::Part);
                 if !lent {
-                    return Ok(Ins::Field { dst, src, index });
+                    return Ok(Ins::Field { dst, src, at });
                 }
                 if let Some(kind) = self.kinds.get_mut(dst.0.0 as usize) {
                     *kind = kind.map(lent_to);
                 }
-                Ok(Ins::FieldLent { dst, src, index })
+                Ok(Ins::FieldLent { dst, src, at })
             }
         }
     }

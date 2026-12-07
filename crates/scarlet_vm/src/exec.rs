@@ -26,9 +26,9 @@ use crate::binary;
 use crate::code::CallArg;
 use crate::code::{
     AnyDst, AnyHit, Arg, Args, AssignList, Back, BitsOp, CallArgs, CallList, Checked, Code,
-    CountedCode, Dead, Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins,
-    Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split, SplitWide,
-    Src, Taken,
+    CountedCode, Dead, Dst, Elements, Entry, FieldAt, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc,
+    Joins, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split,
+    SplitWide, Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
@@ -1307,13 +1307,13 @@ fn steps_in<'c>(
                     captures.args(rest.lists()),
                 )
             ),
-            Ins::GetCapture { ref dst, index } => {
+            Ins::GetCapture { ref dst, ref at } => {
                 let closure = win.closure().as_cell();
-                match closure.and_then(|c| rest.heap.near_capture(c, index)) {
+                match closure.and_then(|c| rest.heap.near_field(c, at.word())) {
                     Some(v) if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) => {
                         win.put(*dst, v);
                     }
-                    Some(_) | None => far_capture(win.lend(), rest, dst, index, pc)?,
+                    Some(_) | None => far_capture(win.lend(), rest, i, pc)?,
                 }
             }
             Ins::GetSelf { ref dst } => {
@@ -1368,44 +1368,38 @@ fn steps_in<'c>(
             Ins::Field {
                 ref dst,
                 src,
-                index,
+                ref at,
             } => {
                 let cell = win.look(src).as_cell();
-                match cell.and_then(|c| rest.heap.near_field(c, usize::from(index))) {
+                match cell.and_then(|c| rest.heap.near_field(c, at.word())) {
                     Some(v) if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) => {
                         win.put(*dst, v);
                     }
-                    Some(_) | None => {
-                        let v = far_field(rest, win.look(src), index)?;
-                        win.put(*dst, v);
-                    }
+                    Some(_) | None => far_field(win.lend(), rest, i)?,
                 }
             }
             Ins::FieldOver {
                 ref dst,
                 src,
-                index,
+                ref at,
             } => {
                 let cell = win.look(src).as_cell();
-                match cell.and_then(|c| rest.heap.near_field(c, usize::from(index))) {
+                match cell.and_then(|c| rest.heap.near_field(c, at.word())) {
                     Some(v) if v.as_cell().is_none_or(|c| rest.heap.count_up(c)) => {
                         win.put_over(&mut rest.heap, dst.0, v)?;
                     }
-                    Some(_) | None => {
-                        let v = far_field(rest, win.look(src), index)?;
-                        win.put_over(&mut rest.heap, dst.0, v)?;
-                    }
+                    Some(_) | None => far_field(win.lend(), rest, i)?,
                 }
             }
             Ins::FieldLent {
                 ref dst,
                 src,
-                index,
+                ref at,
             } => {
                 let cell = win.look(src).as_cell();
-                match cell.and_then(|c| rest.heap.near_field(c, usize::from(index))) {
+                match cell.and_then(|c| rest.heap.near_field(c, at.word())) {
                     Some(v) => win.put(*dst, v),
-                    None => far_part(win.lend(), rest, dst, src, index)?,
+                    None => far_field(win.lend(), rest, i)?,
                 }
             }
             Ins::Tuple2 {
@@ -4433,48 +4427,55 @@ fn no_case() -> BadProgram {
     Broken::NoArm.into()
 }
 
-/// Field `index` of `of`, for a cell too long for the
-/// arena and for a field that is a cell and is not counted. Any other that comes
-/// here has no such field.
+/// What `read` does, which reads a field, for a cell too long for the arena and for a field
+/// that is a cell and is not counted. Any other that comes here has no such field.
+// The loop would have to load what is in the instruction in front of every read, to hand it over.
 #[inline(never)]
-fn far_field(rest: &mut Rest<'_, '_>, of: Value, index: u16) -> Result<Value, BadProgram> {
-    let v = far_field_lent(rest, of, index)?;
-    Ok(rest.share(v)?)
-}
-
-/// The rest of [`Ins::FieldLent`].
-#[cold]
-#[inline(never)]
-fn far_part(
+fn far_field(
     mut win: Window<'_>,
-    rest: &Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    src: Src<Reg>,
-    index: u16,
+    rest: &mut Rest<'_, '_>,
+    read: &Ins<Reg>,
 ) -> Result<(), BadProgram> {
-    let v = far_field_lent(rest, win.look(src), index)?;
-    win.put(*dst, v);
-    Ok(())
+    if let Ins::FieldLent { ref dst, src, at } = *read {
+        let v = field_of(&rest.heap, win.look(src), at)?;
+        win.put(*dst, v);
+        return Ok(());
+    }
+    if let Ins::Field { ref dst, src, at } = *read {
+        let v = field_of(&rest.heap, win.look(src), at)?;
+        let v = rest.share(v)?;
+        win.put(*dst, v);
+        return Ok(());
+    }
+    let Ins::FieldOver { ref dst, src, at } = *read else {
+        return Err(Broken::NoPlace.into());
+    };
+    let v = field_of(&rest.heap, win.look(src), at)?;
+    let v = rest.share(v)?;
+    Ok(win.put_over(&mut rest.heap, dst.0, v)?)
 }
 
-/// [`far_field`], which gets no reference.
-#[inline(always)]
-fn far_field_lent(rest: &Rest<'_, '_>, of: Value, index: u16) -> Result<Value, BadProgram> {
+/// Field `at` of `of`, which gets no reference.
+fn field_of(heap: &Heap, of: Value, at: FieldAt) -> Result<Value, BadProgram> {
     let field = of.as_cell();
-    let field = field.and_then(|c| rest.heap.field(c, usize::from(index)));
+    let field = field.and_then(|c| heap.field(c, usize::from(at.index())));
+    let index = at.index();
     field.ok_or_else(|| BadProgram::from(Broken::NoField { index }))
 }
 
-/// [`far_field`], of a capture of the closure the frame runs as, for the
+/// [`far_field`], of a capture of the closure the frame runs as, for `read`, the
 /// instruction before `pc`.
 #[inline(never)]
 fn far_capture(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    index: u32,
+    read: &Ins<Reg>,
     pc: usize,
 ) -> Result<(), BadProgram> {
+    let Ins::GetCapture { ref dst, at } = *read else {
+        return Err(Broken::NoPlace.into());
+    };
+    let index = at.index();
     let cell = win.closure().as_cell();
     let capture = cell.and_then(|c| rest.heap.capture(c, index));
     let v = capture.ok_or_else(|| no_capture(rest.code, pc, index))?;

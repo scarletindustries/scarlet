@@ -1,4 +1,4 @@
-use super::super::ins::{Arg, ArgList, MaybeDst, Taken};
+use super::super::ins::{Arg, ArgList, FieldAt, MaybeDst, Taken};
 use super::super::tests::{draft, of};
 use super::super::translate::Draft;
 use super::super::{DstList, tests::a_ctor};
@@ -349,7 +349,7 @@ fn a_drop_with_little_between_it_and_a_return_is_the_returns() {
     let field = |dst: u32, src: u32| Ins::Field {
         dst: Dst(VReg(dst)),
         src: Src(VReg(src)),
-        index: 0,
+        at: FieldAt::new(0),
     };
     let lt = |dst: u32, a: u32, b: u32| Ins::IntLt {
         dst: Dst(VReg(dst)),
@@ -422,7 +422,7 @@ fn a_drop_of_what_may_hold_the_cell_stays_in_front_of_taking_it_apart() {
     let field = |dst: u32, src: u32| Ins::Field {
         dst: Dst(VReg(dst)),
         src: Src(VReg(src)),
-        index: 0,
+        at: FieldAt::new(0),
     };
     let opened = || of::open([Some(4), None], 3);
     let ins = vec![of::mv(3, 1), of::drop(0), opened(), of::ret(4)];

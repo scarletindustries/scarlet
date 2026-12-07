@@ -5,6 +5,7 @@ use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 use super::*;
 use crate::frozen::Freezing;
 use crate::heap::{Class, Ctor, Kind, Opened, STUB_WORDS};
+use crate::heap::{SCAN_SHIFT, SIZE, SIZE_SHIFT, with_class};
 
 fn tuple(heap: &mut Heap, values: &[Value]) -> Cell {
     heap.tuple(values).expect("room")
@@ -219,24 +220,24 @@ fn a_header_its_class_does_not_have_is_found() {
             fault
         };
         // A scan of one more, one less, and the most a header can say.
-        let one = 1 << 32;
+        let one = 1 << SCAN_SHIFT;
         assert_eq!(found(right + one), misshapen, "{right:x}");
-        assert_eq!(found(right | 0xFF << 32), misshapen, "{right:x}");
+        assert_eq!(found(right | 0xFF << SCAN_SHIFT), misshapen, "{right:x}");
         if scan(right) > 0 {
             assert_eq!(found(right - one), misshapen, "{right:x}");
         }
         // A class no cell has, a freed cell's and that of a constructor the program does
         // not have, and a short array's on a cell that is none.
-        for wrong in [0, 11, 17, u64::from(u16::MAX)] {
-            if wrong == right >> 48 {
+        for wrong in [0, 11, 17, u16::MAX].map(Class) {
+            if wrong == class(right) {
                 continue;
             }
-            let h = right & !(0xFFFF << 48) | wrong << 48;
+            let h = with_class(right, wrong);
             assert_eq!(found(h), misshapen, "{right:x}");
         }
         // A constructor's class on a cell with another number of words.
         for wrong in [15, 16] {
-            let h = right & !(0xFFFF << 48) | wrong << 48;
+            let h = with_class(right, Class(wrong));
             let fields = if wrong == 15 { 2 } else { 300 };
             if heap.data(*cell).len() != fields {
                 heap.arena[at.at()] = h;
@@ -264,7 +265,7 @@ fn a_size_the_cell_does_not_have_is_found() {
         let cell = tuple(&mut heap, &[Value::NIL; 3]);
         let other = tuple(&mut heap, &[Value::NIL; 3]);
         assert_eq!(audit(&heap, &[cell, other]), Ok(()));
-        heap.arena[1] = heap.arena[1] & !(0xFF << 40) | wrong << 40;
+        heap.arena[1] = heap.arena[1] & !SIZE | wrong << SIZE_SHIFT;
         let found = audit(&heap, &[cell, other]);
         assert_eq!(found, Err(want), "{wrong}");
     }
@@ -273,13 +274,13 @@ fn a_size_the_cell_does_not_have_is_found() {
     let cell = heap.owner(253, 9);
     assert_eq!(audit(&heap, &[cell]), Ok(()));
     heap.arena.push(9);
-    heap.arena[1] += 1 << 40;
+    heap.arena[1] += 1 << SIZE_SHIFT;
     assert_eq!(audit(&heap, &[cell]), Err(AuditFault::NoCell { at: 1 }));
     // A cell whose words are in the arena called a stub, and a stub whose box
     // has the words of a cell that fits in the arena.
     let mut heap = Heap::default();
     let cell = tuple(&mut heap, &[Value::NIL]);
-    heap.arena[1] &= !(0xFF << 40);
+    heap.arena[1] &= !SIZE;
     let boxed = audit(&heap, &[cell]);
     assert_eq!(boxed, Err(AuditFault::NoBox { cell: cell.index() }));
     let mut heap = Heap::default();
@@ -373,7 +374,8 @@ fn a_box_has_one_length_when_it_was_made_longer() {
 /// freed cell, and not a live one either.
 #[test]
 fn a_freed_cell_that_says_anything_is_found() {
-    for left in [2 << 40, 1 << 32, 7 << 48, 16 << 48] {
+    let class = |class| with_class(0, Class(class));
+    for left in [2 << SIZE_SHIFT, 1 << SCAN_SHIFT, class(7), class(16)] {
         let mut heap = Heap::default();
         let cell = tuple(&mut heap, &[Value::NIL]);
         heap.release(cell).expect("a live cell");
@@ -892,7 +894,11 @@ fn an_arena_that_is_not_made_of_cells_is_found() {
         (heap, cell)
     };
     // A header no cell has: no count, or more words than an arena cell.
-    for h in [2 << 40, 7 << 48, 1 | 255 << 40] {
+    for h in [
+        2 << SIZE_SHIFT,
+        with_class(0, Class(7)),
+        1 | 255 << SIZE_SHIFT,
+    ] {
         let (mut heap, cell) = two();
         heap.arena[3] = h;
         assert_eq!(at(&heap, cell), Some(3));

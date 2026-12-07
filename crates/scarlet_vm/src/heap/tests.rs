@@ -270,7 +270,7 @@ fn the_line_to_a_box_is_drawn_before_rounding() {
         assert_eq!(heap.boxed > 0, boxed, "{len}");
         let words = if boxed { 1 + len.div_ceil(8) } else { 253 };
         assert_eq!(heap.data(cell).len(), words, "{len}");
-        assert_eq!(heap.header(cell.index()) >> 40 & 0xFF == 0, boxed, "{len}");
+        assert_eq!(size(heap.header(cell.index())) == 0, boxed, "{len}");
         assert!(heap.string_is(cell, &text), "{len}");
         heap.audit([Value::cell(cell)].into_iter())
             .expect("a whole heap");
@@ -659,12 +659,42 @@ fn a_long_constructor_is_a_constructor() {
     assert_eq!(heap.values(cell).count(), 300);
     for (i, f) in fields.iter().enumerate() {
         assert_eq!(heap.field(cell, i).map(Value::view), Some(f.view()));
-        assert!(heap.near_field(cell, i).is_none());
+        assert!(heap.near_field(cell, CellWord::of_value(i)).is_none());
     }
     assert!(heap.field(cell, 300).is_none());
     assert_eq!(heap.audit([Value::cell(cell)].into_iter()), Ok(()));
     heap.release(cell).expect("a live cell");
     assert_eq!((heap.live(), heap.boxed), (0, 0));
+}
+
+/// The quick way to a field finds each of those that a cell in the arena has and no other, however
+/// wide the cell is, and nothing in a freed one.
+#[test]
+fn a_field_is_found_by_its_word() {
+    let mut heap = Heap::default();
+    for n in [1, 2, 7, 127, 128, 252, 253] {
+        let fields: Vec<Value> = (0..n).map(int).collect();
+        let cell = heap.tuple(&fields).expect("room");
+        // There are words behind it that are no fields of its.
+        let behind = heap.tuple(&[int(9_999); 253]).expect("room");
+        for i in (0..260).chain([511, 512, 65_535, usize::MAX]) {
+            let found = heap.near_field(cell, CellWord::of_value(i));
+            let want = fields.get(i).copied();
+            assert_eq!(found.map(Value::view), want.map(Value::view), "{i} of {n}");
+        }
+        heap.release(cell).expect("a live cell");
+        for i in 0..260 {
+            assert!(heap.near_field(cell, CellWord::of_value(i)).is_none());
+        }
+        heap.release(behind).expect("a live cell");
+    }
+    let func = heap.closure(FuncIdx(3), &[int(8), int(9)]).expect("room");
+    let capture = |i| {
+        heap.near_field(func, CellWord::of_capture(i))
+            .map(Value::view)
+    };
+    assert_eq!([0, 1].map(capture), [8, 9].map(|n| Some(int(n).view())));
+    assert_eq!([2, 252, 253, u32::MAX].map(capture), [None; 4]);
 }
 
 /// A long constructor that is freed, or that gives its fields up, leaves its box's
@@ -1572,9 +1602,9 @@ fn the_raw_kinds_are_the_ones_with_nothing_to_give_up() {
             None | Some(Kind::Handle) => false,
             Some(_) => held(Class(bits), 10).is_empty(),
         };
-        let h = 1 | 3 << 40 | u64::from(bits) << 48;
+        let h = with_class(1 | 3 << SIZE_SHIFT, Class(bits));
         assert_eq!(raw(h), want, "{bits}");
-        assert!(!raw(h & !(0xFF << 40)), "{bits}");
+        assert!(!raw(h & !SIZE), "{bits}");
     }
 }
 
@@ -1919,7 +1949,7 @@ fn a_header_says_what_its_kind_holds() {
         let h = heap.header(long.index());
         assert_eq!((scan(h), size(h)), (0, 0));
         assert_eq!(heap.values(long).count(), 254);
-        assert!(heap.near_field(long, 0).is_none());
+        assert!(heap.near_field(long, CellWord::of_value(0)).is_none());
         assert!(heap.field(long, 253).is_some());
         assert!(heap.field(long, 254).is_none());
     }
