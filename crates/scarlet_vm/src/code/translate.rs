@@ -206,6 +206,7 @@ pub(super) fn translate<'c, 'p>(
         reads: survey.reads,
         numbers: HashMap::new(),
         int_bits: HashSet::new(),
+        long_texts: HashSet::new(),
         misses: Vec::new(),
         no_arm: None,
     };
@@ -311,6 +312,8 @@ struct Translator<'c, 'p> {
     numbers: HashMap<LocalId, Number>,
     /// Each local met so far that is the bits of one Int.
     int_bits: HashSet<LocalId>,
+    /// Each local met so far that is a string of more than a word, which the program spells.
+    long_texts: HashSet<LocalId>,
     /// [`Draft::misses`].
     misses: Vec<Miss>,
     /// Where the probes that cannot miss go when they do, behind everything else.
@@ -724,6 +727,9 @@ impl<'c, 'p> Translator<'c, 'p> {
                         let c = self.source.program.consts.get(c.index());
                         if let Some(n) = number(c) {
                             self.numbers.insert(bind.id, n);
+                        }
+                        if matches!(c, Some(Const::String(text)) if text.len() > 8) {
+                            self.long_texts.insert(bind.id);
                         }
                     }
                     if let Atom::PrimOp { op, .. } = rhs
@@ -1913,10 +1919,30 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
+    /// Whether `x` is a string that may have no more than a word.
+    fn may_be_short(&self, x: Use) -> bool {
+        let at = x.local.0 as usize;
+        let int = self.kinds.get(at) == Some(&Some(Makes::Int));
+        let number = int || self.numbers.contains_key(&x.local);
+        let string = self.closes_nothing.get(at) == Some(&true) && !number;
+        string && !self.long_texts.contains(&x.local)
+    }
+
     /// The instruction that joins `parts` in `dst`.
     fn join(&mut self, dst: Dst<VReg>, parts: &[Use]) -> Result<Ins<VReg>, Unfit> {
+        let takes = parts.len() > 1 && self.takes_first(parts.first());
+        if let [first, more] = parts
+            && takes
+            && self.may_be_short(*more)
+        {
+            return Ok(Ins::Append {
+                dst: any(dst),
+                first: Taken(of(first.local)),
+                more: src(*more),
+            });
+        }
         let regs: Vec<VReg> = parts.iter().map(|x| of(x.local)).collect();
-        let parts = if parts.len() > 1 && self.takes_first(parts.first()) {
+        let parts = if takes {
             Joins::taking(&regs)
         } else {
             Joins::looking(&regs)

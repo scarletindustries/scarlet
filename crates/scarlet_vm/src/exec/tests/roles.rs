@@ -894,6 +894,7 @@ fn each_instruction_does_to_its_registers_what_it_says() {
     // And each kind that can give up what it writes over was seen to, and each that asks for
     // something by an Int.
     let over = [
+        "Append",
         "ArrayGet",
         "ArrayLen",
         "Bits",

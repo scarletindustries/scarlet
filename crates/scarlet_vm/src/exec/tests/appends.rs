@@ -2,14 +2,31 @@
 
 use super::*;
 
-/// A join of `regs` in `dst` that takes the first.
+/// A join of `regs` in `dst` that takes the first. One of two strings is an append.
 fn taking(dst: u8, regs: &[u8]) -> Ins<Reg> {
+    match regs {
+        [first, more] => Ins::Append {
+            dst: Dst(r(dst)).into(),
+            first: Taken(r(*first)),
+            more: Src(r(*more)),
+        },
+        _ => together(dst, regs),
+    }
+}
+
+/// The same of any parts.
+fn together(dst: u8, regs: &[u8]) -> Ins<Reg> {
     let regs: Vec<Reg> = regs.iter().map(|n| r(*n)).collect();
     Ins::Concat {
         dst: Dst(r(dst)).into(),
         parts: Joins::taking(&regs).expect("a few"),
     }
 }
+
+type Join = fn(u8, &[u8]) -> Ins<Reg>;
+
+/// The ways to take the first of two.
+const JOINS: [Join; 2] = [taking, together];
 
 /// A join of `regs` in `dst` that looks at them all.
 fn looking(dst: u8, regs: &[u8]) -> Ins<Reg> {
@@ -71,6 +88,12 @@ fn ends_as(
 /// one with none, and of one that is a cell and one that is a literal.
 #[test]
 fn a_join_puts_the_other_part_behind_the_first() {
+    JOINS
+        .into_iter()
+        .for_each(a_join_puts_the_other_part_behind_the_first_by);
+}
+
+fn a_join_puts_the_other_part_behind_the_first_by(taking: Join) {
     for (len, fits) in [
         (1, true),
         (4, true),
@@ -147,6 +170,12 @@ fn a_join_takes_the_register() {
 /// A first part that something else holds is left as it was.
 #[test]
 fn a_first_part_with_two_holders_is_not_written_to() {
+    JOINS
+        .into_iter()
+        .for_each(a_first_part_with_two_holders_is_not_written_to_by);
+}
+
+fn a_first_part_with_two_holders_is_not_written_to_by(taking: Join) {
     for dst in [0, 1, 2] {
         let body = |kept| {
             vec![
@@ -181,6 +210,12 @@ fn a_first_part_with_two_holders_is_not_written_to() {
 /// big Int, whose cell has room behind its digits.
 #[test]
 fn a_first_part_that_is_no_string_cell_is_not_written_to() {
+    JOINS
+        .into_iter()
+        .for_each(a_first_part_that_is_no_string_cell_is_not_written_to_by);
+}
+
+fn a_first_part_that_is_no_string_cell_is_not_written_to_by(taking: Join) {
     for dst in [0, 1, 2] {
         let body = vec![
             constant(0, literal(true)),
@@ -212,6 +247,12 @@ fn a_first_part_that_is_no_string_cell_is_not_written_to() {
 /// A part with no bytes leaves the first as it is, and it is the result.
 #[test]
 fn an_empty_part_leaves_the_first_where_it_is() {
+    JOINS
+        .into_iter()
+        .for_each(an_empty_part_leaves_the_first_where_it_is_by);
+}
+
+fn an_empty_part_leaves_the_first_where_it_is_by(taking: Join) {
     for dst in [0, 1, 2] {
         let body = vec![
             constant(1, literal(false)),
@@ -231,6 +272,12 @@ fn an_empty_part_leaves_the_first_where_it_is() {
 /// longest cell there is a new one.
 #[test]
 fn a_long_append_is_in_place_while_there_is_room() {
+    JOINS
+        .into_iter()
+        .for_each(a_long_append_is_in_place_while_there_is_room_by);
+}
+
+fn a_long_append_is_in_place_while_there_is_room_by(taking: Join) {
     // A cell of 70 bytes has room for 80, and one of 1,400 for 1,520.
     for (len, part, fits) in [
         (70, 10, true),
@@ -361,6 +408,12 @@ fn a_join_of_one_part_or_three_gives_up_its_first() {
 /// One that needs no room is still made.
 #[test]
 fn a_join_with_no_room_leaves_its_first_part() {
+    JOINS
+        .into_iter()
+        .for_each(a_join_with_no_room_leaves_its_first_part_by);
+}
+
+fn a_join_with_no_room_leaves_its_first_part_by(taking: Join) {
     let given = |len: usize| {
         move |heap: &mut Heap| {
             let part = heap.string(&text(len)).expect("room");
@@ -445,6 +498,12 @@ fn a_part_that_is_none_behind_a_box_stops_the_run() {
 /// made, and the first part is as it was.
 #[test]
 fn a_part_that_is_none_stops_the_run() {
+    JOINS
+        .into_iter()
+        .for_each(a_part_that_is_none_stops_the_run_by);
+}
+
+fn a_part_that_is_none_stops_the_run_by(taking: Join) {
     let (_, [_, binary, _]) = literals();
     let bits = Value::frozen(binary);
     for dst in [0, 1, 2] {
@@ -469,4 +528,75 @@ fn a_part_that_is_none_stops_the_run() {
             assert_eq!((m.rest.heap.made(), m.rest.heap.grown()), (1, 0));
         });
     }
+}
+
+/// An append may be put over what ends there, which is most often its other part. That is given up,
+/// whoever else holds it, and whatever it holds.
+#[test]
+fn an_append_gives_up_what_it_is_put_over() {
+    // What is over, as it is in `r1`, what it leaves live beside the result, and how many cells
+    // are made in all.
+    let over = |first: u8, more: u8| Ins::Append {
+        dst: AnyDst {
+            reg: r(1),
+            over: true,
+        },
+        first: Taken(r(first)),
+        more: Src(r(more)),
+    };
+    for (len, made, grown) in [(2, 0, 1), (7, 1, 0), (9, 0, 1), (16, 1, 0), (3000, 0, 1)] {
+        let mut want = text(len);
+        // The other part, in a cell that nothing else holds.
+        want.extend(b"12");
+        let body = vec![
+            int(3, 1),
+            int(4, 2),
+            looking(1, &[3, 4]),
+            over(0, 1),
+            ret(1),
+        ];
+        super::appends::over(len, audited(body), |m, got| {
+            ends_as(m, got, &want, 2 + made, grown);
+        });
+        // The same, when something else holds that too.
+        let body = vec![
+            int(3, 1),
+            int(4, 2),
+            looking(1, &[3, 4]),
+            mv(2, 1, false),
+            over(0, 1),
+            drop_of(2),
+            ret(1),
+        ];
+        super::appends::over(len, audited(body), |m, got| {
+            ends_as(m, got, &want, 2 + made, grown);
+        });
+        // A cell that holds another, of which neither is a part.
+        let body = vec![
+            int(3, 1),
+            int(4, 2),
+            looking(2, &[3, 4]),
+            mv(3, 2, false),
+            Ins::Tuple2 {
+                dst: Dst(r(1)),
+                elements: [Taken(r(3)), Taken(r(4))],
+            },
+            over(0, 2),
+            drop_of(2),
+            ret(1),
+        ];
+        super::appends::over(len, audited(body), |m, got| {
+            ends_as(m, got, &want, 3 + made, grown);
+        });
+    }
+    // The cell of a join of nothing has room.
+    let body = vec![
+        looking(0, &[]),
+        int(3, 1),
+        int(4, 2),
+        looking(1, &[3, 4]),
+        over(0, 1),
+        ret(1),
+    ];
+    after(5, audited(body), |m, got| ends_as(m, got, b"12", 2, 1));
 }

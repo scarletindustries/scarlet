@@ -628,21 +628,24 @@ fn given(v: Value) -> Given {
 /// How a string was put behind another.
 #[derive(Debug, PartialEq)]
 enum How {
+    /// As a word, where there was room.
     Pushed,
     Appended,
     Not,
 }
 
-/// What came of putting `more` behind `first`, as a join does it, unless something else holds
-/// `first` or it is no string.
+/// What came of putting `more` behind `first` in its cell, as a join does it, unless something
+/// else holds `first` or it is no string.
 fn put_behind(heap: &mut Heap, first: Value, more: Value) -> Option<How> {
-    Some(match sole(heap, &given(first))?.push(heap, more) {
-        Behind::Put => How::Pushed,
-        Behind::Not => How::Not,
-        Behind::More(sole) => match sole.append(heap, more) {
-            true => How::Appended,
-            false => How::Not,
-        },
+    let sole = sole(heap, &given(first))?;
+    if let Some([len @ 1..=8, word]) = short(heap, more)
+        && heap.append_word(sole.0, word, to_usize(len))
+    {
+        return Some(How::Pushed);
+    }
+    Some(match sole.may_grow(heap, more) && sole.append(heap, more) {
+        true => How::Appended,
+        false => How::Not,
     })
 }
 
@@ -667,8 +670,7 @@ fn check_append(heap: &mut Heap, first: &str, more: &str, as_cell: Option<Value>
     let want = first.to_string() + more;
     let room = want.len() <= (before.len() - 1) * 8;
     let fits = room || first.len() > 2016;
-    let short = more.len() <= 8 && first.len() <= 2016;
-    let how = match (fits, short) {
+    let how = match (fits, room && more.len() <= 8) {
         (true, true) => How::Pushed,
         (true, false) => How::Appended,
         (false, _) => How::Not,
@@ -752,14 +754,9 @@ fn a_string_fills_its_cell_byte_by_byte() {
         heap.spoil(&[cell]);
         let room = (heap.data(cell).len() - 1) * 8;
         assert!(room >= words * 8, "{words}");
-        let how = if words <= 252 {
-            How::Pushed
-        } else {
-            How::Appended
-        };
         while want.len() < room {
             let put = put_behind(&mut heap, Value::cell(cell), lit);
-            assert_eq!(put.as_ref(), Some(&how), "{words}");
+            assert_eq!(put, Some(How::Pushed), "{words}");
             want.push(b'x');
             assert!(heap.string_is(cell, &want) && audit(&heap, cell), "{words}");
         }
@@ -791,7 +788,7 @@ fn a_string_in_a_box_is_made_longer_a_few_times() {
         let mut lengths = vec![heap.data(cell).len()];
         let mut times = 0;
         while want.len() < 40_000 {
-            assert_eq!(put_behind(&mut heap, v, lit), Some(How::Appended));
+            assert_ne!(put_behind(&mut heap, v, lit), Some(How::Not));
             want += &more;
             times += 1;
             let now = heap.data(cell).len();
@@ -843,7 +840,7 @@ fn an_append_with_no_room_for_a_longer_box_changes_nothing() {
         (512, used + 136)
     );
     heap.limit_to(0);
-    assert_eq!(put_behind(&mut heap, v, lit), Some(How::Appended));
+    assert_eq!(put_behind(&mut heap, v, lit), Some(How::Pushed));
     let want = "a".repeat(3000) + "and moreand more";
     assert!(heap.string_is(cell, want.as_bytes()));
 }
@@ -979,4 +976,173 @@ fn an_append_of_what_is_no_string_changes_nothing() {
     assert!(sole.append(&mut heap, empty));
     assert!(heap.string_is(cell, b"ab"));
     assert_eq!(heap.grown(), 0);
+}
+
+/// Where a string is that is one of two.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum In {
+    Literal,
+    /// In a cell with one holder.
+    Cell,
+    /// In a cell that something else holds too.
+    Held,
+}
+
+/// Join `first` and `more` in a heap that has a freed cell of each size unless it is `fresh`.
+/// What comes of it is the two of them, or nothing has changed.
+fn check_near(first: (&str, In), more: (&str, In), fresh: bool) {
+    let what = format!("{first:?} {more:?} {fresh}");
+    let mut freezing = Freezing::default();
+    let literals = [first.0, more.0].map(|s| freezing.string(s).expect("room"));
+    // Every program has some behind its own.
+    freezing.string("behind them").expect("room");
+    let mut heap = Heap::with_literals(freezing.finish());
+    let parts = [first, more];
+    let [a, b] = [0, 1].map(|i| {
+        let (text, place) = parts[i];
+        if place == In::Literal {
+            return Value::frozen(literals[i]);
+        }
+        let cell = heap.string(text.as_bytes()).expect("room");
+        heap.spoil(&[cell]);
+        if place == In::Held {
+            heap.share(cell).expect("live");
+        }
+        Value::cell(cell)
+    });
+    if !fresh {
+        heap.spoil_all_sizes();
+    }
+    let counts = |heap: &Heap| [a, b].map(|v| v.as_cell().and_then(|c| heap.held_by(c)));
+    let (before, made, grown) = (counts(&heap), heap.made(), heap.grown());
+    let room = a.as_cell().map_or(0, |c| (heap.data(c).len() - 1) * 8);
+    let want = first.0.to_string() + more.0;
+    let in_place = first.1 == In::Cell && want.len() <= room && !more.0.is_empty();
+    let short = (1..=8).contains(&first.0.len());
+    let near = match more.0.len() {
+        0 => more.1 == In::Literal,
+        1..=8 if in_place => true,
+        1..=8 if first.0.is_empty() => first.1 == In::Literal,
+        1..=8 => short && !fresh,
+        _ => false,
+    };
+    let got = join_near(&mut heap, &given(a), b);
+    assert_eq!(got.is_some(), near, "{what}");
+    let Some(v) = got else {
+        assert_eq!(counts(&heap), before, "{what}");
+        assert_eq!((heap.made(), heap.grown()), (made, grown), "{what}");
+        for (v, (text, _)) in [a, b].into_iter().zip(parts) {
+            assert_eq!(of(&heap, v).map(|t| t.bytes()), Some(text.as_bytes()));
+        }
+        return;
+    };
+    assert_eq!(of(&heap, v).map(|t| t.bytes()), Some(want.as_bytes()));
+    let is_new = v.bits() != a.bits() && v.bits() != b.bits();
+    assert_eq!(heap.made() - made, usize::from(is_new), "{what}");
+    assert_eq!(heap.grown() - grown, usize::from(in_place), "{what}");
+    if let Some(cell) = v.as_cell() {
+        assert!(audit(&heap, cell), "{what}");
+        let fresh = heap.string(want.as_bytes()).expect("room");
+        assert_eq!(of_cell(&heap, cell), of_cell(&heap, fresh), "{what}");
+        heap.discard(fresh).expect("live");
+    }
+    // The caller's reference to the first is the result's, or is given up.
+    let held = |place: In| match place {
+        In::Literal => 0,
+        In::Cell => 1,
+        In::Held => 2,
+    };
+    let mut roots = vec![v];
+    roots.extend(vec![a; held(first.1) - usize::from(first.1 != In::Literal)]);
+    roots.extend(vec![b; held(more.1)]);
+    assert_eq!(heap.audit(roots.into_iter()), Ok(()), "{what}");
+}
+
+/// Two strings are joined without a call when the second is short and the first is short, has room
+/// or is in a box, and are as they were when they are not.
+#[test]
+fn short_strings_are_joined_near() {
+    let text = |n: usize| "abcdefghijklmnopqrstuvwxyz".repeat(90)[..n].to_string();
+    let firsts = (0..=40).chain([63, 64, 65, 70, 500, 2007, 2015, 2016, 2017, 2100]);
+    for n in firsts {
+        for m in (0..=10).chain([16, 17, 70]) {
+            for first in [In::Literal, In::Cell, In::Held] {
+                for more in [In::Literal, In::Cell, In::Held] {
+                    for fresh in [false, true] {
+                        check_near((&text(n), first), (&text(m).to_uppercase(), more), fresh);
+                    }
+                }
+            }
+        }
+    }
+    // Of letters of two, three and four bytes, some lie across the end of a word.
+    let letters = ["\u{e9}", "\u{6f22}", "\u{1f600}", "e\u{301}"];
+    for n in 0..8 {
+        for (a, b) in letters.iter().flat_map(|a| letters.map(|b| (a, b))) {
+            let first = "x".repeat(n) + a;
+            for place in [In::Literal, In::Cell, In::Held] {
+                check_near((&first, place), (b, In::Literal), false);
+            }
+        }
+    }
+}
+
+/// A string with no bytes that is in a cell with a word to spare, which may hold anything, is not joined
+/// there.
+#[test]
+fn an_empty_string_in_a_long_cell_is_not_joined_near() {
+    for n in 1..=8usize {
+        let (mut heap, lit) = spoiled(&"abcdefgh"[..n]);
+        let cell = heap.make(Kind::String, &[0, u64::MAX]).expect("room");
+        assert!(join_near(&mut heap, &given(Value::cell(cell)), lit).is_none());
+        assert_eq!(heap.data(cell), [0, u64::MAX]);
+        assert_eq!(
+            put_behind(&mut heap, Value::cell(cell), lit),
+            Some(How::Pushed)
+        );
+        assert!(heap.string_is(cell, &b"abcdefgh"[..n]));
+    }
+}
+
+/// What is no string, was freed or is never counted is not joined there, and is as it was.
+#[test]
+fn what_is_no_string_is_not_joined_near() {
+    let mut freezing = Freezing::default();
+    let lit = Value::frozen(freezing.string("ab").expect("room"));
+    let empty = Value::frozen(freezing.string("").expect("room"));
+    let binary = Value::frozen(freezing.binary(&[5], 8).expect("room"));
+    let mut heap = Heap::with_literals(freezing.finish());
+    heap.spoil_all_sizes();
+    let gone = heap.string(b"cd").expect("room");
+    heap.release(gone).expect("live");
+    let pair = heap
+        .make(Kind::Tuple, &[Value::NIL.bits(); 2])
+        .expect("room");
+    let for_ever = heap.string(b"ef").expect("room");
+    heap.own_times(Value::cell(for_ever), i32::MAX as usize)
+        .expect("live");
+    let full = heap.string(b"abcdefgh").expect("room");
+    let others = [
+        binary,
+        Value::NIL,
+        Value::int(7).expect("small"),
+        Value::float(0.5),
+        Value::cell(gone),
+        Value::cell(pair),
+        Value::cell(heap.owner(2, 0)),
+    ];
+    let (made, grown) = (heap.made(), heap.grown());
+    for v in others {
+        for (a, b) in [(v, lit), (lit, v), (v, empty), (empty, v), (v, v)] {
+            assert!(join_near(&mut heap, &given(a), b).is_none(), "{a:?} {b:?}");
+        }
+    }
+    assert!(join_near(&mut heap, &given(Value::cell(for_ever)), lit).is_none());
+    assert!(join_near(&mut heap, &given(empty), Value::cell(gone)).is_none());
+    assert_eq!((heap.made(), heap.grown()), (made, grown));
+    // A second part that is never counted is read all the same.
+    let got = join_near(&mut heap, &given(Value::cell(full)), Value::cell(for_ever));
+    let got = got.and_then(Value::as_cell).expect("a string");
+    assert!(heap.string_is(got, b"abcdefghef"));
+    assert_eq!(heap.held_by(full), Some(0));
 }

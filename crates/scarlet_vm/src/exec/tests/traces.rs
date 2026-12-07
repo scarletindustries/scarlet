@@ -148,6 +148,18 @@ const FORMS: &[(&str, &str, &str, &str)] = &[
         "Int",
         "MapSet",
     ),
+    (
+        "map::size(map::set(map::set(map::set(xs, 4, 4), 5, 5), 6, 6))",
+        "map::set(map::set(map::new(), 1, 1), 2, 2)",
+        "map::Map(Int, Int)",
+        "MapSet",
+    ),
+    (
+        "string::length(xs + kept(\" and then some more\"))",
+        "\"it is ${n}\"",
+        "String",
+        "Append",
+    ),
     ("binary::bit_size(<<xs:size(24)>>)", "4", "Int", "Bits"),
 ];
 

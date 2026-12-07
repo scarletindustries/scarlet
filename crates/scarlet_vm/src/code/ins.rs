@@ -489,6 +489,9 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     CallValueFew { back: R::Back, callee: Arg<R>, args: Args<R, 2> },
     /// [`Ins::TailCallValue`] with no more than two.
     TailCallValueFew { callee: Arg<R>, args: Args<R, 2>, gone: R::GoneList } => ends,
+    /// The string in `first` with the one in `more` behind it, which is most often short. It goes
+    /// behind `first` in its cell if nothing else holds that and it has room there.
+    Append { dst: AnyDst<R>, first: Taken<R>, more: Src<R> },
     /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
     /// reference.
     FieldLent { dst: Dst<R>, src: Src<R>, at: FieldAt },
@@ -883,7 +886,11 @@ impl<R: Names> Ins<R> {
     pub(super) fn appends(&self) -> bool {
         matches!(
             self,
-            Ins::Concat { .. } | Ins::ConcatWide { .. } | Ins::Bits { .. } | Ins::BitsWide { .. }
+            Ins::Append { .. }
+                | Ins::Concat { .. }
+                | Ins::ConcatWide { .. }
+                | Ins::Bits { .. }
+                | Ins::BitsWide { .. }
         )
     }
 

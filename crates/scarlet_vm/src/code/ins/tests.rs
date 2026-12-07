@@ -1262,7 +1262,7 @@ fn the_listing_shows_what_a_join_takes() {
         let join = text.lines().find_map(|l| l.split_once(" = "));
         join.expect("a join").1.to_string()
     };
-    assert_eq!(join(".add"), "Concat(move r2, r3)");
+    assert_eq!(join(".add"), "Append(move r2, r3)");
     assert_eq!(join(".both"), "Concat(r3, r2, r3)");
 }
 

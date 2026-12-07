@@ -202,6 +202,7 @@ fn the_loader_hands_a_join_both_its_arrays() {
 /// How many parts each join of the function `name` has, and whether it takes the first.
 fn joins(code: &Code, name: &str) -> Vec<(usize, bool)> {
     let join = |i: &Ins<Reg>| match i {
+        Ins::Append { .. } => Some((2, true)),
         Ins::Concat { parts, .. } => Some((parts.regs().len(), parts.taken().is_some())),
         _ => None,
     };
@@ -209,6 +210,42 @@ fn joins(code: &Code, name: &str) -> Vec<(usize, bool)> {
         .iter()
         .filter_map(join)
         .collect()
+}
+
+/// A join that takes the first of two is an append when the other is a string that may be short.
+#[test]
+fn a_join_of_two_strings_is_an_append() {
+    let code = code(
+        "fn two(a String, b String) String { a + b }\n\
+         fn shown(a String, b String) String { \"${a}${b}\" }\n\
+         fn short(a String) String { a + \"12345678\" }\n\
+         fn long(a String) String { a + \"123456789\" }\n\
+         fn letters(a String) String { a + \"\u{6f22}\u{6f22}\u{6f22}\" }\n\
+         fn number(a String, n Int) String { \"${a}${n}\" }\n\
+         fn float(a String, f Float) String { \"${a}${f}\" }\n\
+         fn truth(a String, b Bool) String { \"${a}${b}\" }\n\
+         fn three(a String, b String) String { a + b + b }\n\
+         fn kept(a String, b String) (String, String) { (a + b, a) }\n\
+         pub fn main() { Nil }\n",
+    );
+    for (name, op) in [
+        (".two", Op::Append),
+        (".shown", Op::Append),
+        (".short", Op::Append),
+        (".long", Op::Concat),
+        (".letters", Op::Concat),
+        (".number", Op::Concat),
+        (".float", Op::Concat),
+        (".truth", Op::Concat),
+        (".three", Op::Concat),
+        (".kept", Op::Concat),
+    ] {
+        let found = ops(&code, name);
+        let found = found
+            .iter()
+            .filter(|op| [Op::Append, Op::Concat].contains(op));
+        assert_eq!(found.collect::<Vec<_>>(), [&op], "{name}");
+    }
 }
 
 /// A join of two strings takes the first when nothing reads it again and it is no literal.
@@ -1212,6 +1249,7 @@ fn translator<'c>(
         reads,
         numbers: HashMap::new(),
         int_bits: HashSet::new(),
+        long_texts: HashSet::new(),
         misses: Vec::new(),
         no_arm: None,
     }

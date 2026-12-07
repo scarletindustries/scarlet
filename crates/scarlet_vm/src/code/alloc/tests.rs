@@ -685,7 +685,7 @@ fn returns_soon(d: &Draft, idle: &[bool], at: usize, v: VReg) -> bool {
     let closes_nothing = d.closes_nothing[v.0 as usize];
     let brief = |name: &str| {
         if closes_nothing {
-            let calls = name.starts_with("Call") || ["Concat", "Bits"].contains(&name);
+            let calls = name.starts_with("Call") || ["Append", "Concat", "Bits"].contains(&name);
             return !calls;
         }
         let plain = ["Const", "Move", "Not", "Field", "Jump", "JumpIfFalse"];

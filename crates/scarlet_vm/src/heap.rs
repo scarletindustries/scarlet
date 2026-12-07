@@ -69,7 +69,7 @@ use crate::bigint::OneWord;
 use crate::frozen::Frozen;
 use crate::text;
 use crate::value::Value;
-use crate::word::{high_u32, low_byte, low_u16, low_u32};
+use crate::word::{high_u32, low_byte, low_u16, low_u32, to_usize};
 
 mod audit;
 mod ctors;
@@ -1640,6 +1640,62 @@ impl Heap {
         self.cell(Make::of(Kind::String), first, words.into_iter())
     }
 
+    /// A new string cell of `words`, its length first, in the space of a freed one.
+    #[inline(always)]
+    pub(crate) fn string_in_freed<const N: usize>(&mut self, words: [u64; N]) -> Option<Cell> {
+        let (cell, to) = self.freed(Make::of(Kind::String), N)?;
+        *to.first_chunk_mut()? = words;
+        Some(cell)
+    }
+
+    /// Put the `len` bytes of `word`, of which there are one to eight with zeros behind them, behind
+    /// the string `cell`, when it has one holder and room for them, and say whether they are there.
+    #[inline(always)]
+    pub(crate) fn append_word(&mut self, cell: Cell, word: u64, len: usize) -> bool {
+        let at = cell.index().at();
+        let Some([h, number]) = self.arena.get(at..at.wrapping_add(2)) else {
+            return false;
+        };
+        let (h, number) = (*h, low_u32(*number) as usize);
+        if h & CLASS_AND_COUNT != with_class(1, Class::of(Kind::String)) {
+            return false;
+        }
+        let words = match size(h) {
+            0 => self.outside.get_mut(number).and_then(Option::as_deref_mut),
+            size => self
+                .arena
+                .get_mut(at.wrapping_add(1)..at.wrapping_add(size)),
+        };
+        let Some((now, words)) = words.and_then(<[u64]>::split_first_mut) else {
+            return false;
+        };
+        let end = to_usize(*now);
+        let put = text::put_word(words, end, word, len).is_some();
+        if put {
+            *now = end.wrapping_add(len) as u64;
+            self.grown = self.grown.wrapping_add(1);
+        }
+        put
+    }
+
+    /// Whether [`Self::release_near`] can drop a reference to `cell`: it has others, or it is in the arena
+    /// and holds nothing.
+    #[inline(always)]
+    pub(crate) fn can_release_near(&self, cell: Cell) -> bool {
+        let h = self.header(cell.index());
+        count(h) > 1 || count(h) == 1 && raw(h)
+    }
+
+    /// [`Self::release`] with no calls, where that can be.
+    #[inline(always)]
+    pub(crate) fn release_near(&mut self, cell: Cell) {
+        let h = self.header(cell.index());
+        match count(h) {
+            1 => self.shelve(cell.index(), space(size(h))),
+            _ => self.count_one_less(cell),
+        }
+    }
+
     /// [`Self::string_of`], of as many of `words` as the bytes are in.
     #[inline(never)]
     fn string_of_words(&mut self, len: usize, words: &[u64]) -> Result<Cell, Fault> {
@@ -2036,6 +2092,15 @@ impl Heap {
     pub(crate) fn is_alone_in_box(&self, cell: Cell, kind: Kind) -> bool {
         let h = self.header(cell.index());
         h & (CLASS_AND_COUNT | SIZE) == with_class(1, Class::of(kind))
+    }
+
+    /// [`Self::data`] of a cell whose words are in the arena. A long cell has none.
+    #[inline(always)]
+    pub(crate) fn short(&self, cell: Cell) -> &[u64] {
+        let at = cell.index().at();
+        let size = size(self.header(cell.index()));
+        let words = at.wrapping_add(1)..at.wrapping_add(size);
+        self.arena.get(words).unwrap_or_default()
     }
 
     /// [`Self::data_mut`] of a cell whose words are in the arena. A long cell has none.

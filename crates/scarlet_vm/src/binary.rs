@@ -33,7 +33,7 @@ use crate::frame::Given;
 use crate::frozen::{Frozen, Lit, LitKind};
 use crate::heap::{Cell, Fault, Heap, Kind, text_words};
 use crate::stop::{Broken, fault};
-use crate::text::{self, Behind};
+use crate::text;
 use crate::value::Value;
 use crate::word::{low_byte, to_usize};
 
@@ -501,11 +501,20 @@ pub(crate) fn sole_in_box(heap: &Heap, given: &Given) -> Option<Sole> {
         .then_some(Sole(cell))
 }
 
+/// What came of a [`Sole::push`].
+pub(crate) enum Behind {
+    Put,
+    /// Nothing has changed, because there is no room or what was to go there is no binary.
+    Not,
+    /// Nothing has changed. A [`Sole::append`] may put it there.
+    More(Sole),
+}
+
 impl Sole {
     /// Put the bits `more` behind it, when they are no more than a word, this one is in the
     /// arena and there is room.
     #[inline(always)]
-    pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind<Sole> {
+    pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind {
         let Some(more) = open(heap, more) else {
             return Behind::Not;
         };

@@ -533,6 +533,14 @@ One random program (oracle102, 3110738) takes 134 words of the heap where it too
 
 **It did not pay if** string_keys gains less than 5%.
 
+**What happened.** It is built, and the geomean is 0.992 of what it was after step 21, where 0.994 was expected. String_keys gains 15%, and string_build, which is beside the score, 6.5%. No other row moves by more than 0.3%. The cells and the heap are the same on every row.
+
+A turn of a loop that puts a letter on the end of a string of up to eight bytes is 240 machine instructions where it was 290, with about 150 for the loop itself. The first letter, on `""`, is 130 cheaper, the second 160, and the ninth 190. A letter on the end of a long string is 130 cheaper as well, because the new way also goes into boxes.
+
+- **`Append` is an instruction of its own.** It is a join of two strings that takes the first. The loader leaves out one whose second part is a number or a literal of more than eight bytes, so those and joins of three parts cost what they did. A test for it inside `Concat` cost every other join 15 to 60.
+- **The arm hands over nothing but the instruction.** With its operands read in the loop, calls, returns and array reads each got 1 to 3 dearer, which was 0.4% of the board.
+- **What is dearer:** putting a string of more than eight bytes behind another costs up to 4% more, which is what it costs to find that out. A hundred appends of 12 bytes to one string are 3.8% dearer, 400 are 1.8%, 1,600 are 0.3%, and 12 cost the same. It was 14% to 17% until the way from `Append` to the general join was made shorter. Every function call on that way shows.
+
 ### Step 23. Put the loop's test at the bottom
 
 **Build.** In `code/moves.rs`, a loop ends in a `Jump` to its start. When the first instruction there is a compare-and-jump, emit a copy of it in place of the `Jump`. Use the opposite comparison where the loop goes on by falling through. `code/verify.rs` has to accept a jump to the place behind the first instruction.

@@ -76,6 +76,12 @@ impl Lit {
         }
     }
 
+    /// The string literal that `bits` are of, when they are of one.
+    #[inline(always)]
+    pub(crate) fn string(bits: u64) -> Option<Lit> {
+        (bits >> 32 == 0).then_some(Lit(bits))
+    }
+
     fn at(self) -> usize {
         low_u32(self.0) as usize
     }
@@ -97,6 +103,14 @@ impl Frozen {
     #[inline]
     pub(crate) fn onward(&self, lit: Lit) -> &[u64] {
         self.0.get(lit.at()..).unwrap_or(&[])
+    }
+
+    /// The first two of them, when there are as many.
+    #[inline(always)]
+    pub(crate) fn start(&self, lit: Lit) -> Option<&[u64; 2]> {
+        self.0
+            .get(lit.at()..lit.at().wrapping_add(2))?
+            .first_chunk()
     }
 }
 

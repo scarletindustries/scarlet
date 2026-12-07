@@ -500,6 +500,13 @@ impl Value {
         (self.0 & TAG == TAG_FROZEN).then(|| Lit::from_bits(self.0 & PAYLOAD))
     }
 
+    /// The same, if that is a string.
+    #[inline(always)]
+    pub(crate) fn as_literal_string(self) -> Option<Lit> {
+        // This takes the tag off a literal. What is no literal, and a binary, still has a high bit.
+        Lit::string(self.0 ^ TAG_FROZEN)
+    }
+
     /// The function this value is, if it is one that captures nothing.
     pub(crate) fn as_func(self) -> Option<FuncIdx> {
         (self.0 & TAG == TAG_FUNC).then(|| FuncIdx(low_u32(self.0)))

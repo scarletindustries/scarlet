@@ -171,9 +171,68 @@ pub(crate) fn put_bytes(heap: &mut Heap, text: &[u8], cell: Cell, at: usize) -> 
     Some(at.wrapping_add(text.len()))
 }
 
+/// The length of the string `v` and its one word, when it is a literal or has one word.
+#[inline(always)]
+fn short(heap: &Heap, v: Value) -> Option<[u64; 2]> {
+    match v.as_literal_string() {
+        Some(lit) => heap.frozen().start(lit).copied(),
+        None => heap.chunk(v.as_cell()?, Kind::String).copied(),
+    }
+}
+
+/// The strings `given` and `more` as one, when `more` has no more than eight bytes. They go behind
+/// `given` where that is, when nothing else holds it and there is room. Otherwise it has no more than
+/// eight either, and the two go in the space of a freed cell. It is `None`, and nothing has changed,
+/// when it is not like that.
+// It makes no calls.
+#[inline(always)]
+pub(crate) fn join_near(heap: &mut Heap, given: &Given, more: Value) -> Option<Value> {
+    let first = given.value();
+    let [len, word] = short(heap, more)?;
+    if len.wrapping_sub(1) >= 8 {
+        return (len == 0 && is(heap, first)).then_some(first);
+    }
+    let cell = first.as_cell();
+    if let Some(cell) = cell {
+        if let Some([now, text]) = heap.chunk_alone_mut(cell, Kind::String) {
+            // One with no bytes may have anything in the word.
+            if now.wrapping_sub(1) < 8u64.wrapping_sub(len) {
+                *text |= word << (*now << 3 & 63);
+                *now = now.wrapping_add(len);
+                heap.count_grown();
+                return Some(first);
+            }
+        } else if heap.append_word(cell, word, to_usize(len)) {
+            return Some(first);
+        }
+    }
+    let [now, text] = short(heap, first)?;
+    if now == 0 && cell.is_none() {
+        let held = more.as_cell().is_none_or(|more| heap.count_up(more));
+        return held.then_some(more);
+    }
+    if now.wrapping_sub(1) >= 8 || cell.is_some_and(|cell| !heap.can_release_near(cell)) {
+        return None;
+    }
+    let end = now.wrapping_add(len);
+    let used = now << 3;
+    let made = match end {
+        ..=8 => heap.string_in_freed([end, text | word << (used & 63)]),
+        _ if now == 8 => heap.string_in_freed([end, text, word]),
+        _ => {
+            let rest = word >> (64u64.wrapping_sub(used) & 63);
+            heap.string_in_freed([end, text | word << (used & 63), rest])
+        }
+    }?;
+    if let Some(cell) = cell {
+        heap.release_near(cell);
+    }
+    Some(Value::cell(made))
+}
+
 /// A string that an instruction was given the last reference to, so nothing else can see
 /// what is done to it. Only [`sole`] makes one, and what is put behind a string that is made
-/// goes through one.
+/// goes through one, or through [`join_near`], which asks the same of what it is given.
 pub(crate) struct Sole(Cell);
 
 /// `given`, when it is a string that nothing else holds.
@@ -191,50 +250,19 @@ pub(crate) fn sole_in_box(heap: &Heap, given: &Given) -> Option<Sole> {
         .then_some(Sole(cell))
 }
 
-/// What came of a [`Sole::push`], and of a [`crate::binary::Sole::push`].
-pub(crate) enum Behind<S> {
-    Put,
-    /// Nothing has changed, because there is no room or what was to go there is of another
-    /// kind.
-    Not,
-    /// Nothing has changed. A [`Sole::append`] may put it there.
-    More(S),
-}
-
 impl Sole {
-    /// Put the string `more` behind it, when that has no more than a word, this one is in the
-    /// arena and there is room.
+    /// Whether `more` may go behind it where it is, when that is a string: it has room, or it is in a
+    /// box.
     #[inline(always)]
-    pub(crate) fn push(self, heap: &mut Heap, more: Value) -> Behind<Sole> {
-        let Some(Text { len, words }) = of(heap, more) else {
-            return match heap.is_alone_in_box(self.0, Kind::String) {
-                true => Behind::More(self),
-                false => Behind::Not,
-            };
+    pub(crate) fn may_grow(&self, heap: &Heap, more: Value) -> bool {
+        // One in a box has none here.
+        let Some((now, words)) = heap.short(self.0).split_first() else {
+            return true;
         };
-        let word = match *words {
-            [] => return Behind::Put,
-            [word] => Some(word),
-            [_, _, ..] => None,
-        };
-        // A long one has none here.
-        let Some((now, words)) = heap.short_mut(self.0).split_first_mut() else {
-            return Behind::More(self);
-        };
-        let at = to_usize(*now);
-        let end = at.wrapping_add(len);
-        if end.div_ceil(8) > words.len() {
-            return Behind::Not;
-        }
-        let Some(word) = word else {
-            return Behind::More(self);
-        };
-        if put_word(words, at, word, len).is_none() {
-            return Behind::Not;
-        }
-        *now = end as u64;
-        heap.count_grown();
-        Behind::Put
+        of(heap, more).is_some_and(|more| {
+            let end = to_usize(*now).saturating_add(more.len);
+            end.div_ceil(8) <= words.len()
+        })
     }
 
     /// Put the string `more` behind it, when there is room for it or its box can be made longer,
@@ -330,7 +358,7 @@ impl Sole {
 /// Put the `len` bytes of `word`, one at least and with zeros behind them, at byte `at` of
 /// `words`, where a string ends. It is `None`, and nothing has changed, when there is no room.
 #[inline(always)]
-fn put_word(words: &mut [u64], at: usize, word: u64, len: usize) -> Option<()> {
+pub(crate) fn put_word(words: &mut [u64], at: usize, word: u64, len: usize) -> Option<()> {
     let end = at.wrapping_add(len);
     let used = (at % 8) << 3;
     match words.get_mut(at / 8..end.div_ceil(8))? {
