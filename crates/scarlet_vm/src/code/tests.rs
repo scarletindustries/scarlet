@@ -3,7 +3,7 @@ use super::translate::{Draft, Step, TailTo};
 use super::*;
 use crate::array::End;
 use crate::frozen::Lit;
-use crate::heap::{Ctor, Numbering};
+use crate::heap::{Ctor, Layout, Numbering};
 use crate::text;
 use scarlet_ir::core_ir::{Const, LocalId, Use, VariantRef};
 
@@ -376,11 +376,14 @@ pub(super) mod of {
     /// Take a constructor of two fields in `src` apart, with a register for
     /// each that is to have one.
     pub(crate) fn open(dsts: [Option<u32>; 2], src: u32) -> Ins<VReg> {
-        Ins::Open2 {
-            dsts: Fields::new(&dsts.map(|dst| MaybeDst::new(dst.map(VReg)))).expect("two"),
-            src: Taken(VReg(src)),
-            ctor: a_ctor(),
+        let src = Taken(VReg(src));
+        let like = Layout::new(a_ctor(), 2).unshared();
+        if let [Some(a), Some(b)] = dsts {
+            let dsts = [a, b].map(|dst| Dst(VReg(dst)));
+            return Ins::Open2 { dsts, src, like };
         }
+        let dsts = Fields::new(&dsts.map(|dst| MaybeDst::new(dst.map(VReg)))).expect("two");
+        Ins::OpenSome2 { dsts, src, like }
     }
 
     pub(crate) fn len(dst: u32, src: u32) -> Ins<VReg> {

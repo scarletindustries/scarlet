@@ -3,8 +3,8 @@
 //! the slots are the array's.
 
 use super::{
-    CLASS_AND_COUNT, Cell, Class, DeadCell, Fault, Heap, Index, Kind, LEAST_WORDS, Make, STRIDE,
-    class, scan, shelve, size, with_class, with_header,
+    CLASS_AND_COUNT, Cell, Class, DeadCell, Fault, Heap, Index, Kind, LEAST_WORDS, Make, NO_FREE,
+    STRIDE, class, scan, shelve, size, with_class, with_header,
 };
 use crate::value::Value;
 use crate::word::low_u32;
@@ -304,7 +304,7 @@ impl Heap {
     #[inline(always)]
     pub(crate) fn flat_freed<const W: usize>(&self) -> bool {
         let head = self.free.get(W.wrapping_add(1));
-        head.is_some_and(|head| *head != 0)
+        head.is_some_and(|head| *head != NO_FREE)
     }
 
     /// A new cell with what the `N` slots of the short array's cell `cell` hold, from slot `turn` on and
@@ -347,10 +347,7 @@ impl Heap {
         &mut self,
         of: Cell,
     ) -> Option<(Cell, &[u64; N], &mut [u64; W])> {
-        let head = self
-            .free
-            .get_mut(W.wrapping_add(1))
-            .filter(|head| **head != 0)?;
+        let head = self.free.get_mut(W.wrapping_add(1))?;
         let new = Cell::new(Index(*head), 0);
         let places = [with_header::<N>(of), with_header::<W>(new)];
         let [from, to] = self.arena.get_disjoint_mut(places).ok()?;
@@ -365,7 +362,7 @@ impl Heap {
     }
 
     /// Free the short array's cell `cell` of `W` words, whose one holder has moved what it held
-    /// somewhere else. There is a free list for its size, because there is one for a longer cell.
+    /// somewhere else.
     #[inline(always)]
     pub(crate) fn shelve_flat<const W: usize>(&mut self, cell: Cell) {
         let (index, space) = (cell.index(), W.wrapping_add(1));
@@ -377,8 +374,8 @@ impl Heap {
         }
     }
 
-    /// Free `cell`, when it is a short array's, its one holder has moved what it held somewhere else, and
-    /// there is a free list for its size. Whether it did.
+    /// Free `cell`, when it is a short array's, and its one holder has moved what it held somewhere else.
+    /// Whether it did.
     #[inline(always)]
     pub(crate) fn free_flat(&mut self, cell: Cell) -> bool {
         let index = cell.index();

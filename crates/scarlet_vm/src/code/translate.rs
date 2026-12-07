@@ -1326,19 +1326,27 @@ impl<'c, 'p> Translator<'c, 'p> {
         let src = Taken(of(cell));
         // The form with as many fields.
         macro_rules! one_of {
-            ($($name:ident)*) => {
+            ($dsts:expr, $like:expr; $($name:ident)*) => {
                 None$(.or_else(|| {
-                    let dsts = Fields::new(&dsts)?;
-                    Some(Ins::$name { dsts, src, ctor })
+                    Some(Ins::$name { dsts: $dsts?, src, like: $like })
                 }))*
             };
         }
-        let open = match one_of!(Open1 Open2 Open3 Open4 Open5 Open6 Open7 Open8) {
+        let like = Layout::new(ctor, n);
+        let alone = like.unshared();
+        let all: Option<Vec<Dst<VReg>>> = dsts.iter().map(|dst| dst.dst().copied()).collect();
+        let few = match &all {
+            Some(all) => one_of!(all[..].try_into().ok(), alone; Open1 Open2 Open3 Open4 Open5 Open6)
+                .or_else(|| one_of!(all[..].try_into().ok(), like; Open7 Open8)),
+            None => one_of!(Fields::new(&dsts), alone; OpenSome2 OpenSome3 OpenSome4 OpenSome5 OpenSome6)
+                .or_else(|| one_of!(Fields::new(&dsts), like; OpenSome7 OpenSome8)),
+        };
+        let open = match few {
             Some(open) => open,
             None => Ins::OpenWide {
                 dsts: add(&mut self.lists.dsts, dsts.into()).map(DstList)?,
                 src,
-                ctor,
+                like,
             },
         };
         self.push(open);

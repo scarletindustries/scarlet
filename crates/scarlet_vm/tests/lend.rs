@@ -65,7 +65,7 @@ fn a_walk_is_lent_what_it_walks() {
     let (_, counts) = run(&format!("{LIST}{src}")).expect("it runs");
     // One walk of each kind is lent, and two take what they are the last to read.
     assert_eq!(ran(&counts, "FieldLent"), 100 + 40 + 40);
-    assert_eq!(ran(&counts, "Open2"), 100 + 40);
+    assert_eq!(ran(&counts, "OpenSome2"), 100 + 40);
 }
 
 /// What is returned of it, stored, or handed to a function value has a reference of its own, and

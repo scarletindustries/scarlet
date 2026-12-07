@@ -435,6 +435,24 @@ We looked for a way round that and found none that is clean. A class at the top 
 
 **It did not pay if** cfold gains less than 2% after all four.
 
+**What happened.** It is built, and the geomean is 0.970 of what it was after step 17, where 0.990 was expected. Each of the four parts paid, and so did a fifth, which is the same for record updates:
+
+| part | the geomean, against the part before |
+|---|---:|
+| the fast path of a new cell writes no `Ok` | 0.999 |
+| the free lists are a fixed array | 0.987 |
+| the header is ready in the instruction | 0.994 |
+| `Open` is split | 0.994 |
+| `Update1` is done inside the loop | 0.997 |
+
+On its straight way a `Ctor2` is 27 machine instructions where it was 36, a `Ctor5` 36 where it was 45, an `Open2` 28 where it was 39, an `Open5` 36 where it was 57, an `Update1` 33 where it was 36 and a `Tuple2` 26 where it was 33. Binary_trees, cfold and rbtree gain 11% to 12%, bounce 6%, deriv 5% and list 5%, with what step 17 gave them.
+
+- **The free lists have a place for all 256 sizes that a header can name**, so the size needs no check. An empty list starts with an index that no arena has. The bounds check that has to be there finds that too, so there is no test for an empty list.
+- **`Open` is split by what it reads, and not by what it finds.** `Open1` to `Open8` have a register for every field, so there is never one to give up. `OpenSome2` to `OpenSome8` are for a match that leaves some out. Both handle a cell that something else holds inside the loop, where only `Open1` and `Open2` did.
+- **Two things were tried and taken out.** An `OpenSome` that reads the fields that it gives up out of the freed cell was 6% to 12% dearer. One that counts them down inside the loop was dearer where they are cells that nothing else holds, and no cheaper where something does.
+
+Off the board, making a cell and taking it apart is 5% to 8% cheaper at every size from 1 to 8, a list that is mapped in place 16%, and an update in place 2% to 9%. An update that copies is 1% to 2% cheaper. One of four fields of a record of twelve is as it was.
+
 ### Step 19. Move a record's last reads in front of the update that they make copy
 
 **Build.** The pass from step 44 in `rc.rs` stops at any line that names the cell. Let a read pass a record update whose base is that cell, so that the update can write in place. Keep the condition that nobody can tell when the value ends, and hold at most one moved read over a call.

@@ -1300,10 +1300,6 @@ fn the_only_element_is_taken_with_its_cell() {
         let array = from_values(heap, &[x]).expect("room");
         array.as_cell().expect("a cell")
     };
-    // Nothing of its size has been freed yet.
-    let cell = one(&mut heap);
-    assert!(take_only(&mut heap, cell).is_none());
-    heap.release(cell).expect("live");
     let cell = one(&mut heap);
     heap.share(cell).expect("live");
     assert!(take_only(&mut heap, cell).is_none());

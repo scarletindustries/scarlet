@@ -341,6 +341,12 @@ impl Value {
         Value(TAG_CELL | c.bits())
     }
 
+    /// The same of a constructor's, by its tag and where it is.
+    #[inline(always)]
+    pub(crate) fn cell_at(tag: Tag, index: u32) -> Value {
+        Value(u64::from(tag.0) << 32 | u64::from(index))
+    }
+
     /// A constructor with no fields, like `None`. It needs no heap cell,
     /// because which constructor it is says everything about it.
     pub(crate) fn nullary(v: VariantRef) -> Value {

@@ -89,7 +89,7 @@ impl Heap {
 
     /// Have every new cell made at the arena's end.
     pub(crate) fn forget_freed(&mut self) {
-        self.free.fill(0);
+        self.free.fill(NO_FREE);
     }
 
     /// How many cells are not yet freed.
@@ -132,10 +132,11 @@ impl Heap {
     /// their links, and the spare ones of `cells`, which are strings, big Ints and binaries.
     pub(crate) fn spoil(&mut self, cells: &[Cell]) {
         for space in 0..self.free.len() {
-            let mut at = self.free[space] as usize;
-            while at != 0 {
+            let mut next = self.free[space];
+            while next != NO_FREE {
+                let at = next as usize;
                 self.arena[at + LEAST_WORDS..at + space].fill(JUNK);
-                at = low_u32(self.arena[at + 1]) as usize;
+                next = low_u32(self.arena[at + 1]);
             }
         }
         for cell in cells {
@@ -1081,7 +1082,7 @@ fn a_cell_the_arena_does_not_have_is_a_dead_cell() {
         assert_eq!(heap.share(cell), Err(DeadCell));
         assert_eq!(heap.release(cell), Err(DeadCell));
         assert_eq!(heap.discard(cell), Err(DeadCell));
-        assert!(heap.open::<1>(cell, ctors[0]).is_none());
+        assert!(heap.open::<1>(cell, like::<1>(ctors[0])).is_none());
     }
     assert_eq!(heap.arena, arena);
     assert_eq!(heap.live(), 1);
@@ -1312,21 +1313,23 @@ fn a_free_list_runs_through_the_freed_cells() {
     let cells: Vec<Cell> = (0..3)
         .map(|i| heap.tuple(&[int(i), int(i)]).expect("room"))
         .collect();
-    assert!(heap.free.is_empty(), "nothing has been freed");
+    assert_eq!(heap.free, [NO_FREE; SIZES], "nothing has been freed");
     for cell in &cells {
         heap.release(*cell).expect("a live cell");
     }
     let at = cells.iter().map(|c| c.index().0).collect::<Vec<u32>>();
-    assert_eq!(heap.free, [0, 0, 0, at[2]]);
+    let mut free = [NO_FREE; SIZES];
+    free[3] = at[2];
+    assert_eq!(heap.free, free);
     let word = |cell: Cell, i: usize| heap.arena[cell.index().at() + i];
-    for (cell, next) in [(cells[2], at[1]), (cells[1], at[0]), (cells[0], 0)] {
+    for (cell, next) in [(cells[2], at[1]), (cells[1], at[0]), (cells[0], NO_FREE)] {
         assert_eq!(word(cell, 0), 0);
         assert_eq!(word(cell, 1), 3 << 32 | u64::from(next));
     }
     for cell in cells.iter().rev() {
         assert_eq!(heap.tuple(&[Value::NIL, Value::NIL]), Ok(*cell));
     }
-    assert_eq!(heap.free, [0, 0, 0, 0]);
+    assert_eq!(heap.free, [NO_FREE; SIZES]);
     assert_eq!((heap.live(), heap.made()), (3, 6));
 }
 
@@ -1429,7 +1432,7 @@ fn a_count_that_overflows_stays_where_it_is() {
     full.share(pair).expect("a live cell");
     let h = full.header(pair.index());
     assert_eq!((count(h), h >> 32), (UNCOUNTED, rest));
-    assert!(full.open::<2>(pair, ctors[0]).is_none());
+    assert!(full.open::<2>(pair, like::<2>(ctors[0])).is_none());
     assert_eq!(full.header(pair.index()), h);
     for _ in 0..3 {
         assert_eq!(heap.share(cell), Ok(()));
@@ -1529,7 +1532,10 @@ fn a_cell_waiting_to_be_freed_is_a_dead_cell() {
         assert_eq!(heap.release(cell), Err(DeadCell), "{count}");
         assert_eq!(heap.unique(cell), Err(DeadCell), "{count}");
         assert_eq!(heap.discard(cell), Err(DeadCell), "{count}");
-        assert!(heap.open::<1>(cell, ctors[0]).is_none(), "{count}");
+        assert!(
+            heap.open::<1>(cell, like::<1>(ctors[0])).is_none(),
+            "{count}"
+        );
         assert_eq!(heap.arena, arena, "{count}");
     }
 }
@@ -2017,6 +2023,11 @@ fn values_are_shared_together_or_not_at_all() {
     assert_eq!(held(&heap), [Some(3), Some(2)]);
 }
 
+/// The header of a `ctor` of `N` fields that nothing else holds.
+fn like<const N: usize>(ctor: Ctor) -> Unshared {
+    Layout::new(ctor, N).unshared()
+}
+
 /// Take apart a constructor of `N` fields, each a cell of its own, that has one
 /// holder, then two, then one that is never counted.
 fn opens<const N: usize>() {
@@ -2032,7 +2043,7 @@ fn opens<const N: usize>() {
         for held in [2, 3, i32::MAX] {
             heap.recount(cell, held);
             let arena = heap.arena.clone();
-            let Some(Opened::Held(same, fields)) = heap.open::<N>(cell, ctors[1]) else {
+            let Some(Opened::Held(same, fields)) = heap.open::<N>(cell, like::<N>(ctors[1])) else {
                 panic!("{what}: it is held");
             };
             assert!(same == cell && bits(&fields) == bits(&values), "{what}");
@@ -2043,18 +2054,24 @@ fn opens<const N: usize>() {
         for not_counted in [UNCOUNTED, -3, 0] {
             heap.recount(cell, not_counted);
             let arena = heap.arena.clone();
-            assert!(heap.open::<N>(cell, ctors[1]).is_none(), "{what}");
+            assert!(
+                heap.open::<N>(cell, like::<N>(ctors[1])).is_none(),
+                "{what}"
+            );
             assert_eq!(heap.arena, arena, "{what}");
         }
         heap.recount(cell, 1);
         // The first cell of the size to be freed, and then not the first.
-        let Some(Opened::Alone(fields)) = heap.open::<N>(cell, ctors[1]) else {
+        let Some(Opened::Alone(fields)) = heap.open::<N>(cell, like::<N>(ctors[1])) else {
             panic!("{what}: nothing else holds it");
         };
         assert_eq!(bits(&fields), bits(&values), "{what}");
         assert_eq!(heap.live(), N, "{what}");
         assert_eq!(heap.audit(values.iter().copied()), Ok(()), "{what} {round}");
-        assert!(heap.open::<N>(cell, ctors[1]).is_none(), "it is freed");
+        assert!(
+            heap.open::<N>(cell, like::<N>(ctors[1])).is_none(),
+            "it is freed"
+        );
     }
     // The space is the next cell's of the size, whatever that is.
     let words = heap.words_carved();
@@ -2103,13 +2120,16 @@ fn nothing_else_is_taken_apart() {
         }
         let arena = heap.arena.clone();
         for cell in cells.iter().chain([&freed]) {
-            assert!(heap.open::<2>(*cell, ctors[0]).is_none(), "{cell:?}");
+            assert!(
+                heap.open::<2>(*cell, like::<2>(ctors[0])).is_none(),
+                "{cell:?}"
+            );
         }
-        assert!(heap.open::<1>(kept, ctors[0]).is_none());
-        assert!(heap.open::<3>(kept, ctors[0]).is_none());
+        assert!(heap.open::<1>(kept, like::<1>(ctors[0])).is_none());
+        assert!(heap.open::<3>(kept, like::<3>(ctors[0])).is_none());
         assert_eq!(heap.arena, arena);
     }
-    assert!(heap.open::<2>(kept, ctors[0]).is_some());
+    assert!(heap.open::<2>(kept, like::<2>(ctors[0])).is_some());
 }
 
 /// A cell taken off a free list is named by what it is now. It had another

@@ -759,8 +759,9 @@ fn placing_an_instruction_keeps_what_it_does() {
     let dsts = [Some(VReg(7)), None, Some(VReg(0))].map(MaybeDst::new);
     let dsts = Fields::new(&dsts).expect("three");
     let src = Taken(VReg(4));
-    let ctor = a_ctor();
-    let open: Ins<VReg> = Ins::Open3 { dsts, src, ctor };
+    let layout = Layout::new(a_ctor(), 3);
+    let like = layout.unshared();
+    let open: Ins<VReg> = Ins::OpenSome3 { dsts, src, like };
     let placed = open.place(&at).expect("a place for everything");
     let roles = [
         (Reg(8), Role::Write { over: false }),
@@ -768,14 +769,15 @@ fn placing_an_instruction_keeps_what_it_does() {
         (Reg(5), Role::Take),
     ];
     assert_eq!(operands(&placed, &Lists::default()), roles);
-    let Ins::Open3 { dsts, ctor, .. } = placed else {
+    let Ins::OpenSome3 { dsts, like, .. } = placed else {
         panic!("{placed:?}");
     };
     let regs = dsts.dsts().map(|dst| dst.dst().map(|dst| dst.0));
     assert_eq!(regs, [Some(Reg(8)), None, Some(Reg(1))]);
-    assert_eq!(ctor, a_ctor());
+    assert_eq!(like.layout(), layout);
     let dsts = DstList(1);
-    let open: Ins<VReg> = Ins::OpenWide { dsts, src, ctor };
+    let like = layout;
+    let open: Ins<VReg> = Ins::OpenWide { dsts, src, like };
     let Ok(Ins::OpenWide { dsts, .. }) = open.place(&at) else {
         panic!("a cell taken apart");
     };
@@ -784,7 +786,7 @@ fn placing_an_instruction_keeps_what_it_does() {
     // The registers an instruction names one by one keep their order.
     let three: Ins<VReg> = Ins::Ctor3 {
         dst: Dst(VReg(9)),
-        ctor: a_ctor(),
+        ctor: ReadyCtor::new(a_ctor(), 3),
         fields: [VReg(6), VReg(4), VReg(5)].map(Taken),
     };
     let placed = three.place(&at).expect("a place for everything");
@@ -838,15 +840,20 @@ fn placing_an_instruction_keeps_what_it_does() {
 
     // Nothing is placed when one thing it names has no place, and what that
     // was comes back.
-    let lost: [Ins<VReg>; 9] = [
-        Ins::Open2 {
+    let lost: [Ins<VReg>; 10] = [
+        Ins::OpenSome2 {
             dsts: Fields::new(&[None, Some(VReg(50))].map(MaybeDst::new)).expect("two"),
             src,
-            ctor,
+            like: layout.unshared(),
+        },
+        Ins::Open2 {
+            dsts: [VReg(1), VReg(50)].map(Dst),
+            src,
+            like: layout.unshared(),
         },
         Ins::Ctor2 {
             dst: Dst(VReg(0)),
-            ctor: a_ctor(),
+            ctor: ReadyCtor::new(a_ctor(), 2),
             fields: [VReg(1), VReg(50)].map(Taken),
         },
         Ins::Tuple3 {
@@ -959,7 +966,7 @@ fn the_listing_shows_a_variant_by_its_number() {
     let text = listing.function(0).expect("f");
     for part in [
         "Switch(r2, .0 -> 1, .1 -> 3, .2 -> 6)\n",
-        "_, r2 = Open2(move r2, ",
+        "_, r2 = OpenSome2(move r2, ",
         "over r2 = FieldOver(r2, 1)\n",
     ] {
         assert!(text.contains(part), "{part}: {text}");
@@ -1045,7 +1052,7 @@ fn the_listing_shows_where_the_fields_of_a_cell_go() {
             "4  r2, _, _, _, _, _, _, _, r3 = OpenWide(move r2, 10.1)",
         ]
     );
-    assert_eq!(lines(".second"), ["1  _, r2 = Open2(move r2, 10.0)"]);
+    assert_eq!(lines(".second"), ["1  _, r2 = OpenSome2(move r2, 10.0)"]);
 }
 
 /// The layout of a constructor of `fields` fields.
@@ -1446,4 +1453,43 @@ fn what_is_written_over_is_said_by_the_kinds_that_can() {
         assert!(!ins.over(v));
         assert_eq!(operands(&ins, &lists), before);
     }
+}
+
+/// Every instruction that takes a cell apart says that it does, and no other.
+#[test]
+fn what_takes_a_cell_apart_says_so() {
+    let like = Layout::new(a_ctor(), 2);
+    let (src, regs) = (Taken(VReg(0)), [VReg(1); 8]);
+    let some = regs.map(|r| MaybeDst::new(Some(r)));
+    macro_rules! opens {
+        ($($all:ident $some:ident $n:literal $like:expr;)*) => {$(
+            let dsts: [Dst<VReg>; $n] = [Dst(VReg(1)); $n];
+            assert!(Ins::$all { dsts, src, like: $like }.opens());
+            let dsts = Fields::new(&some[..$n]).expect("as many");
+            assert!(Ins::$some { dsts, src, like: $like }.opens());
+        )*};
+    }
+    opens! {
+        Open2 OpenSome2 2 like.unshared();
+        Open3 OpenSome3 3 like.unshared();
+        Open4 OpenSome4 4 like.unshared();
+        Open5 OpenSome5 5 like.unshared();
+        Open6 OpenSome6 6 like.unshared();
+        Open7 OpenSome7 7 like;
+        Open8 OpenSome8 8 like;
+    }
+    let dsts = [Dst(VReg(1))];
+    let one: Ins<VReg> = Ins::Open1 {
+        dsts,
+        src,
+        like: like.unshared(),
+    };
+    let wide: Ins<VReg> = Ins::OpenWide {
+        dsts: DstList(0),
+        src,
+        like,
+    };
+    assert!(one.opens() && wide.opens() && !of::drop(0).opens());
+    let named = Op::ALL.iter().filter(|op| op.name().starts_with("Open"));
+    assert_eq!(named.count(), 8 + 7 + 1);
 }

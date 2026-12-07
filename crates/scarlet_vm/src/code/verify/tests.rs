@@ -19,6 +19,7 @@ use super::super::{CallArg, CallArgs, CallList, IntSrc, Uncounted, Uncounted4};
 use super::*;
 use crate::Audit;
 use crate::frame::WINDOW;
+use crate::heap::{Layout, ReadyCtor};
 use scarlet_ir::core_ir::{FuncIdx, Lent, Program};
 
 impl Checked {
@@ -1011,11 +1012,11 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
                 out.push(Ins::Ctor2 { dst, ctor, fields });
             }
         }
-        Ins::Open2 { dsts, src, ctor } => {
+        Ins::Open2 { dsts, src, like } => {
             out.extend(others(src.0).map(|reg| Ins::Open2 {
                 dsts,
                 src: Taken(reg),
-                ctor,
+                like,
             }));
         }
         _ => {}
@@ -1270,12 +1271,13 @@ fn each_rule_refuses_what_breaks_it() {
     assert_eq!(wrong(&nothing), Err((0, Wrong::NotOver(r(4)))));
     let plain = [constant(4, false), constant(4, true), give_back(3, &[2])];
     assert_eq!(wrong(&plain), Err((1, Wrong::NotOver(r(4)))));
-    let same = [4, 4].map(|to| MaybeDst::new(Some(r(to))));
-    let open = Ins::Open2 {
-        dsts: Fields::new(&same).expect("two"),
-        src: Taken(r(3)),
-        ctor: super::super::tests::a_ctor(),
-    };
+    let like = Layout::new(super::super::tests::a_ctor(), 2).unshared();
+    let (dsts, src) = ([4, 4].map(|to| Dst(r(to))), Taken(r(3)));
+    let open = Ins::Open2 { dsts, src, like };
+    let found = wrong(&[open, give_back(4, &[2])]);
+    assert_eq!(found, Err((0, Wrong::Twice(r(4)))));
+    let dsts = Fields::all(&dsts);
+    let open = Ins::OpenSome2 { dsts, src, like };
     let found = wrong(&[open, give_back(4, &[2])]);
     assert_eq!(found, Err((0, Wrong::Twice(r(4)))));
     assert_eq!(wrong(&[give_back(2, &[])]), Err((0, Wrong::Left(r(3)))));
@@ -1498,7 +1500,7 @@ fn what_may_be_stale_is_not_given_up() {
         field(4, false),
         Ins::Ctor1 {
             dst: Dst(r(5)),
-            ctor: super::super::tests::a_ctor(),
+            ctor: ReadyCtor::new(super::super::tests::a_ctor(), 1),
             fields: [Taken(r(4))],
         },
         drop(5),
@@ -1592,7 +1594,7 @@ fn what_has_no_reference_may_be_taken_again() {
     let r = Reg;
     let made = |to: u8, of: u8| Ins::Ctor2 {
         dst: Dst(r(to)),
-        ctor: super::super::tests::a_ctor(),
+        ctor: ReadyCtor::new(super::super::tests::a_ctor(), 2),
         fields: [Taken(r(of)), Taken(r(of))],
     };
     let twice = [constant(4, false), made(4, 4), give_back(4, &[2, 3])];

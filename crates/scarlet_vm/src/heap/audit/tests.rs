@@ -4,7 +4,7 @@ use scarlet_ir::core_ir::{FuncIdx, VariantRef};
 
 use super::*;
 use crate::frozen::Freezing;
-use crate::heap::{Class, Ctor, Kind, Opened, STUB_WORDS};
+use crate::heap::{Class, Ctor, Kind, Layout, Opened, STUB_WORDS, free_link};
 use crate::heap::{SCAN_SHIFT, SIZE, SIZE_SHIFT, with_class};
 
 fn tuple(heap: &mut Heap, values: &[Value]) -> Cell {
@@ -851,12 +851,11 @@ fn a_broken_free_list_is_found() {
 
     // The last links back to the first, which would never end.
     let (mut heap, cells) = freed();
-    heap.arena[cells[0].index().at() + 1] |= u64::from(at(cells[2]));
+    heap.arena[cells[0].index().at() + 1] = free_link(3, at(cells[2]));
     assert_eq!(audit(&heap, &[]), bad(3, at(cells[2])));
 
     // A list of another size starts at one of them.
     let (mut heap, cells) = freed();
-    heap.free.resize(6, 0);
     heap.free[5] = at(cells[1]);
     assert_eq!(audit(&heap, &[]), bad(5, at(cells[1])));
 
@@ -866,8 +865,10 @@ fn a_broken_free_list_is_found() {
     assert_eq!(live, cells[2]);
     heap.free[3] = at(live);
     assert_eq!(audit(&heap, &[live]), bad(3, at(live)));
-    heap.free[3] = u32::MAX;
-    assert_eq!(audit(&heap, &[live]), bad(3, u32::MAX));
+    heap.free[3] = NO_FREE - 1;
+    assert_eq!(audit(&heap, &[live]), bad(3, NO_FREE - 1));
+    heap.free[3] = 0;
+    assert_eq!(audit(&heap, &[live]), bad(3, 0));
 
     // A list is cut short.
     let (mut heap, cells) = freed();
@@ -1279,7 +1280,7 @@ fn a_heap_stays_whole_through_a_long_run_of_everything() {
             // something else holds it.
             9 if !held.is_empty() => {
                 let cell = held.swap_remove(below(held.len()));
-                match heap.open::<2>(cell, ctors[0]) {
+                match heap.open::<2>(cell, Layout::new(ctors[0], 2).unshared()) {
                     Some(Opened::Alone(fields)) => {
                         opened += 1;
                         held.extend(fields.iter().filter_map(|v| v.as_cell()));

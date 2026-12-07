@@ -3,12 +3,12 @@ use crate::OsHost;
 use crate::bigint;
 use crate::code::{
     Args, CallArg, CallArgs, CaptureAt, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists,
-    MaybeAnyHit, MaybeHit, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide,
-    Start, Table, Takens, Uncounted, Uncounted4, Why, WhyId,
+    MaybeAnyHit, MaybeHit, Over, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split,
+    SplitWide, Start, Table, Takens, Uncounted, Uncounted4, Why, WhyId,
 };
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
-use crate::heap::{AuditFault, Cell, Ctors, Fault, Kind, Numbering};
+use crate::heap::{AuditFault, Cell, Ctor, Ctors, Fault, Kind, Numbering, ReadyCtor};
 use crate::value::{Amount, Float, IntCase, SmallInt, Tag, View};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive as _;
@@ -1197,7 +1197,18 @@ fn a_lent_field_gets_no_reference() {
                 assert_eq!(m.rest.heap.unique(part), Ok(unique), "{index}");
             }
             assert_eq!(m.rest.heap.release(part), Ok(()));
-            assert_eq!(m.rest.heap.release(whole), Ok(()));
+            // A read over the cell itself gives that up.
+            let over = Ins::FieldOver {
+                dst: Over(r(0)),
+                src,
+                at: FieldAt::new(index),
+            };
+            let over = stores(over, 0);
+            m.rest.runs(over);
+            let got = m.calls(&over.toplevels[0], &[Value::cell(whole)]);
+            assert_eq!(got.map(Value::bits), Ok(Value::cell(part).bits()));
+            assert_eq!(m.rest.heap.live(), 1, "{index}");
+            assert_eq!(m.rest.heap.release(part), Ok(()));
             assert_eq!(m.rest.heap.live(), 0, "{index}");
         }
     });
@@ -4762,14 +4773,16 @@ fn makers(dst: Reg, regs: &[Reg]) -> Vec<Maker> {
         }
         // The form that takes each, where each may be taken.
         macro_rules! form {
-            ($($name:ident)*) => {
+            ($ctor:expr; $($name:ident)*) => {
                 $(if let Ok(fields) = regs.try_into() && given.iter().all(|a| a.moved) {
-                    let fields = <[Reg; _]>::map(fields, Taken);
+                    let (ctor, fields) = ($ctor, <[Reg; _]>::map(fields, Taken));
                     add(Ins::$name { dst, ctor, fields }, Kind::Ctor, &given);
                 })*
             };
         }
-        form!(Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6 Ctor7 Ctor8);
+        let ready = ReadyCtor::new(ctor, regs.len());
+        form!(ready; Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6);
+        form!(ctor; Ctor7 Ctor8);
         macro_rules! tuple {
             ($($name:ident)*) => {
                 $(if let Ok(elements) = regs.try_into() && given.iter().all(|a| a.moved) {
@@ -5234,15 +5247,24 @@ fn openers(dsts: &[Option<Reg>]) -> Vec<Opener> {
         });
     };
     let dsts = crate::code::DstList(0);
-    add(Ins::OpenWide { dsts, src, ctor });
+    let layout = Layout::new(ctor, fields.len());
+    let like = layout;
+    add(Ins::OpenWide { dsts, src, like });
+    let all: Option<Vec<Dst<Reg>>> = fields.iter().map(|dst| dst.dst().copied()).collect();
+    let all = all.unwrap_or_default();
     macro_rules! form {
-        ($($name:ident)*) => {
-            $(if let Some(dsts) = Fields::new(&fields) {
-                add(Ins::$name { dsts, src, ctor });
+        ($dsts:expr, $like:expr; $($name:ident)*) => {
+            $(if let Some(dsts) = $dsts {
+                let like = $like;
+                add(Ins::$name { dsts, src, like });
             })*
         };
     }
-    form!(Open1 Open2 Open3 Open4 Open5 Open6 Open7 Open8);
+    let alone = layout.unshared();
+    form!(all[..].try_into().ok(), alone; Open1 Open2 Open3 Open4 Open5 Open6);
+    form!(all[..].try_into().ok(), layout; Open7 Open8);
+    form!(Fields::new(&fields), alone; OpenSome2 OpenSome3 OpenSome4 OpenSome5 OpenSome6);
+    form!(Fields::new(&fields), layout; OpenSome7 OpenSome8);
     made
 }
 
@@ -5453,7 +5475,22 @@ fn every_instruction_that_takes_a_cell_apart_gives_each_field_its_register() {
         });
     });
     for form in [
-        "Open1", "Open2", "Open3", "Open4", "Open5", "Open6", "Open7", "Open8", "OpenWide",
+        "Open1",
+        "Open2",
+        "Open3",
+        "Open4",
+        "Open5",
+        "Open6",
+        "Open7",
+        "Open8",
+        "OpenSome2",
+        "OpenSome3",
+        "OpenSome4",
+        "OpenSome5",
+        "OpenSome6",
+        "OpenSome7",
+        "OpenSome8",
+        "OpenWide",
     ] {
         assert!(ran.contains(&form), "{form}");
     }
@@ -5579,6 +5616,54 @@ fn a_freed_field_of_a_held_cell_stops_the_instruction() {
                 };
                 holds(m, &left, &what);
                 m.rest.heap.data_mut(cell)[at] = Value::NIL.bits();
+                if holders.is_none() {
+                    counted_again(m, cell);
+                }
+                assert_eq!(check(&m.stack, &m.rest, Value::NIL), Ok(()), "{what}");
+                all_given_up(m);
+            }
+        });
+    });
+}
+
+/// A live field that is never counted, such as a big Int that the program spells, goes to its register
+/// like any other when something else holds the cell. It is as it was, and each of the others that goes
+/// to a register has one reference more.
+#[test]
+fn a_field_that_is_never_counted_goes_to_its_register() {
+    on_a_machine(|m| {
+        each_opener((1..=9).chain([20]), |opener| {
+            let n = opener.dsts.len();
+            let all = |_: usize| true;
+            let mut picks: Vec<Box<dyn Fn(usize) -> bool>> = vec![Box::new(all)];
+            for at in 0..n {
+                picks.push(Box::new(move |i| i == at));
+            }
+            for (pick, beside) in picks
+                .iter()
+                .flat_map(|pick| [(pick, Else::Global), (pick, Else::Everyone)])
+            {
+                let what = format!("{:?} {:?} {beside:?}", opener.ins, opener.dsts);
+                let (cell, fields, registers) = to_open(m, opener, beside);
+                let holders = m.rest.heap.held_by(cell);
+                for (i, v) in fields.iter().enumerate() {
+                    if let Some(field) = v.as_cell().filter(|_| pick(i)) {
+                        m.rest.heap.say_held(field, i32::MIN);
+                    }
+                }
+                let stop = run_with(m, opener.code, &registers);
+                assert_eq!(stop, Stop::broken(Broken::NoArm), "{what}");
+                holds(m, &opened(opener, &fields, &registers), &what);
+                let now = m.rest.heap.held_by(cell);
+                assert_eq!(now, holders.map(|n| n - 1), "{what}");
+                for (i, (v, dst)) in fields.iter().zip(&opener.dsts).enumerate() {
+                    let Some(field) = v.as_cell() else { continue };
+                    // The cell, the global of every other one, and the register.
+                    let hold = 1 + i32::from(i % 3 == 1) + i32::from(dst.is_some());
+                    let want = (!pick(i)).then_some(hold);
+                    assert_eq!(m.rest.heap.held_by(field), want, "{what} {i}");
+                    m.rest.heap.say_held(field, hold);
+                }
                 if holders.is_none() {
                     counted_again(m, cell);
                 }

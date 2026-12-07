@@ -11,7 +11,7 @@ use crate::array::End;
 use crate::code::RegSet;
 use crate::frame::FIRST;
 use crate::frozen::Lit;
-use crate::heap::{CellWord, Ctor, Layout};
+use crate::heap::{CellWord, Ctor, Layout, ReadyCtor, Unshared};
 use crate::ops::NumOp;
 use crate::value::{Amount, Float, IntCase, IntWord, SmallInt, Tag, Value};
 use crate::word::{low_byte, low_u16};
@@ -721,6 +721,11 @@ impl<R: Names, const N: usize> Fields<R, N> {
     /// `of`, when there are `N` of them.
     pub(crate) fn new(of: &[MaybeDst<R>]) -> Option<Self> {
         of.try_into().ok().map(Fields)
+    }
+
+    /// The same, where each has a register.
+    pub(crate) fn all(of: &[Dst<R>; N]) -> Self {
+        Fields(of.map(|dst| MaybeDst::new(Some(dst.0))))
     }
 
     /// The register of each, or none.
@@ -1966,7 +1971,7 @@ macro_rules! plain {
 }
 
 plain! {
-    Newline, u16, u32, i64, f64, Value, SmallInt, IntWord, IntCase, Amount, Float, Tag, Ctor, Layout, Lit, WhyId,
+    Newline, u16, u32, i64, f64, Value, SmallInt, IntWord, IntCase, Amount, Float, Tag, Ctor, Layout, ReadyCtor, Unshared, Lit, WhyId,
     BlockId, BitsOp, End, Length, Near, Makes, NumOp, Intrinsic, FuncIdx, ConstId, GlobalSlot,
     Slot, Leaves, FieldAt, CaptureAt,
 }

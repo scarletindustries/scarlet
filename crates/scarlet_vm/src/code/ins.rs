@@ -27,7 +27,7 @@ use scarlet_ir::intrinsic::Intrinsic;
 use super::regset::RegSet;
 use crate::array::End;
 use crate::frozen::Lit;
-use crate::heap::{Ctor, Layout};
+use crate::heap::{Ctor, Layout, ReadyCtor, Unshared};
 use crate::ops::NumOp;
 use crate::value::{Amount, Float, IntCase, IntWord, SmallInt, Tag, Value};
 
@@ -264,12 +264,12 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// no fields needs no cell, so it is an [`Ins::Const`] instead. One with a
     /// number at its end has that many fields and takes each of them, so it has
     /// nothing to share ([`Ins::taking`]).
-    Ctor1 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 1] },
-    Ctor2 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 2] },
-    Ctor3 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 3] },
-    Ctor4 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 4] },
-    Ctor5 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 5] },
-    Ctor6 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 6] },
+    Ctor1 { dst: Dst<R>, ctor: ReadyCtor, fields: [Taken<R>; 1] },
+    Ctor2 { dst: Dst<R>, ctor: ReadyCtor, fields: [Taken<R>; 2] },
+    Ctor3 { dst: Dst<R>, ctor: ReadyCtor, fields: [Taken<R>; 3] },
+    Ctor4 { dst: Dst<R>, ctor: ReadyCtor, fields: [Taken<R>; 4] },
+    Ctor5 { dst: Dst<R>, ctor: ReadyCtor, fields: [Taken<R>; 5] },
+    Ctor6 { dst: Dst<R>, ctor: ReadyCtor, fields: [Taken<R>; 6] },
     Ctor7 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 7] },
     Ctor8 { dst: Dst<R>, ctor: Ctor, fields: [Taken<R>; 8] },
     /// The same, for a constructor that shares a field.
@@ -287,18 +287,26 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// Take the constructor in `src` apart. `src` gives up its reference to the
     /// cell, and each field goes to its register with a reference of its own.
     /// When `src` held the only one, the fields' references move and the cell
-    /// is freed, and a field that nothing reads, which has no register, is given
-    /// up. The constructor is `ctor`, as the test in front found. One with a
-    /// number at its end has that many fields.
-    Open1 { dsts: Fields<R, 1>, src: Taken<R>, ctor: Ctor },
-    Open2 { dsts: Fields<R, 2>, src: Taken<R>, ctor: Ctor },
-    Open3 { dsts: Fields<R, 3>, src: Taken<R>, ctor: Ctor },
-    Open4 { dsts: Fields<R, 4>, src: Taken<R>, ctor: Ctor },
-    Open5 { dsts: Fields<R, 5>, src: Taken<R>, ctor: Ctor },
-    Open6 { dsts: Fields<R, 6>, src: Taken<R>, ctor: Ctor },
-    Open7 { dsts: Fields<R, 7>, src: Taken<R>, ctor: Ctor },
-    Open8 { dsts: Fields<R, 8>, src: Taken<R>, ctor: Ctor },
-    OpenWide { dsts: DstList, src: Taken<R>, ctor: Ctor },
+    /// is freed. The constructor is as `like` says, as the test in front found.
+    /// One with a number at its end has that many fields.
+    Open1 { dsts: [Dst<R>; 1], src: Taken<R>, like: Unshared },
+    Open2 { dsts: [Dst<R>; 2], src: Taken<R>, like: Unshared },
+    Open3 { dsts: [Dst<R>; 3], src: Taken<R>, like: Unshared },
+    Open4 { dsts: [Dst<R>; 4], src: Taken<R>, like: Unshared },
+    Open5 { dsts: [Dst<R>; 5], src: Taken<R>, like: Unshared },
+    Open6 { dsts: [Dst<R>; 6], src: Taken<R>, like: Unshared },
+    Open7 { dsts: [Dst<R>; 7], src: Taken<R>, like: Layout },
+    Open8 { dsts: [Dst<R>; 8], src: Taken<R>, like: Layout },
+    /// The same of one with fields that nothing reads. They have no register, and where the
+    /// others' references move theirs are given up.
+    OpenSome2 { dsts: Fields<R, 2>, src: Taken<R>, like: Unshared },
+    OpenSome3 { dsts: Fields<R, 3>, src: Taken<R>, like: Unshared },
+    OpenSome4 { dsts: Fields<R, 4>, src: Taken<R>, like: Unshared },
+    OpenSome5 { dsts: Fields<R, 5>, src: Taken<R>, like: Unshared },
+    OpenSome6 { dsts: Fields<R, 6>, src: Taken<R>, like: Unshared },
+    OpenSome7 { dsts: Fields<R, 7>, src: Taken<R>, like: Layout },
+    OpenSome8 { dsts: Fields<R, 8>, src: Taken<R>, like: Layout },
+    OpenWide { dsts: DstList, src: Taken<R>, like: Layout },
     /// Gives up the reference in `reg` now, where the compiler says that it ends.
     Drop { reg: Dead<R> },
     /// The same for each of `regs`, which a tail call does not pass
@@ -518,13 +526,17 @@ impl<R: Names> Ins<R> {
         if let Ins::Ctor { dst, ctor, fields } = *self {
             // The one of these with as many fields.
             macro_rules! one_of {
-                ($($name:ident)*) => {
+                ($ctor:expr; $($name:ident)*) => {
                     None$(.or_else(|| {
-                        fields.taken().map(|fields| Ins::$name { dst, ctor, fields })
+                        let fields = fields.taken()?;
+                        let ctor = $ctor(fields.len());
+                        Some(Ins::$name { dst, ctor, fields })
                     }))*
                 };
             }
-            return one_of!(Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6 Ctor7 Ctor8);
+            let ready = |n| ReadyCtor::new(ctor, n);
+            let few = one_of!(ready; Ctor1 Ctor2 Ctor3 Ctor4 Ctor5 Ctor6);
+            return few.or_else(|| one_of!(|_| ctor; Ctor7 Ctor8));
         }
         if let Ins::Call1Share { back, to, a } = *self {
             let a = a.uncounted()?;
@@ -971,6 +983,13 @@ impl<R: Names> Ins<R> {
                 | Ins::Open6 { .. }
                 | Ins::Open7 { .. }
                 | Ins::Open8 { .. }
+                | Ins::OpenSome2 { .. }
+                | Ins::OpenSome3 { .. }
+                | Ins::OpenSome4 { .. }
+                | Ins::OpenSome5 { .. }
+                | Ins::OpenSome6 { .. }
+                | Ins::OpenSome7 { .. }
+                | Ins::OpenSome8 { .. }
                 | Ins::OpenWide { .. }
         )
     }

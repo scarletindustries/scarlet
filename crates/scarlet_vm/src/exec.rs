@@ -36,7 +36,7 @@ use crate::float;
 use crate::frame::{
     self, CLOSURE, FIRST, Given, LINK, Link, POISONS, RESULT, WINDOW, Window, window,
 };
-use crate::heap::{Cell, Ctor, DeadCell, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape};
+use crate::heap::{Cell, DeadCell, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape, Unshared};
 use crate::host::Host;
 use crate::int;
 use crate::map;
@@ -74,6 +74,42 @@ macro_rules! or_stop {
             }
         }
     };
+}
+
+/// A new cell of `$shape` in `$dst`, given what `$given` hands on.
+///
+/// The operands are gone over twice. First each value that is shared gets its reference. Then the
+/// values go from the registers to the cell, once there is one, so a cell that is refused has taken
+/// nothing. One in the space of a freed one is a straight line, which has no [`Stop`] to look for.
+macro_rules! new_cell {
+    ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $shape:expr, $given:ident) => {{
+        for a in $given.hands() {
+            $win.add(&mut $rest.heap, a)?;
+        }
+        let shape = $shape;
+        if !new_cell_in_freed($win.lend(), $rest, $dst, shape, $given) {
+            or_stop!(
+                $pc,
+                $base,
+                new_cell_at_end($win.lend(), $rest, $dst, shape, $given)
+            );
+        }
+    }};
+}
+
+/// [`new_cell`] of a constructor that takes each of its few fields.
+macro_rules! new_ctor {
+    ($win:ident, $rest:ident, $pc:ident, $base:ident, $dst:ident, $ctor:ident, $fields:ident) => {{
+        let fields = $fields.hands().map(|a| $win.hand(a));
+        match $rest.heap.ctor_in_freed(*$ctor, fields) {
+            Some(v) => $win.put(*$dst, v),
+            None => or_stop!(
+                $pc,
+                $base,
+                new_cell_at_end($win.lend(), $rest, $dst, $ctor.shape(), $fields)
+            ),
+        }
+    }};
 }
 
 macro_rules! int {
@@ -913,85 +949,49 @@ fn steps_in<'c>(
             }
             Ins::Ctor1 {
                 ref dst,
-                ctor,
+                ref ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_ctor!(win, rest, pc, base, dst, ctor, fields),
             Ins::Ctor2 {
                 ref dst,
-                ctor,
+                ref ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_ctor!(win, rest, pc, base, dst, ctor, fields),
             Ins::Ctor3 {
                 ref dst,
-                ctor,
+                ref ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_ctor!(win, rest, pc, base, dst, ctor, fields),
             Ins::Ctor4 {
                 ref dst,
-                ctor,
+                ref ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_ctor!(win, rest, pc, base, dst, ctor, fields),
             Ins::Ctor5 {
                 ref dst,
-                ctor,
+                ref ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_ctor!(win, rest, pc, base, dst, ctor, fields),
             Ins::Ctor6 {
                 ref dst,
-                ctor,
+                ref ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_ctor!(win, rest, pc, base, dst, ctor, fields),
             Ins::Ctor7 {
                 ref dst,
                 ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_cell!(win, rest, pc, base, dst, Shape::ctor(ctor), fields),
             Ins::Ctor8 {
                 ref dst,
                 ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_cell!(win, rest, pc, base, dst, Shape::ctor(ctor), fields),
             Ins::Ctor {
                 ref dst,
                 ctor,
                 ref fields,
-            } => or_stop!(
-                pc,
-                base,
-                new_cell(win.lend(), rest, dst, Shape::ctor(ctor), fields)
-            ),
+            } => new_cell!(win, rest, pc, base, dst, Shape::ctor(ctor), fields),
             Ins::CtorWide {
                 ref dst,
                 ctor,
@@ -1010,13 +1010,20 @@ fn steps_in<'c>(
                 );
             }
             Ins::Update1 { ref dst, ref sets } => {
-                or_stop!(pc, base, update(win.lend(), rest, dst, sets))
+                match set_in_place(win.lend(), &mut rest.heap, dst, sets) {
+                    Some([old]) => {
+                        if let Some(old) = old.as_cell() {
+                            rest.heap.release_apart(old)?;
+                        }
+                    }
+                    None => or_stop!(pc, base, update_held(win.lend(), rest, dst, sets)),
+                }
             }
             Ins::Update2 { ref dst, ref sets } => {
-                or_stop!(pc, base, update_out(win.lend(), rest, dst, sets))
+                or_stop!(pc, base, update(win.lend(), rest, dst, sets))
             }
             Ins::Update3 { ref dst, ref sets } => {
-                or_stop!(pc, base, update_out(win.lend(), rest, dst, sets))
+                or_stop!(pc, base, update(win.lend(), rest, dst, sets))
             }
             Ins::UpdateWide {
                 ref dst,
@@ -1031,45 +1038,80 @@ fn steps_in<'c>(
             Ins::Open1 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                ref like,
+            } => open(win.lend(), rest, dsts, src, *like)?,
             Ins::Open2 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                ref like,
+            } => open(win.lend(), rest, dsts, src, *like)?,
             Ins::Open3 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                ref like,
+            } => open(win.lend(), rest, dsts, src, *like)?,
             Ins::Open4 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                ref like,
+            } => open(win.lend(), rest, dsts, src, *like)?,
             Ins::Open5 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                ref like,
+            } => open(win.lend(), rest, dsts, src, *like)?,
             Ins::Open6 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                ref like,
+            } => open(win.lend(), rest, dsts, src, *like)?,
             Ins::Open7 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
+                like,
+            } => open(win.lend(), rest, dsts, src, like.unshared())?,
             Ins::Open8 {
                 ref dsts,
                 src,
-                ctor,
-            } => open(win.lend(), rest, dsts, src, ctor)?,
-            Ins::OpenWide { dsts, src, ctor } => {
-                open_apart(win.lend(), rest, dsts.dsts(rest.lists()), src, ctor)?;
+                like,
+            } => open(win.lend(), rest, dsts, src, like.unshared())?,
+            Ins::OpenSome2 {
+                ref dsts,
+                src,
+                ref like,
+            } => open_some(win.lend(), rest, dsts, src, *like)?,
+            Ins::OpenSome3 {
+                ref dsts,
+                src,
+                ref like,
+            } => open_some(win.lend(), rest, dsts, src, *like)?,
+            Ins::OpenSome4 {
+                ref dsts,
+                src,
+                ref like,
+            } => open_some(win.lend(), rest, dsts, src, *like)?,
+            Ins::OpenSome5 {
+                ref dsts,
+                src,
+                ref like,
+            } => open_some(win.lend(), rest, dsts, src, *like)?,
+            Ins::OpenSome6 {
+                ref dsts,
+                src,
+                ref like,
+            } => open_some(win.lend(), rest, dsts, src, *like)?,
+            Ins::OpenSome7 {
+                ref dsts,
+                src,
+                like,
+            } => open_some(win.lend(), rest, dsts, src, like.unshared())?,
+            Ins::OpenSome8 {
+                ref dsts,
+                src,
+                like,
+            } => open_some(win.lend(), rest, dsts, src, like.unshared())?,
+            Ins::OpenWide { dsts, src, like } => {
+                open_apart(win.lend(), rest, dsts.dsts(rest.lists()), src, like)?;
             }
             Ins::Drop { reg } => win.drop(&mut rest.heap, reg)?,
             Ins::DropWide { regs } => {
@@ -1391,14 +1433,11 @@ fn steps_in<'c>(
                     Some(_) | None => far_field(win.lend(), rest, i)?,
                 }
             }
-            Ins::FieldLent {
-                ref dst,
-                src,
-                ref at,
-            } => {
+            // With `dst` by reference this handler ended like others, and jumped to the end of one.
+            Ins::FieldLent { dst, src, ref at } => {
                 let cell = win.look(src).as_cell();
                 match cell.and_then(|c| rest.heap.near_field(c, at.word())) {
-                    Some(v) => win.put(*dst, v),
+                    Some(v) => win.put(dst, v),
                     None => far_field(win.lend(), rest, i)?,
                 }
             }
@@ -1406,21 +1445,13 @@ fn steps_in<'c>(
                 ref dst,
                 ref elements,
             } => {
-                or_stop!(
-                    pc,
-                    base,
-                    new_cell(win.lend(), rest, dst, Shape::TUPLE, elements)
-                )
+                new_cell!(win, rest, pc, base, dst, Shape::TUPLE, elements)
             }
             Ins::Tuple3 {
                 ref dst,
                 ref elements,
             } => {
-                or_stop!(
-                    pc,
-                    base,
-                    new_cell(win.lend(), rest, dst, Shape::TUPLE, elements)
-                )
+                new_cell!(win, rest, pc, base, dst, Shape::TUPLE, elements)
             }
             Ins::Tuple {
                 ref dst,
@@ -2218,13 +2249,10 @@ fn lost_window() -> BadProgram {
 // What an instruction does that is more than a few lines, out of line so
 // that the loop keeps what it holds in the machine's registers.
 
-/// A new cell of `shape` in `dst`, given what `given` hands on.
-///
-/// The operands are gone over twice. First each value that is shared gets its
-/// reference. Then the values go from the registers to the cell, once there is
-/// one, so a cell that is refused has taken nothing.
-#[inline(always)]
-fn new_cell<const N: usize, G: Hands + ?Sized>(
+/// A new cell of `shape` in `dst`, given what `given` hands on, for an instruction that is a
+/// call out of the loop. The loop has a macro for the others.
+#[inline(never)]
+fn new_cell_apart<const N: usize, G: Hands + ?Sized>(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
@@ -2234,30 +2262,33 @@ fn new_cell<const N: usize, G: Hands + ?Sized>(
     for a in given.hands() {
         win.add(&mut rest.heap, a)?;
     }
-    // The two ways do not join, so taking a freed cell is one straight line.
-    let values = given.hands().map(|a| win.hand(a));
-    match rest.heap.in_freed(shape, values) {
-        Some(cell) => {
-            win.put(*dst, Value::cell(cell));
-            Ok(())
-        }
-        None => new_cell_at_end(win, rest, dst, shape, given),
+    if new_cell_in_freed(win.lend(), rest, dst, shape, given) {
+        return Ok(());
     }
+    new_cell_at_end(win, rest, dst, shape, given)
 }
 
-/// [`new_cell`], for an instruction that is a call out of the loop.
-#[inline(never)]
-fn new_cell_apart<const N: usize, G: Hands + ?Sized>(
-    win: Window<'_>,
+/// A new cell of `shape` in `dst`, given what `given` hands on, which has been shared. It is in the
+/// space of a freed one. `false`, and nothing is taken, when there is none of the size.
+#[inline(always)]
+fn new_cell_in_freed<const N: usize, G: Hands + ?Sized>(
+    mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     shape: Shape<N>,
     given: &G,
-) -> Result<(), Stop> {
-    new_cell(win, rest, dst, shape, given)
+) -> bool {
+    let values = given.hands().map(|a| win.hand(a));
+    match rest.heap.in_freed(shape, values) {
+        Some(cell) => {
+            win.put(*dst, Value::cell(cell));
+            true
+        }
+        None => false,
+    }
 }
 
-/// The rest of [`new_cell`] when no freed cell has the size.
+/// [`new_cell_in_freed`], at the end of the heap.
 #[inline(never)]
 fn new_cell_at_end<const N: usize, G: Hands + ?Sized>(
     mut win: Window<'_>,
@@ -2289,46 +2320,44 @@ fn new_cell_at_end<const N: usize, G: Hands + ?Sized>(
 /// A cell that nothing else holds is written there, when every operand is
 /// taken. The old values are given up once all of it is done, so a stop at one
 /// that is freed leaves nothing half done. The rest is [`update_held`]'s.
-#[inline(always)]
+#[inline(never)]
 fn update<const N: usize>(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     dst: &Dst<Reg>,
     sets: &Sets<Reg, N>,
 ) -> Result<(), Stop> {
-    let Some((base, values)) = sets.taken() else {
+    let Some(old) = set_in_place(win.lend(), &mut rest.heap, dst, sets) else {
         return update_held(win, rest, dst, sets);
     };
-    let heap = &mut rest.heap;
+    let mut dead = false;
+    for old in old {
+        if let Some(old) = old.as_cell() {
+            dead |= rest.heap.release_apart(old).is_err();
+        }
+    }
+    Ok(unless(dead)?)
+}
+
+/// [`update`] of a cell that nothing else holds, and the old values, for the caller to give up. `None`, and
+/// nothing has changed, when something holds it or an operand is not taken.
+#[inline(always)]
+fn set_in_place<const N: usize>(
+    mut win: Window<'_>,
+    heap: &mut Heap,
+    dst: &Dst<Reg>,
+    sets: &Sets<Reg, N>,
+) -> Option<[Value; N]> {
+    let (base, values) = sets.taken()?;
     let v = win.get(base.0);
     let new = values.map(|r| win.get(r.0));
-    let alone = |cell| heap.set_alone(cell, sets.layout, sets.at, new);
-    let Some(old) = v.as_cell().and_then(alone) else {
-        return update_held(win, rest, dst, sets);
-    };
+    let old = heap.set_alone(v.as_cell()?, sets.layout, sets.at, new)?;
     for r in values {
         win.taken(r);
     }
     win.taken(base);
-    let mut dead = false;
-    for old in old {
-        if let Some(old) = old.as_cell() {
-            dead |= heap.release_apart(old).is_err();
-        }
-    }
     win.put(*dst, v);
-    Ok(unless(dead)?)
-}
-
-/// [`update`], out of the loop.
-#[inline(never)]
-fn update_out<const N: usize>(
-    win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    dst: &Dst<Reg>,
-    sets: &Sets<Reg, N>,
-) -> Result<(), Stop> {
-    update(win, rest, dst, sets)
+    Some(old)
 }
 
 /// [`update`] of a cell that something else holds, or that this does not take,
@@ -2503,15 +2532,15 @@ fn not_copied(heap: &Heap, v: Value, why: NotCopied) -> Stop {
     }
 }
 
-/// Take the `ctor` in `src` apart. Each field goes to its register in `dsts`.
+/// Take the constructor in `src` apart, which is as `like` says. Each field goes to its register in
+/// `dsts`.
 ///
 /// First the fields have their references: the cell's own when nothing else held
-/// it, and then it is freed, and one more for each that goes to a register when
-/// something did. Only then is a register written. So one of them may be `src`.
+/// it, and then it is freed, and one more for each when something did. Only then is a register
+/// written. So one of them may be `src`.
 ///
-/// What stops this is a freed cell. When it is a field that another reference was
-/// to be added to, nothing has changed, and when it is something to give up,
-/// everything else is done. A field that only moves is not looked at.
+/// What stops this is a freed cell that another reference was to be added to, and nothing has then
+/// changed. A field that only moves is not looked at.
 ///
 /// A cell that `Heap::open` does not take goes to [`open_apart`], which keeps
 /// another order.
@@ -2519,36 +2548,114 @@ fn not_copied(heap: &Heap, v: Value, why: NotCopied) -> Stop {
 fn open<const N: usize>(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    dsts: &Fields<Reg, N>,
+    dsts: &[Dst<Reg>; N],
     src: Taken<Reg>,
-    ctor: Ctor,
+    like: Unshared,
 ) -> Result<(), BadProgram> {
     let heap = &mut rest.heap;
     let cell = win.get(src.0).as_cell();
-    match cell.and_then(|cell| heap.open::<N>(cell, ctor)) {
-        Some(Opened::Alone(fields)) => {
-            win.taken(src);
-            let mut dead = false;
-            for (dst, v) in dsts.dsts().iter().zip(fields) {
-                match (dst.dst(), v.as_cell()) {
-                    (Some(dst), _) => win.put(*dst, v),
-                    (None, Some(cell)) => dead |= heap.release_apart(cell).is_err(),
-                    (None, None) => {}
+    let fields = match cell.and_then(|cell| heap.open::<N>(cell, like)) {
+        Some(Opened::Alone(fields)) => fields,
+        Some(Opened::Held(cell, fields)) => {
+            let mut counted = true;
+            for v in fields {
+                if let Some(cell) = v.as_cell() {
+                    counted &= heap.count_up(cell);
                 }
             }
-            Ok(unless(dead)?)
+            if !counted {
+                return open_uncounted(win, rest, dsts, src, cell);
+            }
+            fields
         }
-        // Inside the loop a wider one costs what is around it more than the
-        // call it saves.
-        Some(Opened::Held(cell, fields)) if N <= 2 => open_held(win, rest, dsts, src, cell, fields),
-        Some(Opened::Held(cell, fields)) => open_held_apart(win, rest, dsts, src, cell, fields),
-        None => open_listed(win, rest, src, ctor, dsts),
+        None => {
+            return open_apart(win, rest, Fields::all(dsts).dsts(), src, like.layout());
+        }
+    };
+    win.taken(src);
+    for (dst, v) in dsts.iter().zip(fields) {
+        win.put(*dst, v);
+    }
+    Ok(())
+}
+
+/// The rest of an [`open`] of `cell`, which something else holds and which has lost a holder. A
+/// reference has been added to each of its fields that is counted, and some are not.
+#[cold]
+#[inline(never)]
+fn open_uncounted<const N: usize>(
+    win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dsts: &[Dst<Reg>; N],
+    src: Taken<Reg>,
+    cell: Cell,
+) -> Result<(), BadProgram> {
+    let heap = &mut rest.heap;
+    let mut fields = [Value::NIL; N];
+    for (i, v) in fields.iter_mut().enumerate() {
+        *v = heap.field(cell, i).ok_or(DeadCell)?;
+    }
+    heap.count_down(&fields.map(Value::bits));
+    let dsts = Fields::all(dsts);
+    open_held(win, rest, &dsts, src, cell, fields)
+}
+
+/// [`open`] of a constructor with fields that go to no register.
+///
+/// Such a field gets no reference when something else holds the cell, and is given up when nothing
+/// does. When a freed cell was to be given up, everything else is done.
+#[inline(always)]
+fn open_some<const N: usize>(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dsts: &Fields<Reg, N>,
+    src: Taken<Reg>,
+    like: Unshared,
+) -> Result<(), BadProgram> {
+    let heap = &mut rest.heap;
+    let cell = win.get(src.0).as_cell();
+    match cell.and_then(|cell| heap.open::<N>(cell, like)) {
+        Some(Opened::Alone(fields)) => {
+            win.taken(src);
+            let mut unread = false;
+            for (dst, v) in dsts.dsts().iter().zip(fields) {
+                match dst.dst() {
+                    Some(dst) => win.put(*dst, v),
+                    None => unread |= v.as_cell().is_some(),
+                }
+            }
+            if unread {
+                // They are put together here, so that only this way has them in memory.
+                return give_up_unread(heap, dsts, fields.map(|v| v));
+            }
+            Ok(())
+        }
+        Some(Opened::Held(cell, fields)) => open_held(win, rest, dsts, src, cell, fields),
+        None => open_apart(win, rest, dsts.dsts(), src, like.layout()),
     }
 }
 
-/// The rest of [`open`] for `cell`, which something else holds and which has
+/// Give up each of `fields` that goes to no register.
+#[inline(never)]
+fn give_up_unread<const N: usize>(
+    heap: &mut Heap,
+    dsts: &Fields<Reg, N>,
+    fields: [Value; N],
+) -> Result<(), BadProgram> {
+    let mut dead = false;
+    for (dst, v) in dsts.dsts().iter().zip(fields) {
+        if dst.dst().is_none()
+            && let Some(cell) = v.as_cell()
+        {
+            dead |= heap.release_apart(cell).is_err();
+        }
+    }
+    Ok(unless(dead)?)
+}
+
+/// The rest of [`open_some`] for `cell`, which something else holds and which has
 /// lost a holder.
-#[inline(always)]
+#[inline(never)]
 fn open_held<const N: usize>(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
@@ -2572,19 +2679,6 @@ fn open_held<const N: usize>(
     Ok(())
 }
 
-/// [`open_held`], out of the loop.
-#[inline(never)]
-fn open_held_apart<const N: usize>(
-    win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    dsts: &Fields<Reg, N>,
-    src: Taken<Reg>,
-    cell: Cell,
-    fields: [Value; N],
-) -> Result<(), BadProgram> {
-    open_held(win, rest, dsts, src, cell, fields)
-}
-
 /// Give `cell` its holder back, and take back the references added to its first
 /// `n` fields, because the one after them is a freed cell.
 #[cold]
@@ -2606,19 +2700,6 @@ fn unshare<const N: usize>(
     undone.err().unwrap_or(DeadCell).into()
 }
 
-/// [`open_apart`], with the registers in a list.
-#[cold]
-#[inline(never)]
-fn open_listed<const N: usize>(
-    win: Window<'_>,
-    rest: &mut Rest<'_, '_>,
-    src: Taken<Reg>,
-    ctor: Ctor,
-    dsts: &Fields<Reg, N>,
-) -> Result<(), BadProgram> {
-    open_apart(win, rest, dsts.dsts(), src, ctor)
-}
-
 /// [`open`] of any cell: one whose fields are in a list, a long one, one that is
 /// never counted, and one that cannot be taken apart.
 ///
@@ -2633,13 +2714,13 @@ fn open_apart(
     rest: &mut Rest<'_, '_>,
     dsts: &[MaybeDst<Reg>],
     src: Taken<Reg>,
-    ctor: Ctor,
+    like: Layout,
 ) -> Result<(), BadProgram> {
     let v = win.get(src.0);
     let heap = &mut rest.heap;
     let cell = v.as_cell().ok_or_else(|| opened_other(v))?;
     let alone = heap.unique(cell)?;
-    if !heap.is_ctor(cell, ctor, dsts.len()) {
+    if !heap.is_ctor(cell, like, dsts.len()) {
         return Err(opened_other(v));
     }
     win.taken(src);
@@ -2913,7 +2994,7 @@ fn append(
     }
 }
 
-/// A new array of what `given` hands on in `dst`. As in [`new_cell`], the operands are gone
+/// A new array of what `given` hands on in `dst`. As in `new_cell!`, the operands are gone
 /// over twice, and an array that is refused has taken nothing.
 #[inline(always)]
 fn array<G: Hands + ?Sized>(

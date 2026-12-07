@@ -3,6 +3,7 @@ use super::super::tests::{draft, of};
 use super::super::translate::Draft;
 use super::super::{DstList, tests::a_ctor};
 use super::*;
+use crate::heap::Layout;
 
 /// What `d` fails with.
 fn fails(mut d: Draft) -> Option<Unfit> {
@@ -150,7 +151,7 @@ fn the_fields_of_a_cell_clash_with_each_other() {
     let listed = || Ins::OpenWide {
         dsts: DstList(0),
         src: Taken(VReg(0)),
-        ctor: a_ctor(),
+        like: Layout::new(a_ctor(), 2),
     };
     for (ins, again) in [
         (of::open([Some(2), Some(3)], 0), false),

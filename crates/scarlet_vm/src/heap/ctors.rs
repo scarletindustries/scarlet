@@ -13,7 +13,8 @@ use std::sync::Arc;
 use scarlet_ir::core_ir::VariantRef;
 
 use super::{ARENA_CELL_WORDS, Kind, Make, Scan, Shape, class, scan};
-use crate::word::low_u32;
+use crate::value::Tag;
+use crate::word::high_u32;
 
 /// What a cell is, as its header holds it: 0 for a freed cell, then the kinds
 /// ([`Kind`]), then the program's constructors.
@@ -121,7 +122,7 @@ impl Layout {
         } else {
             make.stub()
         };
-        Layout(low_u32(header >> 32))
+        Layout(high_u32(header))
     }
 
     /// The header of a cell laid out so that has one holder.
@@ -151,6 +152,12 @@ impl Layout {
         class(self.alone())
     }
 
+    /// The header of a cell laid out so that nothing else holds.
+    #[inline(always)]
+    pub(crate) fn unshared(self) -> Unshared {
+        Unshared(self.alone())
+    }
+
     /// What a new cell laid out so is, and named with `variant`.
     pub(super) fn make(self, variant: u16) -> Make {
         Make {
@@ -159,6 +166,44 @@ impl Layout {
             variant,
             rounds: false,
         }
+    }
+}
+
+/// The header of a constructor's cell that has one holder, ready to be compared with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Unshared(pub(super) u64);
+
+impl Unshared {
+    pub(crate) fn layout(self) -> Layout {
+        Layout(high_u32(self.0))
+    }
+}
+
+/// A constructor with few fields as the instruction that makes cells of it has it, with all that a
+/// cell and its name say put together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadyCtor {
+    pub(super) layout: Layout,
+    pub(super) tag: Tag,
+}
+
+impl ReadyCtor {
+    pub(crate) fn new(ctor: Ctor, fields: usize) -> ReadyCtor {
+        ReadyCtor {
+            layout: Layout::new(ctor, fields),
+            tag: Tag::of_cell(ctor.variant),
+        }
+    }
+
+    pub(crate) fn layout(self) -> Layout {
+        self.layout
+    }
+
+    pub(crate) fn shape(self) -> Shape<0> {
+        Shape::ctor(Ctor {
+            class: self.layout.class(),
+            variant: self.tag.variant(),
+        })
     }
 }
 

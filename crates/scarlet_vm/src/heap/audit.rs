@@ -9,8 +9,8 @@
 use std::fmt;
 
 use super::{
-    ARENA_CELL_WORDS, Cell, FREED, Heap, Index, Kind, LEAST_WORDS, Make, UNCOUNTED, class, count,
-    freed, grown, held, scan, size, space,
+    ARENA_CELL_WORDS, Cell, FREED, Heap, Index, Kind, LEAST_WORDS, Make, NO_FREE, UNCOUNTED, class,
+    count, freed, grown, held, scan, size, space,
 };
 use crate::array::flat::{self, Wrong};
 use crate::array::{self, Malformed};
@@ -379,7 +379,7 @@ impl Heap {
     fn audit_lists(&self, mut seen: Vec<u32>) -> Result<(), AuditFault> {
         for (space, head) in self.free.iter().enumerate() {
             let mut to = *head;
-            while to != 0 {
+            while to != NO_FREE {
                 let link = self.arena.get((to as usize).saturating_add(1));
                 match (seen.get_mut(to as usize), link) {
                     (Some(slot), Some(link))

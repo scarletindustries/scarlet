@@ -833,7 +833,7 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
     };
     assert_eq!(tag.parts(), (0, false));
     let ins = load(&opens(with_fields(4), &[0, 3])).expect("it loads");
-    let [Ins::Open4 { dsts, src, ctor }, ..] = ins[..] else {
+    let [Ins::OpenSome4 { dsts, src, like }, ..] = ins[..] else {
         panic!("{ins:?}");
     };
     assert_eq!(
@@ -841,7 +841,7 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
         [Some(Dst(VReg(1))), None, None, Some(Dst(VReg(4)))]
     );
     assert_eq!(
-        (src, source.ctors.name(ctor)),
+        (src, source.ctors.laid_out(like.layout())),
         (Taken(VReg(0)), Some(with_fields(4)))
     );
     let ins = load(&builds(with_fields(0), 0)).expect("it loads");
@@ -1836,14 +1836,21 @@ fn a_switch_names_each_value_once() {
 fn shown(ins: &Ins<VReg>, lists: &Lists<VReg>) -> String {
     let wide = match ins {
         Ins::OpenWide { dsts, .. } => dsts.dsts(lists).to_vec(),
-        Ins::Open1 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open2 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open3 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open4 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open5 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open6 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open7 { dsts, .. } => dsts.dsts().to_vec(),
-        Ins::Open8 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::Open1 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open2 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open3 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open4 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open5 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open6 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open7 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::Open8 { dsts, .. } => Fields::all(dsts).dsts().to_vec(),
+        Ins::OpenSome2 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::OpenSome3 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::OpenSome4 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::OpenSome5 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::OpenSome6 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::OpenSome7 { dsts, .. } => dsts.dsts().to_vec(),
+        Ins::OpenSome8 { dsts, .. } => dsts.dsts().to_vec(),
         _ => Vec::new(),
     };
     let reg = |v: VReg| v.0.to_string();
@@ -1901,8 +1908,10 @@ fn a_constructor_of_any_number_of_fields_is_taken_apart() {
                 }
             };
             let dsts: Vec<_> = (1..=n).map(dst).collect();
-            let name = if n <= 8 {
+            let name = if n <= 8 && skip == 0 {
                 format!("Open{n}")
+            } else if n <= 8 {
+                format!("OpenSome{n}")
             } else {
                 "OpenWide".to_string()
             };
@@ -2259,9 +2268,9 @@ fn a_function_is_lent_what_its_caller_holds() {
     let kinds = |ins: &[Ins<Reg>]| ins.iter().map(Ins::op).collect::<Vec<_>>();
     use Op::{
         Call2, Call4, CallWide, Const, Drop, Enter, Field, FieldLent, IntAdd, IntAddK, IntSubK,
-        Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, Open2, Ret, RetDrop, Tuple3,
+        Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, OpenSome2, Ret, RetDrop, Tuple3,
     };
-    let walk = [JumpUnlessTag, Open2, IntAddK, Jump, Ret];
+    let walk = [JumpUnlessTag, OpenSome2, IntAddK, Jump, Ret];
     assert_eq!(kinds(of("size", 0)), walk);
     let lent = [JumpUnlessTag, FieldLent, IntAddK, Jump, Ret];
     assert_eq!(kinds(of("size", 1)), lent);

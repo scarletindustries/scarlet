@@ -37,7 +37,7 @@ use crate::code::{
 };
 use crate::frame::{self, FIRST};
 use crate::frozen::{Lit, LitKind};
-use crate::heap::{Ctor, Layout};
+use crate::heap::{Ctor, Layout, ReadyCtor, Unshared};
 use crate::ops::NumOp;
 use crate::stop::NotBuilt;
 use crate::text::{self, Text};
@@ -652,6 +652,18 @@ impl Show for Layout {
             Some(v) => line.part(format_args!("{}.{}", v.type_id.0, v.variant_idx)),
             None => line.part("?"),
         }
+    }
+}
+
+impl Show for ReadyCtor {
+    fn show(self, line: &mut Line<'_>) {
+        self.layout().show(line);
+    }
+}
+
+impl Show for Unshared {
+    fn show(self, line: &mut Line<'_>) {
+        self.layout().show(line);
     }
 }
 

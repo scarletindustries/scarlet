@@ -77,7 +77,7 @@ mod flat;
 
 pub(crate) use audit::{AuditFailure, AuditFault};
 use ctors::Class;
-pub(crate) use ctors::{Ctor, Ctors, Layout, Numbering, TooManyCtors};
+pub(crate) use ctors::{Ctor, Ctors, Layout, Numbering, ReadyCtor, TooManyCtors, Unshared};
 pub(crate) use flat::{Alone, Run, Slot, Slots};
 
 /// The most words a heap holds: the arena's and the boxes' together, which
@@ -131,6 +131,12 @@ const DYING: u32 = 1 << 31;
 /// the arena can have, and no cell is there: a cell takes two words. So the
 /// count of a cell waiting is never [`UNCOUNTED`], which would name word 0.
 const NO_MORE: u32 = DYING - 1;
+
+/// How many sizes a header can say a cell has.
+const SIZES: usize = 1 << 8;
+
+/// The end of a list of free cells. No arena reaches so far, so a look for the cell there finds none.
+const NO_FREE: u32 = u32::MAX;
 
 /// Where a cell's header is in the arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,8 +505,8 @@ pub(crate) struct Heap {
     /// The most words the arena and the boxes may hold between them.
     limit: usize,
     /// The first free cell of each size, by the words it takes in the arena,
-    /// or 0 when there is none. It grows when a size is first freed.
-    free: Vec<u32>,
+    /// or [`NO_FREE`] when there is none.
+    free: [u32; SIZES],
     /// The cell of each big Int constant this heap has been asked for, by the
     /// constant's number in the program.
     constants: Vec<Option<Cell>>,
@@ -527,7 +533,7 @@ impl Heap {
             spare: Vec::new(),
             boxed: 0,
             limit: LIMIT_WORDS,
-            free: Vec::new(),
+            free: [NO_FREE; SIZES],
             constants: Vec::new(),
             made: 0,
             grown: 0,
@@ -594,6 +600,22 @@ impl Heap {
         let (cell, words) = self.freed(shape.make(), N.saturating_add(values.len()))?;
         write(words, shape.words(), values.map(Value::bits));
         Some(cell)
+    }
+
+    /// [`Self::in_freed`] of a constructor, and the value that the cell is.
+    #[inline(always)]
+    pub(crate) fn ctor_in_freed(
+        &mut self,
+        ctor: ReadyCtor,
+        values: impl ExactSizeIterator<Item = Value>,
+    ) -> Option<Value> {
+        let space = space(values.len().saturating_add(1));
+        let (index, words) = pop(&mut self.free, &mut self.arena, space)?;
+        let (h, words) = words.split_first_mut()?;
+        *h = ctor.layout.alone();
+        self.made = self.made.wrapping_add(1);
+        write(words, [], values.map(Value::bits));
+        Some(Value::cell_at(ctor.tag, index.0))
     }
 
     /// The same at the arena's end, or in a box. One that is refused has asked
@@ -1127,45 +1149,29 @@ impl Heap {
             && let Some([h, next]) = self.arena.get_mut(words)
         {
             shelve(head, h, next, index, space);
-        } else {
-            self.shelve_first(index, space);
         }
     }
 
-    /// [`Self::shelve`] for a size the table of free lists does not reach
-    /// yet.
-    #[cold]
-    #[inline(never)]
-    fn shelve_first(&mut self, index: Index, space: usize) {
-        if self.free.len() <= space && self.arena.len() > index.at() {
-            self.free.resize(space.saturating_add(1), 0);
-            self.shelve(index, space);
-        }
-    }
-
-    /// The `N` fields of `cell`, when it is a `ctor` in the arena and is counted.
+    /// The `N` fields of `cell`, when it is in the arena, laid out as `like` says, and is counted.
     /// The caller gives up its reference to it. One that has no other is freed,
     /// and the caller has the references of its fields. It is `None` for any other
     /// cell, and nothing has then changed.
     #[inline(always)]
-    pub(crate) fn open<const N: usize>(&mut self, cell: Cell, ctor: Ctor) -> Option<Opened<N>> {
+    pub(crate) fn open<const N: usize>(&mut self, cell: Cell, like: Unshared) -> Option<Opened<N>> {
         let index = cell.index();
         let size = N.saturating_add(1);
         let words = index.at()..index.at().wrapping_add(size);
         let (h, words) = self.arena.get_mut(words)?.split_first_mut()?;
         let fields = words.first_chunk::<N>()?.map(Value::from_bits);
-        let like = Shape::ctor(ctor).make().header(N);
-        if *h != like {
-            if *h >> 32 != like >> 32 || count(*h) <= 1 {
+        if *h != like.0 {
+            if *h >> 32 != like.0 >> 32 || count(*h) <= 1 {
                 return None;
             }
             *h = h.wrapping_sub(1);
             return Some(Opened::Held(cell, fields));
         }
-        match (self.free.get_mut(space(size)), words.first_mut()) {
-            (Some(head), Some(next)) => shelve(head, h, next, index, space(size)),
-            _ => self.shelve_first(index, space(size)),
-        }
+        let head = self.free.get_mut(space(size))?;
+        shelve(head, h, words.first_mut()?, index, space(size));
         Some(Opened::Alone(fields))
     }
 
@@ -1184,7 +1190,15 @@ impl Heap {
         let from = cell.index().at();
         let to = from.wrapping_add(layout.scan()).wrapping_add(1);
         let (h, words) = self.arena.get_mut(from..to)?.split_first_mut()?;
-        if *h != layout.alone() || at.iter().any(|at| usize::from(*at) >= words.len()) {
+        if *h != layout.alone() {
+            return None;
+        }
+        // One field needs no look in front of the write.
+        if let ([at], [new]) = (&at[..], &values[..]) {
+            let word = words.get_mut(usize::from(*at))?;
+            return Some([Value::from_bits(std::mem::replace(word, new.bits())); N]);
+        }
+        if at.iter().any(|at| usize::from(*at) >= words.len()) {
             return None;
         }
         let mut old = values;
@@ -1440,7 +1454,7 @@ impl Heap {
     /// Take back the references [`Self::count_all`] added.
     #[cold]
     #[inline(never)]
-    fn count_down(&mut self, words: &[u64]) {
+    pub(crate) fn count_down(&mut self, words: &[u64]) {
         for w in words {
             if let Some(child) = Value::from_bits(*w).as_cell()
                 && let Some(h) = self.arena.get_mut(child.index().at())
@@ -1789,11 +1803,11 @@ impl Heap {
         class(self.header(cell.index())).ctor(cell.variant())
     }
 
-    /// Whether `cell` is a `ctor` of `n` fields.
-    pub(crate) fn is_ctor(&self, cell: Cell, ctor: Ctor, n: usize) -> bool {
+    /// Whether `cell` is of the constructor that `layout` is of, and has `n` fields.
+    pub(crate) fn is_ctor(&self, cell: Cell, layout: Layout, n: usize) -> bool {
         let index = cell.index();
         let h = self.header(index);
-        class(h) == ctor.class() && self.data_len(index, h) == n
+        class(h) == layout.class() && self.data_len(index, h) == n
     }
 
     /// The name the program knows a constructor cell by. It is `None` for a
@@ -2291,7 +2305,7 @@ fn capture_at(i: u32) -> usize {
 /// when there is one.
 #[inline(always)]
 fn pop<'a>(free: &mut [u32], arena: &'a mut [u64], space: usize) -> Option<(Index, &'a mut [u64])> {
-    let head = free.get_mut(space).filter(|head| **head != 0)?;
+    let head = free.get_mut(space)?;
     let index = Index(*head);
     let words = arena.get_mut(index.at()..index.at().wrapping_add(space))?;
     *head = low_u32(*words.get(1)?);
