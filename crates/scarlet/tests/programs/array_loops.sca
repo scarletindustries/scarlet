@@ -71,11 +71,11 @@ fn checked(n Int) Bool {
 			is_count(back, 0, n, -1, n - 1) &&
 			array::reverse(back) == xs &&
 			is_count(xs, 0, n, 1, 0) &&
-			array::contains(xs, n - 1) == n > 0 &&
+			array::contains(xs, n - 1) == { n > 0 } &&
 			!array::contains(xs, n) &&
-			array::contains(named, Rec(n - 1, "r${n - 1}")) == n > 0 &&
+			array::contains(named, Rec(n - 1, "r${n - 1}")) == { n > 0 } &&
 			array::find(xs, fn(x) x == n - 1) == xs[n - 1] &&
-			array::any(xs, fn(x) x == n - 1) == n > 0 &&
+			array::any(xs, fn(x) x == n - 1) == { n > 0 } &&
 			array::all(xs, fn(x) x < n)
 	})
 }
@@ -84,7 +84,7 @@ fn owned(n Int) Bool {
 	is_count(array::map(pushed(0, n, []), fn(x) x + 1), 0, n, 1, 1) &&
 		is_count(array::reverse(fronted(n, [])), 0, n, -1, n - 1) &&
 		is_count(array::filter(pushed(0, n, []), fn(x) x >= 0), 0, n, 1, 0) &&
-		array::contains(pushed(0, n, []), n - 1) == n > 0 &&
+		array::contains(pushed(0, n, []), n - 1) == { n > 0 } &&
 		!array::contains(pushed(0, n, []), n)
 }
 

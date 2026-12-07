@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::ast::ImportPath;
+use crate::ast::{BinaryOp, ImportPath};
 use crate::diagnostic::{DiagnosticCode, Problem};
 use crate::scanner::ScanError;
 use crate::token::Kind;
@@ -77,6 +77,27 @@ pub enum ParseError {
     BackpassOr,
     BackpassNotCall,
     BackpassAtTopLevel,
+    /// `else { a } |> f` and `fn(x) { a } + b`.
+    AfterBrace,
+    /// `else a |> f`.
+    AfterElse,
+    /// `a |> fn(x) x |> f`.
+    PipeAfterLambda,
+    /// `a or b |> f`.
+    PipeAfterOr,
+    MixedAndOr,
+    ComparisonChain,
+    /// `!a == b`.
+    NotBeforeComparison,
+    OrInGuard,
+    /// `x <-1`.
+    BackArrowInExpression,
+    /// A line that starts with `+`, `*`, `/` or `%`.
+    SignStartsLine {
+        sign: BinaryOp,
+    },
+    /// A line that starts with `-` and a space.
+    MinusStartsLine,
 }
 
 /// What a parser step wanted to read when it found something else.
@@ -262,6 +283,50 @@ impl fmt::Display for ParseError {
             ParseError::BackpassAtTopLevel => f.write_str(
                 "Backpassing is not allowed at the top level of a module. Use it inside a \
                  function or a block",
+            ),
+            ParseError::AfterBrace => f.write_str(
+                "What comes after this `}` can be read two ways. Put `{ }` around the part you \
+                 mean",
+            ),
+            ParseError::AfterElse => f.write_str(
+                "This can be read as part of the `else` or of the whole `if`. Put `{ }` around \
+                 the part you mean",
+            ),
+            ParseError::PipeAfterLambda => f.write_str(
+                "This `|>` can be read as inside the function or after it. Put `{ }` around the \
+                 part you mean",
+            ),
+            ParseError::PipeAfterOr => f.write_str(
+                "`or` and then `|>` can be read two ways. Put `{ }` around the part you mean",
+            ),
+            ParseError::MixedAndOr => f.write_str(
+                "`&&` and `||` together can be read two ways. Put `{ }` around the part that \
+                 goes first",
+            ),
+            ParseError::ComparisonChain => f.write_str(
+                "Two comparisons in a row can be read two ways. Put `{ }` around the part that \
+                 goes first, or join them with `&&`",
+            ),
+            ParseError::NotBeforeComparison => f.write_str(
+                "`!` and then a comparison can be read two ways. Put `{ }` around the part that \
+                 goes first",
+            ),
+            ParseError::OrInGuard => f.write_str(
+                "An `or` in a match guard can be read two ways. Put `{ }` around it, like \
+                 `if { a or b } ->`",
+            ),
+            ParseError::BackArrowInExpression => f.write_str(
+                "`<-` is an arrow. To compare with a negative number, put a space in it, like \
+                 `x < -1`",
+            ),
+            ParseError::SignStartsLine { sign } => write!(
+                f,
+                "A line can't start with `{}`. Put it at the end of the line above",
+                sign.symbol()
+            ),
+            ParseError::MinusStartsLine => f.write_str(
+                "A line can't start with `-` and a space. To subtract, put the `-` at the end \
+                 of the line above. For a negative value, leave out the space, like `-1`",
             ),
         }
     }

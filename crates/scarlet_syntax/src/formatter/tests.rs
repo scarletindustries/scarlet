@@ -479,7 +479,7 @@ fn an_operator_chain_breaks_every_operand() {
         format!("x = {long} -\n\t{long} * 2 +\n\t{long} -\n\t1\n")
     );
     assert_round_trips(&out);
-    assert_eq!(fmt("x = a || b && c\n"), "x = a || b && c\n");
+    assert_eq!(fmt("x = a || { b && c }\n"), "x = a || { b && c }\n");
 }
 
 #[test]
@@ -1161,4 +1161,48 @@ fn single_quotes_beside_another_error_are_refused() {
             }
         }
     }
+}
+
+#[test]
+fn braces_that_say_what_is_meant_stay() {
+    for src in [
+        "f = fn(x) { { x + 1 } % 2 }\n",
+        "x = { if a { b } else { c } } |> f\n",
+        "x = a or { b |> f }\n",
+        "x = { a && b } || c\n",
+        "x = a == { b < c }\n",
+        "x = { !a } == b\n",
+    ] {
+        let out = fmt(src);
+        assert_round_trips(&out);
+        assert_eq!(out, src);
+    }
+    let stage = fmt("x = a |> fn(y) { y |> g }\n");
+    assert_round_trips(&stage);
+    assert!(stage.contains('{'), "{stage}");
+    let lambda = fmt("f = fn(n) {\n\tmatch n {\n\t\t_ -> 1\n\t} |> inc\n}\n");
+    assert_round_trips(&lambda);
+    assert_eq!(fmt("f = fn(x) { x |> g }\n"), "f = fn(x) x |> g\n");
+}
+
+#[test]
+fn a_broken_operator_chain_never_starts_a_line_with_a_sign() {
+    let long = "a".repeat(40);
+    for sign in ["+", "-", "*", "/", "%"] {
+        for src in [
+            format!("x = {long} {sign} {long} {sign} {long}\n"),
+            format!("x = f({long} {sign} {long} {sign} -{long}, b)\n"),
+            format!("x = f({long}\n\t{sign} {long})\n"),
+            format!("x = {{ {long} {sign} {long} }} {sign} {{ {long} {sign} 1 }}\n"),
+        ] {
+            let out = fmt(&src);
+            assert_round_trips(&out);
+            let starts = out
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("{sign} ")));
+            assert!(!starts, "{out}");
+        }
+    }
+    let minus = fmt("fn f() {\n\tx = 1\n\t-x\n}\n");
+    assert!(minus.contains("\n\t-x\n"), "{minus}");
 }

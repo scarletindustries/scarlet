@@ -1035,3 +1035,210 @@ fn an_apostrophe_in_code_is_one_error() {
         );
     }
 }
+
+#[test]
+fn what_goes_on_after_a_body_needs_braces() {
+    for src in [
+        "x = if a { 1 } else { 10 } |> inc\n",
+        "x = if a { 1 } else { 10 } + 5\n",
+        "x = if a { f } else { g }(1)\n",
+        "x = if a { f } else { g }[1]\n",
+        "x = if a { f } else { g }.y\n",
+        "x = if a { f } else { g } or 1\n",
+        "x = if a { f } else { g }\n\t|> inc\n",
+        "x = if a { 1 } + 2 else { 3 }\n",
+        "x = if a then { 1 } + 2 else { 3 }\n",
+        "x = if a { 1 } else if b { 2 } else { 3 } |> inc\n",
+        "x = 1 + if a { 1 } else { 2 } * 3\n",
+        "f = fn(x) { x } |> inc\n",
+        "f = fn(n) { g(n) or -1 } == n\n",
+        "f = fn(n) match n {\n\t_ -> 1\n} |> inc\n",
+        "fn f() Int { 1 } + 2\n",
+        "fn f() Int {\n\tmatch 1 {\n\t\t_ -> if a { 1 } else { 2 } |> inc\n\t}\n}\n",
+    ] {
+        assert_single_error(src, "What comes after this `}` can be read two ways");
+    }
+    for src in [
+        "x = if a then 1 else 10 |> inc\n",
+        "x = if a then b else c or d\n",
+        "x = if a { 1 } else b |> inc\n",
+    ] {
+        assert_single_error(src, "part of the `else` or of the whole `if`");
+    }
+    for src in [
+        "x = a |> fn(y) y |> inc\n",
+        "x = a |> fn(y) y |> inc |> inc\n",
+    ] {
+        assert_single_error(src, "inside the function or after it");
+    }
+    for src in [
+        "x = { if a { 1 } else { 10 } } |> inc\n",
+        "x = if a { 1 } else { { 10 } |> inc }\n",
+        "x = if a then 1 |> inc else 10 + 5\n",
+        "x = f(if a { 1 } else { 2 }, fn(x) { x }, [fn(y) { y }])\n",
+        "f = fn(x) x + 1\n",
+        "f = fn(k) get(k) or 0\n",
+        "f = fn(x) x |> inc\n",
+        "f = fn(x) { { x } + 1 }\n",
+        "x = a |> fn(y) { y |> inc }\n",
+        "x = match a {\n\t_ -> { 1 } + 2\n} |> inc\n",
+        "x = { a } |> inc\n",
+        "fn f() {\n\tif a { g() } else { h() }\n\t(b, c) = d\n\t[b, c]\n}\n",
+    ] {
+        assert_no_errors(src);
+    }
+}
+
+#[test]
+fn operators_that_read_two_ways_need_braces() {
+    for src in [
+        "x = a && b || c\n",
+        "x = a || b && c\n",
+        "x = a && b || c && d\n",
+        "x = a || b || c && d\n",
+    ] {
+        assert_single_error(src, "`&&` and `||` together");
+    }
+    for src in [
+        "x = a < b < c\n",
+        "x = a == b == c\n",
+        "x = a == b < c\n",
+        "x = a < b != c\n",
+        "x = a == b == c == d\n",
+    ] {
+        assert_single_error(src, "Two comparisons in a row");
+    }
+    for src in ["x = !a == b\n", "x = !a < b\n"] {
+        assert_single_error(src, "`!` and then a comparison");
+    }
+    for src in [
+        "x = a or b |> f\n",
+        "x = a or e -> b |> f\n",
+        "x = a or b |> f or c\n",
+    ] {
+        assert_single_error(src, "`or` and then `|>`");
+    }
+    for src in [
+        "x = { a && b } || c\n",
+        "x = a && b && c\n",
+        "x = a || b || c\n",
+        "x = a < b && b < c\n",
+        "x = a == { b < c }\n",
+        "x = a == !b\n",
+        "x = { !a } == b\n",
+        "x = !a && b == c\n",
+        "x = a |> f or b\n",
+        "x = a or { b |> f }\n",
+        "x = a or f(b |> g)\n",
+        "x = a or b or c\n",
+        "x = 1 + 2 * 3 - 4 < 5\n",
+    ] {
+        assert_no_errors(src);
+    }
+}
+
+#[test]
+fn an_or_in_a_guard_needs_braces() {
+    for src in [
+        "x = match n {\n\t1 if r or d -> 10\n\t_ -> 20\n}\n",
+        "x = match n {\n\t1 if r or d -> {\n\t\t10\n\t}\n\t_ -> 20\n}\n",
+        "x = match n {\n\t1 if r or d.e -> 10\n\t_ -> 20\n}\n",
+        "x = match n {\n\t1 if q or r or d -> 10\n\t_ -> 20\n}\n",
+        "x = match n {\n\t1 if r or e -> d -> 10\n\t_ -> 20\n}\n",
+        "x = match n {\n\t_ if r or d -> 10\n}\n",
+        "x = match n { _ if r or d -> 10 }\n",
+    ] {
+        assert_single_error(src, "An `or` in a match guard");
+    }
+    assert_no_errors(
+        "x = match n {\n\t1 if { r or d } -> 10\n\t2 if f(r or e -> d) -> 1\n\t_ -> r or 2\n}\n",
+    );
+}
+
+#[test]
+fn a_back_arrow_is_not_less_than_minus() {
+    for src in [
+        "fn f() {\n\tx <-1\n}\n",
+        "fn f() {\n\tx<-1\n\tg()\n}\n",
+        "fn f() {\n\tx <-y\n}\n",
+        "fn f() {\n\tif x <-1 { 1 } else { 2 }\n}\n",
+        "fn f() {\n\tmatch x <-1 {\n\t\t_ -> 1\n\t}\n}\n",
+        "x = y <-1\n",
+        "x = f(y <-1, 2)\n",
+        "x = y <-f(1)\n",
+    ] {
+        assert_single_error(src, "put a space in it");
+    }
+    for src in [
+        "x = y < -1\n",
+        "fn f() {\n\tx <- g()\n\tx\n}\n",
+        "fn f() {\n\tx <-g()\n\tx\n}\n",
+        "fn f() {\n\tx <-m::g()\n\tx\n}\n",
+        "fn f() {\n\t(a, b) <- g(1)\n\ta + b\n}\n",
+        "fn f() {\n\t<- g(1)\n\t2\n}\n",
+    ] {
+        assert_no_errors(src);
+    }
+}
+
+#[test]
+fn unfinished_input_still_says_it_is_unfinished() {
+    for src in [
+        "x = if a { 1 } else { 10 } |>",
+        "x = a && b ||",
+        "x = match n {\n\t1 if r or d ->",
+    ] {
+        assert!(
+            parse(src)
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d.problem, SyntaxError::Parse { at_end: true, .. })),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_sign_goes_at_the_end_of_the_line_above() {
+    for sign in ["+", "*", "/", "%"] {
+        for src in [
+            format!("x = a\n\t{sign} b\n"),
+            format!("x = a\n\t{sign}b\n"),
+            format!("x = a // note\n\n\t// more\n\t{sign} b\n"),
+            format!("fn f() {{\n\tx = g(1)\n\t{sign} 2\n\tx\n}}\n"),
+            format!("x = match n {{\n\t1 -> n\n\t\t{sign} 2\n\t_ -> 3\n}}\n"),
+            format!("x = f(fn(y) {{\n\ty\n\t{sign} 1\n}})\n"),
+        ] {
+            assert_single_error(&src, &format!("can't start with `{sign}`"));
+        }
+        for src in [
+            format!("x = a {sign}\n\tb\n"),
+            format!("x = f(a\n\t{sign} b)\n"),
+            format!("x = [a\n\t{sign} b]\n"),
+            format!("x = <<a\n\t{sign} b>>\n"),
+        ] {
+            assert_no_errors(&src);
+        }
+    }
+    for src in [
+        "x = a\n\t- 1\n",
+        "fn f() {\n\tx = a\n\t// note\n\t- x\n}\n",
+        "fn f() {\n\t- x\n}\n",
+        "x = match n {\n\t1 -> n\n\t\t- 2 -> 3\n}\n",
+        "x = match n {\n\t- 1 -> 2\n\t_ -> 3\n}\n",
+    ] {
+        assert_single_error(src, "can't start with `-` and a space");
+    }
+    for src in [
+        "fn f() {\n\tx = x * 2\n\t-x\n}\n",
+        "fn f() {\n\tx = 2\n\t-{ x + 1 }\n}\n",
+        "x = match n {\n\t1 -> a\n\t-1 -> b\n\t_ -> c\n}\n",
+        "x = a -\n\t1\n",
+        "x = f(a\n\t- 1)\n",
+        "x =\n\t- 1\n",
+        "x = a\n\t|> f\n\t.b\n\t&& c\n\t&& d\n",
+        "x = a\n\t|| b\n",
+    ] {
+        assert_no_errors(src);
+    }
+}

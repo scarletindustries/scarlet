@@ -244,7 +244,7 @@ pub fn main() {
 	println(0..5)
 
 	println(grade(85))
-	println(!False || False && True)
+	println(!False || { False && True })
 
 	handles Array(Handle) = []
 	println(handles)

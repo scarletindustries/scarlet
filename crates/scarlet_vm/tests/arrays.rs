@@ -79,7 +79,7 @@ impl Ty {
             Ty::Array(of) => {
                 of.numbers(out);
                 let f = of.number();
-                format!("array::fold(v, 3, fn(acc, x) {{ acc * 31 + {f}(x) }} % 9973)")
+                format!("array::fold(v, 3, fn(acc, x) {{ {{ acc * 31 + {f}(x) }} % 9973 }})")
             }
         };
         writeln!(out, "fn {name}(v {ty}) Int {{ {body} }}").expect("a string");

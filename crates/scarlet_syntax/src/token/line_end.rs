@@ -11,7 +11,9 @@
 //! - the token before it can end an expression, like a name or a `)`. A line
 //!   that ends in `+`, `,` or `=` goes on.
 //! - the token after it can start a statement. A line that starts with `|>`,
-//!   `.`, `else` or `||` continues the one before.
+//!   `.`, `else` or `||` continues the one before. `+`, `*`, `/` and `%` can't
+//!   start one, but they don't continue a line either: `-` can do both, so the
+//!   parser asks for every sign at the end of the line above.
 
 use super::{Keyword, Kind, Token, Trivia};
 
@@ -157,6 +159,10 @@ fn can_begin(kind: &Kind) -> bool {
         | Kind::BinOpen
         | Kind::PuncMinus
         | Kind::PuncMinusminus
+        | Kind::PuncPlus
+        | Kind::PuncMul
+        | Kind::PuncDiv
+        | Kind::PuncMod
         | Kind::PuncExclamationMark
         | Kind::PuncAt
         | Kind::PuncBackArrow
@@ -199,11 +205,7 @@ fn can_begin(kind: &Kind) -> bool {
         | Kind::PuncLt
         | Kind::PuncGte
         | Kind::PuncLte
-        | Kind::PuncPlus
-        | Kind::PuncPlusplus
-        | Kind::PuncMul
-        | Kind::PuncDiv
-        | Kind::PuncMod => false,
+        | Kind::PuncPlusplus => false,
     }
 }
 

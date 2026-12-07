@@ -137,6 +137,6 @@ pub fn main() {
 		r
 	})
 	println(count)
-	println(fold(t, 0, fn(k, _v, r) { r * 31 + k } % 1000000007))
+	println(fold(t, 0, fn(k, _v, r) { { r * 31 + k } % 1000000007 }))
 	println(height(t))
 }

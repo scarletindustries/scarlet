@@ -203,7 +203,7 @@ fn stdlib_array_sort() {
         "import scarlet/array\n\
          import scarlet/int\n\
          fn made(n Int) Array(Int) {\n\
-         \tarray::map(0..n, fn(i) { i * 37 + 11 } % 101 * 10000 + i)\n\
+         \tarray::map(0..n, fn(i) { { i * 37 + 11 } % 101 * 10000 + i })\n\
          }\n\
          fn rises(xs Array(Int), last Int) Bool {\n\
          \tmatch xs {\n\

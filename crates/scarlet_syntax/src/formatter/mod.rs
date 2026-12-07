@@ -554,6 +554,8 @@ impl Formatter {
             && let [ast::Node::Expression(inner)] = b.body.as_slice()
             && !self.has_comment_at(inner.span())
             && self.trailing_comments(b.span, true).is_nil()
+            // `fn(x) { { a } + b }` can't lose its braces.
+            && parser::goes_on_after_brace(inner).is_none()
         {
             return Ok(group(self.expr(inner)?));
         }
@@ -787,7 +789,27 @@ impl Formatter {
         for stage in stages.into_iter().rev() {
             rest.push(line());
             rest.push(text("|> "));
-            rest.push(self.expr(stage)?);
+            // A lambda that is a stage keeps the braces around a pipeline of
+            // its own.
+            rest.push(match stage {
+                ast::Expression::FunctionExpression(f)
+                    if matches!(
+                        &*f.body,
+                        ast::Expression::BlockExpression(b)
+                            if matches!(
+                                b.body.as_slice(),
+                                [ast::Node::Expression(ast::Expression::PipeExpression(_))]
+                            )
+                    ) =>
+                {
+                    d![
+                        self.fn_header(None, &f.params, &None, None),
+                        text(" "),
+                        self.body_as_block(&f.body)?,
+                    ]
+                }
+                other => self.expr(other)?,
+            });
         }
         let indent = match head_at {
             HeadAt::LineStart => 0,

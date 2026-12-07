@@ -211,7 +211,7 @@ fn port_of(port_text Binary, scheme Scheme) Result(Int, UrlError) {
 }
 
 fn all_digits(b Binary, i Int, len Int) Bool {
-	i >= len || is_digit(binary::byte_at(b, i)) && all_digits(b, i + 1, len)
+	i >= len || { is_digit(binary::byte_at(b, i)) && all_digits(b, i + 1, len) }
 }
 
 fn is_digit(byte Int) Bool {

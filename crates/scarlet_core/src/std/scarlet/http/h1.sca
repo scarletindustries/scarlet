@@ -141,7 +141,7 @@ pub fn parse_response(buf Binary, off Int) ParsedResponse
 // HEAD has no body either, but h1 never sees the request, so the client checks
 // that.
 pub fn response_framing(hs headers::Headers, code Int) ResponseFraming {
-	if code >= 100 && code < 200 || code == 204 || code == 304 {
+	if { code >= 100 && code < 200 } || code == 204 || code == 304 {
 		BodyNone
 	} else {
 		match framing(hs) {

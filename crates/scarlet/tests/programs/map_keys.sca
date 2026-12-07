@@ -44,7 +44,7 @@ fn strings() {
 	// Every length from none to three words and a bit.
 	lengths = map::from_list(array::map(0..26, fn(n) (prefix(n), n)))
 	println(map::values(lengths))
-	println(array::all(0..26, fn(n) { map::get(lengths, prefix(n)) or -1 } == n))
+	println(array::all(0..26, fn(n) { { map::get(lengths, prefix(n)) or -1 } == n }))
 	// The words of these are the same.
 	padded = map::from_list(array::map(0..12, fn(n) ("a" + zeros(n), n)))
 	println(map::values(padded))
@@ -78,7 +78,7 @@ fn binaries() {
 	println(
 		array::all(
 			starts,
-			fn(at) array::all(lens, fn(len) { map::get(m, moved(b, at, len)) or -1 } == len),
+			fn(at) array::all(lens, fn(len) { { map::get(m, moved(b, at, len)) or -1 } == len }),
 		),
 	)
 	println(
@@ -96,7 +96,7 @@ fn binaries() {
 	nothing = <<0:70>>
 	same = map::from_list(array::map(0..70, fn(len) (cut(nothing, 0, len), len)))
 	println(map::values(same))
-	println(array::all(0..70, fn(len) { map::get(same, moved(nothing, 5, len)) or -1 } == len))
+	println(array::all(0..70, fn(len) { { map::get(same, moved(nothing, 5, len)) or -1 } == len }))
 	println(<<0:64>> == <<0:65>>)
 }
 

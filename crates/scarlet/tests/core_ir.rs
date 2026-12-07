@@ -463,7 +463,7 @@ fn a_record_update_is_one_where_holding_its_base_cannot_be_seen() {
         "P(..p, xs: match z { Some(_) -> ys\n None -> p.xs\n })",
         "P(..p, xs: match ys { [] -> p.xs\n [_, _, ..] -> ys\n [_] -> [1]\n })",
         "P(..p, xs: match z { Some(1..4 | 7) -> ys\n Some(_) | None -> p.xs\n })",
-        "P(..p, xs: if p.b && r.b || !r.b { ys } else { p.xs })",
+        "P(..p, xs: if { p.b && r.b } || !r.b { ys } else { p.xs })",
         "P(..p, x: y * 2.0, xs: { k = ys\n k })",
         "P(..p, xs: 0..5)",
     ] {

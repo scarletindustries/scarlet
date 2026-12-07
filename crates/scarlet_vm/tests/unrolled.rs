@@ -174,7 +174,7 @@ fn the_array_is_not_made() {
     let src = "import scarlet/array\nimport scarlet/internal\n\
          fn go(n Int, acc Int) Int {\n\
          \tif n == 0 {\n\t\tacc\n\t} else {\n\
-         \t\tv = array::fold([n, acc, 3], 0, fn(s, x) { s + x } % 1000)\n\
+         \t\tv = array::fold([n, acc, 3], 0, fn(s, x) { { s + x } % 1000 })\n\
          \t\tp = array::fold([fn(x Int) x + n, fn(x) x * 2], fn(x) x, fn(f, g) fn(x) g(f(x)))\n\
          \t\tgo(n - 1, p(v) % 1000)\n\t}\n}\n\
          pub fn main() {\n\tmade = internal::cells_made()\n\tv = go(100, 1)\n\

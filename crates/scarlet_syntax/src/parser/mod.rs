@@ -84,6 +84,70 @@ pub(crate) fn precedence_level(op: ast::BinaryOp) -> usize {
         .unwrap_or(Parser::PRECEDENCE.len())
 }
 
+/// The block or match that `e` starts with, when `e` goes on after its `}`, as
+/// in `{ a } + b`. As a branch or a lambda's body that could be read two ways:
+/// `else { a } + b` might add to the branch or to the whole `if`.
+pub(crate) fn goes_on_after_brace(e: &ast::Expression) -> Option<Span> {
+    use ast::Expression as E;
+    let mut first = e;
+    let mut goes_on = false;
+    loop {
+        first = match first {
+            E::ArrayIndexExpression(x) => &x.expression,
+            E::BinaryExpression(x) => &x.left,
+            E::FunctionCallExpression(x) => &x.callee,
+            E::OrExpression(x) => &x.expression,
+            E::PipeExpression(x) => &x.left,
+            E::PropertyAccessExpression(x) => &x.left,
+            E::RangeExpression(x) => &x.start,
+            E::BlockExpression(_) | E::MatchExpression(_) => {
+                return goes_on.then(|| first.span());
+            }
+            E::ArrayExpression(_)
+            | E::BinaryLiteral(_)
+            | E::ErrorNode(_)
+            | E::FunctionExpression(_)
+            | E::Identifier(_)
+            | E::IfExpression(_)
+            | E::InterpolatedString(_)
+            | E::ModuleAccessExpression(_)
+            | E::NumberLiteral(_)
+            | E::StringLiteral(_)
+            | E::TupleExpression(_)
+            | E::UnaryExpression(_) => return None,
+        };
+        goes_on = true;
+    }
+}
+
+fn is_comparison(op: ast::BinaryOp) -> bool {
+    Parser::COMPARISON_LEVELS.contains(&precedence_level(op))
+}
+
+/// Why `left op right` could be read two ways, if it could.
+fn unclear_operands(
+    left: &ast::Expression,
+    op: ast::BinaryOp,
+    right: &ast::Expression,
+) -> Option<ParseError> {
+    let either = |found: fn(ast::BinaryOp) -> bool| {
+        [left, right]
+            .into_iter()
+            .any(|e| matches!(e, ast::Expression::BinaryExpression(b) if found(b.op)))
+    };
+    if op == ast::BinaryOp::Or && either(|op| op == ast::BinaryOp::And) {
+        return Some(ParseError::MixedAndOr);
+    }
+    if !is_comparison(op) {
+        return None;
+    }
+    if either(is_comparison) {
+        return Some(ParseError::ComparisonChain);
+    }
+    let negated = matches!(left, ast::Expression::UnaryExpression(u) if u.op == ast::UnaryOp::Not);
+    negated.then_some(ParseError::NotBeforeComparison)
+}
+
 pub(crate) fn new_parser_from_tokens(
     tokens: Vec<Token>,
     scanner_diagnostics: Vec<Diagnostic<ScanError>>,
@@ -640,9 +704,15 @@ impl Parser {
     // the statement a backpass: its binders are patterns, like the left of
     // `=`. An `=`, a block, or the end of the line first means it is
     // something else: a binding, a call, a comparison.
+    //
+    // An `if` or `match` is no pattern, and in `x <-1` what follows is no call:
+    // there a `<-` was meant as `< -`, which the expression reports.
     fn is_backpass_ahead(&self) -> bool {
+        if matches!(self.kind(), Kind::Keyword(Keyword::If | Keyword::Match)) {
+            return false;
+        }
         let mut depth = 0usize;
-        for tok in self.tokens_from(self.index) {
+        for (i, tok) in self.tokens_from(self.index).enumerate() {
             match tok.kind {
                 Kind::PuncOpenParen | Kind::PuncOpenBracket | Kind::BinOpen => {
                     depth = depth.saturating_add(1);
@@ -653,12 +723,34 @@ impl Parser {
                     };
                     depth = d;
                 }
-                Kind::PuncBackArrow if depth == 0 => return true,
+                Kind::PuncBackArrow if depth == 0 => return !self.is_less_than_minus(i),
                 Kind::PuncEquals | Kind::PuncOpenBrace | Kind::LineEnd | Kind::Eof => return false,
                 _ => {}
             }
         }
         false
+    }
+
+    /// Whether the `<-` that is `k` tokens ahead sits right against a number,
+    /// or against a name that isn't called.
+    fn is_less_than_minus(&self, k: usize) -> bool {
+        let mut rest = self.tokens_from(self.index).skip(k);
+        let (Some(arrow), Some(next)) = (rest.next(), rest.next()) else {
+            return false;
+        };
+        let touching = (arrow.span.end_line, arrow.span.end_column)
+            == (next.span.start_line, next.span.start_column);
+        touching
+            && match next.kind {
+                Kind::LiteralNumber(_) => true,
+                Kind::Identifier(_) => !rest.next().is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        Kind::PuncOpenParen | Kind::PuncDot | Kind::PuncColonColon
+                    )
+                }),
+                _ => false,
+            }
     }
 
     // Takes the parser by value. Parsing moves the diagnostics out, so a
@@ -706,6 +798,7 @@ impl Parser {
     }
 
     fn parse_node(&mut self) -> PResult<ast::Node> {
+        self.check_line_start();
         match self.kind() {
             Kind::PuncAt => {
                 let doc = self.extract_doc_comment();
@@ -774,6 +867,26 @@ impl Parser {
         Ok(ast::Node::Expression(self.parse_expression()?))
     }
 
+    /// `- 1` on a line of its own looks as if it goes on from the line above,
+    /// but it starts a statement or an arm.
+    fn check_line_start(&mut self) {
+        let minus = self.cur();
+        let new_line = minus
+            .leading_trivia
+            .iter()
+            .any(|t| matches!(t, Trivia::Newline));
+        if minus.kind != Kind::PuncMinus || !new_line {
+            return;
+        }
+        let span = minus.span;
+        let touching = self.token_ahead(1).is_some_and(|next| {
+            (next.span.start_line, next.span.start_column) == (span.end_line, span.end_column)
+        });
+        if !touching {
+            self.error_at(span, ParseError::MinusStartsLine);
+        }
+    }
+
     fn parse_expression(&mut self) -> PResult<ast::Expression> {
         self.with_recursion_guard(Self::parse_or_expression)
     }
@@ -794,7 +907,7 @@ impl Parser {
             }
 
             let body = self.parse_expression()?;
-
+            self.check_or_body(&body);
             let span = self.span_from(left.span());
             return Ok(ast::Expression::OrExpression(ast::OrExpression {
                 expression: Box::new(left),
@@ -805,6 +918,26 @@ impl Parser {
         }
 
         Ok(left)
+    }
+
+    fn check_or_body(&mut self, body: &ast::Expression) {
+        let first = match body {
+            ast::Expression::OrExpression(or) => &*or.expression,
+            _ => body,
+        };
+        if let ast::Expression::PipeExpression(p) = first {
+            self.error_at(self.span_after(p.left.span()), ParseError::PipeAfterOr);
+        }
+    }
+
+    /// In `a |> fn(x) x |> f` the second `|>` is inside the lambda.
+    fn check_stage(&mut self, stage: &ast::Expression) {
+        if let ast::Expression::FunctionExpression(f) = stage
+            && let ast::Expression::PipeExpression(p) = &*f.body
+            && goes_on_after_brace(&f.body).is_none()
+        {
+            self.error_at(self.span_after(p.left.span()), ParseError::PipeAfterLambda);
+        }
     }
 
     // `left |> right` is sugar for `right(left, ...)`, and `crate::desugar`
@@ -818,6 +951,7 @@ impl Parser {
         while self.kind() == Kind::PuncPipe {
             self.eat(Kind::PuncPipe)?;
             let right = self.parse_binary_expression()?;
+            self.check_stage(&right);
             let span = self.span_from(left.span());
             left = ast::Expression::PipeExpression(ast::PipeExpression {
                 left: Box::new(left),
@@ -857,6 +991,7 @@ impl Parser {
     ];
 
     const RANGE_LEVEL: usize = 3;
+    const COMPARISON_LEVELS: std::ops::RangeInclusive<usize> = 2..=3;
 
     fn parse_binary_expression(&mut self) -> PResult<ast::Expression> {
         self.parse_level(0)
@@ -874,13 +1009,10 @@ impl Parser {
             }
         };
         let mut left = next(self)?;
-        while let Some((tok, op)) = ops
-            .iter()
-            .find(|(k, _)| *k == self.kind())
-            .map(|(k, op)| (k.clone(), *op))
-        {
-            self.eat(tok)?;
+        let mut unclear = false;
+        while let Some(op) = self.eat_operator(ops, lvl) {
             let right = next(self)?;
+            unclear = unclear || self.report_unclear(&left, op, &right);
             let span = self.span_from(left.span());
             left = ast::Expression::BinaryExpression(ast::BinaryExpression {
                 left: Box::new(left),
@@ -890,6 +1022,49 @@ impl Parser {
             });
         }
         Ok(left)
+    }
+
+    fn eat_operator(&mut self, ops: &[(Kind, ast::BinaryOp)], lvl: usize) -> Option<ast::BinaryOp> {
+        // `x <-1` reads as `x < -1`, but the scanner sees the arrow.
+        if lvl == Self::RANGE_LEVEL && self.kind() == Kind::PuncBackArrow {
+            self.error_at(self.current_span(), ParseError::BackArrowInExpression);
+            self.advance();
+            return Some(ast::BinaryOp::Lt);
+        }
+        let new_line = self.kind() == Kind::LineEnd;
+        let kind = if new_line {
+            self.peek_next()?
+        } else {
+            self.kind()
+        };
+        let (_, op) = ops.iter().find(|(k, _)| *k == kind)?;
+        if new_line {
+            // A `-` that starts a line starts a statement or an arm.
+            if *op == ast::BinaryOp::Sub {
+                return None;
+            }
+            self.advance();
+            self.error_at(
+                self.current_span(),
+                ParseError::SignStartsLine { sign: *op },
+            );
+        }
+        self.advance();
+        Some(*op)
+    }
+
+    /// Reports `left op right` if it could be read two ways.
+    fn report_unclear(
+        &mut self,
+        left: &ast::Expression,
+        op: ast::BinaryOp,
+        right: &ast::Expression,
+    ) -> bool {
+        let Some(error) = unclear_operands(left, op, right) else {
+            return false;
+        };
+        self.error_at(self.span_after(left.span()), error);
+        true
     }
 
     // Range sits between comparison and additive so `-5..5` parses as
@@ -1309,9 +1484,9 @@ impl Parser {
             if self.kind() == Kind::LineEnd {
                 self.advance();
             }
-            self.parse_expression()?
+            self.parse_body()?
         } else if self.kind() == Kind::PuncOpenBrace {
-            self.parse_expression()?
+            self.parse_body()?
         } else {
             return Err(Box::new(ParseError::IfWithoutBody));
         };
@@ -1328,8 +1503,9 @@ impl Parser {
         let else_body = if self.kind() == Kind::Keyword(Keyword::If) {
             self.parse_if_expression()?
         } else {
-            self.parse_expression()?
+            self.parse_body()?
         };
+        self.check_else_body(&else_body);
 
         Ok(ast::Expression::IfExpression(ast::IfExpression {
             condition: Box::new(condition),
@@ -1344,7 +1520,41 @@ impl Parser {
         if self.kind() != Kind::PuncOpenBrace {
             return Err(Box::new(ParseError::FunctionBodyNotBlock));
         }
-        self.parse_expression()
+        self.parse_body()
+    }
+
+    /// The body of a function, a lambda or a branch.
+    fn parse_body(&mut self) -> PResult<ast::Expression> {
+        let body = self.parse_expression()?;
+        self.check_body(&body);
+        Ok(body)
+    }
+
+    fn check_body(&mut self, body: &ast::Expression) {
+        if let Some(brace) = goes_on_after_brace(body) {
+            self.error_at(self.span_after(brace), ParseError::AfterBrace);
+        }
+    }
+
+    /// Nothing marks the end of a bare `else` branch, so a looser operator
+    /// after it could be meant for the whole `if`.
+    fn check_else_body(&mut self, body: &ast::Expression) {
+        let left = match body {
+            ast::Expression::PipeExpression(p) => &*p.left,
+            ast::Expression::OrExpression(or) => &*or.expression,
+            _ => return,
+        };
+        if goes_on_after_brace(body).is_none() {
+            self.error_at(self.span_after(left.span()), ParseError::AfterElse);
+        }
+    }
+
+    /// Where the first token after `part` is.
+    fn span_after(&self, part: Span) -> Span {
+        self.tokens_from(0)
+            .map(|t| t.span)
+            .find(|s| (s.start_line, s.start_column) >= (part.end_line, part.end_column))
+            .unwrap_or(part)
     }
 
     fn parse_match_expression(&mut self) -> PResult<ast::Expression> {
@@ -1360,6 +1570,7 @@ impl Parser {
         let mut closed = false;
 
         'arms: while self.kind() != Kind::PuncCloseBrace && self.kind() != Kind::Eof {
+            self.check_line_start();
             let pattern = match self.parse_pattern() {
                 Ok(p) => p,
                 Err(err) => {
@@ -1401,6 +1612,28 @@ impl Parser {
             } else {
                 None
             };
+
+            if let Some(ast::Expression::OrExpression(or)) = &guard {
+                // `1 if a or b -> c`: the `b ->` could name the error.
+                let at = self.span_after(or.expression.span());
+                self.error_at(at, ParseError::OrInGuard);
+                // The `or` took the arm's `->` and body with it.
+                if matches!(self.kind(), Kind::LineEnd | Kind::PuncCloseBrace) {
+                    let body = ast::Expression::ErrorNode(ast::ErrorNode {
+                        error: ParseError::OrInGuard,
+                        span: or.span,
+                    });
+                    arms.push(ast::MatchArm {
+                        pattern,
+                        guard: None,
+                        body,
+                    });
+                    if self.kind() == Kind::LineEnd {
+                        self.advance();
+                    }
+                    continue;
+                }
+            }
 
             if let Err(err) = self.eat(Kind::PuncArrow) {
                 match self.recover_in_arm(&err) {
@@ -1815,7 +2048,7 @@ impl Parser {
         let params = self.parse_parameters()?;
         // Lambdas have no return-type slot: the body starts right after `)`,
         // which makes `fn(x) x * 3` unambiguous.
-        let body = self.parse_expression()?;
+        let body = self.parse_body()?;
 
         Ok(ast::Expression::FunctionExpression(
             ast::FunctionExpression {

@@ -102,22 +102,22 @@ fn valid_name(name Binary) Bool {
 }
 
 fn token_bytes_from(name Binary, i Int, len Int) Bool {
-	i >= len || is_token_byte(binary::byte_at(name, i)) && token_bytes_from(name, i + 1, len)
+	i >= len || { is_token_byte(binary::byte_at(name, i)) && token_bytes_from(name, i + 1, len) }
 }
 
 // Token bytes are ALPHA, DIGIT and !#$%&'*+-.^_`|~ (RFC 9110 §5.6.2). This is
 // one flat test because `valid` checks every name byte of every response.
 fn is_token_byte(b Int) Bool {
-	b >= 97 && b <= 122 ||
-		b >= 65 && b <= 90 ||
-		b >= 48 && b <= 57 ||
+	{ b >= 97 && b <= 122 } ||
+		{ b >= 65 && b <= 90 } ||
+		{ b >= 48 && b <= 57 } ||
 		b == 33 ||
-		b >= 35 && b <= 39 ||
+		{ b >= 35 && b <= 39 } ||
 		b == 42 ||
 		b == 43 ||
 		b == 45 ||
 		b == 46 ||
-		b >= 94 && b <= 96 ||
+		{ b >= 94 && b <= 96 } ||
 		b == 124 ||
 		b == 126
 }

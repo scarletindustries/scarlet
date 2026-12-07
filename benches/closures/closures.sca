@@ -39,12 +39,12 @@ fn rounds(xs Array(Int), r Int, acc Int) Int {
 		acc
 	} else {
 		k = r % 7
-		scaled = array::map(xs, fn(x) { x * r + acc } % 1009)
+		scaled = array::map(xs, fn(x) { { x * r + acc } % 1009 })
 		kept = array::filter(scaled, fn(x) x % 7 != k)
-		direct = array::fold(kept, 0, fn(s, x) { s + x * r } % 1000003)
+		direct = array::fold(kept, 0, fn(s, x) { { s + x * r } % 1000003 })
 		steps = [adder(r), scaler(3, 1013), adder(acc % 13), scaler(k + 2, 1019)]
 		pipeline = array::fold(steps, fn(x) x, compose)
-		piped = array::fold(array::map(kept, pipeline), 0, fn(s, x) { s + x } % 1000003)
+		piped = array::fold(array::map(kept, pipeline), 0, fn(s, x) { { s + x } % 1000003 })
 		counted = count(counter(acc % 97, r), 200)
 		rounds(xs, r - 1, { acc * 31 + direct + piped + counted } % 1000003)
 	}
