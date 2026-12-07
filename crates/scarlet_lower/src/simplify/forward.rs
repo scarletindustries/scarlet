@@ -7,8 +7,9 @@
 //! there only once, and the first join is left for the jumps that pass what is not
 //! known.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::Rule;
@@ -21,11 +22,12 @@ use super::{Body, Cx, DEEP, Each, R};
 use crate::callgraph::Last;
 use crate::inline::{Host, Put};
 use crate::program::InternalLinkError;
-use crate::specialise::{DEPTH, Shape};
+use crate::specialise::{DEPTH, DEPTH_SEEN, Key as CloneKey, LAMBDAS, Shape};
 use crate::typed_ir::RTy;
+use crate::unroll::LISTED;
 use crate::{
-    Atom, Callee, Cases, Const, ConstId, CoreBind, FloatKey, JoinId, Load, LocalId, PrimOp,
-    VariantRef,
+    Atom, Callee, Cases, Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Level, Load, LocalId,
+    PrimOp, ProbeOp, VariantRef,
 };
 
 /// The most joins that the jumps to one are sent to.
@@ -363,6 +365,10 @@ impl<'s> Forward<'_, 's> {
                 self.known.make(bind.id, made);
                 self.made_in.set(bind.id, self.branch);
             }
+            Atom::PrimOp {
+                op: PrimOp::MakeArray,
+                args,
+            } if args.len() <= LISTED => self.known.make(bind.id, Made::Listed(args.clone())),
             Atom::Update {
                 base,
                 variant,
@@ -415,12 +421,20 @@ impl<'s> Forward<'_, 's> {
         };
         // It may go in the body of a join.
         let room = DEEP.saturating_sub(depth.saturating_add(1));
-        let put = self.put_for(*callee, args, false, room);
+        let put = match self.turn(*callee, args, bind.ty, room)? {
+            Some(turn) => Some(turn),
+            None => self.put_for(*callee, args, false, room),
+        };
         let Some(put) = put.filter(|put| self.gives_way(put, *callee, args, room)) else {
             return Ok(None);
         };
         let to = self.cx.fresh_join()?;
-        let (mut block, ways) = self.put(&put, *callee, args, bind.ty, Some((to, bind.id)))?;
+        let (mut block, mut ways) = self.put(&put, *callee, args, bind.ty, Some((to, bind.id)))?;
+        // A loop that starts with the array has one way on from there.
+        if put.rule == Rule::Unrolled && block.lines.is_empty() {
+            block = self.first_turn(block.end);
+            ways = jumps(&block, to);
+        }
         if let End::Jump { to: join, args } = &block.end
             && *join == to
             && ways == 1
@@ -438,6 +452,156 @@ impl<'s> Forward<'_, 's> {
             params: vec![bind],
             body: Box::new(block),
         }]))
+    }
+
+    /// The turn of a loop to put in the place of a call of `callee` with `args`, nested no deeper
+    /// than `room`. One of `args` is an array that is written out here and that nothing else reads.
+    ///
+    /// The elements are held by themselves then, and what the loop or its lambda never reads of what
+    /// it is given ends before the next of that is worked out. So nobody may be able to tell when any
+    /// of it ends. `ty` is the type of what the loop gives. A value that it is given may have that
+    /// type too, and its own say less.
+    fn turn(&mut self, callee: Callee, args: &[LocalId], ty: RTy, room: u32) -> R<Option<Put<'s>>> {
+        let (Callee::Known(f), Some(host)) = (callee, &self.cx.host) else {
+            return Ok(None);
+        };
+        let Some(walk) = host.walk(f) else {
+            return Ok(None);
+        };
+        let array = args.get(walk.at).filter(|l| self.uses.all(**l) == 1);
+        let Some((array, elems)) = array.and_then(|l| Some((*l, self.known.listed(*l)?))) else {
+            return Ok(None);
+        };
+        let called = host.turns(f).map_or(&[][..], |turns| &turns.params);
+        let called = args.iter().zip(called).filter_map(|(l, calls)| {
+            let (lambda, _) = self.known.closure(*l)?;
+            Some((*l, lambda, calls.as_ref()?.times))
+        });
+        let called: Vec<(LocalId, FuncIdx, u32)> = called.collect();
+        if !called.iter().all(|(l, ..)| self.may_go_on(host, *l, DEPTH)) {
+            return Ok(None);
+        }
+        let lambdas: Vec<_> = called.iter().map(|(_, f, times)| (*f, *times)).collect();
+        let Some(turn) = host.turn(f, (array, elems.len()), &lambdas, room) else {
+            return Ok(None);
+        };
+        let mut held = elems.to_vec();
+        for (i, l) in args.iter().enumerate() {
+            let by_result = walk.like_result.contains(&i) && self.cx.is_quiet(ty)?;
+            if i != walk.at && !by_result {
+                held.push(*l);
+            }
+        }
+        if !self.end_quietly(held)? {
+            return Ok(None);
+        }
+        Ok(self.goes_ahead().then_some(turn))
+    }
+
+    /// Whether the lambda `l`, which is made here, can be put where something goes on behind it, by
+    /// what it calls last ([`Self::gives_way`]). A clone of the loop has it in it all the same.
+    fn may_go_on(&self, host: &Host<'_>, l: LocalId, depth: usize) -> bool {
+        let Some((f, captures)) = self.known.closure(l) else {
+            return false;
+        };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        captures.is_empty()
+            || host.last(f).iter().all(|last| match last {
+                Last::Capture(i) => {
+                    let at = usize::try_from(i.0).ok();
+                    let of = at.and_then(|at| captures.get(at));
+                    of.is_some_and(|l| self.may_go_on(host, *l, depth))
+                }
+                Last::Param(..) | Last::Other => false,
+            })
+    }
+
+    /// Whether nobody can tell when each of `held` ends. A lambda that is made here ends as what it
+    /// captured does.
+    fn end_quietly(&mut self, held: Vec<LocalId>) -> R<bool> {
+        let mut seen = BTreeSet::new();
+        let mut work = held;
+        while let Some(l) = work.pop() {
+            if !seen.insert(l) {
+                continue;
+            }
+            match self.known.closure(l) {
+                Some((_, captures)) => work.extend(captures),
+                None if self.cx.ends_quietly(l)? => {}
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// `end`, or the one way on from it when it is a probe of an array that is written out here.
+    fn first_turn(&mut self, end: End) -> Block {
+        let lines = Vec::new();
+        let End::Probe {
+            op,
+            args,
+            binds,
+            hit,
+            miss,
+        } = end
+        else {
+            return Block { lines, end };
+        };
+        if let Some(elems) = self.written_out(op, &args) {
+            return self.uncons(&elems, binds, *hit, *miss);
+        }
+        let end = End::Probe {
+            op,
+            args,
+            binds,
+            hit,
+            miss,
+        };
+        Block { lines, end }
+    }
+
+    /// The elements of the array that a probe takes the first off, when it is one of a loop that is
+    /// unrolled here.
+    fn written_out(&self, op: ProbeOp, args: &[LocalId]) -> Option<Vec<LocalId>> {
+        let array = args.first().filter(|_| op == ProbeOp::ArrayUncons)?;
+        let elems = self.known.listed(*array)?;
+        let host = self.cx.host.as_ref()?;
+        host.is_unrolling(*array).then(|| elems.to_vec())
+    }
+
+    /// What is done where the first of `elems` is taken off their array, which is not there any
+    /// more then. Where there is none, that is a `miss`.
+    fn uncons(
+        &mut self,
+        elems: &[LocalId],
+        binds: Vec<Option<CoreBind>>,
+        mut hit: Block,
+        miss: Block,
+    ) -> Block {
+        self.cx.count(Rule::KnownArray);
+        elems.iter().for_each(|l| self.uses.lose(*l));
+        let Some((first, rest)) = elems.split_first() else {
+            return miss;
+        };
+        let mut binds = binds.into_iter();
+        let first = binds.next().flatten().map(|bind| Line::Let {
+            bind,
+            rhs: Atom::Local(*first),
+        });
+        let rest = binds.next().flatten().map(|bind| {
+            rest.iter().for_each(|l| self.uses.gain(*l, 1));
+            if let Some(host) = &mut self.cx.host {
+                host.goes_round(bind.id);
+            }
+            Line::Let {
+                bind,
+                rhs: Atom::prim(PrimOp::MakeArray, rest.to_vec()),
+            }
+        });
+        hit.lines.splice(0..0, first.into_iter().chain(rest));
+        hit
     }
 
     /// What to put in the place of a call of `callee` with `args`, nested no deeper than
@@ -502,13 +666,15 @@ impl<'s> Forward<'_, 's> {
         closure.iter().chain(args).for_each(|l| self.uses.lose(*l));
         let within = to.and_then(|(_, bind)| self.cx.within.get(&bind));
         let within = within.cloned().unwrap_or_default();
+        let counts = put.counts().map(|f| self.level(put, f, args));
+        let counts = counts.transpose()?;
         let call = Call {
             args,
             captures: &captures,
             ty,
             within: &within,
-            counts: put.counts(),
-            itself: put.rule == Rule::Itself,
+            counts,
+            itself: put.itself(),
         };
         if let Some(host) = &mut self.cx.host {
             host.put(put);
@@ -529,6 +695,16 @@ impl<'s> Forward<'_, 's> {
         Ok((block, copied.ways))
     }
 
+    /// The function `f`, which `put` is of, as a trace names it.
+    fn level(&mut self, put: &Put<'s>, f: FuncIdx, args: &[LocalId]) -> R<Level<Arc<CloneKey>>> {
+        if put.rule != Rule::Unrolled {
+            return Ok(Level::Func(f));
+        }
+        let handed = self.handed(f, args)?;
+        let host = self.cx.host.as_ref();
+        Ok(host.map_or(Level::Func(f), |host| host.called(f, &handed)))
+    }
+
     /// `callee`, by its name where it is the closure of a function that captures nothing.
     fn by_name(&mut self, callee: Callee) -> Callee {
         let Callee::Local(l) = callee else {
@@ -546,16 +722,10 @@ impl<'s> Forward<'_, 's> {
     /// A call of `callee` with `args`, or one of a clone of it that has the lambdas in it that
     /// are in `args` and are made here.
     fn of_clone(&mut self, callee: Callee, args: Vec<LocalId>) -> R<(Callee, Vec<LocalId>)> {
-        let (Callee::Known(f), Some(host)) = (callee, &self.cx.host) else {
+        let Callee::Known(f) = callee else {
             return Ok((callee, args));
         };
-        let Some(turns) = host.turns(f) else {
-            return Ok((callee, args));
-        };
-        let params = args.iter().enumerate().zip(&turns.params);
-        let called = params.filter(|(_, calls)| calls.is_some());
-        let handed = called.filter_map(|((i, l), _)| Some((i, self.shape(host, *l, DEPTH)?)));
-        let handed: Vec<(usize, Shape)> = handed.collect();
+        let handed = self.handed(f, &args)?;
         let pool = self.cx.around.pool;
         let Some(host) = self.cx.host.as_mut().filter(|_| !handed.is_empty()) else {
             return Ok((callee, args));
@@ -577,18 +747,73 @@ impl<'s> Forward<'_, 's> {
         Ok((Callee::Known(clone.func), takes))
     }
 
-    /// What is known of `l`, when it is a lambda that a clone may have in it.
-    fn shape(&self, host: &Host<'_>, l: LocalId, depth: usize) -> Option<Shape> {
+    /// The lambdas in `args` that are made here and that a clone of `f` may have in it, with the
+    /// places they are in.
+    fn handed(&mut self, f: FuncIdx, args: &[LocalId]) -> R<Vec<(usize, Shape)>> {
+        let turns = self.cx.host.as_ref().and_then(|host| host.turns(f));
+        let called = turns.map_or(&[][..], |turns| &turns.params);
+        let params = args.iter().enumerate().zip(called);
+        let mut left = LAMBDAS;
+        let mut handed = Vec::new();
+        for ((i, l), _) in params.filter(|(_, calls)| calls.is_some()) {
+            let Some(mut shape) = self.shape(*l, DEPTH, &mut left) else {
+                continue;
+            };
+            if shape.depth() > DEPTH_SEEN && !self.goes_deep(*l)? {
+                shape = shape.cut(DEPTH_SEEN);
+            }
+            handed.push((i, shape));
+        }
+        Ok(handed)
+    }
+
+    fn goes_ahead(&mut self) -> bool {
+        self.cx.host.as_mut().is_some_and(Host::goes_ahead)
+    }
+
+    /// Whether a clone is for all the lambdas that are deep in the lambda `l`.
+    fn goes_deep(&mut self, l: LocalId) -> R<bool> {
+        let may = self.cx.host.as_ref().is_some_and(Host::may_go_deep);
+        Ok(may && self.runs_quietly(l)? && self.goes_ahead())
+    }
+
+    /// Whether nobody can tell when anything ends that the lambda `l` captured or is called with, or
+    /// that one of those that it captured is.
+    fn runs_quietly(&mut self, l: LocalId) -> R<bool> {
+        let pool = self.cx.around.pool;
+        let mut seen = BTreeSet::new();
+        let mut work = vec![l];
+        while let Some(l) = work.pop() {
+            let Some((_, captures)) = self.known.closure(l).filter(|_| seen.insert(l)) else {
+                continue;
+            };
+            work.extend(captures);
+            let ty = self.cx.ty(l)?;
+            let params = pool.fun_params(ty).map_err(InternalLinkError::from)?;
+            let ret = pool.fun_ret(ty).map_err(InternalLinkError::from)?;
+            for ty in params.iter().copied().chain(ret) {
+                if !self.cx.is_quiet(ty)? {
+                    return Ok(false);
+                }
+            }
+        }
+        self.end_quietly(vec![l])
+    }
+
+    /// What is known of `l`, when it is a lambda that a clone may have in it. There may be so many
+    /// `left` in all.
+    fn shape(&self, l: LocalId, depth: usize, left: &mut usize) -> Option<Shape> {
         let depth = depth.checked_sub(1)?;
         let (func, captures) = self.known.closure(l)?;
-        if !host.in_clone(func) {
+        if !self.cx.host.as_ref()?.in_clone(func) {
             return None;
         }
-        let captures = captures.iter().map(|l| self.shape(host, *l, depth));
-        Some(Shape {
-            func,
-            captures: captures.collect(),
-        })
+        *left = left.checked_sub(1)?;
+        let captures = captures
+            .iter()
+            .map(|l| self.shape(*l, depth, left))
+            .collect();
+        Some(Shape { func, captures })
     }
 
     /// `op` of `args`, or what it is known to be.
@@ -788,6 +1013,7 @@ impl<'s> Forward<'_, 's> {
                 | Made::Not(_)
                 | Made::Const(_)
                 | Made::Built(..)
+                | Made::Listed(_)
                 | Made::Update { .. }
                 | Made::Closure { .. },
             )
@@ -838,6 +1064,7 @@ impl<'s> Forward<'_, 's> {
             }
             Some(
                 Made::Built(..)
+                | Made::Listed(_)
                 | Made::Update { .. }
                 | Made::Bool(_)
                 | Made::Not(_)
@@ -1373,6 +1600,10 @@ impl<'s> Forward<'_, 's> {
                 mut miss,
             } => {
                 self.rename(&mut args);
+                if let Some(elems) = self.written_out(op, &args) {
+                    let block = self.uncons(&elems, binds, *hit, *miss);
+                    return Ok(Next::Walk(block));
+                }
                 *hit = self.block(hit.take(), inner)?;
                 *miss = self.block(miss.take(), inner)?;
                 End::Probe {
@@ -1561,6 +1792,35 @@ impl Way {
             body,
         }
     }
+}
+
+/// How many jumps to `to` there are in `block`.
+fn jumps(block: &Block, to: JoinId) -> u32 {
+    let mut jumps = 0u32;
+    let mut work = vec![block];
+    while let Some(block) = work.pop() {
+        for line in &block.lines {
+            match line {
+                Line::Join { body, .. } => work.push(body),
+                Line::Let { .. } | Line::SetGlobal { .. } => {}
+            }
+        }
+        match &block.end {
+            End::Jump { to: join, .. } => jumps = jumps.saturating_add(u32::from(*join == to)),
+            End::If {
+                then: a, els: b, ..
+            }
+            | End::Probe {
+                hit: a, miss: b, ..
+            } => work.extend([&**a, &**b]),
+            End::Switch { cases, default, .. } => {
+                work.extend(cases.arms());
+                work.extend(default.as_deref());
+            }
+            End::Ret(_) | End::TailCall { .. } | End::NoArm => {}
+        }
+    }
+    jumps
 }
 
 /// Whether nothing that runs can tell when `atom` is worked out.

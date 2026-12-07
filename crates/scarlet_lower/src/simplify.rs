@@ -24,6 +24,9 @@
 //!
 //! It runs between `immediates` and `rc`.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use scarlet_ir::core_ir::{Rule, Simplified};
 use scarlet_ir::tivec::{Idx, TiVec};
 
@@ -31,6 +34,7 @@ use super::{CoreBind, CoreExpr, JoinId, LocalId, Within};
 use crate::inline::{Has, Host};
 use crate::lower::Lowered;
 use crate::program::{Consts, InternalLinkError, LinkError, Table};
+use crate::specialise::Key;
 use crate::typed_ir::{RTy, ResolvedPool, Shapes};
 
 mod back;
@@ -60,6 +64,8 @@ pub(crate) const FULL: usize = 200;
 pub(crate) struct Around<'a> {
     pub pool: &'a ResolvedPool,
     pub shapes: &'a Shapes,
+    /// Whether nobody can tell when a value of this type ends ([`crate::quiet`]).
+    pub quiet: &'a dyn Fn(RTy) -> Result<bool, InternalLinkError>,
 }
 
 /// Whether a function may set globals.
@@ -75,7 +81,10 @@ pub(crate) enum Outcome {
     /// The function may hold more values than the VM has registers, or than it should with
     /// what is put in it. It should be lowered again, and have less put in it or be left as
     /// it is.
-    Full,
+    Full {
+        /// Whether there is something in it that is not in a plain one ([`Host::plain`]).
+        went_ahead: bool,
+    },
 }
 
 /// What was done.
@@ -116,7 +125,9 @@ pub(crate) fn simplify(
         .next_idx()
         .map_or(true, |next| next.index() >= full);
     Ok(if many && held::most(&f.core) > full {
-        Outcome::Full
+        Outcome::Full {
+            went_ahead: has.went_ahead,
+        }
     } else {
         Outcome::Done(Done { rules: done, has })
     })
@@ -164,6 +175,7 @@ impl<'s> Simplifier<'s> {
             within: &mut f.within,
             ret: f.core.ret_ty,
             host,
+            quiet: BTreeMap::new(),
             done: Simplified::default(),
             fired: false,
             more: false,
@@ -212,11 +224,13 @@ struct Cx<'s> {
     /// How many joins have been made.
     joins: &'s mut u32,
     /// The functions that a line is also in.
-    within: &'s mut Within,
+    within: &'s mut Within<Arc<Key>>,
     /// The type of what the function gives.
     ret: RTy,
     /// What may be put in the places of calls.
     host: Option<Host<'s>>,
+    /// What [`Around::quiet`] said of the types that it was asked of.
+    quiet: BTreeMap<RTy, bool>,
     done: Simplified,
     /// Whether a rule was used in this walk that may have left something to take out.
     fired: bool,
@@ -244,6 +258,7 @@ impl Cx<'_> {
             | Rule::ByName
             | Rule::Clone => self.fired = true,
             Rule::KnownVariant
+            | Rule::KnownArray
             | Rule::KnownBool
             | Rule::Flattened
             | Rule::Threaded
@@ -253,6 +268,7 @@ impl Cx<'_> {
             | Rule::Tests
             | Rule::Ring
             | Rule::Itself
+            | Rule::Unrolled
             | Rule::OneCall
             | Rule::Handed
             | Rule::Lambda
@@ -270,6 +286,21 @@ impl Cx<'_> {
     fn stands_for(&self, l: LocalId, ty: RTy) -> R<bool> {
         let stands = self.around.pool.stands_for(self.ty(l)?, ty);
         Ok(stands.map_err(InternalLinkError::from)?)
+    }
+
+    /// Whether nobody can tell when a value of the type of `l` ends.
+    fn ends_quietly(&mut self, l: LocalId) -> R<bool> {
+        self.is_quiet(self.ty(l)?)
+    }
+
+    /// Whether nobody can tell when a value of type `ty` ends.
+    fn is_quiet(&mut self, ty: RTy) -> R<bool> {
+        if let Some(quiet) = self.quiet.get(&ty) {
+            return Ok(*quiet);
+        }
+        let quiet = (self.around.quiet)(ty)?;
+        self.quiet.insert(ty, quiet);
+        Ok(quiet)
     }
 
     fn fresh(&mut self, ty: RTy) -> R<CoreBind> {

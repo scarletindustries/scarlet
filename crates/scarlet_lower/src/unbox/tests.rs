@@ -1,4 +1,5 @@
 use super::*;
+use crate::Level;
 use crate::testkit::{bind, bound, func, iff, local, ret, tail_call};
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
@@ -339,7 +340,7 @@ fn what_a_call_is_within_goes_with_its_parts() {
     let CoreExpr::Let { bind: tuple, .. } = &h.body else {
         panic!("it starts with the call: {}", h.body);
     };
-    let of = vec![FuncIdx(7), FuncIdx(8)];
+    let of = vec![Level::Func(FuncIdx(7)), Level::Func(FuncIdx(8))];
     let mut is_in = Within::from([(tuple.id, of.clone())]);
     plan.calls(&t.pool, &mut body, &mut locals, &mut is_in, In::Top)
         .unwrap();

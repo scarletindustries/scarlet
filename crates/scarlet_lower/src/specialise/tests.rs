@@ -24,8 +24,25 @@ fn a_shape_says_what_is_in_it() {
     let of = shape(2, vec![Some(inner), None, Some(shape(5, vec![]))]);
     assert_eq!(of.depth(), 3);
     assert_eq!(of.funcs(), [2, 3, 4, 5].map(FuncIdx));
-    assert_eq!(of.alone(), shape(2, vec![None, None, None]));
-    assert_eq!(of.alone().depth(), 1);
+    assert_eq!(of.cut(1), shape(2, vec![None, None, None]));
+}
+
+#[test]
+fn a_shape_is_cut() {
+    let of = |depth: usize| {
+        (1..depth).fold(shape(1, vec![None]), |of, _| shape(1, vec![Some(of), None]))
+    };
+    for (deep, at, left) in [
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 3, 3),
+        (6, 3, 3),
+        (3, 6, 3),
+        (2, 0, 1),
+    ] {
+        let cut = of(deep).cut(at);
+        assert_eq!((cut.depth(), cut.func), (left, FuncIdx(1)), "{deep} {at}");
+    }
 }
 
 /// What was not known may come to be, where the copy took it from.

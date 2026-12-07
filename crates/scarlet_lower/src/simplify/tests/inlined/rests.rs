@@ -92,7 +92,7 @@ fn the_frame_of_a_test_still_counts() {
         let l = LocalId(id.parse().expect("a number"));
         rest.within.get(&l).cloned().unwrap_or_default()
     };
-    assert_eq!(within("= ctor 21.0("), [FuncIdx(1)]);
+    assert_eq!(within("= ctor 21.0("), [Level::Func(FuncIdx(1))]);
     assert_eq!(within("= call self("), []);
     assert_eq!(within("= call fn#900("), []);
     // Called last, it is in the frame of the rest.
@@ -103,7 +103,7 @@ fn the_frame_of_a_test_still_counts() {
     assert_eq!(rest.count("= ctor 21.0("), 2, "{}", rest.text());
     // The constant, the test and the cell of the one that goes on.
     let counted: Vec<_> = rest.within.values().cloned().collect();
-    assert_eq!(counted, vec![vec![FuncIdx(1)]; 3]);
+    assert_eq!(counted, vec![vec![Level::Func(FuncIdx(1))]; 3]);
 }
 
 /// What a switch in the head has found is read there, and a constant is made again.
@@ -227,7 +227,7 @@ fn a_small_rest_is_in_itself_once() {
     counts.sort_unstable();
     counts.dedup();
     assert_eq!(counts, [1, 2], "{}", rest.text());
-    let of = |f: &FuncIdx| *f == FuncIdx(1) || *f == FuncIdx(2);
+    let of = |f: &Level<_>| [1, 2].map(|f| Level::Func(FuncIdx(f))).contains(f);
     assert!(rest.within.values().flatten().all(of));
     // One that calls a value last is called, as anywhere.
     let global = vec![(7, FUN, Atom::Load(Load::Global(GlobalSlot(3))))];
@@ -321,7 +321,7 @@ fn a_ring_has_fewer_calls() {
     assert_eq!(got.of[&FuncIdx(2)].count("call fn#1("), 1);
     assert_eq!(got.of[&FuncIdx(0)].count("call fn#1("), 1);
     let counted = got.of.values().flat_map(|f| f.within.values());
-    assert!(counted.flatten().any(|f| *f == FuncIdx(2)));
+    assert!(counted.flatten().any(|f| *f == Level::Func(FuncIdx(2))));
     // Function 1 calls itself now, and is split. Its rest is in itself once, and calls itself from
     // function 2, in the rest, in function 2.
     let rest = got.rests.keys().next().expect("it is split");
@@ -336,7 +336,7 @@ fn a_ring_has_fewer_calls() {
     });
     assert_eq!(
         calls,
-        [Some(vec![FuncIdx(2), FuncIdx(3), FuncIdx(2)])],
+        [Some([2, 3, 2].map(|f| Level::Func(FuncIdx(f))).to_vec())],
         "{}",
         rest.text()
     );

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use scarlet_types::name::ModuleKey;
 
@@ -12,6 +13,7 @@ use crate::split::{Split, split};
 use scarlet_ir::intrinsic::Intrinsic;
 
 mod clones;
+mod loops;
 mod random;
 mod rests;
 
@@ -29,7 +31,7 @@ struct Became {
     core: CoreFn,
     done: Done,
     locals: TiVec<LocalId, RTy>,
-    within: crate::Within,
+    within: crate::Within<Arc<Key>>,
 }
 
 /// What became of each.
@@ -80,6 +82,7 @@ impl Simplify<'_> {
         let around = Around {
             pool: self.pool,
             shapes: &shapes,
+            quiet: &|ty| Ok(!self.program.loud.contains(&ty)),
         };
         let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
             counted(self.pool, locals, core, body);
@@ -120,6 +123,7 @@ impl Passes for Simplify<'_> {
         let around = Around {
             pool: self.pool,
             shapes: &shapes,
+            quiet: QUIET,
         };
         let walked = walked_back(around, &mut self.consts, lowered, Body::Function);
         Ok(walked.expect("it is well made"))
@@ -1310,6 +1314,7 @@ fn what_was_walked_back_over_is_as_it_would_be() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     let dead = all(vec![(5, INT, call(900, &[4]))], ret(5));
     let body = all(
@@ -1385,6 +1390,7 @@ fn a_function_that_would_hold_too_much_is_taken_back() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     // Function 0 holds so many values across two calls of 1, which is small and holds `n`.
     let full = |n: u32, own: u32| {
@@ -1466,7 +1472,7 @@ impl Passes for Took<'_> {
         let got = simplify(around, consts, &mut lowered, Body::Function, host);
         let done = match got.expect("it is well made") {
             Outcome::Done(done) => Some(done),
-            Outcome::Full => None,
+            Outcome::Full { .. } => None,
         };
         if code == Code::Function(FuncIdx(0)) {
             self.full = Some(done.is_none());
@@ -1504,6 +1510,7 @@ fn a_body_that_is_not_well_made_is_refused() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     struct Tried<'p>(Around<'p>, Option<LinkError>);
     impl Passes for Tried<'_> {

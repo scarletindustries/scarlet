@@ -14,6 +14,7 @@ pub(super) enum Val {
     Any(u64),
     Ctor(VariantRef, Vec<Val>),
     Tuple(Vec<Val>),
+    Array(Vec<Val>),
     Closure(u32, Vec<Val>),
 }
 
@@ -123,6 +124,27 @@ impl Machine<'_> {
                         (None, None) => panic!("no arm for {is:?}"),
                     };
                 }
+                CoreExpr::Probe {
+                    op: ProbeOp::ArrayUncons,
+                    args,
+                    binds,
+                    hit,
+                    miss,
+                } => {
+                    let Val::Array(all) = &env[&args[0]] else {
+                        panic!("the first of {:?}", env[&args[0]])
+                    };
+                    let found = all.split_first();
+                    let found = found.map(|(first, rest)| [first.clone(), Val::Array(rest.into())]);
+                    e = match found {
+                        Some(found) => {
+                            let binds = binds.iter().zip(found);
+                            env.extend(binds.filter_map(|(b, val)| Some(((*b)?.id, val))));
+                            hit
+                        }
+                        None => miss,
+                    };
+                }
                 CoreExpr::Ret(l) => {
                     self.run.gave = Some(env[l].clone());
                     return Next::Done;
@@ -181,9 +203,11 @@ impl Machine<'_> {
                 self.captured[usize::try_from(i.0).expect("one of them")].clone()
             }
             Atom::PrimOp { op, args } => {
-                if *op == PrimOp::MakeTuple {
-                    self.cells += 1;
-                }
+                let makes = match op {
+                    PrimOp::MakeTuple => true,
+                    _ => *op == PrimOp::MakeArray && !args.is_empty(),
+                };
+                self.cells += usize::from(makes);
                 prim_of(*op, &all(args))
             }
             other => panic!("{other}"),
@@ -206,6 +230,7 @@ fn prim_of(op: PrimOp, args: &[Val]) -> Val {
         (PrimOp::Field(i), [Val::Ctor(_, parts)]) => parts[at(i)].clone(),
         (PrimOp::TupleField(i), [Val::Tuple(parts)]) => parts[at(i)].clone(),
         (PrimOp::MakeTuple, parts) => Val::Tuple(parts.to_vec()),
+        (PrimOp::MakeArray, elems) => Val::Array(elems.to_vec()),
         (PrimOp::IntAdd, [Val::Int(a), Val::Int(b)]) => Val::Int(a.wrapping_add(*b)),
         (PrimOp::IntNeg, [Val::Int(a)]) => Val::Int(a.wrapping_neg()),
         (PrimOp::IntLt, [Val::Int(a), Val::Int(b)]) => Val::Bool(a < b),
@@ -258,12 +283,24 @@ pub(super) struct Maker {
     /// call themselves.
     pub(super) takers: Vec<u32>,
     pub(super) loops: Vec<u32>,
+    /// Those that take an array apart, and the most elements that they are given.
+    pub(super) walkers: Vec<Walker>,
+    pub(super) longest: usize,
     /// What is known to be a constructor where it is.
     known: BTreeMap<u32, u16>,
     /// Which constructors a local can be where it is, when that is not all of them.
     can_be: BTreeMap<u32, Vec<u16>>,
     /// The joins in scope and what they take.
     open: Vec<(u32, Vec<RTy>)>,
+}
+
+/// A function that takes an array of `elem`s and anything, and perhaps a lambda that it calls with
+/// each element.
+#[derive(Clone, Copy)]
+pub(super) struct Walker {
+    pub(super) f: u32,
+    pub(super) elem: RTy,
+    pub(super) lambda: bool,
 }
 
 const TYPES: [RTy; 8] = [INT, BOOL, ANY, V, S, PAIR, TRIPLE, FLOAT];
@@ -343,6 +380,7 @@ impl Maker {
                     captures: locals(&captures),
                 }
             }
+            ANY if !self.walkers.is_empty() && self.dice.one_in(2) => self.walked(out),
             ANY if !self.calls.is_empty() && self.dice.one_in(3) => {
                 let f = *self.dice.pick(&self.calls.clone());
                 let args = PARAMS.map(|(_, ty)| self.local(ty, out));
@@ -453,6 +491,24 @@ impl Maker {
             self.known.insert(b.id.0, variant);
         }
         b.id.0
+    }
+
+    /// A call of a walker with an array that is written out.
+    fn walked(&mut self, out: &mut Vec<(u32, RTy, Atom)>) -> Atom {
+        let of = *self.dice.pick(&self.walkers.clone());
+        let n = self.dice.below(self.longest + 1);
+        let elems: Vec<u32> = (0..n).map(|_| self.local(of.elem, out)).collect();
+        let array = self.bind(ANY).id.0;
+        out.push((array, ANY, prim(PrimOp::MakeArray, &elems)));
+        // Something else may read it.
+        if self.dice.one_in(8) {
+            self.scope.push((array, ANY));
+        }
+        let mut args = vec![array, self.local(ANY, out)];
+        if of.lambda {
+            args.push(self.local(FUN, out));
+        }
+        call(of.f, &args)
     }
 
     /// One in scope that is known to be one of `variants`.
@@ -712,6 +768,70 @@ impl Maker {
         all(lets, iff(stop, end, all(turn, again)))
     }
 
+    /// What such a function does. Most go round in one place, and some stop early.
+    pub(super) fn walking(&mut self, of: Walker) -> CoreExpr {
+        let (array, acc, f) = (1, 2, 3);
+        let (h, t, x, z) = (500, 501, 502, 503);
+        self.scope = vec![(acc, ANY)];
+        self.next = 10;
+        let called = |with: u32| Atom::Call {
+            callee: Callee::Local(local(f)),
+            args: locals(&[with]),
+        };
+        let miss = match self.dice.below(4) {
+            0 if of.lambda => {
+                let one = z + 2;
+                let last = tail_call(Callee::Local(local(f)), &[one]);
+                all(vec![(one, INT, constant(1))], last)
+            }
+            1 => self.branch(1),
+            _ => ret(acc),
+        };
+        self.scope.push((h, of.elem));
+        let gives = match of.lambda {
+            true => called(h),
+            false => call(FOREIGN + 4, &[acc, h]),
+        };
+        let mut turn = vec![(x, ANY, gives)];
+        self.scope.push((x, ANY));
+        let next = match self.dice.one_in(6) {
+            true => self.local(ANY, &mut turn),
+            false => x,
+        };
+        let mut with = vec![t, next];
+        with.extend(of.lambda.then_some(f));
+        let again = || tail_call(Callee::Self_, &with);
+        let end = match self.dice.below(8) {
+            0 | 1 => {
+                let stop = self.local(BOOL, &mut turn);
+                iff(stop, self.branch(1), again())
+            }
+            2 => iff(self.local(BOOL, &mut turn), again(), again()),
+            3 => {
+                let again = Atom::Call {
+                    callee: Callee::Self_,
+                    args: locals(&with),
+                };
+                turn.push((z, ANY, again));
+                self.scope.push((z, ANY));
+                self.branch(1)
+            }
+            _ => again(),
+        };
+        let mut front = Vec::new();
+        if self.dice.one_in(4) {
+            front.push((z + 1, ANY, call(FOREIGN + 5, &[acc])));
+        }
+        let probe = CoreExpr::Probe {
+            op: ProbeOp::ArrayUncons,
+            args: locals(&[array]),
+            binds: vec![Some(bind(h, of.elem)), Some(bind(t, ANY))],
+            hit: Box::new(all(turn, end)),
+            miss: Box::new(miss),
+        };
+        all(front, probe)
+    }
+
     pub(super) fn new(dice: Dice, left: usize) -> Maker {
         Maker {
             dice,
@@ -723,6 +843,8 @@ impl Maker {
             lambdas: Vec::new(),
             takers: Vec::new(),
             loops: Vec::new(),
+            walkers: Vec::new(),
+            longest: 0,
             known: BTreeMap::new(),
             can_be: BTreeMap::new(),
             open: Vec::new(),
@@ -787,6 +909,7 @@ fn a_function_does_the_same_after_each_walk() {
         let around = Around {
             pool: &pool,
             shapes: &shapes,
+            quiet: QUIET,
         };
         let mut after = Vec::new();
         let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {

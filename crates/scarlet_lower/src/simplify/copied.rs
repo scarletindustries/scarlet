@@ -1,14 +1,16 @@
 //! A copy of a function's body, in the place of a call of it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::back::Uses;
 use super::tree::{Block, End, Line};
 use super::{Cx, Each, R};
 use crate::lower::Lowered;
 use crate::program::InternalLinkError;
+use crate::specialise::Key;
 use crate::typed_ir::RTy;
-use crate::{Atom, Callee, Cases, CoreBind, CoreExpr, FuncIdx, JoinId, Load, LocalId, Within};
+use crate::{Atom, Callee, Cases, CoreBind, CoreExpr, JoinId, Level, Load, LocalId, Within};
 
 /// What a body is copied with.
 pub(super) struct Call<'c> {
@@ -18,11 +20,11 @@ pub(super) struct Call<'c> {
     /// The type of what it gives.
     pub ty: RTy,
     /// The functions that the call is also in ([`Within`]).
-    pub within: &'c [FuncIdx],
+    pub within: &'c [Level<Arc<Key>>],
     /// The function that is called, when its frame still counts as one.
-    pub counts: Option<FuncIdx>,
-    /// Whether the body is of the function that it is put in. What it calls as itself is that.
-    pub itself: bool,
+    pub counts: Option<Level<Arc<Key>>>,
+    /// What the body calls as itself, when it may.
+    pub itself: Option<Callee>,
 }
 
 /// What is known of the copy.
@@ -50,7 +52,7 @@ pub(super) fn copy(
     let mut copy = Copy {
         cx,
         of: &of.within,
-        around: around.filter(|_| goes_on).copied().collect(),
+        around: around.filter(|_| goes_on).cloned().collect(),
         within: call.within,
         itself: call.itself,
         uses,
@@ -85,12 +87,12 @@ pub(super) fn copy(
 
 struct Copy<'c, 's> {
     cx: &'c mut Cx<'s>,
-    of: &'c Within,
+    of: &'c Within<Arc<Key>>,
     /// What each line of it is in here too.
-    around: Vec<FuncIdx>,
+    around: Vec<Level<Arc<Key>>>,
     /// What the call is.
-    within: &'c [FuncIdx],
-    itself: bool,
+    within: &'c [Level<Arc<Key>>],
+    itself: Option<Callee>,
     uses: &'c mut Uses,
     captures: &'c [LocalId],
     ty: RTy,
@@ -139,11 +141,11 @@ impl Copy<'_, '_> {
         let own = self.cx.fresh(ty)?;
         self.names.set(bind.id, Some(own.id));
         let was = self.of.get(&bind.id).into_iter().flatten();
-        self.is_within(own.id, was.chain(&self.around).copied().collect());
+        self.is_within(own.id, was.chain(&self.around).cloned().collect());
         Ok(own)
     }
 
-    fn is_within(&mut self, l: LocalId, all: Vec<FuncIdx>) {
+    fn is_within(&mut self, l: LocalId, all: Vec<Level<Arc<Key>>>) {
         if !all.is_empty() {
             self.cx.within.insert(l, all);
         }
@@ -254,7 +256,7 @@ impl Copy<'_, '_> {
         let callee = match callee {
             Callee::Known(f) => Callee::Known(f),
             Callee::Local(l) => Callee::Local(self.read(l)?),
-            Callee::Self_ => return Err(InternalLinkError::SelfCopied.into()),
+            Callee::Self_ => self.itself.ok_or(InternalLinkError::SelfCopied)?,
         };
         Ok(End::TailCall { callee, args })
     }
@@ -278,10 +280,18 @@ impl Copy<'_, '_> {
 
     /// `atom` as it is here.
     fn renamed(&self, atom: &Atom) -> R<Atom> {
-        let its_own = match atom {
+        let mut atom = atom.clone();
+        let its_own = match &mut atom {
             Atom::Load(load) => *load == Load::SelfClosure,
-            Atom::Call { callee, .. } => *callee == Callee::Self_ && !self.itself,
-            Atom::Local(_)
+            Atom::Call { callee, .. } if *callee == Callee::Self_ => match self.itself {
+                Some(itself) => {
+                    *callee = itself;
+                    false
+                }
+                None => true,
+            },
+            Atom::Call { .. }
+            | Atom::Local(_)
             | Atom::Const(_)
             | Atom::Nil
             | Atom::Bool(_)
@@ -294,7 +304,6 @@ impl Copy<'_, '_> {
         if its_own {
             return Err(InternalLinkError::SelfCopied.into());
         }
-        let mut atom = atom.clone();
         let mut named = Ok(());
         atom.rename(|l| match self.name(l) {
             Ok(name) => name,

@@ -6,7 +6,7 @@ use crate::testkit::{
 };
 use crate::{
     Atom, Callee, CaptureIdx, Cases, Const, ConstId, CoreFn, Counted, FloatKey, FuncIdx,
-    GlobalSlot, Load, PrimOp, ProbeOp, VariantRef,
+    GlobalSlot, Level, Load, PrimOp, ProbeOp, VariantRef,
 };
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
@@ -14,6 +14,9 @@ use scarlet_ir::rty::{PrimIds, Repr};
 mod inlined;
 mod programs;
 mod random;
+
+/// For a test in which nothing shows when a value ends.
+const QUIET: &dyn Fn(RTy) -> Result<bool, InternalLinkError> = &|_| Ok(true);
 
 /// Simplify `f` with what `host` gives, and give `each` the function after each walk over
 /// it, with the type of every local.
@@ -333,6 +336,7 @@ fn simple_as(core: CoreFn, body: Body) -> Simple {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     let mut f = lowered(core);
     let mut check = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
@@ -1604,6 +1608,7 @@ fn a_join_has_few_ways_past_it() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     let params = vec![bind(1, ANY), bind(2, INT)];
     let mut f = lowered(func(params, body, ANY));
@@ -1793,6 +1798,7 @@ fn an_arm_is_looked_through_once() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     let params = vec![bind(1, ANY), bind(2, INT)];
     let mut f = lowered(func(params, join(0, vec![bind(5, V)], body, cont), ANY));
@@ -2117,12 +2123,13 @@ fn a_function_that_would_hold_too_much_is_full() {
         let around = Around {
             pool: &pool,
             shapes: &shapes,
+            quiet: QUIET,
         };
         let mut f = lowered(of(n));
         simplify(around, &mut consts, &mut f, Body::Function, None).expect("it is well made")
     };
     assert!(matches!(outcome(90), Outcome::Done(_)));
-    assert!(matches!(outcome(110), Outcome::Full));
+    assert!(matches!(outcome(110), Outcome::Full { .. }));
 }
 
 /// A long spine, long chains of joins and a deep nest take a little stack, and no more
@@ -2155,6 +2162,7 @@ fn no_stack_is_used_for_a_functions_length() {
         let around = Around {
             pool: &pool,
             shapes: &shapes,
+            quiet: QUIET,
         };
         let mut f = lowered(func(vec![bind(0, ANY)], rest, ANY));
         let outcome = simplify(around, &mut consts, &mut f, Body::Function, None);
@@ -2208,6 +2216,7 @@ fn a_function_that_is_not_well_made_is_refused() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     // One with a jump that nothing takes, or that passes something else than what is taken.
     let refused = |f: &mut Lowered| {
@@ -2291,6 +2300,7 @@ fn a_body_with_parts_is_refused() {
         let around = Around {
             pool: &pool,
             shapes: &shapes,
+            quiet: QUIET,
         };
         let mut f = lowered(func(vec![bind(0, INT)], body, INT));
         let got = simplify(around, &mut consts, &mut f, Body::Function, None);

@@ -1,6 +1,6 @@
 //! Programs made at random, run before anything is put anywhere and after.
 
-use super::super::random::{LAMBDA_HOLDS, LOOPS, Maker, PARAMS, TAKES, run, value};
+use super::super::random::{LAMBDA_HOLDS, LOOPS, Maker, PARAMS, TAKES, Walker, run, value};
 use super::*;
 use crate::testkit::Dice;
 
@@ -35,15 +35,9 @@ fn program(seed: u64) -> Program {
     }
     for i in 0..lambdas {
         let left = [3, 6, 15, 60][dice.below(4)];
-        let mut m = Maker::new(Dice(seed << 20 | u64::from(100 + i)), left);
-        m.lambdas = (fns + i + 1..fns + lambdas).collect();
-        m.scope = vec![(1, INT), (2, INT), (3, ANY)];
-        m.next = 5;
-        let depth = m.dice.below(3);
-        let body = m.branch(depth);
-        let holds = LAMBDA_HOLDS.into_iter().zip(0..);
-        let loads = holds.map(|(ty, i)| (2 + u32::try_from(i).unwrap(), ty, capture(i)));
-        program = program.with(&[(1, INT)], all(loads.collect(), body), ANY);
+        let makes = (fns + i + 1..fns + lambdas).collect();
+        let body = lambda(seed, i, left, makes);
+        program = program.with(&[(1, INT)], body, ANY);
     }
     if lambdas > 0 {
         let mut m = Maker::new(Dice(seed << 20 | 200), [10, 20, 40][dice.below(3)]);
@@ -68,32 +62,109 @@ fn program(seed: u64) -> Program {
     program
 }
 
-/// Whatever the program, it makes the same calls in the same order with the same values
-/// and gives the same when its functions were put in one another. It makes no more cells
-/// and never has more frames at once.
-#[test]
-fn a_program_does_the_same_when_functions_are_put_in_one_another() {
-    let asked = std::env::var("INLINE").ok().and_then(|n| n.parse().ok());
-    let cases = asked.unwrap_or(3_000u64);
-    let mut done = Simplified::default();
-    let (mut clones, mut tried) = (0, 0);
-    let (mut fewer_cells, mut fewer_frames) = (0, 0);
-    let first = std::env::var("INLINE_FROM")
-        .ok()
-        .and_then(|n| n.parse().ok());
-    let first = first.unwrap_or(0u64);
+/// What lambda `i` does, which may make those that `makes` says.
+fn lambda(seed: u64, i: u32, left: usize, makes: Vec<u32>) -> CoreExpr {
+    let mut m = Maker::new(Dice(seed << 20 | u64::from(100 + i)), left);
+    m.lambdas = makes;
+    m.scope = vec![(1, INT), (2, INT), (3, ANY)];
+    m.next = 5;
+    let depth = m.dice.below(3);
+    let body = m.branch(depth);
+    let holds = LAMBDA_HOLDS.into_iter().zip(0..);
+    let loads = holds.map(|(ty, i)| (2 + u32::try_from(i).unwrap(), ty, capture(i)));
+    all(loads.collect(), body)
+}
+
+/// A program of some functions that hand arrays to others, which take them apart. Those may do so
+/// too, with the ones behind them. The first calls the second twice, because nothing is unrolled in
+/// what runs once.
+fn over_arrays(seed: u64) -> Program {
+    let mut dice = Dice(seed << 24 | 9);
+    let fns = u32::try_from(2 + dice.below(3)).unwrap();
+    let lambdas = u32::try_from(1 + dice.below(3)).unwrap();
+    let first = fns + lambdas;
+    let walkers = (first..first + u32::try_from(1 + dice.below(3)).unwrap()).map(|f| {
+        let lambda = dice.one_in(2);
+        let elem = if lambda { INT } else { *dice.pick(&[INT, ANY]) };
+        Walker { f, elem, lambda }
+    });
+    let walkers: Vec<Walker> = walkers.collect();
+    let all_lambdas = || (fns..first).collect::<Vec<u32>>();
+    let twice = [10, 11].map(|l| (l, ANY, call(1, &PARAMS.map(|(p, _)| p))));
+    let mut program = Program::default().with(&PARAMS, all(twice.into(), ret(11)), ANY);
+    for i in 1..fns {
+        let left = [15, 40, 80][dice.below(3)];
+        let mut m = Maker::new(Dice(seed << 20 | u64::from(i)), left);
+        m.calls = (i + 1..fns).collect();
+        m.lambdas = all_lambdas();
+        m.walkers = walkers.clone();
+        m.longest = 9;
+        let depth = m.dice.below(4);
+        let body = m.branch(depth);
+        program = program.with(&PARAMS, body, ANY);
+    }
+    for i in 0..lambdas {
+        let left = [3, 6, 15, 60][dice.below(4)];
+        let makes = (fns + i + 1..first).collect();
+        program = program.with(&[(1, INT)], lambda(seed, i, left, makes), ANY);
+    }
+    for (i, of) in walkers.iter().enumerate() {
+        let left = [2, 5, 12][dice.below(3)];
+        let mut m = Maker::new(Dice(seed << 20 | u64::from(of.f)), left);
+        m.lambdas = all_lambdas();
+        m.walkers = walkers[i + 1..].to_vec();
+        m.longest = 2;
+        let body = m.walking(*of);
+        let mut params = vec![(1, ANY), (2, ANY)];
+        params.extend(of.lambda.then_some((3, FUN)));
+        program = program.with(&params, body, ANY);
+    }
+    program
+}
+
+/// What was done in some programs.
+#[derive(Default)]
+struct Tally {
+    rules: Simplified,
+    clones: usize,
+    tried: usize,
+    fewer_cells: usize,
+    fewer_frames: usize,
+}
+
+impl Tally {
+    /// Each of `rules` was used more than so often.
+    fn has(&self, rules: &[&str], least: usize) {
+        let done = self.rules.to_string();
+        for rule in rules {
+            let of = done.split(", ").filter_map(|of| of.strip_prefix(rule));
+            let mut n = of.filter_map(|n| n.trim().parse::<usize>().ok());
+            assert!(n.next() > Some(least), "{rule}: {done}");
+        }
+    }
+}
+
+/// Whatever the program that is `made` of a seed, it makes the same calls in the same order with the
+/// same values and gives the same when its functions were put in one another. It makes no more cells
+/// and never has more frames at once. There are so many `cases`, or as many as `INLINE` says. What
+/// was done is only told of the first.
+fn each_does_the_same(made: fn(u64) -> Program, cases: u64) -> Option<Tally> {
+    let number = |of: &str| std::env::var(of).ok().and_then(|n| n.parse::<u64>().ok());
+    let asked = number("INLINE");
+    let (cases, first) = (asked.unwrap_or(cases), number("INLINE_FROM").unwrap_or(0));
+    let mut tally = Tally::default();
     for seed in first..first + cases {
-        let program = program(seed);
+        let program = made(seed);
         let before: Vec<CoreFn> = program.fns.iter().map(|(_, f)| f.clone()).collect();
         let pool = pool();
         let mut passes = Simplify::new(&program, &pool);
         let (parts, tops) = program.parts();
         let Ok(()) = each(parts, tops, &mut passes);
-        clones += passes.all.clones.len();
-        tried += passes.all.tried;
+        tally.clones += passes.all.clones.len();
+        tally.tried += passes.all.tried;
         let mut consts = passes.consts;
         let after = passes.all.of.into_values();
-        let after: Vec<Became> = after.inspect(|b| done.add(&b.done.rules)).collect();
+        let after: Vec<Became> = after.inspect(|b| tally.rules.add(&b.done.rules)).collect();
         // Each simplified with nothing put in it.
         let alone: Vec<CoreFn> = before
             .iter()
@@ -102,6 +173,7 @@ fn a_program_does_the_same_when_functions_are_put_in_one_another() {
                 let around = Around {
                     pool: &pool,
                     shapes: &shapes(),
+                    quiet: QUIET,
                 };
                 let body = Body::Function;
                 let done = simplify(around, &mut consts, &mut f, body, None);
@@ -142,30 +214,39 @@ fn a_program_does_the_same_when_functions_are_put_in_one_another() {
                 "{frames_now} frames, {frames}: {}",
                 text()
             );
-            fewer_cells += usize::from(cells_now < cells);
-            fewer_frames += usize::from(frames_now < frames);
+            tally.fewer_cells += usize::from(cells_now < cells);
+            tally.fewer_frames += usize::from(frames_now < frames);
         }
     }
-    if asked.is_some() {
+    asked.is_none().then_some(tally)
+}
+
+#[test]
+fn a_program_does_the_same_when_functions_are_put_in_one_another() {
+    let Some(tally) = each_does_the_same(program, 3_000) else {
         return;
-    }
+    };
+    let Tally { clones, tried, .. } = tally;
     assert!(clones > 300 && tried > clones, "{clones} {tried}");
-    assert!(
-        fewer_cells > 500 && fewer_frames > 500,
-        "{fewer_cells} {fewer_frames}"
-    );
-    let done = done.to_string();
-    for rule in [
+    let (cells, frames) = (tally.fewer_cells, tally.fewer_frames);
+    assert!(cells > 500 && frames > 500, "{cells} {frames}");
+    let rules = [
         "inlined small",
         "inlined one call",
         "inlined handed a lambda",
         "inlined lambda",
         "inlined lambda made once",
         "called a clone",
-    ] {
-        let of = done.split(", ").filter_map(|of| of.strip_prefix(rule));
-        let mut n = of.filter_map(|n| n.trim().parse::<usize>().ok());
-        let found = n.next();
-        assert!(found > Some(5), "{rule}: {done}");
-    }
+    ];
+    tally.has(&rules, 5);
+}
+
+#[test]
+fn a_program_does_the_same_when_loops_are_unrolled() {
+    let Some(tally) = each_does_the_same(over_arrays, 800) else {
+        return;
+    };
+    let (cells, frames) = (tally.fewer_cells, tally.fewer_frames);
+    assert!(cells > 500 && frames > 500, "{cells} {frames}");
+    tally.has(&["unrolled", "known array", "called a clone"], 100);
 }

@@ -17,14 +17,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use scarlet_check::CleanModule;
 use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
-    Abi, AddressTypes, Borrows, CaptureIdx, CloneOf, Const, ConstId, CoreFn, FuncIdx, GlobalSlot,
-    HttpTypes, IoErrors, JoinId, JsonTypes, LocalId, LoweredFn, NetTypes, Origin, ParseReasons,
-    ProbeOp, Program, Radix, Simplified, TlsTypes, TypeNames, VariantNames, VariantRef, Within,
+    Abi, AddressTypes, Borrows, CaptureIdx, CloneName, CloneOf, Const, ConstId, CoreFn, FuncIdx,
+    GlobalSlot, HttpTypes, IoErrors, JoinId, JsonTypes, Level, LocalId, LoweredFn, NetTypes,
+    Origin, ParseReasons, ProbeOp, Program, Radix, Simplified, TlsTypes, TypeNames, VariantNames,
+    VariantRef, Within,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
@@ -41,7 +43,7 @@ use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
 use crate::quiet::Quiet;
 use crate::simplify::{Body, Done, Outcome};
-use crate::specialise::Shape;
+use crate::specialise::{Key, Shape};
 use crate::split::{self, Split};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
 use crate::{immediates, inline, lower, rc, simplify, tail_args, unbox};
@@ -558,11 +560,33 @@ struct Frozen<'a> {
     consts: Consts,
 }
 
+/// The one of `names` that the type `id` is called.
+fn type_name(names: &[TypeName], id: TypeId) -> Option<&TypeName> {
+    // Ids count from 1.
+    let at = id.0.checked_sub(1).and_then(|i| usize::try_from(i).ok())?;
+    names.get(at)
+}
+
 impl Frozen<'_> {
     fn name(&self, id: TypeId) -> Option<&TypeName> {
-        // Ids count from 1.
-        let at = id.0.checked_sub(1).and_then(|i| usize::try_from(i).ok())?;
-        self.type_names.get(at)
+        type_name(&self.type_names, id)
+    }
+
+    /// `f` of what functions are simplified with, and of the constants.
+    fn simplify<T>(
+        &mut self,
+        shapes: &Shapes,
+        f: impl FnOnce(simplify::Around<'_>, &mut Consts) -> T,
+    ) -> T {
+        let (defs, pool, names) = (self.defs, &self.pool, &self.type_names);
+        let name = |id| type_name(names, id);
+        let quiet = |ty| Ok(Quiet::new(pool, defs, &name).is(ty)?);
+        let around = simplify::Around {
+            pool,
+            shapes,
+            quiet: &quiet,
+        };
+        f(around, &mut self.consts)
     }
 
     /// The constructors of the type `id`.
@@ -836,16 +860,21 @@ impl Typed<'_> {
         host: Option<Host<'_>>,
     ) -> Result<(Lowered, Done), LinkError> {
         let sparing = host.clone().map(Host::sparing);
-        let hosts = [host, sparing].into_iter().flatten().map(Some);
-        for host in hosts.chain([None]) {
-            let around = simplify::Around {
-                pool: &self.frozen.pool,
-                shapes,
-            };
-            let consts = &mut self.frozen.consts;
-            match simplify::simplify(around, consts, &mut lowered, body, host)? {
+        let mut plain = host.clone().map(Host::plain);
+        let mut hosts = vec![None];
+        hosts.extend([sparing, host].into_iter().flatten().map(Some));
+        while let Some(host) = hosts.pop() {
+            let simple = self.frozen.simplify(shapes, |around, consts| {
+                simplify::simplify(around, consts, &mut lowered, body, host)
+            });
+            match simple? {
                 Outcome::Done(done) => return Ok((lowered, done)),
-                Outcome::Full => lowered = self.lowered(shapes, f)?,
+                Outcome::Full { went_ahead } => {
+                    // It may be no more than that.
+                    let plain = plain.take().filter(|_| went_ahead);
+                    hosts.extend(plain.map(Some));
+                    lowered = self.lowered(shapes, f)?;
+                }
             }
         }
         Ok((lowered, Done::default()))
@@ -857,14 +886,10 @@ impl Typed<'_> {
         name: String,
         module: &ModuleKey,
         lowered: Lowered,
+        within: Within,
         done: Done,
     ) -> Result<Finished, LinkError> {
-        let Lowered {
-            core,
-            locals,
-            within,
-            ..
-        } = lowered;
+        let Lowered { core, locals, .. } = lowered;
         let Done { rules, has } = done;
         let reached = core.body.always_reached();
         let core = tail_args::schedule(self.pool(), &reached, core)?;
@@ -954,6 +979,37 @@ impl<'t> Middle<'t, '_> {
         })
     }
 
+    /// The rest of the passes over what was simplified.
+    fn finished(
+        &self,
+        name: String,
+        module: &ModuleKey,
+        simple: Lowered,
+        done: Done,
+    ) -> Result<Finished, LinkError> {
+        let level = |level: &Level<Arc<Key>>| -> Result<Level, LinkError> {
+            Ok(match level {
+                Level::Func(f) => Level::Func(*f),
+                Level::Clone(key) => Level::Clone(CloneName {
+                    module: key.module.as_str().to_string(),
+                    name: self.clone_name(key)?,
+                }),
+            })
+        };
+        let levels = |(l, all): (&LocalId, &Vec<Level<Arc<Key>>>)| {
+            let all = all.iter().map(level).collect::<Result<_, LinkError>>()?;
+            Ok((*l, all))
+        };
+        let within = simple.within.iter().map(levels);
+        let within = within.collect::<Result<Within, LinkError>>()?;
+        self.typed.finish(name, module, simple, within, done)
+    }
+
+    fn clone_name(&self, key: &Key) -> Result<String, LinkError> {
+        let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
+        self.name_of(key.of, &shapes)
+    }
+
     /// `fold[fn]`, and `fold[fn[double]]` where what the lambda captured is known too.
     fn name_of(&self, of: FuncIdx, with: &[&Shape]) -> Result<String, LinkError> {
         let name = self.named(of)?.name.clone();
@@ -977,12 +1033,9 @@ impl Passes for Middle<'_, '_> {
     }
 
     fn walk_back(&mut self, lowered: Lowered) -> Result<Lowered, LinkError> {
-        let around = simplify::Around {
-            pool: &self.typed.frozen.pool,
-            shapes: self.shapes,
-        };
-        let consts = &mut self.typed.frozen.consts;
-        simplify::walked_back(around, consts, lowered, Body::Function)
+        self.typed.frozen.simplify(self.shapes, |around, consts| {
+            simplify::walked_back(around, consts, lowered, Body::Function)
+        })
     }
 
     fn simplify(
@@ -1000,33 +1053,27 @@ impl Passes for Middle<'_, '_> {
         mut lowered: Lowered,
         host: Host<'_>,
     ) -> Result<Option<(Lowered, Done)>, LinkError> {
-        let around = simplify::Around {
-            pool: &self.typed.frozen.pool,
-            shapes: self.shapes,
-        };
-        let consts = &mut self.typed.frozen.consts;
-        let body = Body::Function;
-        Ok(
-            match simplify::simplify(around, consts, &mut lowered, body, Some(host))? {
-                Outcome::Done(done) => Some((lowered, done)),
-                Outcome::Full => None,
-            },
-        )
+        let simple = self.typed.frozen.simplify(self.shapes, |around, consts| {
+            simplify::simplify(around, consts, &mut lowered, Body::Function, Some(host))
+        });
+        Ok(match simple? {
+            Outcome::Done(done) => Some((lowered, done)),
+            Outcome::Full { .. } => None,
+        })
     }
 
     fn finish(&mut self, code: Code, simple: Lowered, done: Done) -> Result<(), LinkError> {
         match code {
             Code::Function(f) => {
                 let Named { name, module, .. } = self.named(f)?;
-                let name = name.clone();
-                let body = self.typed.finish(name, module, simple, done)?;
+                let body = self.finished(name.clone(), module, simple, done)?;
                 self.finished.insert(f, body);
             }
             Code::Top(i) => {
                 let (module, _) = self.top(i)?;
                 // An import's top level is named for its module.
                 let name = module.as_str().to_string();
-                let body = self.typed.finish(name, module, simple, done)?;
+                let body = self.finished(name, module, simple, done)?;
                 self.finished_tops.push(body);
             }
         }
@@ -1041,13 +1088,12 @@ impl Passes for Middle<'_, '_> {
         done: Done,
     ) -> Result<(), LinkError> {
         let Cloned { key, .. } = of;
-        let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
-        let name = self.name_of(key.of, &shapes)?;
-        let module = &key.module;
-        let body = self.typed.finish(name, module, simple, done)?;
+        let name = self.clone_name(key)?;
+        let body = self.finished(name, &key.module, simple, done)?;
+        let with = key.with.iter().flat_map(|(_, shape)| shape.funcs());
         let origin = Origin::Clone(CloneOf {
             of: key.of,
-            with: shapes.into_iter().flat_map(Shape::funcs).collect(),
+            with: with.collect(),
         });
         self.finished.insert(f, Finished { origin, ..body });
         Ok(())
@@ -1082,8 +1128,7 @@ impl Passes for Middle<'_, '_> {
         done: Done,
     ) -> Result<(), LinkError> {
         let Named { name, module, .. } = self.named(of)?;
-        let name = name.clone();
-        let body = self.typed.finish(name, module, simple, done)?;
+        let body = self.finished(name.clone(), module, simple, done)?;
         let origin = Origin::Rest(of);
         self.finished.insert(f, Finished { origin, ..body });
         Ok(())

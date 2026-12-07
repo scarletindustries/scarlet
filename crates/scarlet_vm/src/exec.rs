@@ -472,9 +472,9 @@ impl<'c, 'h> Machine<'c, 'h> {
         let (mut pc, mut base) = (after.pc.wrapping_sub(1), after.base);
         let mut trace = Trace::default();
         loop {
-            for f in self.rest.code.within(pc) {
-                match self.rest.code.funcs.get(*f) {
-                    Some(f) if trace.names.len() < Trace::SHOWN => trace.names.push(f.name.clone()),
+            for level in self.rest.code.within(pc) {
+                match self.rest.code.name(level) {
+                    Some(name) if trace.names.len() < Trace::SHOWN => trace.names.push(name),
                     Some(_) | None => trace.more = trace.more.saturating_add(1),
                 }
             }

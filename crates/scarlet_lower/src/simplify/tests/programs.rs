@@ -51,6 +51,7 @@ impl Checked<'_, '_> {
         let around = Around {
             pool: typed.pool(),
             shapes,
+            quiet: QUIET,
         };
         let before = lowered.core.to_string();
         let hosts = host.is_some();
@@ -94,6 +95,7 @@ impl Passes for Checked<'_, '_> {
         let around = Around {
             pool: self.typed.pool(),
             shapes: self.shapes,
+            quiet: QUIET,
         };
         let walked = walked_back(around, &mut self.consts, lowered, Body::Function);
         Ok(walked.expect("it is well made"))

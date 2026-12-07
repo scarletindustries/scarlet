@@ -15,6 +15,8 @@ pub(crate) struct Outline {
     pub names: BTreeMap<FuncIdx, Naming>,
     /// Whether it calls itself or reads the closure that it runs as.
     pub itself: bool,
+    /// Whether it does so and goes on.
+    pub itself_deep: bool,
     pub size: Size,
     /// The values that it calls last.
     pub last: Vec<Last>,
@@ -22,6 +24,8 @@ pub(crate) struct Outline {
     pub stops: bool,
     /// Whether it calls one of its parameters.
     pub calls_param: bool,
+    /// Whether it takes the first element off one.
+    pub walks_param: bool,
     /// The type of each capture that it reads.
     pub captures: Vec<(CaptureIdx, RTy)>,
     /// What it hands to the functions that it calls.
@@ -157,12 +161,14 @@ impl Outline {
                 | CoreExpr::Probe {
                     hit: a, miss: b, ..
                 } => {
-                    if let CoreExpr::Probe { op, .. } = e
-                        && *op == ProbeOp::ArraySwap
-                    {
-                        node = SWAP.nodes;
-                        let deepest = depth.saturating_add(SWAP.height);
-                        out.size.height = out.size.height.max(deepest);
+                    if let CoreExpr::Probe { op, args, .. } = e {
+                        if *op == ProbeOp::ArraySwap {
+                            node = SWAP.nodes;
+                            let deepest = depth.saturating_add(SWAP.height);
+                            out.size.height = out.size.height.max(deepest);
+                        }
+                        let walks = *op == ProbeOp::ArrayUncons;
+                        out.walks_param |= walks && args.iter().any(|l| is_param(*l));
                     }
                     let halves = halves.saturating_add(1);
                     work.extend([(&**a, inner, halves), (&**b, inner, halves)]);
@@ -199,6 +205,7 @@ impl Outline {
             Atom::Load(Load::Global(_)) => false,
             Atom::Load(Load::SelfClosure) => {
                 self.callee(Callee::Self_, halves);
+                self.itself_deep = true;
                 true
             }
             Atom::Closure { func_idx, .. } => {
@@ -208,6 +215,7 @@ impl Outline {
             }
             Atom::Call { callee, .. } => {
                 self.callee(*callee, halves);
+                self.itself_deep |= *callee == Callee::Self_;
                 true
             }
             Atom::Intrinsic { intrinsic, .. } => {
@@ -331,6 +339,8 @@ pub(crate) struct Place {
     /// with a closure is not followed, so this is also so of a lambda that calls the
     /// function that it is made in.
     pub in_cycle: bool,
+    /// Whether it is and no other function is in one with it.
+    pub alone: bool,
     /// The ring that it is in, when others are in a cycle with it and all of them only call each
     /// other.
     pub ring: Option<Ring>,
@@ -369,6 +379,7 @@ impl CallGraph {
             stack: Vec::new(),
             order: Vec::with_capacity(fns.len()),
             in_cycle: vec![false; fns.len()],
+            alone: vec![false; fns.len()],
             rings: vec![None; fns.len()],
         };
         let from_starts = starts.iter().flat_map(|s| s.names.keys().copied());
@@ -378,6 +389,7 @@ impl CallGraph {
         let Walk {
             order,
             in_cycle,
+            alone,
             rings,
             ..
         } = walk;
@@ -398,9 +410,10 @@ impl CallGraph {
         }
         let starts = starts.iter().flat_map(|s| s.names.keys().copied());
         starts.chain(main).for_each(|f| name(f, None, 1));
-        let places = in_cycle.into_iter().zip(rings).zip(named);
-        let places = places.map(|((in_cycle, ring), named)| Place {
+        let places = in_cycle.into_iter().zip(alone).zip(rings).zip(named);
+        let places = places.map(|(((in_cycle, alone), ring), named)| Place {
             in_cycle,
+            alone,
             ring,
             only_in: match named {
                 Named::Once(by) => Some(by),
@@ -443,6 +456,7 @@ struct Walk<'g> {
     stack: Vec<FuncIdx>,
     order: Vec<FuncIdx>,
     in_cycle: Vec<bool>,
+    alone: Vec<bool>,
     rings: Vec<Option<Ring>>,
 }
 
@@ -522,6 +536,9 @@ impl<'g> Walk<'g> {
             }
             if let Some(slot) = self.in_cycle.get_mut(of.index()) {
                 *slot = cycle;
+            }
+            if let Some(slot) = self.alone.get_mut(of.index()) {
+                *slot = cycle && found.len() == 1;
             }
         }
         match found.len() {

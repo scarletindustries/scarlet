@@ -17,9 +17,16 @@ use crate::nodes::is_self;
 use crate::program::{InternalLinkError, LinkError, Table};
 use crate::{Atom, Callee, CoreBind, CoreExpr, CoreFn};
 
-/// How deep the lambdas may be that a clone is made for: one, what it captured, and what
-/// that did.
-pub(crate) const DEPTH: usize = 3;
+/// How deep the lambdas may be that a clone is made for: one, what it captured, what that did,
+/// and so on.
+pub(crate) const DEPTH: usize = 6;
+
+/// The same where something can be seen to end that they captured or are called with. That ends at
+/// its last read where a lambda is put, and not with a frame or a closure.
+pub(crate) const DEPTH_SEEN: usize = 3;
+
+/// How many lambdas it may be for. One that several captured counts for each.
+pub(crate) const LAMBDAS: usize = 64;
 
 /// The most lines of a function that is cloned.
 const LINES: u32 = 1000;
@@ -69,11 +76,16 @@ impl Shape {
         std::iter::once(self.func).chain(inner).collect()
     }
 
-    /// The same, with nothing known of its captures.
-    pub(crate) fn alone(&self) -> Shape {
+    /// The same, with nothing known of what is deeper in it than `depth`. It is one deep itself.
+    pub(crate) fn cut(&self, depth: usize) -> Shape {
+        let inner = depth.saturating_sub(1);
+        let captures = self.captures.iter().map(|of| match inner {
+            0 => None,
+            _ => of.as_ref().map(|of| of.cut(inner)),
+        });
         Shape {
             func: self.func,
-            captures: vec![None; self.captures.len()],
+            captures: captures.collect(),
         }
     }
 

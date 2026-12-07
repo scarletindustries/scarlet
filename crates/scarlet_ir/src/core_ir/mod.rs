@@ -1164,7 +1164,23 @@ pub enum Origin {
 }
 
 /// The functions that some lines of a function are also in ([`LoweredFn::within`]).
-pub type Within = BTreeMap<LocalId, Vec<FuncIdx>>;
+pub type Within<C = CloneName> = BTreeMap<LocalId, Vec<Level<C>>>;
+
+/// A function that a line is also in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Level<C = CloneName> {
+    Func(FuncIdx),
+    /// A clone that is not there, because the line is in the place of a call of it.
+    Clone(C),
+}
+
+/// What a clone that is not there would be called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneName {
+    /// The module that it would be a part of.
+    pub module: String,
+    pub name: String,
+}
 
 /// The function that one is a copy of, and the lambdas that the copy has in it in the place
 /// of some of its parameters.

@@ -115,12 +115,13 @@ impl Case<'_> {
         let around = simplify::Around {
             pool: self.pool,
             shapes: self.shapes,
+            quiet: &|_| Ok(true),
         };
         let body = simplify::Body::Function;
         let outcome = simplify::simplify(around, &mut consts, &mut lowered, body, None);
         let last = match outcome.expect("it is well made") {
             simplify::Outcome::Done(_) => self.counted(&lowered.locals, lowered.core),
-            simplify::Outcome::Full => plain.clone(),
+            simplify::Outcome::Full { .. } => plain.clone(),
         };
         (first, [plain, last], consts.all().to_vec())
     }

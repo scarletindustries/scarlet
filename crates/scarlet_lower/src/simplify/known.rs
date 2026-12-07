@@ -54,6 +54,8 @@ pub(super) enum Made {
     Const(ConstId),
     /// A constructor or a tuple of these.
     Built(Kind, Vec<LocalId>),
+    /// An array of these.
+    Listed(Vec<LocalId>),
     Update {
         base: LocalId,
         variant: VariantRef,
@@ -226,6 +228,7 @@ impl<'a> Known<'a> {
                 Made::Bool(_)
                 | Made::Not(_)
                 | Made::Built(..)
+                | Made::Listed(_)
                 | Made::Update { .. }
                 | Made::Closure { .. }
                 | Made::Part { .. },
@@ -245,6 +248,7 @@ impl<'a> Known<'a> {
                 Made::Not(_)
                 | Made::Const(_)
                 | Made::Built(..)
+                | Made::Listed(_)
                 | Made::Update { .. }
                 | Made::Closure { .. }
                 | Made::Part { .. },
@@ -262,6 +266,7 @@ impl<'a> Known<'a> {
             Some(Made::Built(Kind::Ctor(v), _) | Made::Update { variant: v, .. }) => Some(*v),
             Some(
                 Made::Built(Kind::Tuple, _)
+                | Made::Listed(_)
                 | Made::Bool(_)
                 | Made::Not(_)
                 | Made::Const(_)
@@ -281,7 +286,25 @@ impl<'a> Known<'a> {
                 | Made::Not(_)
                 | Made::Const(_)
                 | Made::Built(..)
+                | Made::Listed(_)
                 | Made::Update { .. }
+                | Made::Part { .. },
+            )
+            | None => None,
+        }
+    }
+
+    /// The elements of the array that `l` is.
+    pub(super) fn listed(&self, l: LocalId) -> Option<&[LocalId]> {
+        match self.made(l) {
+            Some(Made::Listed(elems)) => Some(elems),
+            Some(
+                Made::Bool(_)
+                | Made::Not(_)
+                | Made::Const(_)
+                | Made::Built(..)
+                | Made::Update { .. }
+                | Made::Closure { .. }
                 | Made::Part { .. },
             )
             | None => None,
@@ -341,6 +364,7 @@ impl<'a> Known<'a> {
                 }
                 (
                     Made::Built(..)
+                    | Made::Listed(_)
                     | Made::Update { .. }
                     | Made::Bool(_)
                     | Made::Not(_)

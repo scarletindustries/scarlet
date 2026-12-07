@@ -17,6 +17,8 @@ pub enum Rule {
     Sum,
     /// A `Switch` whose outcome was known was taken out.
     KnownVariant,
+    /// So was a pattern on an array that is written out here.
+    KnownArray,
     /// A Bool that was known, or an `If` on one.
     KnownBool,
     /// An `If` on a `!` of a Bool became one on the Bool.
@@ -57,6 +59,8 @@ pub enum Rule {
     Ring,
     /// A call that a function makes of itself became its body, one level deep.
     Itself,
+    /// A call of a loop over an array that is written out here became one turn of the loop.
+    Unrolled,
     /// A call of a function that is made a value here became one by its name.
     ByName,
     /// A call that passes a lambda that is made here became one of a copy of the function,
@@ -72,6 +76,7 @@ impl Rule {
             Rule::Common => "common",
             Rule::Sum => "sum",
             Rule::KnownVariant => "known variant",
+            Rule::KnownArray => "known array",
             Rule::KnownBool => "known bool",
             Rule::Flipped => "flipped",
             Rule::Flattened => "flattened",
@@ -92,6 +97,7 @@ impl Rule {
             Rule::Tests => "inlined tests",
             Rule::Ring => "inlined in a ring",
             Rule::Itself => "inlined itself",
+            Rule::Unrolled => "unrolled",
             Rule::ByName => "called by name",
             Rule::Clone => "called a clone",
         }

@@ -336,7 +336,13 @@ fn two_modules_share_no_copy() {
     called(3, "/b");
 }
 
-/// What a lambda captured may be a lambda that is known too, down to the third.
+/// So many calls that a function with them in it is not copied.
+fn not_small() -> Vec<(u32, RTy, Atom)> {
+    let calls = (0..17).map(|i| (40 + i, ANY, call(907, &[0])));
+    calls.collect()
+}
+
+/// What a lambda captured may be a lambda that is known too, down to the sixth.
 #[test]
 fn a_lambda_in_a_lambda_is_in_the_copy_too() {
     // Each calls the one that it captured.
@@ -348,8 +354,9 @@ fn a_lambda_in_a_lambda_is_in_the_copy_too() {
         ],
         ret(4),
     );
-    let program = |deep: u32| {
-        let mut lets = vec![(10, FUN, closure(2, &[0]))];
+    let program_of = |deep: u32, loud: &[RTy]| {
+        let mut lets = not_small();
+        lets.push((10, FUN, closure(2, &[0])));
         lets.extend((1..deep).map(|i| (10 + i, FUN, closure(2 + i, &[9 + i]))));
         lets.push((4, ANY, call(1, &[9 + deep, 1, 2])));
         let mut program = Program::default()
@@ -359,29 +366,168 @@ fn a_lambda_in_a_lambda_is_in_the_copy_too() {
         for _ in 1..deep {
             program = program.with(&LAMBDA, calls.clone(), ANY);
         }
+        program.loud = loud.to_vec();
         program.all()
     };
-    let nested = |deep: u32| {
-        (1..deep).fold(shape(2, vec![None]), |inner, i| {
-            shape(2 + i, vec![Some(inner)])
+    let program = |deep: u32| program_of(deep, &[]);
+    // The lambdas from `first` on, each captured by the next.
+    let nested = |first: u32, deep: u32| {
+        (1..deep).fold(shape(first, vec![None]), |inner, i| {
+            shape(first + i, vec![Some(inner)])
         })
     };
-    for deep in 1..=3 {
+    for deep in 1..=6 {
         let got = program(deep);
         let of = copies(&got).into_iter().next().expect("there is one");
-        assert_eq!(of.2, [(0, nested(deep))]);
+        assert_eq!(of.2, [(0, nested(2, deep))]);
         assert_eq!(got.of[&FuncIdx(0)].count("closure"), 0);
         let copy = got.of.last_key_value().expect("it is there").1;
         assert_eq!((copy.count("closure"), copy.core.params.len()), (0, 3));
     }
-    // The fourth is made once and is called as a value.
-    let got = program(4);
+    // The seventh is made once and is called as a value.
+    let got = program(7);
     let of = copies(&got).into_iter().next().expect("there is one");
-    let third = shape(3, vec![None]);
-    let third = shape(5, vec![Some(shape(4, vec![Some(third)]))]);
-    assert_eq!(of.2, [(0, third)]);
+    assert_eq!(of.2, [(0, nested(3, 6))]);
     assert_eq!(got.of[&FuncIdx(0)].count("closure fn#2"), 1);
     assert_eq!(got.of[&FuncIdx(0)].count("closure fn#"), 1);
+    // The fourth is, where somebody can tell when something ends that they captured or are called
+    // with.
+    for (deep, known) in [(3, nested(2, 3)), (4, nested(3, 3)), (6, nested(5, 3))] {
+        let got = program_of(deep, &[ANY]);
+        let of = copies(&got).into_iter().next().expect("there is one");
+        assert_eq!(of.2, [(0, known)], "{deep}");
+    }
+    assert_eq!(copies(&program_of(4, &[V]))[0].2, [(0, nested(2, 4))]);
+}
+
+/// Lambdas that are deep in each other are all in a copy only where nobody can tell when anything ends
+/// that one of them captured or is called with, and where the caller holds no two such values.
+#[test]
+fn lambdas_that_are_seen_to_end_something_are_in_no_copy_so_deep() {
+    let calls = all(
+        vec![
+            (2, FUN, capture(0)),
+            (3, ANY, call_value(2, &[0, 1])),
+            (4, ANY, call(905, &[3])),
+        ],
+        ret(4),
+    );
+    // How deep the four lambdas are known that a host with these parameters makes.
+    let deep_in = |small: bool, host: [RTy; 3], of: RTy, loud: RTy| {
+        let mut lets = if small { vec![] } else { not_small() };
+        lets.push((10, of, closure(2, &[0])));
+        lets.extend((1..4).map(|i| (10 + i, of, closure(2 + i, &[9 + i]))));
+        lets.push((4, INT, call(1, &[13, 1, 2])));
+        lets.push((5, INT, call(906, &[0, 1, 2])));
+        let params = [(0, host[0]), (1, host[1]), (2, host[2])];
+        let mut program = Program::default()
+            .with(&params, all(lets, ret(5)), INT)
+            .with(&TAKES, turning(), ANY)
+            .with(&LAMBDA, lambda(), ANY);
+        for _ in 1..4 {
+            program = program.with(&LAMBDA, calls.clone(), ANY);
+        }
+        program.loud = vec![loud];
+        let got = program.all();
+        let shapes = got.clones.values().flat_map(|key| &key.with);
+        shapes.map(|(_, shape)| shape.depth()).max()
+    };
+    let deep = |host, of, loud| deep_in(false, host, of, loud);
+    assert_eq!(deep([S, S, S], FUN, V), Some(4));
+    // A function that is copied may come to be where something is seen to end.
+    assert_eq!(deep_in(true, [S, S, S], FUN, V), Some(3));
+    assert_eq!(deep([V, S, S], FUN, V), Some(3));
+    assert_eq!(deep([S, V, S], FUN, V), Some(4));
+    assert_eq!(deep([S, V, V], FUN, V), Some(3));
+    assert_eq!(deep([S, S, S], TO_VAR, VAR), Some(3));
+    assert_eq!(deep([S, S, S], TO_VAR, V), Some(4));
+}
+
+/// Where there is no copy for all the lambdas that are deep in each other there is one for three, and
+/// where there is none for those there is one for the first.
+#[test]
+fn a_copy_knows_less_where_it_would_be_too_much() {
+    // Six lambdas of so many nodes, which captured so many values and the next lambda.
+    let known = |nodes: u32, captured: u32| {
+        let held = || (0..captured).map(|i| 20 + i);
+        let reads = held().zip(0..).map(|(l, i)| (l, ANY, capture(i)));
+        let mut inner: Vec<_> = reads.collect();
+        let given: Vec<u32> = std::iter::once(0).chain(held()).collect();
+        inner.push((60, ANY, call(900, &given)));
+        inner.extend((1..nodes).map(|i| (60 + i, ANY, call(901, &[59 + i]))));
+        let mut outer = inner.clone();
+        let next = i32::try_from(captured).expect("a few");
+        outer.insert(0, (2, FUN, capture(next)));
+        outer.insert(1, (3, ANY, call_value(2, &[0, 1])));
+        let mut lets = not_small();
+        for f in 0..6 {
+            let own: Vec<u32> = (0..captured).map(|i| 100 + 10 * f + i).collect();
+            lets.extend(own.iter().map(|l| (*l, ANY, call(902, &[0]))));
+            let lambda = (f > 0).then_some(9 + f);
+            let holds: Vec<u32> = own.into_iter().chain(lambda).collect();
+            lets.push((10 + f, FUN, closure(2 + f, &holds)));
+        }
+        lets.push((4, ANY, call(1, &[15, 1, 2])));
+        let mut program = Program::default()
+            .with(&HOST, all(lets, ret(4)), ANY)
+            .with(&TAKES, turning(), ANY)
+            .with(&LAMBDA, all(inner, ret(59 + nodes)), ANY);
+        for _ in 1..6 {
+            program = program.with(&LAMBDA, all(outer.clone(), ret(59 + nodes)), ANY);
+        }
+        let got = program.all();
+        let mut shapes = got.clones.values().flat_map(|key| &key.with);
+        let shape = shapes.next().map(|(_, shape)| (shape.func, shape.depth()));
+        assert!(shapes.next().is_none());
+        assert_eq!(got.of[&FuncIdx(0)].count("call fn#1("), 0);
+        shape
+    };
+    let first = FuncIdx(7);
+    assert_eq!(known(5, 1), Some((first, 6)));
+    // Six have too many nodes to start with.
+    assert_eq!(known(50, 1), Some((first, 3)));
+    // What six captured is too much to hold, and then what three did.
+    assert_eq!(known(5, 3), Some((first, 3)));
+    assert_eq!(known(5, 5), Some((first, 1)));
+}
+
+/// However many lambdas have captured each other, a copy is for so many of them.
+#[test]
+fn a_copy_is_for_so_many_lambdas() {
+    // Each captured the one before three times, and calls each of those.
+    let thrice = all(
+        vec![
+            (2, FUN, capture(0)),
+            (3, FUN, capture(1)),
+            (4, FUN, capture(2)),
+            (5, ANY, call_value(2, &[0, 1])),
+            (6, ANY, call_value(3, &[5, 1])),
+            (7, ANY, call_value(4, &[6, 1])),
+        ],
+        ret(7),
+    );
+    let host = |deep: u32| {
+        let mut lets = vec![(10, FUN, closure(2, &[0]))];
+        lets.extend((1..deep).map(|i| (10 + i, FUN, closure(2 + i, &[9 + i, 9 + i, 9 + i]))));
+        lets.push((4, ANY, call(1, &[9 + deep, 1, 2])));
+        all(lets, ret(4))
+    };
+    let wide = |deep: u32| {
+        let mut program = Program::default()
+            .with(&HOST, host(deep), ANY)
+            .with(&TAKES, turning(), ANY)
+            .with(&LAMBDA, lambda(), ANY);
+        for _ in 1..deep {
+            program = program.with(&LAMBDA, thrice.clone(), ANY);
+        }
+        let got = program.all();
+        let all = got.clones.values().flat_map(|key| &key.with);
+        all.map(|(_, shape)| shape.funcs().len()).max()
+    };
+    // One, and three for each of that one.
+    assert_eq!((wide(1), wide(2), wide(3)), (Some(1), Some(4), Some(13)));
+    let many = wide(6).expect("there is a copy");
+    assert!(many <= 64, "{many}");
 }
 
 /// Where a copy is handed the lambda that was not known when it was made, there is another
@@ -1481,6 +1627,7 @@ fn a_function_that_would_hold_too_much_for_its_copies_is_taken_back() {
     let around = Around {
         pool: &pool,
         shapes: &shapes,
+        quiet: QUIET,
     };
     // It makes two lambdas of `n` values each, and then holds as many across the calls.
     let full = |n: u32| {
@@ -1542,7 +1689,7 @@ impl Passes for Full<'_> {
         let got = simplify(around, consts, &mut lowered, Body::Function, host);
         let done = match got.expect("it is well made") {
             Outcome::Done(done) => Some(done),
-            Outcome::Full => None,
+            Outcome::Full { .. } => None,
         };
         if code == Code::Function(FuncIdx(0)) {
             self.full = Some(done.is_none());

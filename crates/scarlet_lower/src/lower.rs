@@ -38,6 +38,8 @@
 //! cursor, are pooled when the typed IR is made, so the pool is already final
 //! when `lower` runs.
 
+use std::sync::Arc;
+
 use super::spine::Frame;
 use super::{
     Atom, Callee, Const, ConstId, CoreBind, CoreExpr, CoreFn, JoinId, Load, LocalId, PrimOp,
@@ -45,6 +47,7 @@ use super::{
 };
 use crate::matching::Allowance;
 use crate::program::{InternalLinkError, LinkError, PreludeCtors, Table};
+use crate::specialise::Key;
 use crate::typed_ir::{
     BindingId, RTy, Shapes, TempTys, TypedArm, TypedArrayElem, TypedBinSeg, TypedBind, TypedCallee,
     TypedExpr, TypedFn, TypedInterpPart, ValueRef, each_read,
@@ -76,7 +79,7 @@ pub(crate) struct Lowered {
     /// Whether the simplifier has walked back over it.
     pub walked_back: bool,
     /// [`LoweredFn::within`](scarlet_ir::core_ir::LoweredFn::within).
-    pub within: Within,
+    pub within: Within<Arc<Key>>,
 }
 
 /// What a function's types and constants are, and how its matches are lowered.

@@ -39,8 +39,8 @@
 use std::collections::BTreeMap;
 
 use scarlet_ir::core_ir::{
-    self, Abi, Counted, FuncIdx, Lent, LocalId, LoweredFn, MAX_PARAMS, OwnershipError, Program,
-    Verified,
+    self, Abi, CloneName, Counted, FuncIdx, Lent, Level, LocalId, LoweredFn, MAX_PARAMS,
+    OwnershipError, Program, Verified,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::tivec::TiVec;
@@ -117,7 +117,7 @@ pub(crate) struct Code {
     pub(crate) ctors: Ctors,
     /// The functions that an instruction is also in, the innermost first
     /// ([`LoweredFn::within`]), for whoever asks which functions a run is in.
-    pub(crate) within: BTreeMap<usize, Box<[FuncIdx]>>,
+    pub(crate) within: BTreeMap<usize, Box<[Level]>>,
     /// Each function's source name, for showing a function value.
     pub(crate) names: TiVec<FuncIdx, String>,
     /// The stdlib constructors the VM builds on its own.
@@ -156,8 +156,16 @@ impl Code {
 
     /// The functions that instruction `pc` is in beside the one that it is one of, the innermost
     /// first.
-    pub(crate) fn within(&self, pc: usize) -> &[FuncIdx] {
+    pub(crate) fn within(&self, pc: usize) -> &[Level] {
         self.within.get(&pc).map_or(&[], |all| all)
+    }
+
+    /// What `level` is called.
+    pub(crate) fn name(&self, level: &Level) -> Option<String> {
+        match level {
+            Level::Func(f) => self.funcs.get(*f).map(|f| f.name.clone()),
+            Level::Clone(CloneName { module, name }) => Some(format!("{module}.{name}")),
+        }
     }
 
     /// The name of the function that the instruction before `pc` is in.
@@ -366,7 +374,7 @@ fn make(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Resu
 }
 
 /// The functions that `ins` of `f` is also in. What it writes is what its line binds.
-fn within_of(f: &LoweredFn, ins: &Ins<VReg>, lists: &Lists<VReg>) -> Option<Box<[FuncIdx]>> {
+fn within_of(f: &LoweredFn, ins: &Ins<VReg>, lists: &Lists<VReg>) -> Option<Box<[Level]>> {
     let mut found = None;
     ins.operands(lists, &mut |VReg(v), role| {
         if role.writes() && found.is_none() {
