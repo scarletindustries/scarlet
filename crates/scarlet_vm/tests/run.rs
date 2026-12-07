@@ -1422,7 +1422,7 @@ fn a_closure_sees_what_it_captured() {
             "GetCapture",
             "IntAdd",
             "RetClosure",
-            "TailCallValue",
+            "TailCallValueFew",
         ],
     );
 }
@@ -1444,11 +1444,11 @@ fn a_returned_closure_keeps_its_captures() {
         &[
             "Call1",
             "Call2",
-            "CallValue",
+            "CallValueFew",
             "Closure",
             "GetCapture",
             "RetClosure",
-            "TailCallValue",
+            "TailCallValueFew",
         ],
     );
 }
@@ -1487,7 +1487,7 @@ fn a_named_function_is_a_value() {
          \tprintln(Some(double))\n\
          }\n",
         "42\n8\n<fn#double>\nSome(<fn#double>)\n",
-        &["Call2", "CallValue", "TailCallValue"],
+        &["Call2", "CallValueFew", "TailCallValueFew"],
     );
 }
 
@@ -1928,7 +1928,7 @@ fn a_write_keeps_every_element_counted() {
         "14\nOk(\n  [x0, n2, n3, x3, n5, n6, x6]\n)\nOk(\n  [n1, n2, n3, n4, n5, n6, n7]\n)\n\
          Some(x39)\nSome(x0)\nSome(x39)\n[c, b, a]\n[a, b, c]\n[a, b, c]\n[a, b, c]\n\
          Ok(\n  [n1, kept, n3]\n)\nOk(\n  [n1, n2, n3]\n)\nSome(first)\n",
-        &["Closure", "GetCapture", "RetClosure", "CallValue"],
+        &["Closure", "GetCapture", "RetClosure", "CallValueFew"],
     );
 }
 
@@ -4451,7 +4451,7 @@ fn a_rebinding_init_reads_the_binding_it_shadows() {
          \tprintln(x)\n\
          }\n",
         "6\n15\n5\n",
-        &["Closure", "GetCapture", "RetClosure", "CallValue"],
+        &["Closure", "GetCapture", "RetClosure", "CallValueFew"],
     );
 }
 
@@ -4528,7 +4528,7 @@ fn a_backpass_binds_a_pattern() {
          \tprintln(run_by(0))\n\
          }\n",
         "Ok(7)\nErr(bad)\nOk(7)\nErr(bad)\n",
-        &["Closure", "GetCapture", "TailCallValue", "Enter"],
+        &["Closure", "GetCapture", "TailCallValueFew", "Enter"],
     );
 }
 

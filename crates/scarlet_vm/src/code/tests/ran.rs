@@ -250,9 +250,9 @@ pub(in super::super) fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result
             | Ins::RetClosure { gone, .. }
             | Ins::RetParts { gone, .. }
             | Ins::RetPartsWide { gone, .. } => gone.0.regs().collect(),
-            Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } => {
-                gone.0.highest_first().collect()
-            }
+            Ins::TailCallValueFew { gone, .. }
+            | Ins::TailCallValue { gone, .. }
+            | Ins::TailCallValueWide { gone, .. } => gone.0.highest_first().collect(),
             _ => Vec::new(),
         };
         let mut wrong = None;

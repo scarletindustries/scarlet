@@ -11,6 +11,7 @@ use num_bigint::Sign;
 use num_traits::ToPrimitive;
 use scarlet_ir::core_ir::{ConstId, FuncIdx, HttpTypes, IoErrors, JsonTypes};
 use scarlet_ir::intrinsic::Intrinsic;
+use scarlet_ir::tivec::Idx;
 use smallvec::SmallVec;
 
 use crate::Stop;
@@ -18,7 +19,7 @@ use crate::array::{self, End, Root, Seq, Stored, flat};
 use crate::bigint::{self, Int};
 use crate::binary::{self, Bits, Opened, Uint};
 use crate::code::{
-    Arg, BitsOp, Built, Checked, CtorOf, Dead, Elements, Entry, Lists, Pc, PlaceList, Reg,
+    Arg, BitsOp, Built, Checked, CtorOf, Dead, Elements, Entry, Lists, Pc, PlaceList, Reg, Start,
 };
 use crate::concat::concat;
 use crate::digits::{Base, Digits};
@@ -49,6 +50,8 @@ pub(super) struct Rest<'c, 'h> {
     pub(super) code: &'c Checked,
     /// The code's, which a switch finds here with one load fewer.
     pub(super) tables: &'c [Pc],
+    /// And the code's, for a call of a value.
+    pub(super) starts: &'c [Start],
     pub(super) host: &'h mut dyn Host,
     pub(super) globals: Vec<Value>,
     /// `os.env` as a map, made the first time it is asked for. The
@@ -1815,6 +1818,29 @@ impl<'c> Rest<'c, '_> {
     ) -> Result<bool, Stop> {
         let parts = values(frame, regs);
         put_behind(&mut self.heap, &self.code.types, sole, parts)
+    }
+
+    /// [`Self::callee`] of a value that is like most: where the function starts, and the value. It is
+    /// `None`, and nothing has changed, for any other.
+    #[inline(always)]
+    pub(super) fn near_callee(
+        &mut self,
+        mut win: Window<'_>,
+        callee: Arg<Reg>,
+        argc: u32,
+    ) -> Option<(usize, Value)> {
+        let f = win.get(callee.reg);
+        let Some(cell) = f.as_cell() else {
+            let start = self.starts.get(f.as_func()?.index())?;
+            return Some((start.pc(argc, false)?, f));
+        };
+        let func = self.heap.near_closure(cell)?;
+        let pc = self.starts.get(func.index())?.pc(argc, true)?;
+        if !callee.moved && !self.heap.count_up(cell) {
+            return None;
+        }
+        win.handed(callee);
+        Some((pc, f))
     }
 
     /// The function that the value in `callee` runs, and what a frame for it has in its

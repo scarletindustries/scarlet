@@ -57,8 +57,10 @@ fn each_prints_the_same() {
         "IntNeK",
         "JumpUnlessFloat",
         "Switch",
+        "CallValueFew",
         "CallValue",
-        "TailCallValue",
+        "TailCallValueFew",
+        "Call4",
         "RetClosure",
     ] {
         assert!(ops[op] > 0, "no program runs {op}");

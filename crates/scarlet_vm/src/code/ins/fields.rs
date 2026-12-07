@@ -875,6 +875,51 @@ impl<T: Names> Place<T> for Uncounted<VReg> {
     }
 }
 
+/// Four [`Uncounted`]s, held in the instruction.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Uncounted4<R> {
+    regs: [R; 4],
+    /// Bit `i` is the `i`th one's [`Uncounted::lent`].
+    lent: u8,
+}
+
+impl<R: Copy> Uncounted4<R> {
+    /// `of`, or `None` when there are not four of them.
+    pub(crate) fn new(of: &[Uncounted<R>]) -> Option<Uncounted4<R>> {
+        let of: &[Uncounted<R>; 4] = of.try_into().ok()?;
+        let lent = of.iter().rev();
+        let lent = lent.fold(0, |bits, a| bits << 1 | u8::from(a.lent));
+        let regs = of.map(|a| a.reg);
+        Some(Uncounted4 { regs, lent })
+    }
+
+    #[inline(always)]
+    pub(crate) fn each(self) -> [Uncounted<R>; 4] {
+        let [a, b, c, d] = self.regs;
+        let at = |i: u8, reg| Uncounted {
+            reg,
+            lent: self.lent >> i & 1 == 1,
+        };
+        [at(0, a), at(1, b), at(2, c), at(3, d)]
+    }
+}
+
+impl<R: Names> Part<R> for Uncounted4<R> {
+    fn operands(self, lists: &Lists<R>, f: &mut impl FnMut(R, Role)) {
+        self.each().iter().for_each(|a| a.operands(lists, f));
+    }
+}
+
+impl<T: Names> Place<T> for Uncounted4<VReg> {
+    type Placed = Uncounted4<T>;
+    fn place(self, at: &impl Places<T>) -> Result<Uncounted4<T>, Unplaced> {
+        let [a, b, c, d] = self.regs;
+        let regs = [at.reg(a)?, at.reg(b)?, at.reg(c)?, at.reg(d)?];
+        let lent = self.lent;
+        Ok(Uncounted4 { regs, lent })
+    }
+}
+
 /// Up to six [`CallArg`]s, held in the instruction.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CallArgs<R> {
@@ -1162,13 +1207,34 @@ impl<R: Names, const N: usize> Args<R, N> {
         let () = Self::FITS;
         let regs: Vec<R> = of.iter().map(|a| a.reg).collect();
         let regs = Few::new(&regs, R::UNUSED)?;
+        // What is not there is as if it were taken, so a count changes where a bit is not set.
         let moved = of.iter().rev();
-        let moved = moved.fold(0, |bits, a| bits << 1 | u8::from(a.moved));
+        let moved = moved.fold(u8::MAX, |bits, a| bits << 1 | u8::from(a.moved));
         Some(Args { regs, moved })
     }
 }
 
+impl<R: Copy> Args<R, 2> {
+    /// The two registers, with what stands for one that is not there.
+    #[inline(always)]
+    pub(crate) fn both(&self) -> [R; 2] {
+        self.regs.regs
+    }
+
+    /// How many of them are there.
+    #[inline(always)]
+    pub(crate) fn count(&self) -> u8 {
+        self.regs.n
+    }
+}
+
 impl<R: Copy, const N: usize> Args<R, N> {
+    /// Whether each is moved.
+    #[inline(always)]
+    pub(crate) fn all_moved(&self) -> bool {
+        self.moved == u8::MAX
+    }
+
     /// The registers, when there are `K` of them and the instruction takes each.
     pub(super) fn taken<const K: usize>(&self) -> Option<[Taken<R>; K]> {
         let regs: &[R; K] = self.regs.regs().try_into().ok()?;

@@ -716,6 +716,13 @@ fn a_long_tuple_and_a_long_closure_hold_what_they_were_given() {
     assert!(heap.field(tuple, 400).is_none());
     assert_eq!(heap.captures(closure).count(), 400);
     assert_eq!(heap.closure_func(closure), Some(FuncIdx(9)));
+    assert_eq!(heap.near_closure(closure), None);
+    // What is behind it in the arena may look like a function.
+    let behind = closure.index().at() + 1;
+    heap.arena.resize(behind + 1, 0);
+    let was = std::mem::replace(&mut heap.arena[behind], Value::func(FuncIdx(9)).bits());
+    assert_eq!(heap.near_closure(closure), None);
+    heap.arena[behind] = was;
     assert_eq!(
         heap.capture(closure, 399).map(Value::view),
         Some(int(399).view())
@@ -1038,6 +1045,7 @@ fn a_cell_the_arena_does_not_have_is_a_dead_cell() {
         assert_eq!(heap.ctor_of(cell), None);
         assert_eq!(heap.variant(cell), None);
         assert_eq!(heap.closure_func(cell), None);
+        assert_eq!(heap.near_closure(cell), None);
         assert_eq!(heap.string_len(cell), 0);
         assert_eq!(heap.unique(cell), Err(DeadCell));
         assert_eq!(heap.share(cell), Err(DeadCell));
@@ -1141,6 +1149,7 @@ fn a_closure_holds_its_captures() {
         .expect("room");
     assert_eq!(heap.kind(cell), Some(Kind::Closure));
     assert_eq!(heap.closure_func(cell), Some(FuncIdx(9)));
+    assert_eq!(heap.near_closure(cell), Some(FuncIdx(9)));
     assert_eq!(
         heap.capture(cell, 0).map(Value::view),
         Value::int(4).map(Value::view)
@@ -1153,6 +1162,7 @@ fn a_closure_holds_its_captures() {
         let tuple = heap.tuple(&vec![Value::func(FuncIdx(9)); n]);
         let tuple = tuple.expect("room");
         assert_eq!(heap.closure_func(tuple), None);
+        assert_eq!(heap.near_closure(tuple), None);
         heap.release(tuple).expect("a live cell");
     }
     assert_eq!(heap.live(), 2);

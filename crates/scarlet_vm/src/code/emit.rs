@@ -244,7 +244,10 @@ struct Out<'a, 'x> {
 impl Out<'_, '_> {
     fn write(&mut self, out: &mut Vec<Ins<Reg>>, body: &Body, plan: &Plan) -> Result<Laid, Stop> {
         for ins in &body.ins {
-            if let Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } = ins {
+            if let Ins::TailCallValueFew { gone, .. }
+            | Ins::TailCallValue { gone, .. }
+            | Ins::TailCallValueWide { gone, .. } = ins
+            {
                 self.number(*gone)?;
             }
         }

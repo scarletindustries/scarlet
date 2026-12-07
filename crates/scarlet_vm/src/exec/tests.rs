@@ -3,8 +3,8 @@ use crate::OsHost;
 use crate::bigint;
 use crate::code::{
     Args, CallArg, CallArgs, Empty, EntryPc, Hit, HitList, IntTable, Length, Lists, MaybeAnyHit,
-    MaybeHit, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Table, Takens,
-    Uncounted, Why, WhyId,
+    MaybeHit, Parts, Pc, PlaceList, ReadsClosure, RegSet, Shared, Split, SplitWide, Start, Table,
+    Takens, Uncounted, Uncounted4, Why, WhyId,
 };
 use crate::frame::{FIRST, POISONS};
 use crate::frozen::{Freezing, Frozen, Lit, LitKind};
@@ -995,6 +995,7 @@ fn code_of(
         closure: reads,
     };
     let funcs = std::iter::once(entry()).collect();
+    let starts = vec![Start::of(&entry())];
     let toplevels = vec![entry()];
     let (frozen, _, of_nothing) = frozen();
     Code {
@@ -1003,6 +1004,7 @@ fn code_of(
         frozen,
         whys: vec![Why::Broken(Broken::NoArm)],
         funcs,
+        starts,
         toplevels,
         main: None,
         globals: 1,
@@ -1727,7 +1729,7 @@ fn several_moves(dsts: &[u8], srcs: &[u8], cells: bool) {
         .collect();
     let at = started(&mut m, Link::new(0, Back::new(Room(0), Dst(RESULT))));
     let mut win = window(&mut m.stack, 0).expect("a window");
-    win.receive(&values);
+    win.receive_all(&values);
     move_all_in(&mut m, code, at);
     forget_taken(&mut m.stack, at, code, true);
     let what = format!("{dsts:?} {srcs:?} {cells}");
@@ -2004,6 +2006,11 @@ fn what_an_instruction_takes_leaves_its_register() {
         Ins::Call1 { back, to, a },
         Ins::Call2 { back, to, a, b },
         Ins::Call3 { back, to, a, b, c },
+        Ins::Call4 {
+            back,
+            to,
+            args: Uncounted4::new(&[a, b, c, Uncounted::takes(r(1))]).expect("four"),
+        },
         Ins::Call1Share {
             back,
             to,
@@ -2046,6 +2053,11 @@ fn what_an_instruction_takes_leaves_its_register() {
                 own,
                 args,
             },
+            Ins::CallValueFew {
+                back,
+                callee,
+                args: Args::new(&shared(&[r(0), r(2)])).expect("two"),
+            },
         ];
         for call in &mut calls {
             let mut each = moved.into_iter();
@@ -2080,7 +2092,8 @@ fn what_an_instruction_takes_leaves_its_register() {
                 Ins::Bad { why: WhyId(0) },
                 Ins::Bad { why: WhyId(9) },
             ];
-            let code = function_of(ReadsClosure::Nothing, 3, 38, body, lists(), ctors().0);
+            let takes = if ins.op() == Op::CallValueFew { 2 } else { 3 };
+            let code = function_of(ReadsClosure::Nothing, takes, 38, body, lists(), ctors().0);
             for (kind, shared, index) in (0..24).map(|i| (i % 4, i / 4 % 2 == 1, i / 8)) {
                 m.rest.heap = Heap::new(code.ctors.clone(), code.frozen.clone());
                 let heap = &mut m.rest.heap;
@@ -2542,6 +2555,14 @@ fn a_literal_is_taken_for_nothing_else() {
                 },
                 Stop::broken(Broken::NotAFunction(view)),
             ),
+            (
+                Ins::CallValueFew {
+                    back: Back::new(Room(7), Dst(r(1))),
+                    callee: Arg::shared(r(0)),
+                    args: Args::new(&shared(&[r(0)])).expect("one"),
+                },
+                Stop::broken(Broken::NotAFunction(view)),
+            ),
         ];
         for (ins, stop) in wants {
             let body = vec![constant(0, v), ins, ret(1), ret(1)];
@@ -2903,6 +2924,12 @@ fn a_call_of_a_value_that_cannot_be_called_so_stops() {
     let (dst, callee, own) = (Dst(r(2)), Arg::shared(r(1)), Room(7));
     let args = |n: u8| Args::new(&shared(&vec![r(0); usize::from(n)])).expect("a few");
     let call = |f: Value, n: u8| {
+        let few = Args::new(&shared(&vec![r(0); usize::from(n)]));
+        let few = few.into_iter().flat_map(|args| {
+            let (back, gone) = (Back::new(own, dst), Default::default());
+            let first = Ins::CallValueFew { back, callee, args };
+            [first, Ins::TailCallValueFew { callee, args, gone }]
+        });
         let calls = [
             Ins::CallValue {
                 dst,
@@ -2916,16 +2943,18 @@ fn a_call_of_a_value_that_cannot_be_called_so_stops() {
                 gone: Default::default(),
             },
         ];
-        let stops = calls.map(|call| {
+        let stops = calls.into_iter().chain(few).map(|call| {
             let mut stopped = None;
             after(5, vec![constant(1, f), call, ret(2)], |_, got| {
                 stopped = got.map(|v| v.bits()).err();
             });
             stopped.expect("the call stops")
         });
-        let [by_call, by_tail_call] = stops;
-        assert_eq!(by_call, by_tail_call);
-        by_call
+        let mut stops: Vec<Stop> = stops.collect();
+        assert_eq!(stops.len(), if n <= 2 { 4 } else { 2 });
+        let first = stops.remove(0);
+        assert!(stops.iter().all(|stop| *stop == first), "{stops:?}");
+        first
     };
     let arity = |got| {
         Stop::broken(Broken::CallArity {
@@ -3961,7 +3990,7 @@ const DEEP_STACK: usize = 1 << 16;
 /// A recursion through each kind of call there is, with the kinds it is to be
 /// loaded as and what it prints for `N` of 30. Each holds a string or an array
 /// through it, so that a call that counted twice, or not at all, shows.
-const DEEP: [(&[&str], &str, &str); 12] = [
+const DEEP: [(&[&str], &str, &str); 14] = [
     (
         &["Call1", "Call0"],
         "fn leaf() String { if N < 0 { leaf() } else { \"${N}\" } }\n\
@@ -4010,6 +4039,13 @@ const DEEP: [(&[&str], &str, &str); 12] = [
         "93\n",
     ),
     (
+        &["Call4"],
+        "fn down(s String, n Int, a Int, b Int) Int {\n\
+         \tif n == 0 { a + b + string::length(s) } else { down(\"${s}z\", n - 1, b, a) + 1 }\n}\n\
+         pub fn main() { println(down(\"ab\", N, 1, 2)) }\n",
+        "65\n",
+    ),
+    (
         &["CallWide"],
         "fn down(s String, n Int, a Int, b Int, t String, c Int, d Int) Int {\n\
          \tif n == 0 { a + b + c + d + string::length(t) } else { down(s, n - 1, b, a, \"${t}z\", d, c) + string::length(s) }\n}\n\
@@ -4035,6 +4071,13 @@ const DEEP: [(&[&str], &str, &str); 12] = [
     ),
     (
         &["CallValue"],
+        "fn down(f fn(String, Int, Int) String, n Int) Int {\n\
+         \tif n == 0 { 0 } else { down(fn(s, a, b) f(\"${s}.\", b, a), n - 1) + string::length(f(\"\", n, n)) }\n}\n\
+         pub fn main() {\n\tkept = \"ab\"\n\tprintln(down(fn(s, _a, _b) \"${s}${kept}\", N))\n}\n",
+        "495\n",
+    ),
+    (
+        &["CallValueFew"],
         "fn down(f fn(String) String, n Int) Int {\n\
          \tif n == 0 { 0 } else { down(fn(s) f(\"${s}.\"), n - 1) + string::length(f(\"\")) }\n}\n\
          pub fn main() {\n\tkept = \"ab\"\n\tprintln(down(fn(s) \"${s}${kept}\", N))\n}\n",
@@ -4049,7 +4092,7 @@ const DEEP: [(&[&str], &str, &str); 12] = [
         "35\n",
     ),
     (
-        &["CallValue"],
+        &["CallValueFew"],
         "fn down(n Int) Array(String) {\n\
          \tif n == 0 { [\"a\"] } else {\n\
          \t\tarray::map([\"${n}\"], fn(s) \"${array::length(down(n - 1))}${folded(n)}${s}\")\n\t}\n}\n\
@@ -4372,13 +4415,24 @@ fn runs_twice(reads: ReadsClosure, first: &[Ins<Reg>], second: &[Ins<Reg>]) -> &
 
 /// The calls of the value in `r0`, each of which passes it to itself and leaves
 /// its result in `r2`, when it is one that comes back.
-fn calls_of_a_value() -> [Ins<Reg>; 4] {
+fn calls_of_a_value() -> [Ins<Reg>; 6] {
     let (dst, callee, own) = (Dst(r(2)), Arg::shared(r(0)), Room(7));
-    let (args, list) = (
+    let (args, few, list) = (
+        Args::new(&shared(&[r(0)])).expect("one"),
         Args::new(&shared(&[r(0)])).expect("one"),
         crate::code::ArgList(2),
     );
     [
+        Ins::CallValueFew {
+            back: Back::new(own, dst),
+            callee,
+            args: few,
+        },
+        Ins::TailCallValueFew {
+            callee,
+            args: few,
+            gone: Default::default(),
+        },
         Ins::CallValue {
             dst,
             callee,

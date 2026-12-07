@@ -39,7 +39,7 @@ pub(crate) use fields::{
     Hands, Hit, HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList,
     Looks, MaybeAnyHit, MaybeDst, MaybeHit, Names, Near, Newline, On, Over, Part, Parts, Pc, Place,
     PlaceList, Places, Reg, Role, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken,
-    TakenList, Takens, Uncounted, Unplaced, VReg, WhyId,
+    TakenList, Takens, Uncounted, Uncounted4, Unplaced, VReg, WhyId,
 };
 pub(super) use fields::{Callee, Label, OwnBack, OwnEntry, OwnRoom, RetGives, TailGives};
 
@@ -472,6 +472,15 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     Field { dst: Dst<R>, src: Src<R>, index: u16 },
     /// The same over what ends there, which is most often `src`.
     FieldOver { dst: Over<R>, src: Src<R>, index: u16 },
+    // Where an instruction is in this list says where the compiler puts its handler, and that says
+    // which of the handlers ends in one jump more. Beside the other calls these three cost `Call3`,
+    // `FieldLent` and `JumpUnlessInt` one.
+    /// [`Ins::Call3`] with four arguments.
+    Call4 { back: R::Back, to: R::Entry, args: Uncounted4<R> },
+    /// [`Ins::CallValue`] with no more than two arguments.
+    CallValueFew { back: R::Back, callee: Arg<R>, args: Args<R, 2> },
+    /// [`Ins::TailCallValue`] with no more than two.
+    TailCallValueFew { callee: Arg<R>, args: Args<R, 2>, gone: R::GoneList } => ends,
     /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
     /// reference.
     FieldLent { dst: Dst<R>, src: Src<R>, index: u16 },
@@ -615,7 +624,9 @@ impl Ins<VReg> {
         {
             of.0.regs().for_each(|r| gone.add(r));
         }
-        if let Ins::TailCallValue { gone: of, .. } | Ins::TailCallValueWide { gone: of, .. } = self
+        if let Ins::TailCallValueFew { gone: of, .. }
+        | Ins::TailCallValue { gone: of, .. }
+        | Ins::TailCallValueWide { gone: of, .. } = self
         {
             gone = of.0;
         }
@@ -629,9 +640,11 @@ impl Ins<VReg> {
         | Ins::Call1 { back, .. }
         | Ins::Call2 { back, .. }
         | Ins::Call3 { back, .. }
+        | Ins::Call4 { back, .. }
         | Ins::Call1Share { back, .. }
         | Ins::Call2Share { back, .. }
-        | Ins::Call3Share { back, .. } = self
+        | Ins::Call3Share { back, .. }
+        | Ins::CallValueFew { back, .. } = self
         {
             back.1 = room;
         }
@@ -648,6 +661,7 @@ impl Ins<Reg> {
         | Ins::Call1 { to, .. }
         | Ins::Call2 { to, .. }
         | Ins::Call3 { to, .. }
+        | Ins::Call4 { to, .. }
         | Ins::Call1Share { to, .. }
         | Ins::Call2Share { to, .. }
         | Ins::Call3Share { to, .. }
@@ -673,9 +687,11 @@ impl Ins<Reg> {
         | Ins::Call1 { back, .. }
         | Ins::Call2 { back, .. }
         | Ins::Call3 { back, .. }
+        | Ins::Call4 { back, .. }
         | Ins::Call1Share { back, .. }
         | Ins::Call2Share { back, .. }
-        | Ins::Call3Share { back, .. } = *self
+        | Ins::Call3Share { back, .. }
+        | Ins::CallValueFew { back, .. } = *self
         {
             return Some(back.own());
         }
@@ -844,6 +860,7 @@ impl<R: Names> Ins<R> {
                 | Ins::RetClosure { .. }
                 | Ins::RetParts { .. }
                 | Ins::RetPartsWide { .. }
+                | Ins::TailCallValueFew { .. }
                 | Ins::TailCallValue { .. }
                 | Ins::TailCallValueWide { .. }
         )
@@ -866,9 +883,11 @@ impl<R: Names> Ins<R> {
                 | Ins::Call1 { .. }
                 | Ins::Call2 { .. }
                 | Ins::Call3 { .. }
+                | Ins::Call4 { .. }
                 | Ins::Call1Share { .. }
                 | Ins::Call2Share { .. }
                 | Ins::Call3Share { .. }
+                | Ins::CallValueFew { .. }
                 | Ins::Call { .. }
                 | Ins::CallWide { .. }
                 | Ins::CallParts { .. }
@@ -889,9 +908,11 @@ impl<R: Names> Ins<R> {
                 | Ins::Call1 { .. }
                 | Ins::Call2 { .. }
                 | Ins::Call3 { .. }
+                | Ins::Call4 { .. }
                 | Ins::Call1Share { .. }
                 | Ins::Call2Share { .. }
                 | Ins::Call3Share { .. }
+                | Ins::CallValueFew { .. }
                 | Ins::Call { .. }
                 | Ins::CallSelf { .. }
                 | Ins::CallValue { .. }
@@ -904,6 +925,7 @@ impl<R: Names> Ins<R> {
         if let Ins::Call1 { .. }
         | Ins::Call2 { .. }
         | Ins::Call3 { .. }
+        | Ins::Call4 { .. }
         | Ins::Call1Share { .. }
         | Ins::Call2Share { .. }
         | Ins::Call3Share { .. }

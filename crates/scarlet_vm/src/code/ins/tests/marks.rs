@@ -23,6 +23,7 @@ unmarked! {
     [R: Names] R => Dst<R>, [R: Names] R => Over<R>, [R: Names] R => Hit<R>,
     [R: Names] R => Src<R>, [R: Names] R => Shared<R>, [R: Names] R => Taken<R>,
     [R: Names] R => Dead<R>, [R: Names] R => IntSrc<R>, [R: Names] R => Uncounted<R>,
+    [R: Names] R => Uncounted4<R>,
     [R: Names, const N: usize] R => [Dst<R>; N], [R: Names, const N: usize] R => [Taken<R>; N],
     [R: Names, const N: usize] R => Fields<R, N>, [R: Names, const N: usize] R => Looks<R, N>,
     [R: Names, const N: usize] R => Joins<R, N>, [R: Names, const N: usize] R => Hits<R, N>,

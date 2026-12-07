@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use scarlet_ir::core_ir::Lent;
 
-use super::super::ins::{Callee, Calls, Ins, Lists, OwnBack, OwnRoom, Taken, WhyId};
+use super::super::ins::{
+    Arg, ArgList, Args, Callee, Calls, Ins, Lists, OwnBack, OwnRoom, TailGives, Taken, WhyId,
+};
 use super::super::tests::programs::every_program;
 use super::super::tests::{body, entries, load, named, program};
 use super::super::{Checked, Code, Entry, ReadsClosure};
@@ -70,6 +72,26 @@ fn a_call_in_front_of_a_stop_keeps_everything() {
     };
     assert_eq!(keeps(ret), OwnRoom(Some(Room(2))));
     assert_eq!(keeps(Ins::Bad { why: WhyId(0) }), OwnRoom(Some(Room(9))));
+    // So does one in front of a tail call keep what that gives up.
+    let mut gone = RegSet::default();
+    gone.add(Reg(7));
+    let (callee, gone) = (Arg::moved(VReg(0)), TailGives(gone));
+    let args = ArgList(0);
+    for end in [
+        Ins::TailCallValueFew {
+            callee,
+            args: Args::new(&[]).expect("none"),
+            gone,
+        },
+        Ins::TailCallValue {
+            callee,
+            args: Args::new(&[]).expect("none"),
+            gone,
+        },
+        Ins::TailCallValueWide { callee, args, gone },
+    ] {
+        assert_eq!(keeps(end), OwnRoom(Some(Room(8))), "{end:?}");
+    }
 }
 
 /// Whether something reads or gives up `r` behind instruction `at` of `entry` before anything

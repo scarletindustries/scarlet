@@ -32,7 +32,7 @@ use crate::code::{
     CallArgs, CallList, Dead, DeadList, Dst, DstList, EntryPc, Fields, Gone, GoneList, Hit,
     HitList, Hits, How, IntSrc, IntTable, Joins, Leaves, Length, LookList, Looks, Makes,
     MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Over, Parts, Pc, PlaceList, Room, Sets,
-    Shared, Slot, Split, Src, Table, Taken, TakenList, Takens, Uncounted, Why, WhyId,
+    Shared, Slot, Split, Src, Table, Taken, TakenList, Takens, Uncounted, Uncounted4, Why, WhyId,
 };
 use crate::frame::{self, FIRST};
 use crate::frozen::{Lit, LitKind};
@@ -432,6 +432,12 @@ impl Show for Uncounted<Reg> {
             true => CallArg::lends(self.reg),
             false => CallArg::takes(self.reg),
         });
+    }
+}
+
+impl Show for Uncounted4<Reg> {
+    fn show(self, line: &mut Line<'_>) {
+        self.each().into_iter().for_each(|a| a.show(line));
     }
 }
 

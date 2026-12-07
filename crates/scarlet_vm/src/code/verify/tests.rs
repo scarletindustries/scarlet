@@ -14,7 +14,7 @@ use super::super::tests::{program, spilled};
 use super::super::{
     Arg, Args, ReadsClosure, Source, Tables, Why, WhyId, add, emit, fit_core, literals, make,
 };
-use super::super::{CallArg, CallArgs, CallList, IntSrc, Uncounted};
+use super::super::{CallArg, CallArgs, CallList, IntSrc, Uncounted, Uncounted4};
 use super::*;
 use crate::Audit;
 use crate::frame::WINDOW;
@@ -139,7 +139,9 @@ fn finish(ins: &mut Ins<Reg>, lists: &mut Lists<Reg>, held: &State) {
         left.remove(CLOSURE);
         *gone = Gone::of(&mut left);
     }
-    if let Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } = ins
+    if let Ins::TailCallValueFew { gone, .. }
+    | Ins::TailCallValue { gone, .. }
+    | Ins::TailCallValueWide { gone, .. } = ins
         && gone.regs(lists).is_empty()
     {
         lists.gone.push(left.highest_first().collect());
@@ -777,7 +779,9 @@ fn every_random_function_is_checked() {
             .expect("it is laid out");
         let enters = |ins: &Ins<VReg>| matches!(ins, Ins::Enter { .. });
         // Nothing there is to be called.
-        let calls = |ins: &Ins<VReg>| ins.calls() && !matches!(ins, Ins::CallValue { .. });
+        let of_value =
+            |ins: &Ins<VReg>| matches!(ins, Ins::CallValueFew { .. } | Ins::CallValue { .. });
+        let calls = |ins: &Ins<VReg>| ins.calls() && !of_value(ins);
         if body.ins.iter().any(|ins| enters(ins) || calls(ins)) {
             continue;
         }
@@ -844,7 +848,9 @@ fn marks(ins: &Ins<Reg>, lists: &mut Lists<Reg>, own: usize) -> Vec<Mutant> {
             *gone = Gone::of(&mut regs);
             add("gone", vec![r], changed);
         }
-        if let Ins::TailCallValue { gone, .. } | Ins::TailCallValueWide { gone, .. } = &mut changed
+        if let Ins::TailCallValueFew { gone, .. }
+        | Ins::TailCallValue { gone, .. }
+        | Ins::TailCallValueWide { gone, .. } = &mut changed
         {
             let mut regs = gone.regs(lists).to_vec();
             match regs.iter().position(|of| *of == r) {
@@ -1027,6 +1033,7 @@ fn passed_otherwise(ins: &Ins<Reg>, lists: &mut Lists<Reg>) -> Vec<Ins<Reg>> {
         Ins::Call1 { back, to, a } => (back, to, vec![uncounted(a)]),
         Ins::Call2 { back, to, a, b } => (back, to, [a, b].map(uncounted).to_vec()),
         Ins::Call3 { back, to, a, b, c } => (back, to, [a, b, c].map(uncounted).to_vec()),
+        Ins::Call4 { back, to, args } => (back, to, args.each().map(uncounted).to_vec()),
         Ins::Call1Share { back, to, a } => (back, to, vec![a]),
         Ins::Call2Share { back, to, a, b } => (back, to, vec![a, b]),
         Ins::Call3Share { back, to, a, b, c } => (back, to, vec![a, b, c]),
@@ -2583,6 +2590,13 @@ fn a_call_and_a_return_agree_on_what_is_given_back() {
     };
     assert_eq!(with(1, &[by_value]), Ok(()));
     assert_eq!(with(2, &[by_value]), Err((0, Wrong::Results)));
+    let of_few = Ins::TailCallValueFew {
+        callee: Arg::moved(Reg(3)),
+        args: Args::new(&[Arg::moved(Reg(2))]).expect("one"),
+        gone: GoneList::default(),
+    };
+    assert_eq!(with(1, &[of_few]), Ok(()));
+    assert_eq!(with(2, &[of_few]), Err((0, Wrong::Results)));
     // Nor is a function value made of one that gives parts.
     let value = crate::value::Value::func(FuncIdx(0));
     let made = Ins::Const {
@@ -2594,6 +2608,30 @@ fn a_call_and_a_return_agree_on_what_is_given_back() {
         wrong_giving(2, &[made, give_back(4, &[2, 3])]),
         Err((0, Wrong::Callee))
     );
+}
+
+/// A call of four arguments is held against its callee, as every other is.
+#[test]
+fn a_call_of_four_is_one_of_its_callee() {
+    let four = |to: u32| {
+        let args = [2, 3, 4, 5].map(|r| Uncounted::takes(Reg(r)));
+        Ins::Call4 {
+            back: Back::new(Room(6), Dst(Reg(4))),
+            to: EntryPc(to),
+            args: Uncounted4::new(&args).expect("four"),
+        }
+    };
+    let wrong = |to| {
+        let ins = [constant(4, false), constant(5, false), four(to)];
+        let made = small(
+            &[ins[0], ins[1], ins[2], give_back(4, &[])],
+            ReadsClosure::Nothing,
+        );
+        made.nth(0, |f| f.checks())
+    };
+    // The one function there is takes two, and starts in one place.
+    assert_eq!(wrong(START), Err((2, Wrong::Arity)));
+    assert_eq!(wrong(START + 1), Err((2, Wrong::Callee)));
 }
 
 /// A worker goes on only as a function that gives back as much, and a part that nothing reads has

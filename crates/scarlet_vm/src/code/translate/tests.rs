@@ -528,7 +528,7 @@ fn the_stdlib_takes_the_map_it_adds_to() {
         assert!(enters, "{of}: {last:?}");
         let called = body(&code, to)
             .iter()
-            .filter(|i| matches!(i, Ins::CallValue { .. }));
+            .filter(|i| matches!(i, Ins::CallValueFew { .. }));
         assert_eq!(called.count(), calls, "{of}");
     }
 }
@@ -1964,6 +1964,9 @@ fn operands_that_do_not_fit_are_in_a_list() {
         (update(10), Op::UpdateWide),
         (closure(8), Op::Closure),
         (closure(9), Op::ClosureWide),
+        (call(Callee::Local(copied(0)), 0), Op::CallValueFew),
+        (call(Callee::Local(copied(0)), 2), Op::CallValueFew),
+        (call(Callee::Local(copied(0)), 3), Op::CallValue),
         (call(Callee::Local(copied(0)), 6), Op::CallValue),
         (call(Callee::Local(copied(0)), 7), Op::CallValueWide),
     ];
@@ -1993,6 +1996,9 @@ fn operands_that_do_not_fit_are_in_a_list() {
         let args = list(n);
         function(5, CoreExpr::TailCall { callee, args })
     };
+    assert_eq!(translated(&tail(0)), Ok(vec![Op::TailCallValueFew]));
+    assert_eq!(translated(&tail(2)), Ok(vec![Op::TailCallValueFew]));
+    assert_eq!(translated(&tail(3)), Ok(vec![Op::TailCallValue]));
     assert_eq!(translated(&tail(6)), Ok(vec![Op::TailCallValue]));
     assert_eq!(translated(&tail(7)), Ok(vec![Op::TailCallValueWide]));
 }
@@ -2124,6 +2130,7 @@ fn a_call_is_the_one_for_its_arguments() {
          fn f2(a Int, b Int) Int { a + b }\n\
          fn f3(a Int, b Int, c Int) Int { a + b + c }\n\
          fn f4(a Int, b Int, c Int, d Int) Int { a + b + c + d }\n\
+         fn f5(a Int, b Int, c Int, d Int, e Int) Int { a + b + c + d + e }\n\
          fn f7(a Int, b Int, c Int, d Int, e Int, f Int, g Int) Int {\n\
          \ta + b + c + d + e + f + g\n\
          }\n\
@@ -2132,6 +2139,8 @@ fn a_call_is_the_one_for_its_arguments() {
          fn take2(a Int, b Int) Int { f2(a, b) + 1 }\n\
          fn take3(a Int, b Int, c Int) Int { f3(a, b, c) + 1 }\n\
          fn take4(a Int, b Int, c Int, d Int) Int { f4(a, b, c, d) + 1 }\n\
+         fn take5(a Int, b Int) Int { f5(a, b, 1, 2, 3) + 1 }\n\
+         fn share4(a Int, b Int, c Int, d Int) Int { f4(a, b, c, d) + d }\n\
          fn take7(a Int) Int { f7(1, 2, 3, 4, 5, 6, a) + 1 }\n\
          fn share1(a Int) Int { f1(a) + a }\n\
          fn share2(a Int, b Int) Int { f2(a, b) + b }\n\
@@ -2139,6 +2148,7 @@ fn a_call_is_the_one_for_its_arguments() {
          fn twice(a Int) Int { f2(a, a) + 1 }\n\
          pub fn main() {\n\
          \tprintln(take0() + take1(1) + take2(1, 2) + take3(1, 2, 3) + take4(1, 2, 3, 4))\n\
+         \tprintln(take5(1, 2) + share4(1, 2, 3, 4))\n\
          \tprintln(take7(7) + share1(1) + share2(1, 2) + share3(1, 2, 3) + twice(1))\n\
          }\n",
     );
@@ -2156,11 +2166,13 @@ fn a_call_is_the_one_for_its_arguments() {
         ("take1", "Call1", vec![Role::Take]),
         ("take2", "Call2", vec![Role::Take; 2]),
         ("take3", "Call3", vec![Role::Take; 3]),
-        ("take4", "Call", vec![pass; 4]),
+        ("take4", "Call4", vec![Role::Take; 4]),
+        ("take5", "Call", vec![pass; 5]),
         ("take7", "CallWide", vec![pass; 7]),
         ("share1", "Call1Share", vec![share]),
         ("share2", "Call2Share", vec![pass, share]),
         ("share3", "Call3Share", vec![share, pass, pass]),
+        ("share4", "Call", vec![pass, pass, pass, share]),
         ("twice", "Call2Share", vec![share, pass]),
     ];
     for (name, op, roles) in calls {
@@ -2246,7 +2258,7 @@ fn a_function_is_lent_what_its_caller_holds() {
     };
     let kinds = |ins: &[Ins<Reg>]| ins.iter().map(Ins::op).collect::<Vec<_>>();
     use Op::{
-        Call, Call2, CallWide, Const, Drop, Enter, Field, FieldLent, IntAdd, IntAddK, IntSubK,
+        Call2, Call4, CallWide, Const, Drop, Enter, Field, FieldLent, IntAdd, IntAddK, IntSubK,
         Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, Open2, Ret, RetDrop, Tuple3,
     };
     let walk = [JumpUnlessTag, Open2, IntAddK, Jump, Ret];
@@ -2273,7 +2285,7 @@ fn a_function_is_lent_what_its_caller_holds() {
     let ends = [Call2, IntAddK, IntAddK, Ret];
     let rest = [&level[..], &level, &ends].concat();
     assert_eq!(kinds(of("held", 3)), rest);
-    assert_eq!(kinds(of("some", 0)), [Const, Call, Tuple3, Ret]);
+    assert_eq!(kinds(of("some", 0)), [Const, Call4, Tuple3, Ret]);
     let wide = [Const, Const, Const, CallWide, Tuple3, Ret];
     assert_eq!(kinds(of("wide", 0)), wide);
     let roles = |ins: &[Ins<Reg>], op: Op| {
@@ -2283,8 +2295,8 @@ fn a_function_is_lent_what_its_caller_holds() {
         roles.split_off(1)
     };
     let (lends, takes) = (Role::Look, Role::Pass { moved: true });
-    let some = [lends, lends, takes, lends];
-    assert_eq!(roles(of("some", 0), Call), some);
+    let some = [lends, lends, Role::Take, lends];
+    assert_eq!(roles(of("some", 0), Call4), some);
     let wide = [lends, lends, takes, lends, takes, takes, lends];
     assert_eq!(roles(of("wide", 0), CallWide), wide);
     assert_eq!(roles(of("held", 3), Call2), [lends, Role::Take]);

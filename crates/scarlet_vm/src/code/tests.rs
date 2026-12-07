@@ -151,12 +151,14 @@ pub(super) fn spilled(
     let toplevels: Vec<Fitted> = tops.map(|f| fitted(f, None)).collect();
     let placed = emit::emit(&funcs, &toplevels, emit::Extra { count: None, audit })?;
     let empty = Empty::new(&mut tables.frozen).expect("room");
+    let starts = (&placed.funcs).into_iter().map(Start::of).collect();
     let code = Code {
         ins: placed.ins,
         lists: placed.lists,
         frozen: tables.frozen.finish(),
         whys: tables.whys,
         funcs: placed.funcs,
+        starts,
         toplevels: placed.toplevels,
         main: program.main,
         globals: program.globals,
@@ -954,4 +956,39 @@ fn with_a_way_that_stops(more: usize) -> (Program, FuncIdx) {
     };
     *end(then) = CoreExpr::NoArm;
     (program, wide)
+}
+
+/// A call of a value finds where its function starts by how many arguments that takes and whether it
+/// keeps its closure, and by nothing else.
+#[test]
+fn a_start_is_for_one_kind_of_call() {
+    let kinds = [ReadsClosure::Nothing, ReadsClosure::Captures];
+    for (params, closure) in [0, 1, 2, 250]
+        .into_iter()
+        .flat_map(|n| kinds.map(|k| (n, k)))
+    {
+        for pc in [1, u32::MAX] {
+            let start = Start::of(&Entry {
+                name: String::new(),
+                pc: EntryPc(pc),
+                end: Pc(pc),
+                params,
+                results: 1,
+                own: Room(9),
+                closure,
+            });
+            for (n, keeps) in [0, 1, 2, 3, 250, 251]
+                .into_iter()
+                .flat_map(|n| [(n, false), (n, true)])
+            {
+                let is = usize::try_from(n) == Ok(params) && keeps == closure.keeps();
+                assert_eq!(start.pc(n, keeps), is.then_some(pc as usize), "{n} {keeps}");
+            }
+        }
+    }
+    // Every function of a program has one.
+    let src = "pub fn main() {\n\tk = 5\n\tprintln([1, 2] == [k, 2])\n}\n";
+    let code = load(&program(src), Audit::Never).expect("it loads");
+    let all: Vec<Start> = (&code.funcs).into_iter().map(Start::of).collect();
+    assert_eq!(code.starts, all);
 }

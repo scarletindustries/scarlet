@@ -375,6 +375,31 @@ Off the board it is worth more than on it. A fold, a search, a map or a reversal
 
 **It did not pay if** the cheap arms' machine code gets longer, or a call of a value still costs more than 90.
 
+**What happened.** It is built, and the geomean moved by a factor of 0.998 more, where 0.997 was expected: storage gains 1.1%, closures 0.9%, towers and mandelbrot 0.7%, permute 0.6% and fannkuch 0.5%. tak is 0.4% dearer, and no other row more than 0.3%. The cells and the heap are the same on every row.
+
+Off the board a turn of a loop that does little but call a value, with what the value does in it, runs this many machine instructions:
+
+| the call | before | now |
+|---|---:|---:|
+| a value of no, one or two arguments that captured nothing | 171, 180, 206 | 144, 121, 141 |
+| the same with one capture | 257, 280, 305 | 222, 213, 231 |
+| the same in tail position, behind a call by name | 325, 336, 355 | 294, 297, 309 |
+| a value of three to six arguments | 246 to 310 | 215 to 260 |
+| a function of four arguments by name, none of which is shared (`Call4`) | 275 | 212 |
+| one of four, five or six arguments by name, some of which are (`Call`) | 233, 255, 275 | 194, 210, 223 |
+
+The call of a closure itself is about 75. What it is worth on the board is in two arms. `Call` is 49 machine instructions on its straight way where it was 146, because it copies an array of a known size. Storage, towers and mandelbrot run it 700,000 to 800,000 times each. Closures runs `CallValueFew`. No row runs `Call4` more than 600 times, and none runs `TailCallValueFew`, so these two are for programs that are not on the board.
+
+The rest of what moved is arms that nothing was done to and that came out of the compiler a little longer or shorter. `Call3Share` is 2 longer, which is tak, and `IntMulK`, `Call1Share`, `CallValueWide`, `GetSelf` and `RetClosure` are 1 longer: a loop of nothing but `{ a * 3 + n } % 1009` is 1.2% dearer. So the cheap arms did get longer, by that much, and the step pays all the same. `Open2` is 1 shorter, which is what binary_trees gains. Permute runs none of the arms that were worked on either.
+
+- **There are three new arms and not four.** One call of a value takes up to two arguments, and what is not there is passed all the same, as a word that nothing reads. That is 7 dearer than an arm for one argument alone, and it is there for none and for two.
+- **What a call of a value reads is two words**, the closure's header and its function, and then one more of the table. Everything that is not like that goes the old way.
+- **The loop is touchy.** The same fast path in the arms for any number of arguments, and another form of it out of line, each made fib 6% dearer. In the second the place in the code went to and fro between two machine registers, which is a move for every instruction. And where a new instruction stands in the list of them decides which arms end in one jump more. Beside the other calls these cost list 1.5% and deriv 0.8%. Where they stand now they cost neither.
+
+**What the steps behind this one should know.** `perf-scratch/r2step15/m/ops_asm.py` finds the arm of every instruction in a release binary and how long its straight way is, and `pred.py` says what a change of those does to each row, without running one. It found in a minute what the board takes five for. Closures stands at 1,955M, and what is left there is the loops.
+
+**Steps 15 and 16 together.** `benches/run.py` puts the score at 0.593, where the same run has 0.615 for the binary before step 15. The geomean is 0.963, of which step 15 is 0.965. Closures runs 56% fewer machine instructions, 45% fewer VM instructions, and makes 2% fewer cells. Every other row makes as many cells, takes as much of the heap and runs as many VM instructions as before.
+
 ### Step 17. Read a field with one bounds check
 
 **Build.** `near_field` in `heap.rs` reads the cell's header with one bounds check and the field with another. Take the header and the field from one slice, and keep the header's test.

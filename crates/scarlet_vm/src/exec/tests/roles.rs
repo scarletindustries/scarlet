@@ -85,6 +85,7 @@ impl<'f> Steps<'f> {
         let mut rest = Rest {
             code,
             tables: &code.lists.tables,
+            starts: &code.starts,
             host,
             globals: std::mem::take(globals),
             env: env.take(),
@@ -674,6 +675,14 @@ fn by_value(f fn(Int, Int, Int, Int, Int, Int, String) String, s String) String 
 	}
 }
 
+fn by_three(f fn(String, Int, String) String, s String, n Int) String {
+	if n == 0 {
+		f(s, 1, s)
+	} else {
+		f(s, n, "a") + by_three(f, s, n - 1)
+	}
+}
+
 fn fixed(k String) fn(Int) String {
 	if 1 == 2 {
 		never(fixed)
@@ -782,6 +791,7 @@ pub fn main() {
 	println(three(s, s + "a", s + "b", 5))
 	println(drops(Pair(s, s), Pair(s, s), 7))
 	println(by_value(fn(a, b, c, d, e, f, t) "${a + b + c + d + e + f}${t}${s}", s))
+	println(by_three(fn(a, n, b) "${a}${n}${b}${s}", s, 2))
 	println(fixed(s)(3))
 	println(deep(3))
 	println(flip(s |> string::length))

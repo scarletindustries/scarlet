@@ -25,10 +25,10 @@ use crate::bigint;
 use crate::binary;
 use crate::code::CallArg;
 use crate::code::{
-    AnyDst, AnyHit, Arg, AssignList, Back, BitsOp, CallArgs, CallList, Checked, Code, CountedCode,
-    Dead, Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins, Makes,
-    MaybeAnyHit, MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split, SplitWide, Src,
-    Taken,
+    AnyDst, AnyHit, Arg, Args, AssignList, Back, BitsOp, CallArgs, CallList, Checked, Code,
+    CountedCode, Dead, Dst, Elements, Entry, Fields, Gone, Hands, Hit, Hits, Ins, IntSrc, Joins,
+    Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Op, Reg, Room, SHORT, Sets, Split, SplitWide,
+    Src, Taken,
 };
 use crate::counts::Counts;
 use crate::eq;
@@ -315,6 +315,7 @@ impl<'c, 'h> Machine<'c, 'h> {
             rest: Rest {
                 code,
                 tables: &code.lists.tables,
+                starts: &code.starts,
                 host,
                 globals: vec![Value::NIL; code.globals as usize],
                 env: None,
@@ -366,7 +367,7 @@ impl<'c, 'h> Machine<'c, 'h> {
         let win = window(&mut self.stack, 0);
         let mut win = win.ok_or_else(|| Stop::from(lost_window()))?;
         win.start(link);
-        win.receive(args);
+        win.receive_all(args);
         self.go_on(at)
     }
 
@@ -627,6 +628,21 @@ fn steps_in<'c>(
             win = window(stack, base).ok_or_else(lost_window)?;
             win.start(Link::new(pc, $back));
         }};
+    }
+
+    // Where the function value in `$callee` starts to run with so many arguments, and what it runs
+    // as.
+    macro_rules! callee {
+        ($callee:expr, $args:expr) => {
+            match rest.near_callee(win.lend(), $callee, $args.count().into()) {
+                Some(found) => found,
+                None => {
+                    let found = rest.callee(win.lend(), $callee, $args.len());
+                    let (entry, closure) = or_stop!(pc, base, found);
+                    (entry.pc.index(), closure)
+                }
+            }
+        };
     }
 
     // Give up what a return gives up. Most that give anything up have one register to. A loop over
@@ -1060,6 +1076,17 @@ fn steps_in<'c>(
                 let regs = regs.regs(rest.lists());
                 win.drop_each(&mut rest.heap, regs)?;
             }
+            Ins::Call4 {
+                back,
+                ref to,
+                ref args,
+            } => {
+                let up = room!(back);
+                let values = args.each().map(|a| win.pass_uncounted(a));
+                open!(up, back);
+                win.receive(&values);
+                pc = to.index();
+            }
             Ins::Call0 { back, ref to } => {
                 let up = room!(back);
                 open!(up, back);
@@ -1132,10 +1159,9 @@ fn steps_in<'c>(
                 ref args,
             } => {
                 let up = room!(own);
-                let mut values = UNSET;
-                let values = pass_to_few(win.lend(), rest, args, &mut values)?;
+                let values = pass_to_few(win.lend(), rest, args)?;
                 open!(up, Back::new(own, dst));
-                win.receive(values);
+                win.receive(&values);
                 pc = to.index();
             }
             Ins::CallWide {
@@ -1157,11 +1183,10 @@ fn steps_in<'c>(
             } => {
                 let up = room!(own);
                 let closure = rest.share(win.closure())?;
-                let mut values = UNSET;
-                let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
+                let values: [Value; 6] = pass_few(win.lend(), rest, args.iter())?;
                 open!(up, Back::new(own, dst));
                 win.run_as(closure);
-                win.receive(values);
+                win.receive(&values);
                 pc = to.index();
             }
             Ins::CallSelfWide {
@@ -1177,6 +1202,19 @@ fn steps_in<'c>(
                 win.run_as(closure);
                 pc = to.index();
             }
+            Ins::CallValueFew {
+                back,
+                callee,
+                ref args,
+            } => {
+                let up = room!(back);
+                let (to, closure) = callee!(callee, args);
+                let values = pass_two(win.lend(), rest, args)?;
+                open!(up, back);
+                win.run_as(closure);
+                win.receive(&values);
+                pc = to;
+            }
             Ins::CallValue {
                 dst,
                 callee,
@@ -1186,11 +1224,10 @@ fn steps_in<'c>(
                 let up = room!(own);
                 let (entry, closure) =
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
-                let mut values = UNSET;
-                let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
+                let values: [Value; 6] = pass_few(win.lend(), rest, args.iter())?;
                 open!(up, Back::new(own, dst));
                 win.run_as(closure);
-                win.receive(values);
+                win.receive(&values);
                 pc = entry.pc.index();
             }
             Ins::CallValueWide {
@@ -1215,6 +1252,17 @@ fn steps_in<'c>(
             Ins::Enter { to } => pc = to.index(),
             // The callee's closure gets its own reference before this
             // frame's is given up, which may be the only other.
+            Ins::TailCallValueFew {
+                callee,
+                ref args,
+                gone,
+            } => {
+                let (to, closure) = callee!(callee, args);
+                let values = pass_two(win.lend(), rest, args)?;
+                let gone = gone.regs(rest.lists());
+                win.rewrite(&mut rest.heap, gone, &values, closure)?;
+                pc = to;
+            }
             Ins::TailCallValue {
                 callee,
                 ref args,
@@ -1222,10 +1270,9 @@ fn steps_in<'c>(
             } => {
                 let (entry, closure) =
                     or_stop!(pc, base, rest.callee(win.lend(), callee, args.len()));
-                let mut values = UNSET;
-                let values = pass_few(win.lend(), rest, args.iter(), &mut values)?;
+                let values: [Value; 6] = pass_few(win.lend(), rest, args.iter())?;
                 let gone = gone.regs(rest.lists());
-                win.rewrite(&mut rest.heap, gone, values, closure)?;
+                win.rewrite(&mut rest.heap, gone, &values, closure)?;
                 pc = entry.pc.index();
             }
             Ins::TailCallValueWide { callee, args, gone } => {
@@ -1891,13 +1938,12 @@ fn call_parts(
     link: Link,
     args: CallList,
 ) -> Result<(), BadProgram> {
-    let mut values = UNSET;
     let win = window(stack, base).ok_or_else(lost_window)?;
-    match pass_listed(win, rest, args.args(rest.lists()), &mut values)? {
+    match pass_listed(win, rest, args.args(rest.lists()))? {
         Some(values) => {
             let mut win = window(stack, up).ok_or_else(lost_window)?;
             win.start(link);
-            win.receive(values);
+            win.receive::<6>(&values);
         }
         None => {
             pass_each(stack, rest, base, up, args)?;
@@ -1959,22 +2005,21 @@ fn let_go_part(heap: &mut Heap, v: Value) -> Result<(), DeadCell> {
     }
 }
 
-/// Put what `args` pass at the start of `values`, and give that much of it, when there is room
-/// there.
+/// [`pass_few`] of what `args` pass, when there are no more than `N` of them.
 #[inline(always)]
-fn pass_listed<'v, const N: usize>(
+fn pass_listed<const N: usize>(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     args: &[CallArg<Reg>],
-    values: &'v mut [Value; N],
-) -> Result<Option<&'v [Value]>, DeadCell> {
+) -> Result<Option<[Value; N]>, DeadCell> {
     if args.len() > N {
         return Ok(None);
     }
+    let mut values = [Value::UNSET; N];
     for (slot, a) in values.iter_mut().zip(args) {
         *slot = win.pass_to(&mut rest.heap, *a)?;
     }
-    Ok(values.get(..args.len()))
+    Ok(Some(values))
 }
 
 /// What a return gives up behind the first.
@@ -1992,39 +2037,57 @@ fn move_all<const N: usize>(mut win: Window<'_>, dsts: &[Dst<Reg>; N], srcs: &[T
     }
 }
 
-/// Put what `args` pass at the start of `values`, and give that much of it.
+/// What `args` pass. Where there are not two of them something that has no count stands for one, and
+/// no program reads that.
 #[inline(always)]
-fn pass_few<'v, const N: usize>(
+fn pass_two(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
-    args: impl ExactSizeIterator<Item = Arg<Reg>>,
-    values: &'v mut [Value; N],
-) -> Result<&'v [Value], DeadCell> {
-    let len = args.len();
+    args: &Args<Reg, 2>,
+) -> Result<[Value; 2], DeadCell> {
+    if !args.all_moved() {
+        return pass_few(win, rest, args.iter());
+    }
+    let values = args.both().map(|r| win.get(r));
+    if POISONS {
+        for a in args.iter() {
+            win.pass(&mut rest.heap, a)?;
+        }
+    }
+    Ok(values)
+}
+
+/// What `args` pass, which are no more than `N`, and then nothing that a program reads: all zero
+/// bits, which are cheaper to write than `Nil`s.
+#[inline(always)]
+fn pass_few<const N: usize>(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    args: impl Iterator<Item = Arg<Reg>>,
+) -> Result<[Value; N], DeadCell> {
+    let mut values = [Value::UNSET; N];
     for (slot, a) in values.iter_mut().zip(args) {
         *slot = win.pass(&mut rest.heap, a)?;
     }
-    Ok(values.get(..len).unwrap_or_default())
+    Ok(values)
 }
 
 /// [`pass_few`], for a call by name. What is lent is passed as what is taken is, but that a debug
 /// build leaves its register as it was.
 #[inline(always)]
-fn pass_to_few<'v, const N: usize>(
+fn pass_to_few(
     mut win: Window<'_>,
     rest: &mut Rest<'_, '_>,
     args: &CallArgs<Reg>,
-    values: &'v mut [Value; N],
-) -> Result<&'v [Value], DeadCell> {
-    let each = args.args();
-    let len = each.len();
-    for (i, (slot, a)) in values.iter_mut().zip(each).enumerate() {
+) -> Result<[Value; 6], DeadCell> {
+    let mut values = [Value::UNSET; 6];
+    for (i, (slot, a)) in values.iter_mut().zip(args.args()).enumerate() {
         *slot = match POISONS && args.lends(i) {
             true => win.get(a.reg),
             false => win.pass(&mut rest.heap, a)?,
         };
     }
-    Ok(values.get(..len).unwrap_or_default())
+    Ok(values)
 }
 
 /// Put what `args` pass from the frame at `base` in the parameters of the one
@@ -2098,9 +2161,8 @@ fn rewrite_up_to<const N: usize>(
     if args.len() > N {
         return Err(Broken::NoPlace.into());
     }
-    let mut values = [Value::UNSET; N];
-    let values = pass_few(win.lend(), rest, args.iter().copied(), &mut values)?;
-    Ok(win.rewrite(&mut rest.heap, gone, values, closure)?)
+    let values: [Value; N] = pass_few(win.lend(), rest, args.iter().copied())?;
+    Ok(win.rewrite(&mut rest.heap, gone, &values, closure)?)
 }
 
 /// Leave the loop in front of `pc`, for the move to a slot or from one that is there. Few functions
@@ -4518,10 +4580,6 @@ fn check_made(heap: &Heap, v: Value, may: Makes) -> Result<(), BadProgram> {
         Err(Broken::UnexpectedCell(v.view()).into())
     }
 }
-
-/// Room for what an instruction passes, before any of it is there. It is all
-/// zero bits, which is cheaper to write than `Nil`s.
-const UNSET: [Value; 6] = [Value::UNSET; 6];
 
 /// Where a global is, when it has a place.
 fn global(slot: GlobalSlot) -> Option<usize> {

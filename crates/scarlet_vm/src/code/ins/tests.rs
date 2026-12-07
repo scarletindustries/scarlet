@@ -109,6 +109,7 @@ fn every_operator_instruction_names_its_operands() {
 fn only_these_instructions_end_or_jump() {
     let ends = [
         Op::Halt,
+        Op::TailCallValueFew,
         Op::TailCallValue,
         Op::TailCallValueWide,
         Op::Ret,
@@ -140,15 +141,21 @@ fn only_these_instructions_end_or_jump() {
     }
     let (to, why) = (Callee(FuncIdx(0)), WhyId(0));
     let args = Args::new(&shared(&[])).expect("none");
+    let few = Args::new(&shared(&[])).expect("none");
     let callee = Arg::shared(VReg(0));
     let mut lists = Lists::default();
     lists.tables.extend([Label(5), Label(3), Label(5)]);
     let places = [(1, Label(6)), (900, Label(7))];
     lists.places.push(Box::new(places));
     let src = Src(VReg(0));
-    let ending: [Ins<VReg>; 12] = [
+    let ending: [Ins<VReg>; 13] = [
         Ins::Halt {
             src: Taken(VReg(0)),
+        },
+        Ins::TailCallValueFew {
+            callee,
+            args: few,
+            gone: Default::default(),
         },
         Ins::TailCallValue {
             callee,
@@ -530,6 +537,53 @@ fn a_call_holds_its_arguments() {
     }
     assert!(CallArgs::new(&at(7, 0)).is_none());
     assert!(CallArgs::new(&[each[0]; 300]).is_none());
+}
+
+/// A call of four arguments holds each as it is taken or lent, and no other number of them.
+#[test]
+fn a_call_of_four_holds_its_arguments() {
+    for ways in 0..16u8 {
+        let args = [0u8, 1, 2, 3].map(|i| Uncounted {
+            reg: VReg(20 + u32::from(i)),
+            lent: ways >> i & 1 == 1,
+        });
+        let held = Uncounted4::new(&args).expect("four");
+        assert_eq!(held.each(), args);
+        let call = Ins::Call4 {
+            back: OwnBack(VReg(3), OwnRoom::ALL),
+            to: Callee(FuncIdx(1)),
+            args: held,
+        };
+        let role = |a: Uncounted<VReg>| (a.reg, if a.lent { Role::Look } else { Role::Take });
+        let lists = &Lists::default();
+        assert_eq!(operands(&call, lists)[1..], args.map(role));
+        assert_eq!(call.lends(lists), u64::from(ways.count_ones()));
+        assert!(call.calls() && call.keeps_less());
+    }
+    let [a, b] = [1, 2].map(|r| Uncounted::takes(VReg(r)));
+    assert!(Uncounted4::new(&[a, b, a]).is_none());
+    assert!(Uncounted4::new(&[a, b, a, b, a]).is_none());
+}
+
+/// What is not there of two arguments counts as taken, and stands in a register that a frame has.
+#[test]
+fn a_call_of_few_holds_its_arguments() {
+    let [taken, shared] = [Arg::moved(Reg(7)), Arg::shared(Reg(8))];
+    for (args, both, all_moved) in [
+        (vec![], [0, 0], true),
+        (vec![taken], [7, 0], true),
+        (vec![shared], [8, 0], false),
+        (vec![taken, taken], [7, 7], true),
+        (vec![taken, shared], [7, 8], false),
+        (vec![shared, taken], [8, 7], false),
+    ] {
+        let held: Args<Reg, 2> = Args::new(&args).expect("two");
+        assert!(held.iter().eq(args.iter().copied()), "{args:?}");
+        assert_eq!(held.both(), both.map(Reg));
+        assert_eq!(usize::from(held.count()), args.len());
+        assert_eq!(held.all_moved(), all_moved, "{args:?}");
+    }
+    assert!(Args::<Reg, 2>::new(&[taken; 3]).is_none());
 }
 
 /// What a new cell is given comes in the order of the operands, each as the

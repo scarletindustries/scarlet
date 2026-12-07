@@ -239,7 +239,7 @@ fn filled(stack: &mut [Value], heap: &mut Heap, own: u16) -> Vec<Cell> {
     win.start(Link::new(7, Back::new(Room(9), Dst(Reg(4)))));
     win.run_as(Value::cell(cells[0]));
     let rest: Vec<Value> = cells[1..].iter().copied().map(Value::cell).collect();
-    win.receive(&rest);
+    win.receive_all(&rest);
     cells
 }
 
@@ -288,36 +288,43 @@ fn a_frame_that_ends_gives_up_what_it_says() {
 /// passed and the closure. No other register is looked at or changed.
 #[test]
 fn a_frame_taken_over_gives_up_what_the_call_says() {
-    for passed in [0usize, 1, 4, 8, 254] {
-        for named in [&[][..], &[CLOSURE], &[Reg(5), Reg(2), CLOSURE]] {
-            let mut stack = nil_stack(WINDOW);
-            let heap = &mut Heap::default();
-            let cells = filled(&mut stack, heap, 20);
-            let values: Vec<Value> = (0..passed).map(|_| Value::cell(tuple(heap))).collect();
-            let closure = Value::cell(tuple(heap));
-            let mut win = window(&mut stack, 0).expect("a window");
-            let mut was = *win.regs();
-            assert_eq!(win.rewrite(heap, named, &values, closure), Ok(()));
-            // Nothing is left to read where one was given up.
-            for r in named {
-                was[usize::from(r.0)] = left_of(was[usize::from(r.0)]);
-            }
-            for (r, cell) in (1u8..).zip(&cells) {
-                let held = i32::from(!named.contains(&Reg(r)));
-                assert_eq!(heap.held_by(*cell), Some(held), "{r} of {named:?}");
-            }
-            assert_eq!(win.link().pc(), 7);
-            assert_eq!(win.closure().bits(), closure.bits());
-            let regs = win.regs();
-            for (i, v) in values.iter().enumerate() {
-                assert_eq!(regs[i + 2].bits(), v.bits());
-            }
-            let rest = regs.iter().zip(&was).skip(2 + passed);
-            assert!(
-                rest.into_iter()
-                    .all(|(now, then)| now.bits() == then.bits())
-            );
+    taken_over::<0>();
+    taken_over::<1>();
+    taken_over::<4>();
+    taken_over::<8>();
+    taken_over::<254>();
+}
+
+/// [`a_frame_taken_over_gives_up_what_the_call_says`], of a call that passes so many.
+fn taken_over<const PASSED: usize>() {
+    for named in [&[][..], &[CLOSURE], &[Reg(5), Reg(2), CLOSURE]] {
+        let mut stack = nil_stack(WINDOW);
+        let heap = &mut Heap::default();
+        let cells = filled(&mut stack, heap, 20);
+        let values = [0; PASSED].map(|_| Value::cell(tuple(heap)));
+        let closure = Value::cell(tuple(heap));
+        let mut win = window(&mut stack, 0).expect("a window");
+        let mut was = *win.regs();
+        assert_eq!(win.rewrite(heap, named, &values, closure), Ok(()));
+        // Nothing is left to read where one was given up.
+        for r in named {
+            was[usize::from(r.0)] = left_of(was[usize::from(r.0)]);
         }
+        for (r, cell) in (1u8..).zip(&cells) {
+            let held = i32::from(!named.contains(&Reg(r)));
+            assert_eq!(heap.held_by(*cell), Some(held), "{r} of {named:?}");
+        }
+        assert_eq!(win.link().pc(), 7);
+        assert_eq!(win.closure().bits(), closure.bits());
+        let regs = win.regs();
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(regs[i + 2].bits(), v.bits());
+        }
+        let rest = regs.iter().zip(&was).skip(2 + PASSED);
+        assert!(
+            rest.into_iter()
+                .all(|(now, then)| now.bits() == then.bits())
+        );
     }
 }
 

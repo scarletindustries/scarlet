@@ -232,6 +232,9 @@ fn a_call_holds_where_its_callee_starts() {
         \tmany(b, a, c, d, e, f, g) + two(c + 1, d + 2)\n}\n\
         fn round(n Int) Int { if n == 0 { 0 } else { round(n - 1) } }\n\
         fn value(f fn(Int) Int, n Int) Int { if n == 0 { f(n) } else { f(n) + 1 } }\n\
+        fn value3(f fn(Int, Int, Int) Int, n Int) Int {\n\
+        \tif n == 0 { f(n, 1, 2) } else { f(n, 2, 1) + 1 }\n}\n\
+        fn taken(a Int, b Int, c Int, d Int) Int { taken(d, c, b, a) + 1 }\n\
         fn wide(f fn(Int, Int, Int, Int, Int, Int, Int) Int, n Int) Int {\n\
         \tif n == 0 { f(n, 1, 2, 3, 4, 5, 6) } else { f(1, 2, 3, 4, 5, 6, n) + 1 }\n}\n\
         fn pair(n Int) (Int, Int) { if n == 0 { (n, 1) } else { pair(n - 1) } }\n\
@@ -241,12 +244,13 @@ fn a_call_holds_where_its_callee_starts() {
          pub fn main() {\n\
         \t(p, q) = pair(2)\n\
         \t(r, s, t, u, v) = five(2)\n\
-        \tprintln(p + q + r + s + t + u + v + sum([p, q], 0))\n\
+        \tprintln(p + q + r + s + t + u + v + sum([p, q], 0) + taken(p, q, r, s))\n\
         \tk = none()\n\
         \tsmall = fn(n) { if n == 0 { k } else { small(n - 1) + 1 } }\n\
         \tlong = fn(a, b, c, d, e, f, g) {\n\
         \t\tif a == 0 { k + b + c + d + e + f + g } else { long(a - 1, b, c, d, e, f, g) + 1 }\n\t}\n\
-        \tprintln(early(3) + round(2) + value(small, 1) + wide(long, 2))\n\
+        \tthree = fn(a, b, c) { if a == 0 { k + b + c } else { three(a - 1, c, b) + 1 } }\n\
+        \tprintln(early(3) + round(2) + value(small, 1) + wide(long, 2) + value3(three, 1))\n\
         }\n";
     let code = load(&program(src), Audit::Never).expect("the program loads");
     let mut seen = std::collections::BTreeSet::new();
@@ -260,6 +264,7 @@ fn a_call_holds_where_its_callee_starts() {
                 | Ins::Call1 { to, back, .. }
                 | Ins::Call2 { to, back, .. }
                 | Ins::Call3 { to, back, .. }
+                | Ins::Call4 { to, back, .. }
                 | Ins::Call1Share { to, back, .. }
                 | Ins::Call2Share { to, back, .. }
                 | Ins::Call3Share { to, back, .. } => Some((back.own(), Some((to, true)))),
@@ -271,8 +276,11 @@ fn a_call_holds_where_its_callee_starts() {
                     Some((own, Some((to, false))))
                 }
                 Ins::Enter { to } => Some((entry.own, Some((to, true)))),
+                Ins::CallValueFew { back, .. } => Some((back.own(), None)),
                 Ins::CallValue { own, .. } | Ins::CallValueWide { own, .. } => Some((own, None)),
-                Ins::TailCallValue { .. } | Ins::TailCallValueWide { .. } => {
+                Ins::TailCallValueFew { .. }
+                | Ins::TailCallValue { .. }
+                | Ins::TailCallValueWide { .. } => {
                     kinds.insert(ins.op().name());
                     None
                 }

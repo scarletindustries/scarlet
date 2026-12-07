@@ -52,6 +52,7 @@ use crate::heap::Ctors;
 use crate::show::Types;
 use crate::stop::{Broken, Limit, Missing, Stop};
 use crate::value::Value;
+use crate::word::{high_u32, low_u32};
 
 mod alloc;
 mod emit;
@@ -76,7 +77,7 @@ pub(crate) use ins::{
     Hands, Hit, HitList, Hits, How, Ins, IntSrc, IntTable, Joins, Leaves, Length, Lists, LookList,
     Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, Op, Over, Parts, Pc,
     PlaceList, Reg, Room, Sets, Shared, Slot, Split, SplitWide, Src, Table, Taken, TakenList,
-    Takens, Uncounted, WhyId,
+    Takens, Uncounted, Uncounted4, WhyId,
 };
 pub(crate) use regset::RegSet;
 pub(crate) use verify::{Checked, Unchecked};
@@ -107,6 +108,8 @@ pub(crate) struct Code {
     pub(crate) frozen: Frozen,
     pub(crate) whys: Vec<Why>,
     pub(crate) funcs: TiVec<FuncIdx, Entry>,
+    /// What a call of a value has to know of each of them.
+    pub(crate) starts: Vec<Start>,
     /// Each module's toplevel in the order they run, with the entry file's
     /// last.
     pub(crate) toplevels: Vec<Entry>,
@@ -248,6 +251,34 @@ pub(crate) struct Entry {
     pub(crate) closure: ReadsClosure,
 }
 
+/// Where a function starts, how many arguments it takes, and whether it keeps the closure that it
+/// runs as, in one word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Start(u64);
+
+impl Start {
+    const KEEPS: u32 = 1 << 31;
+
+    pub(crate) fn of(entry: &Entry) -> Start {
+        // It takes no more than `MAX_PARAMS`, and no call passes as many as this.
+        let params = u32::try_from(entry.params).unwrap_or(!Start::KEEPS);
+        let takes = params
+            | if entry.closure.keeps() {
+                Start::KEEPS
+            } else {
+                0
+            };
+        Start(u64::from(takes) << 32 | u64::from(entry.pc.0))
+    }
+
+    /// Where the function starts, when it takes so many arguments and `keeps` its closure.
+    #[inline(always)]
+    pub(crate) fn pc(self, params: u32, keeps: bool) -> Option<usize> {
+        let takes = params | if keeps { Start::KEEPS } else { 0 };
+        (high_u32(self.0) == takes).then_some(low_u32(self.0) as usize)
+    }
+}
+
 /// A program loaded so that a run of it can say how often each instruction
 /// ran ([`load_counted`]).
 pub(crate) struct CountedCode {
@@ -349,12 +380,14 @@ fn make(program: &Program, recheck: Recheck<'_>, extra: emit::Extra<'_>) -> Resu
         }
     }
     let empty = Empty::new(&mut tables.frozen).map_err(|_| Stop::ProgramTooLong)?;
+    let starts = (&placed.funcs).into_iter().map(Start::of).collect();
     let code = Code {
         ins: placed.ins,
         lists: placed.lists,
         frozen: tables.frozen.finish(),
         whys: tables.whys,
         funcs: placed.funcs,
+        starts,
         toplevels: placed.toplevels,
         main: program.main,
         globals: program.globals,

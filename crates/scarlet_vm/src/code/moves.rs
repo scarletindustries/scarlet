@@ -934,7 +934,10 @@ impl Out {
             *of = RetGives(Gone::of(&mut gone));
             return self.give_up_all(gone);
         }
-        if let Ins::TailCallValue { gone: of, .. } | Ins::TailCallValueWide { gone: of, .. } = ins {
+        if let Ins::TailCallValueFew { gone: of, .. }
+        | Ins::TailCallValue { gone: of, .. }
+        | Ins::TailCallValueWide { gone: of, .. } = ins
+        {
             if closure.keeps() {
                 gone.add(CLOSURE);
             }

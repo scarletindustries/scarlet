@@ -536,13 +536,21 @@ impl Window<'_> {
         self.set(LINK, Value::from_bits(link.0));
     }
 
-    /// Put `args` in the parameters of a frame that is starting.
+    /// Put `args` in the parameters of a frame that is starting. There may be more of them than it
+    /// has parameters, because nothing reads the registers behind those.
     #[inline(always)]
-    pub(crate) fn receive(&mut self, args: &[Value]) {
-        if let Some(params) = self.0.get_mut(usize::from(FIRST.0)..) {
-            for (slot, arg) in params.iter_mut().zip(args) {
-                *slot = *arg;
-            }
+    pub(crate) fn receive<const N: usize>(&mut self, args: &[Value; N]) {
+        let params = self.0.get_mut(usize::from(FIRST.0)..);
+        if let Some(params) = params.and_then(|params| params.first_chunk_mut()) {
+            *params = *args;
+        }
+    }
+
+    /// [`Self::receive`] of any number of them.
+    pub(crate) fn receive_all(&mut self, args: &[Value]) {
+        let params = self.0.get_mut(usize::from(FIRST.0)..);
+        for (slot, arg) in params.unwrap_or_default().iter_mut().zip(args) {
+            *slot = *arg;
         }
     }
 
@@ -570,11 +578,11 @@ impl Window<'_> {
     /// Give up what each of `gone` holds, in order, and leave `values` in the parameters and
     /// `closure` as what the frame runs as.
     #[inline(always)]
-    pub(crate) fn rewrite(
+    pub(crate) fn rewrite<const N: usize>(
         &mut self,
         heap: &mut Heap,
         gone: &[Reg],
-        values: &[Value],
+        values: &[Value; N],
         closure: Value,
     ) -> Result<(), DeadCell> {
         self.drop_each(heap, gone)?;

@@ -786,6 +786,7 @@ impl Function<'_> {
             Ins::Ret { .. }
                 | Ins::RetDrop { .. }
                 | Ins::RetClosure { .. }
+                | Ins::TailCallValueFew { .. }
                 | Ins::TailCallValue { .. }
                 | Ins::TailCallValueWide { .. }
         );

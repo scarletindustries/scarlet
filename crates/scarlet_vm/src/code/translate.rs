@@ -12,7 +12,8 @@
 //!
 //! A call names its callee in one of three ways. A function known when the
 //! program loads is called by name, and that has an instruction for each number
-//! of arguments up to three (`Call0` to `Call3`) and `Call` for more.
+//! of arguments up to three (`Call0` to `Call3`) and `Call` for more (`Call4` for four that it has
+//! nothing to share of).
 //! `CallSelf` is for a function that keeps the closure it runs as, and passes
 //! it on, so a lambda calling itself still sees its captures. Any other
 //! function calls itself by name. `CallValue` is for a function value in a
@@ -38,7 +39,7 @@ use super::ins::{
     DstList, Fields, Hit, HitList, Hits, Ins, IntSrc, IntTable, Joins, Label, Length, Lists,
     LookList, Looks, Makes, MaybeAnyHit, MaybeDst, MaybeHit, Near, Newline, On, OwnBack, OwnEntry,
     OwnRoom, Parts, PlaceList, RetGives, Role, Sets, Shared, Split, SplitWide, Src, Table,
-    TailGives, Taken, TakenList, Takens, VReg,
+    TailGives, Taken, TakenList, Takens, Uncounted4, VReg,
 };
 use super::{
     Arms, Atom, Callee, Cases, CoreExpr, CoreFn, ReadsClosure, Source, Tables, Unfit, Why, add,
@@ -442,6 +443,12 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
+    /// The same, when there are so few that there is an instruction for that.
+    fn few_args<const N: usize>(&mut self, uses: &[Use]) -> Option<Args<VReg, N>> {
+        let args: Vec<Arg<VReg>> = uses.iter().map(|x| self.arg(*x)).collect();
+        Args::new(&args)
+    }
+
     fn arg_list(&mut self, args: Vec<Arg<VReg>>) -> Result<ArgList, Unfit> {
         add(&mut self.lists.args, args.into()).map(ArgList)
     }
@@ -541,21 +548,36 @@ impl<'c, 'p> Translator<'c, 'p> {
                     Fit::Listed(args) => Ins::CallSelfWide { dst, own, to, args },
                 }
             }
-            Calls::Value(callee) => match self.args(args)? {
-                Fit::Inline(args) => Ins::CallValue {
-                    dst,
-                    callee,
-                    args,
-                    own,
-                },
-                Fit::Listed(args) => Ins::CallValueWide {
-                    dst,
-                    callee,
-                    args,
-                    own,
-                },
-            },
+            Calls::Value(callee) => self.call_value(dst, callee, args)?,
             Calls::Bad(bad) => bad,
+        })
+    }
+
+    /// The call of the value in `callee` that puts its result in `dst`.
+    fn call_value(
+        &mut self,
+        dst: Dst<VReg>,
+        callee: Arg<VReg>,
+        args: &[Use],
+    ) -> Result<Ins<VReg>, Unfit> {
+        let own = OwnRoom::ALL;
+        if let Some(args) = self.few_args(args) {
+            let back = OwnBack(dst.0, own);
+            return Ok(Ins::CallValueFew { back, callee, args });
+        }
+        Ok(match self.args(args)? {
+            Fit::Inline(args) => Ins::CallValue {
+                dst,
+                callee,
+                args,
+                own,
+            },
+            Fit::Listed(args) => Ins::CallValueWide {
+                dst,
+                callee,
+                args,
+                own,
+            },
         })
     }
 
@@ -566,6 +588,9 @@ impl<'c, 'p> Translator<'c, 'p> {
             Calls::Own(_) => TailTo::Own,
             Calls::Value(callee) => {
                 let gone = TailGives::default();
+                if let Some(args) = self.few_args(args) {
+                    return Ok(Step::Ins(Ins::TailCallValueFew { callee, args, gone }));
+                }
                 return Ok(Step::Ins(match self.args(args)? {
                     Fit::Inline(args) => Ins::TailCallValue { callee, args, gone },
                     Fit::Listed(args) => Ins::TailCallValueWide { callee, args, gone },
@@ -633,6 +658,10 @@ impl<'c, 'p> Translator<'c, 'p> {
             },
             _ => {
                 let all: Vec<CallArg<VReg>> = args.iter().map(|x| self.call_arg(*x)).collect();
+                let uncounted: Option<Vec<_>> = all.iter().map(|a| a.uncounted()).collect();
+                if let Some(args) = uncounted.and_then(|all| Uncounted4::new(&all)) {
+                    return Ok(Ins::Call4 { back, to, args });
+                }
                 match CallArgs::new(&all) {
                     Some(args) => Ins::Call { dst, own, to, args },
                     None => {

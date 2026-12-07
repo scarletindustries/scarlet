@@ -1850,6 +1850,15 @@ impl Heap {
         Value::from_bits(*func?).as_func()
     }
 
+    /// [`Self::closure_func`] of a cell in the arena. It is `None` for a long cell.
+    #[inline(always)]
+    pub(crate) fn near_closure(&self, cell: Cell) -> Option<FuncIdx> {
+        let words = self.arena.get(cell.index().at()..)?;
+        let [h, func] = words.first_chunk()?;
+        let near = class(*h).is(Kind::Closure) && scan(*h) > 0;
+        Value::from_bits(*func).as_func().filter(|_| near)
+    }
+
     /// Capture `i` of a closure cell, or `None` past its last. Reading it adds
     /// no reference.
     pub(crate) fn capture(&self, cell: Cell, i: u32) -> Option<Value> {

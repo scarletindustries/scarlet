@@ -308,7 +308,9 @@ fn what_ends_is_given_up_where_its_register_goes_to_something_else() {
     let mut gone = Vec::new();
     for ins in &body.ins {
         match ins {
-            Ins::TailCallValue { gone: of, .. } => gone.push(of.0.highest_first().collect()),
+            Ins::TailCallValueFew { gone: of, .. } | Ins::TailCallValue { gone: of, .. } => {
+                gone.push(of.0.highest_first().collect())
+            }
             ins => gone.extend(of::gone_at(ins)),
         }
     }
