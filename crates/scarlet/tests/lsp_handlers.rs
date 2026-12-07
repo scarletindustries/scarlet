@@ -368,9 +368,9 @@ fn bug2_shadowed_binding_resolves_inner_then_outer() {
 }
 
 // In `import a/b` only the final segment is a goto-def target, and it opens the
-// imported module. That's the sibling file for `import ./x`, and nothing for an
-// embedded `scarlet/*`, which has no file on disk. Every other token resolves
-// to nothing.
+// imported module. That's the sibling file for `import ./x`, and the copy of
+// the embedded stdlib written out under the cache for `scarlet/*`. Every other
+// token resolves to nothing.
 
 const BUG3_HELPER: &str = "pub fn greet() String {\n\x20 \"hi\"\n}\n";
 const BUG3_MAIN: &str = "import ./helper\n\
@@ -403,13 +403,85 @@ fn bug3_goto_def_on_import_segment_opens_the_module() {
         "`import ./helper` must jump to helper.sca, got {target}"
     );
 
-    // The embedded stdlib has no file to edit, so we must never make up a
-    // location.
+    // The `string` segment opens the stdlib's string module, written out of
+    // the compiler into the cache.
+    let cache = Project::new("b3_cache");
+    s.set_stdlib_cache(cache.dir.clone());
     let (l, c) = cursor(BUG3_MAIN, "string", 1, 1); // 1st `string` = the path
     let def = s.definition_response(&pos(&uri, l, c));
+    let target = def["uri"]
+        .as_str()
+        .unwrap_or_else(|| panic!("goto-def on `scarlet/string` must open a file, got {def}"));
     assert!(
-        def.is_null(),
-        "goto-def on an embedded `scarlet/*` import segment must be null, got {def}"
+        target.starts_with(&format!(
+            "file://{}",
+            cache.dir.canonicalize().unwrap().display()
+        )) && target.ends_with("src/std/scarlet/string.sca"),
+        "`import scarlet/string` must jump to the cached string.sca, got {target}"
+    );
+    assert_eq!(def["range"]["start"]["line"].as_i64(), Some(0));
+}
+
+/// With no cache to write it to, the embedded stdlib has no file, so a jump
+/// into it goes nowhere rather than to a made-up location.
+#[test]
+fn goto_def_into_the_stdlib_with_no_cache_is_null() {
+    let (_p, mut s, uri) = bug3_project();
+    let (l, c) = cursor(BUG3_MAIN, "string", 1, 1);
+    let def = s.definition_response(&pos(&uri, l, c));
+    assert!(def.is_null(), "no cache must mean no location, got {def}");
+}
+
+/// Outside the compiler repo, a stdlib function opens at its definition in
+/// the cached copy, and that copy is checked as the stdlib itself, so its
+/// `@vm` externals and prelude names raise nothing.
+#[test]
+fn goto_def_on_a_stdlib_function_opens_the_cached_copy() {
+    let (_p, mut s, uri) = bug3_project();
+    let cache = Project::new("fn_cache");
+    s.set_stdlib_cache(cache.dir.clone());
+
+    let (l, c) = cursor(BUG3_MAIN, "length", 1, 0);
+    let def = s.definition_response(&pos(&uri, l, c));
+    let target = def["uri"]
+        .as_str()
+        .unwrap_or_else(|| panic!("goto-def on `string::length` must open a file, got {def}"));
+    assert!(
+        target.ends_with("src/std/scarlet/string.sca"),
+        "`string::length` must jump to the cached string.sca, got {target}"
+    );
+    let path = std::path::PathBuf::from(target.strip_prefix("file://").unwrap());
+    let text = std::fs::read_to_string(&path).expect("the cached file is on disk");
+    let line = def["range"]["start"]["line"].as_u64().unwrap() as usize;
+    assert!(
+        text.lines()
+            .nth(line)
+            .is_some_and(|l| l.contains("fn length")),
+        "the range must land on `fn length`, got line {line}: {:?}",
+        text.lines().nth(line)
+    );
+
+    let published = s.open_document(target, &text);
+    let errors: Vec<&Json> = published
+        .iter()
+        .filter(|(u, _)| u == target)
+        .flat_map(|(_, d)| d)
+        .filter(|d| d["severity"] == json!(1))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "the cached stdlib must check clean: {errors:?}"
+    );
+
+    // From inside the copy, a jump to another stdlib module stays in it.
+    let (l, c) = cursor(&text, "import scarlet/", 1, 15);
+    let def = s.definition_response(&pos(target, l, c));
+    let next = def["uri"]
+        .as_str()
+        .unwrap_or_else(|| panic!("an import in the cached copy must open a file, got {def}"));
+    assert!(
+        next.starts_with(target.trim_end_matches("scarlet/string.sca")),
+        "{next} must be in the same cached tree as {target}"
     );
 }
 

@@ -3,6 +3,7 @@
 //! never touch stdin or stdout.
 
 use std::io::{self, BufRead, BufReader, Read as _, Write};
+use std::path::PathBuf;
 
 use serde_json::{Value as Json, json};
 
@@ -28,10 +29,30 @@ pub struct LspServer {
 }
 
 pub fn new_server() -> LspServer {
+    let mut ws = Workspace::new();
+    if let Some(dir) = stdlib_cache_dir() {
+        ws.set_stdlib_cache(dir);
+    }
     LspServer {
-        ws: Workspace::new(),
+        ws,
         reader: BufReader::new(io::stdin()),
     }
+}
+
+/// Where goto-def writes the embedded stdlib out: `$XDG_CACHE_HOME/scarlet/stdlib`, or else
+/// `~/.cache/scarlet/stdlib`. It's `None` when there's no home directory to put it in, and then a
+/// jump into the stdlib goes nowhere.
+fn stdlib_cache_dir() -> Option<PathBuf> {
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(cache).join("scarlet").join("stdlib"));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("scarlet")
+            .join("stdlib"),
+    )
 }
 
 impl LspServer {

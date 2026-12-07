@@ -13,7 +13,7 @@ use crate::types::ty::Type;
 
 use super::wire::{
     DocPosition, clean_doc_comment, completion_item, doc_uri, qualifier_before, range_json,
-    symbol_kind, uri_to_path, workspace_edit_json,
+    symbol_kind, workspace_edit_json,
 };
 use super::workspace::Workspace;
 
@@ -164,13 +164,12 @@ impl Workspace {
         let Some(q) = self.query(&uri) else {
             return Json::Null;
         };
-        let near = uri_to_path(&uri);
-        // A position naming a module jumps to that module's file at 0:0. A `scarlet/*` module
-        // opens its source when the stdlib tree is on disk next to the open file, and gives null
-        // when it's only embedded. Without this, the cursor would resolve to the alias binding,
-        // which spans the whole `import` declaration, so the jump would go nowhere.
+        let std_src = self.stdlib_source(&uri);
+        // A position naming a module jumps to that module's file at 0:0. Without this, the
+        // cursor would resolve to the alias binding, which spans the whole `import` declaration,
+        // so the jump would go nowhere.
         if let Some(import_mod) = q.graph.module_named_at(q.module, line, col) {
-            return match q.root.uri_for(import_mod, near.as_deref()) {
+            return match q.root.uri_for(import_mod, std_src.as_deref()) {
                 Some(u) => json!({
                     "uri": u,
                     "range": {
@@ -187,7 +186,7 @@ impl Workspace {
             if !def.entity().is_navigable() {
                 return Json::Null;
             }
-            if let Some(u) = q.root.uri_for(def.defid.module, near.as_deref()) {
+            if let Some(u) = q.root.uri_for(def.defid.module, std_src.as_deref()) {
                 return json!({ "uri": u, "range": range_json(&def.span()) });
             }
         }
@@ -221,7 +220,7 @@ impl Workspace {
         let Some(def) = q.graph.definition_at(q.module, line, col) else {
             return Json::Null;
         };
-        let near = uri_to_path(&uri);
+        let std_src = self.stdlib_source(&uri);
         let mut seen: std::collections::BTreeSet<(String, i32, i32, i32, i32)> =
             std::collections::BTreeSet::new();
         let mut out: Vec<Json> = Vec::new();
@@ -242,11 +241,11 @@ impl Workspace {
             if !rr.kind.is_reference_site() {
                 continue;
             }
-            if let Some(u) = q.root.uri_for(rr.module, near.as_deref()) {
+            if let Some(u) = q.root.uri_for(rr.module, std_src.as_deref()) {
                 push(u, &rr.span, &mut out);
             }
         }
-        if include_decl && let Some(u) = q.root.uri_for(def.defid.module, near.as_deref()) {
+        if include_decl && let Some(u) = q.root.uri_for(def.defid.module, std_src.as_deref()) {
             push(u, &def.span(), &mut out);
         }
         Json::Array(out)

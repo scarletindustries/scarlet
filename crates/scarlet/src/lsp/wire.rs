@@ -192,10 +192,10 @@ pub(super) fn workspace_edit_json(we: &reference::rename::WorkspaceEdit) -> Json
     json!({ "changes": Json::Object(changes) })
 }
 
-/// The on-disk path of stdlib module `m`, found by walking up from `near` to the stdlib-root
-/// marker (the inverse of `module::detect_stdlib_module`).
-pub(super) fn stdlib_file(m: &ModulePath, near: &Path) -> Option<PathBuf> {
-    let mut p = module::find_stdlib_root(near)?;
+/// The file of stdlib module `m` in the stdlib source tree `std_src` (the inverse of
+/// `module::detect_stdlib_module`).
+pub(super) fn stdlib_file(m: &ModulePath, std_src: &Path) -> Option<PathBuf> {
+    let mut p = std_src.to_path_buf();
     for seg in m {
         p.push(seg);
     }
