@@ -25,8 +25,8 @@ use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
     Abi, AddressTypes, Borrows, CaptureIdx, CloneName, CloneOf, Const, ConstId, CoreFn, FuncIdx,
     GlobalSlot, HttpTypes, IoErrors, JoinId, JsonTypes, Level, LocalId, LoweredFn, NetTypes,
-    Origin, ParseReasons, ProbeOp, Program, Radix, Simplified, TlsTypes, TypeNames, VariantNames,
-    VariantRef, Within,
+    Origin, ParseReasons, ProbeOp, Program, Radix, Rule, Simplified, TlsTypes, TypeNames,
+    VariantNames, VariantRef, Within,
 };
 use scarlet_ir::rty::{ForeignRTy, PrimIds, RTy, Repr, ResolvedPool};
 use scarlet_ir::tivec::{Idx, TiVec};
@@ -46,7 +46,7 @@ use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::{Key, Shape};
 use crate::split::{self, Split};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, inline, lower, rc, simplify, tail_args, unbox};
+use crate::{immediates, inline, lower, rc, simplify, tail_args, told, unbox};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -979,6 +979,31 @@ impl<'t> Middle<'t, '_> {
         })
     }
 
+    /// `simple` with each question asked once ([`told`]), when that is for the better.
+    fn told(&mut self, simple: Lowered, mut done: Done) -> Result<(Lowered, Done), LinkError> {
+        if !told::asks_again(&simple.core.body) {
+            return Ok((simple, done));
+        }
+        let mut copied = simple.clone();
+        if !told::copy(&mut copied, &mut |ty| self.ends_quietly(ty))? {
+            return Ok((simple, done));
+        }
+        let again = self.typed.frozen.simplify(self.shapes, |around, consts| {
+            simplify::simplify(around, consts, &mut copied, Body::Settled, None)
+        });
+        Ok(match again? {
+            Outcome::Done(again)
+                if again.rules.times(Rule::KnownVariant) > 0
+                    || again.rules.times(Rule::KnownBool) > 0 =>
+            {
+                done.rules.add(&again.rules);
+                done.rules.count(Rule::Told);
+                (copied, done)
+            }
+            Outcome::Done(_) | Outcome::Full { .. } => (simple, done),
+        })
+    }
+
     /// The rest of the passes over what was simplified.
     fn finished(
         &self,
@@ -1066,6 +1091,7 @@ impl Passes for Middle<'_, '_> {
         match code {
             Code::Function(f) => {
                 let Named { name, module, .. } = self.named(f)?;
+                let (simple, done) = self.told(simple, done)?;
                 let body = self.finished(name.clone(), module, simple, done)?;
                 self.finished.insert(f, body);
             }
@@ -1089,6 +1115,7 @@ impl Passes for Middle<'_, '_> {
     ) -> Result<(), LinkError> {
         let Cloned { key, .. } = of;
         let name = self.clone_name(key)?;
+        let (simple, done) = self.told(simple, done)?;
         let body = self.finished(name, &key.module, simple, done)?;
         let with = key.with.iter().flat_map(|(_, shape)| shape.funcs());
         let origin = Origin::Clone(CloneOf {
@@ -1128,6 +1155,7 @@ impl Passes for Middle<'_, '_> {
         done: Done,
     ) -> Result<(), LinkError> {
         let Named { name, module, .. } = self.named(of)?;
+        let (simple, done) = self.told(simple, done)?;
         let body = self.finished(name.clone(), module, simple, done)?;
         let origin = Origin::Rest(of);
         self.finished.insert(f, Finished { origin, ..body });

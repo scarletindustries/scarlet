@@ -68,10 +68,14 @@ pub(crate) struct Around<'a> {
     pub quiet: &'a dyn Fn(RTy) -> Result<bool, InternalLinkError>,
 }
 
-/// Whether a function may set globals.
+/// What is simplified.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Body {
     Function,
+    /// A function that is put nowhere and that nothing more is put in. What a case says of an Int
+    /// counts only there, so what is put where does not depend on it.
+    Settled,
+    /// It may set globals.
     Toplevel,
 }
 
@@ -272,7 +276,8 @@ impl Cx<'_> {
             | Rule::OneCall
             | Rule::Handed
             | Rule::Lambda
-            | Rule::OnceLambda => (self.fired, self.more) = (true, true),
+            | Rule::OnceLambda
+            | Rule::Told => (self.fired, self.more) = (true, true),
             Rule::Dead => (self.fired, self.more, self.left) = (true, true, true),
         }
     }

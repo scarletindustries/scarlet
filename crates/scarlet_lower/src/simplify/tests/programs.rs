@@ -61,7 +61,7 @@ impl Checked<'_, '_> {
             let counted = count_alone(pool, shapes, locals, &reached, core.clone());
             let counted = counted.unwrap_or_else(|why| panic!("{what}: {why}\n{core}"));
             let body = match body {
-                Body::Function => ownership::Body::Function,
+                Body::Function | Body::Settled => ownership::Body::Function,
                 Body::Toplevel => ownership::Body::Toplevel,
             };
             ownership::check(pool, &fields, &counted, body)

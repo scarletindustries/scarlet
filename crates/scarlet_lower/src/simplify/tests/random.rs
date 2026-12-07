@@ -963,3 +963,49 @@ fn a_function_does_the_same_after_each_walk() {
         assert!(n > 50, "{rule} {n}: {done}");
     }
 }
+
+/// Where each way to a join gets what is behind it for itself, a function does the same, with that
+/// as it is and once it has been walked over.
+#[test]
+fn a_function_does_the_same_with_what_is_behind_a_join_on_each_way() {
+    let (pool, shapes) = (pool(), shapes());
+    let (mut copied, mut told) = (0, 0);
+    for seed in 0..12_000 {
+        let core = function(seed);
+        let mut f = lowered(core.clone());
+        let asks = crate::told::asks_again(&core.body);
+        if !crate::told::copy(&mut f, &mut |_| Ok(true)).expect("it is well made") {
+            continue;
+        }
+        assert!(asks, "{core}");
+        copied += 1;
+        let mut dice = Dice(seed << 8 | 1);
+        let args = || PARAMS.iter().map(|(_, ty)| value(&mut dice, *ty)).collect();
+        let given: Vec<Vec<Val>> = std::iter::repeat_with(args).take(6).collect();
+        let mut consts = consts();
+        let want: Vec<_> = given
+            .iter()
+            .map(|args| run(std::slice::from_ref(&core), &consts, args).0)
+            .collect();
+        let around = Around {
+            pool: &pool,
+            shapes: &shapes,
+            quiet: QUIET,
+        };
+        let mut after = vec![f.core.clone()];
+        // A copy may have a case in it that cannot be, until it has been walked over.
+        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
+            counted(&pool, locals, core, Body::Function);
+            after.push(core.clone());
+        };
+        let done = walks(around, &mut consts, &mut f, Body::Settled, None, &mut each);
+        told += usize::from(done.rules.times(Rule::KnownVariant) > 0);
+        for now in &after {
+            for (args, want) in given.iter().zip(&want) {
+                let got = run(std::slice::from_ref(now), &consts, args).0;
+                assert_eq!(got, *want, "{seed}: {args:?}\n{core}{now}");
+            }
+        }
+    }
+    assert!(copied > 100 && told > 50, "{copied} {told}");
+}

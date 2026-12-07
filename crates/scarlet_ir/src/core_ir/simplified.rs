@@ -25,6 +25,8 @@ pub enum Rule {
     Flipped,
     /// A jump passes the parts of a value and not the value.
     Flattened,
+    /// What is behind a join was put on each way to it, which knows what that asks.
+    Told,
     /// A jump goes past the `Switch`, the `If` or the `Jump` that it went to.
     Threaded,
     /// A join went into the body of the one behind it, which branches on what it gives.
@@ -80,6 +82,7 @@ impl Rule {
             Rule::KnownBool => "known bool",
             Rule::Flipped => "flipped",
             Rule::Flattened => "flattened",
+            Rule::Told => "told",
             Rule::Threaded => "threaded",
             Rule::Moved => "moved",
             Rule::Rebuilt => "rebuilt",

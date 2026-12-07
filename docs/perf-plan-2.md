@@ -503,6 +503,24 @@ It is in the loader (`code/lend.rs`) and not in `rc.rs` and `borrow.rs`. There i
 
 **It did not pay if** towers gains less than 4%.
 
+**What happened.** It is built, and the geomean is 0.996 of what it was after step 20, as expected. Towers gains 8.8%. Rbtree gains nothing: its second question is in another call by now, where no join leads to it.
+
+It is a pass of its own (`told.rs`), behind all inlining. What is copied is at most 48 nodes, and a function gets at most 128 more. A file of nothing but functions that it applies to takes 1.15 to 1.32 times the machine instructions to compile, and a chain of 80 such questions 1.03 times.
+
+Three things that it must not do were found by running random programs:
+
+- **It must not change what is inlined.** A case on an Int used to say nothing to the simplifier. When it did so everywhere, a function got shorter and was inlined, and a handle that it was given closed sooner. Now it does so only in this pass.
+- **It must not get in the way of a read that `rc` moves.** `rc` moves no read out of a branch, and none in a function of more than 200 locals. So nothing is copied that reads a part of what is also read outside, and no function of more than 160 locals is touched.
+- **It must not end a handle sooner**, so every value that the copy names is one whose end nobody can see.
+
+**Steps 17 to 21 together.** `benches/run.py` puts the score at 0.564, where the same run has 0.593 for the binary before step 17. The geomean is 0.951: towers runs 14.2% fewer machine instructions, cfold 12.4%, rbtree and queens 11.6%, binary_trees 11.0%, nbody 9.8%, richards 7.3%, permute and bounce 6.0% to 6.1%, deriv 4.9%, list 4.6%, storage 3.5%, json 2.8%, strings 1.6%, closures 1.5%, fannkuch 0.7%, map_churn 0.5% and string_keys 0.2%, and fib, tak and mandelbrot as many as before. Spectral_norm is 0.8% dearer, and no other row more than 0.3%. No row makes more cells or takes more of the heap. Nbody makes 800,000 where it made 1.8 million, and richards 2.7% fewer.
+
+Loading a program costs a little more, because the checker has more to keep in mind and fields that could be lent are looked for. The 74 programs of `tests/programs` and `examples`, most of which do little but load, run 0.3% more machine instructions, and the worst 1.1%. All print what they did.
+
+One random program (oracle102, 3110738) takes 134 words of the heap where it took 131, with as many cells made and as many live. Step 21 changed which of two dead values is given up first. That is accepted.
+
+**What the steps behind these should know.** The header of a cell is count, class, size and scan, from the bottom up. An instruction that makes a cell or takes one apart has no room left when it has six fields. And a function of 200 to 250 held values is a case of its own for every pass behind the simplifier, so fuzz it: `perf-scratch/r2step17/fz/oracle117.py --wide`.
+
 ### Step 22. Build short strings without calls
 
 **Build.** `Concat` has no fast path for a short literal put behind a short string that nothing else holds. Add a function that makes no calls for it, as step 10 does for arrays, with a path for the empty string and one for the byte that makes a new cell.

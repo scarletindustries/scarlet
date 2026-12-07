@@ -904,7 +904,7 @@ impl<'s> Forward<'_, 's> {
     fn load_key(&self, load: Load) -> Option<Key> {
         match (load, self.cx.body) {
             (Load::Capture(i), _) => Some(Key::Capture(i)),
-            (Load::Global(slot), Body::Function) => Some(Key::Global(slot)),
+            (Load::Global(slot), Body::Function | Body::Settled) => Some(Key::Global(slot)),
             (Load::Global(_), Body::Toplevel) | (Load::SelfClosure, _) => None,
         }
     }
@@ -1686,6 +1686,16 @@ impl<'s> Forward<'_, 's> {
             self.cx.count(Rule::KnownVariant);
             return Ok(Next::Walk(arm.take()));
         }
+        if let Some(i) = self.int_arm(scrut, &cases, default.is_some())
+            && self.parts_quietly(&cases, default.as_deref(), i)?
+        {
+            let mut arms = cases.arms_mut();
+            arms.extend(default.as_deref_mut());
+            if let Some(arm) = arms.get_mut(i) {
+                self.cx.count(Rule::KnownVariant);
+                return Ok(Next::Walk(arm.take()));
+            }
+        }
         let says = self.says(scrut, &cases, default.is_some());
         let mut arms = cases.arms_mut();
         arms.extend(default.as_deref_mut());
@@ -1713,12 +1723,72 @@ impl<'s> Forward<'_, 's> {
         }))
     }
 
+    /// Which arm of a switch on the Int `scrut` is taken, the default being the last, when that is
+    /// known.
+    fn int_arm(&self, scrut: LocalId, cases: &Cases<Block>, default: bool) -> Option<usize> {
+        let Cases::Int(arms) = cases else {
+            return None;
+        };
+        let last = default.then_some(arms.len());
+        if let Some(n) = self.known.int(scrut) {
+            return arms.iter().position(|(keys, _)| keys.contains(&n)).or(last);
+        }
+        let none_of = self.known.none_of(scrut);
+        let mut keys = arms.iter().flat_map(|(keys, _)| keys);
+        last.filter(|_| !none_of.is_empty() && keys.all(|key| none_of.contains(key)))
+    }
+
+    /// Whether nobody can tell when anything ends that the arms read but for the one at `taken`.
+    fn parts_quietly(
+        &mut self,
+        cases: &Cases<Block>,
+        default: Option<&Block>,
+        taken: usize,
+    ) -> R<bool> {
+        let arms = cases.arms().into_iter().chain(default).enumerate();
+        let mut read = BTreeSet::new();
+        for (_, arm) in arms.filter(|(i, _)| *i != taken) {
+            reads_of(arm, &mut read);
+        }
+        for l in read {
+            if !self.cx.ends_quietly(self.known.name(l))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Self::says`], of Ints.
+    fn says_int(&self, scrut: LocalId, arms: &[(Vec<i64>, Block)], default: bool) -> Vec<Case> {
+        let says = arms.iter().map(|(keys, _)| match keys.as_slice() {
+            [n] => Case::Int(*n),
+            _ => Case::Anything,
+        });
+        let mut says: Vec<Case> = says.collect();
+        if default {
+            let named = arms.iter().flat_map(|(keys, _)| keys);
+            let mut all = self.known.none_of(scrut).to_vec();
+            all.extend(named);
+            says.push(match all.len() > FEW {
+                true => Case::Anything,
+                false => Case::NoneOf(all),
+            });
+        }
+        says
+    }
+
     /// What each case says of its value, which is `scrut`, and last what there being no
     /// case for it says, when something is done then.
     fn says(&self, scrut: LocalId, cases: &Cases<Block>, default: bool) -> Vec<Case> {
-        let Cases::Variant { ty, arms } = cases else {
-            let all = cases.arms().len().saturating_add(usize::from(default));
-            return vec![Case::Anything; all];
+        let (ty, arms) = match cases {
+            Cases::Variant { ty, arms } => (ty, arms),
+            Cases::Int(arms) if self.cx.body == Body::Settled => {
+                return self.says_int(scrut, arms, default);
+            }
+            Cases::Int(_) | Cases::Float(_) | Cases::Text(_) => {
+                let all = cases.arms().len().saturating_add(usize::from(default));
+                return vec![Case::Anything; all];
+            }
         };
         let possible = self.known.among(scrut);
         let can = |v: &u16| possible.is_none_or(|all| all.contains(v));
@@ -1750,12 +1820,16 @@ enum Case {
     Anything,
     /// It is one of these constructors.
     Among(TypeId, Vec<u16>),
+    /// It is this Int.
+    Int(i64),
+    /// It is an Int, and none of these.
+    NoneOf(Vec<i64>),
 }
 
 impl Case {
     fn possible(&self) -> bool {
         match self {
-            Case::Anything => true,
+            Case::Anything | Case::Int(_) | Case::NoneOf(_) => true,
             Case::Among(_, all) => !all.is_empty(),
         }
     }
@@ -1763,6 +1837,8 @@ impl Case {
     fn said(&self) -> Option<Said> {
         match self {
             Case::Anything => None,
+            Case::Int(n) => Some(Said::Int(*n)),
+            Case::NoneOf(all) => Some(Said::NoneOf(all.clone())),
             Case::Among(ty, all) => Some(match all.as_slice() {
                 [only] => Said::Variant(VariantRef {
                     type_id: *ty,
@@ -1790,6 +1866,54 @@ impl Way {
             id: self.id,
             params: self.params(),
             body,
+        }
+    }
+}
+
+/// Put every local that `block` reads in `read`.
+fn reads_of(block: &Block, read: &mut BTreeSet<LocalId>) {
+    let mut work = vec![block];
+    while let Some(block) = work.pop() {
+        for line in &block.lines {
+            match line {
+                Line::Let { rhs, .. } => rhs.for_each_operand(|l| {
+                    read.insert(l);
+                }),
+                Line::SetGlobal { value, .. } => {
+                    read.insert(*value);
+                }
+                Line::Join { body, .. } => work.push(body),
+            }
+        }
+        match &block.end {
+            End::Ret(l) => {
+                read.insert(*l);
+            }
+            End::TailCall { callee, args } => {
+                read.extend(callee.local());
+                read.extend(args);
+            }
+            End::Jump { args, .. } => read.extend(args),
+            End::If { cond, then, els } => {
+                read.insert(*cond);
+                work.extend([&**then, &**els]);
+            }
+            End::Probe {
+                args, hit, miss, ..
+            } => {
+                read.extend(args);
+                work.extend([&**hit, &**miss]);
+            }
+            End::Switch {
+                scrut,
+                cases,
+                default,
+            } => {
+                read.insert(*scrut);
+                work.extend(cases.arms());
+                work.extend(default.as_deref());
+            }
+            End::NoArm => {}
         }
     }
 }

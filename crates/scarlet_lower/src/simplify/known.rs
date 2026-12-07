@@ -82,6 +82,10 @@ pub(super) enum Said {
     Variant(VariantRef),
     /// It is one of these constructors of its type.
     Among(Vec<u16>),
+    /// It is this Int.
+    Int(i64),
+    /// It is an Int, and none of these.
+    NoneOf(Vec<i64>),
     /// It is not there, and what is read of it is in these.
     Parts(Vec<(At, LocalId)>),
 }
@@ -315,7 +319,32 @@ impl<'a> Known<'a> {
     pub(super) fn among(&self, l: LocalId) -> Option<&[u16]> {
         match self.said(l)? {
             Said::Among(all) => Some(all),
-            Said::Bool(_) | Said::Variant(_) | Said::Parts(_) => None,
+            Said::Bool(_) | Said::Variant(_) | Said::Parts(_) | Said::Int(_) | Said::NoneOf(_) => {
+                None
+            }
+        }
+    }
+
+    /// The Int that a case says `l` is.
+    pub(super) fn int(&self, l: LocalId) -> Option<i64> {
+        match self.said(l)? {
+            Said::Int(n) => Some(*n),
+            Said::Bool(_)
+            | Said::Variant(_)
+            | Said::Among(_)
+            | Said::Parts(_)
+            | Said::NoneOf(_) => None,
+        }
+    }
+
+    /// The Ints that a case says `l` is none of.
+    pub(super) fn none_of(&self, l: LocalId) -> &[i64] {
+        match self.said(l) {
+            Some(Said::NoneOf(all)) => all,
+            Some(
+                Said::Bool(_) | Said::Variant(_) | Said::Among(_) | Said::Parts(_) | Said::Int(_),
+            )
+            | None => &[],
         }
     }
 

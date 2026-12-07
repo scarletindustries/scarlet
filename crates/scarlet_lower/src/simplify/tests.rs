@@ -317,7 +317,7 @@ fn counted(
     let core = count_alone(pool, &shapes(), locals, &reached, core);
     let core = core.expect("it is well made");
     let body = match body {
-        Body::Function => ownership::Body::Function,
+        Body::Function | Body::Settled => ownership::Body::Function,
         Body::Toplevel => ownership::Body::Toplevel,
     };
     let checked = ownership::check(pool, &fields, &core, body);
@@ -1672,6 +1672,113 @@ fn a_switch_on_a_constant_is_taken_out() {
     assert_eq!((line.as_str(), done.as_str()), ("let %1 = c1", "nothing"));
     let (line, done) = taken(1, STRING, texts, Some(arm(12)));
     assert_eq!((line.as_str(), done.as_str()), ("let %1 = c1", "nothing"));
+}
+
+/// What a case says of an Int is not asked again in it, and neither is what there being no case for
+/// it says. It is when something that only another answer reads may be seen to end.
+#[test]
+fn a_known_int_is_not_asked_for() {
+    let asks = |arms: &[(&[i64], u32)], other: u32| {
+        let arms = arms.iter().map(|(keys, l)| (keys.to_vec(), ret(*l)));
+        switch_on(0, Cases::Int(arms.collect()), Some(ret(other)))
+    };
+    let again = || asks(&[(&[0], 1), (&[7, 8], 2)], 3);
+    let more = || asks(&[(&[5], 1)], 3);
+    let cases = Cases::Int(vec![
+        (vec![0], again()),
+        (vec![7], again()),
+        (vec![8, 9], again()),
+        (vec![1], again()),
+    ]);
+    let body = |other| switch_on(0, cases.clone(), Some(other));
+    let params = [(0, INT), (1, ANY), (2, ANY), (3, ANY)];
+    let simple = |body| {
+        let params = params.iter().map(|(id, ty)| bind(*id, *ty)).collect();
+        simple_as(func(params, body, ANY), Body::Settled)
+    };
+    let got = simple(body(again()));
+    let asked = [
+        "    switch %0",
+        "      | 0 ->",
+        "        ret %1",
+        "      | 7, 8 ->",
+        "        ret %2",
+        "      | _ ->",
+        "        ret %3",
+    ];
+    let mut want = vec![
+        "switch %0",
+        "  | 0 ->",
+        "    ret %1",
+        "  | 7 ->",
+        "    ret %2",
+        "  | 8, 9 ->",
+    ];
+    want.extend(asked);
+    want.extend(["  | 1 ->", "    ret %3", "  | _ ->", "    ret %3"]);
+    assert_eq!(lines(&got), want);
+    assert_eq!(got.done.to_string(), "known variant 4");
+    // Not while there is something to put in it, or it may be put in something.
+    let got = simple_as(
+        func(
+            params.iter().map(|(id, ty)| bind(*id, *ty)).collect(),
+            body(again()),
+            ANY,
+        ),
+        Body::Function,
+    );
+    assert_eq!(got.done.to_string(), "nothing");
+    // It may be another that is asked for.
+    let got = simple(body(more()));
+    assert_eq!(
+        lines(&got).last().map(String::as_str),
+        Some("        ret %3")
+    );
+    assert_eq!(got.done.to_string(), "known variant 3");
+    // What is said of none is said of all that are asked for further on.
+    let both = switch_on(
+        0,
+        Cases::Int(vec![(vec![5], ret(1))]),
+        Some(asks(&[(&[0], 1), (&[5], 2)], 3)),
+    );
+    let got = simple(body(both));
+    let text = lines(&got).join("\n");
+    assert_eq!(text.matches("switch %0").count(), 3, "{text}");
+    assert_eq!(got.done.to_string(), "known variant 4");
+    // One that is known is no reason to leave out another.
+    let one = asks(&[(&[0], 1), (&[5], 2)], 3);
+    let got = simple(body(one));
+    assert_eq!(got.done.to_string(), "known variant 3");
+    // Nothing is gone past where that ends something that can be seen.
+    let (pool, shapes, mut consts) = (pool(), shapes(), consts());
+    let around = Around {
+        pool: &pool,
+        shapes: &shapes,
+        quiet: &|ty| Ok(ty != ANY),
+    };
+    let params = params.iter().map(|(id, ty)| bind(*id, *ty)).collect();
+    let mut f = lowered(func(params, body(again()), ANY));
+    let done = simplify(around, &mut consts, &mut f, Body::Settled, None);
+    let Ok(Outcome::Done(done)) = done else {
+        panic!("it is short");
+    };
+    assert_eq!(done.rules.to_string(), "nothing");
+    // What the answer itself reads does not end for it.
+    let (mut f, loud) = (lowered(func(Vec::new(), ret(0), ANY)), local(2));
+    f.locals = [INT, INT, ANY, INT].into_iter().collect();
+    for (n, goes) in [(0, false), (7, true), (1, false)] {
+        let outer = Cases::Int(vec![(vec![n], again())]);
+        f.core.params = [(0, INT), (1, INT), (2, ANY), (3, INT)]
+            .map(|(l, ty)| bind(l, ty))
+            .to_vec();
+        f.core.body = switch_on(0, outer, Some(ret(3)));
+        let done = simplify(around, &mut consts, &mut f, Body::Settled, None);
+        let Ok(Outcome::Done(done)) = done else {
+            panic!("it is short");
+        };
+        let gone = done.rules.times(Rule::KnownVariant) == 1;
+        assert_eq!(gone, goes, "{n} reads {loud}");
+    }
 }
 
 /// Where only constants are between a join and the branch on what it gives, they go in

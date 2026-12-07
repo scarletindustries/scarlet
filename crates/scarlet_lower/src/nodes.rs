@@ -138,6 +138,26 @@ pub(crate) fn binds(e: &CoreExpr, f: &mut impl FnMut(&CoreBind)) {
     }
 }
 
+/// [`binds`], to change.
+pub(crate) fn binds_mut(e: &mut CoreExpr, f: &mut impl FnMut(&mut CoreBind)) {
+    match e {
+        CoreExpr::Let { bind, .. } => f(bind),
+        CoreExpr::LetParts { binds: all, .. } | CoreExpr::Join { params: all, .. } => {
+            all.iter_mut().for_each(f);
+        }
+        CoreExpr::Probe { binds, .. } => binds.iter_mut().flatten().for_each(f),
+        CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
+        CoreExpr::SetGlobal { .. }
+        | CoreExpr::Switch { .. }
+        | CoreExpr::If { .. }
+        | CoreExpr::NoArm
+        | CoreExpr::Ret(_)
+        | CoreExpr::RetParts(_)
+        | CoreExpr::TailCall { .. }
+        | CoreExpr::Jump { .. } => {}
+    }
+}
+
 /// Whether a call of `callee` in the function `this` is one of itself.
 pub(crate) fn is_self(callee: Callee, this: FuncIdx) -> bool {
     match callee {
