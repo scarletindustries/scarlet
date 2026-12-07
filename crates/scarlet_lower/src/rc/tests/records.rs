@@ -255,6 +255,133 @@ fn a_read_behind_a_write_is_moved_to_the_one_in_front() {
     );
 }
 
+/// An update of %`base`, a record of type 50, that sets its first field to %`to`.
+fn update(base: u32, to: u32) -> Atom {
+    let of = TypeId(50);
+    Atom::Update {
+        base: local(base),
+        variant: VariantRef {
+            type_id: of,
+            variant_idx: 0,
+        },
+        sets: vec![(0, local(to))],
+    }
+}
+
+/// Up to three reads that are the last of a record are moved to in front of an update of it, which is
+/// then given it. They are moved over no call.
+#[test]
+fn a_read_behind_an_update_is_moved_in_front_of_it() {
+    let mut p = pool();
+    let (t, int) = (con(&mut p, 50), int_ty(&mut p));
+    // What is done to %0 in front of the reads of it that are the last, and what is behind.
+    let f = |between: Vec<(CoreBind, Atom)>, more: u32| {
+        let mut lines = between;
+        let last = 60..60 + more;
+        for (id, i) in last.clone().zip(0..) {
+            lines.push((bind(id, int), read(0, i % 3 + 1)));
+        }
+        let args = [3].into_iter().chain(last).map(LocalId).collect();
+        lines.push((bind(90, t), Atom::prim(PrimOp::MakeTuple, args)));
+        func(vec![bind(0, t), bind(1, t)], spine(lines, ret(90)), t)
+    };
+    let set = || (bind(3, t), update(0, 1));
+    assert_eq!(
+        moved(&p, &[], &f(vec![set()], 1)),
+        [
+            "let %60 = Field(1)(%0)",
+            "let %3 = update 50.0(..%0, 0: %1)",
+            "let %90 = MakeTuple(%3, %60)",
+            "ret %90",
+        ]
+    );
+    // Where its end may be seen it stays, and ends where it did.
+    assert_eq!(
+        moved(&p, &[t], &f(vec![set()], 1))[..2],
+        [
+            "let %3 = update 50.0(..copy %0, 0: %1)",
+            "let %60 = Field(1)(give %0)",
+        ]
+    );
+    let given = |got: &[String]| got.iter().any(|l| l.contains("update 50.0(..%0,"));
+    let called = || (bind(40, int), call(&[]));
+    for more in 1..=5 {
+        let got = moved(&p, &[], &f(vec![set()], more));
+        assert_eq!(given(&got), more <= 3, "{more}: {got:#?}");
+        // They are held over no call.
+        let got = moved(&p, &[], &f(vec![called(), set()], more));
+        assert_eq!(given(&got), more <= 3, "{more}: {got:#?}");
+        let got = moved(&p, &[], &f(vec![set(), called()], more));
+        assert!(!given(&got), "{more}: {got:#?}");
+    }
+    // Nothing is moved in a function of a great many locals.
+    for (id, goes) in [(199, true), (200, false)] {
+        let wide = vec![(bind(id, t), tuple(&[1])), set()];
+        assert_eq!(given(&moved(&p, &[], &f(wide, 1))), goes, "{id}");
+    }
+    // A read between counts, and they keep their order.
+    let between = vec![
+        set(),
+        (bind(50, int), read(0, 2)),
+        (bind(51, int), tuple(&[50])),
+    ];
+    let got = moved(&p, &[], &f(between.clone(), 1));
+    assert_eq!(
+        got[..3],
+        [
+            "let %50 = Field(2)(%0)",
+            "let %60 = Field(1)(%0)",
+            "let %3 = update 50.0(..%0, 0: %1)",
+        ]
+    );
+    assert!(given(&moved(&p, &[], &f(between.clone(), 2))));
+    assert!(!given(&moved(&p, &[], &f(between, 3))));
+    // Of two updates the last is given it.
+    let two = vec![(bind(4, t), update(0, 1)), set()];
+    let got = moved(&p, &[], &f(two, 1));
+    assert_eq!(
+        got[..4],
+        [
+            "let %4 = update 50.0(..copy %0, 0: copy %1)",
+            "drop %4",
+            "let %60 = Field(1)(%0)",
+            "let %3 = update 50.0(..%0, 0: %1)",
+        ]
+    );
+    // An update that stores it too, one of another record and a line that keeps it do not let them by.
+    let stored = vec![(bind(3, t), update(0, 0))];
+    let other = vec![(bind(3, t), update(1, 0))];
+    let kept = vec![set(), (bind(4, t), call(&[0]))];
+    for lines in [stored, other, kept] {
+        let got = moved(&p, &[], &f(lines, 1));
+        let ends = got.iter().any(|l| l.contains("Field(1)(give %0)"));
+        assert!(ends, "{got:#?}");
+    }
+    // Nor does a join whose body reads it, or that may not be come to.
+    let around = |other: CoreExpr| {
+        let ends = spine(
+            vec![(bind(60, int), read(0, 1)), (bind(90, t), tuple(&[3, 60]))],
+            ret(90),
+        );
+        let body = iff(9, jump(0, &[]), other);
+        let body = bound(bind(3, t), update(0, 1), join(0, Vec::new(), body, ends));
+        func(vec![bind(0, t), bind(1, t), bind(9, int)], body, t)
+    };
+    let names = || bound(bind(20, int), read(0, 2), jump(0, &[]));
+    let calls = || bound(bind(20, int), call(&[]), jump(0, &[]));
+    let ways = [
+        (jump(0, &[]), true),
+        (names(), false),
+        (calls(), false),
+        (ret(1), false),
+    ];
+    for (other, goes) in ways {
+        // What is set is read on one of the ways.
+        let got = untyped(&quietly(&p, &[], &around(other)));
+        assert_eq!(given(&got), goes, "{got:#?}");
+    }
+}
+
 /// A function of two records that reads %0, does `between`, and reads %0 `more` times.
 fn apart(t: RTy, int: RTy, between: Vec<(CoreBind, Atom)>, more: u32) -> CoreFn {
     let mut lines = vec![(bind(2, t), read(0, 0))];
@@ -836,7 +963,7 @@ fn nothing_ends_later_for_being_moved() {
     let mut p = pool();
     let int = int_ty(&mut p);
     let records = [50, 51, 52, 53, 99].map(|id| con(&mut p, id));
-    let (mut opened, mut earlier, mut over_calls) = (0, 0, 0);
+    let [mut opened, mut earlier, mut over_calls, mut freed] = [0; 4];
     for seed in 0..6_000 {
         let mut dice = Dice(seed);
         let params: Vec<CoreBind> = (0..3).map(|id| bind(id, *dice.pick(&records))).collect();
@@ -865,12 +992,13 @@ fn nothing_ends_later_for_being_moved() {
                 }
             } else {
                 let ty = *dice.pick(&records);
-                let rhs = match dice.one_in(2) {
-                    true => call(&[of.id.0]),
-                    false => Atom::Local(of.id),
+                let rhs = match dice.below(3) {
+                    0 => call(&[of.id.0]),
+                    1 if of.ty == records[0] => update(of.id.0, dice.pick(&cells).id.0),
+                    _ => Atom::Local(of.id),
                 };
                 let ty = match rhs {
-                    Atom::Local(_) => of.ty,
+                    Atom::Local(_) | Atom::Update { .. } => of.ty,
                     _ => ty,
                 };
                 lines.push((bind(id, ty), rhs));
@@ -883,7 +1011,8 @@ fn nothing_ends_later_for_being_moved() {
         assert_eq!(before, lines_of(&p, &f), "{seed}");
         let after = moved(&p, &[], &f);
         let other = |got: &[String]| -> Vec<String> {
-            let line = |l: &&String| l.contains("call") || l.starts_with("ret");
+            let line =
+                |l: &&String| l.contains("call") || l.contains("update") || l.starts_with("ret");
             got.iter().filter(line).map(|l| named_only(l)).collect()
         };
         assert_eq!(other(&before), other(&after), "{seed}\n{f}");
@@ -908,9 +1037,13 @@ fn nothing_ends_later_for_being_moved() {
             "{seed}\n{before:#?}\n{after:#?}"
         );
         over_calls += usize::from(!was.is_empty() && before != after);
+        let copies = |got: &[String]| got.iter().filter(|l| l.contains("(..copy")).count();
+        assert!(copies(&after) <= copies(&before), "{seed}");
+        freed += usize::from(copies(&after) < copies(&before));
     }
-    let found = [opened, earlier, over_calls];
-    assert!(found > [300, 500, 300], "{found:?}");
+    let found = [opened, earlier, over_calls, freed];
+    let enough = found.iter().zip([300, 500, 300, 100]);
+    assert!(enough.into_iter().all(|(n, least)| *n > least), "{found:?}");
 }
 
 /// How many locals are held while each call of `got` runs.

@@ -123,6 +123,8 @@ It does so for a plain read of a field, wherever in the new field's value that i
 - The read is in a branch of an `if` or a `match`, or behind `&&` or `||`, where it may not run.
 - The record itself is handed on, as in `count: next(s)`, to a function that is not inlined.
 
+A read of the old record behind the whole update, as in `next = State(..s, count: 0)` and then `s.name`, is made in front of the update in the same cases, so that `next` can be written where `s` was. Up to three are, when no call is between.
+
 A base that has to run and is written after the write, as in `State(v: array::put(s.v, i, x), ..f(s))`, runs after it, so the write finds `s` still held. All of those are the order you wrote.
 
 The old compiler accepted any spread whose base had the same type, and the old VM read the fields by position, so `Circle(..square, r: 1)` could fill a Circle's `x` with the Square's `side`. And `s.x` was refused when the variants held `x` in different slots.

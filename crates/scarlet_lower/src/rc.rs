@@ -27,6 +27,8 @@
 //! field of it, as it does in `S(..s, v: set(s.v, i, x), n: s.n + 1)`. The constructor would live
 //! past the write, which then copies what it still holds. So such a read is moved up to one in
 //! front of the write ([`Counter::gather`]), when nobody can tell that the constructor ends there.
+//! It may also stand behind an update of the constructor, which could be written in place if it
+//! were the last to read it. Such a read is moved to in front of the update.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,14 +44,15 @@ use crate::typed_ir::{RTy, ResolvedPool, Shape, Shapes};
 use scarlet_ir::rty::Repr;
 use scarlet_ir::tivec::TiVec;
 
-/// The most reads of one cell that are moved together in a function that makes no call. Each is a
-/// register that is held in the place of the cell's. One that makes calls may have any number of
-/// frames, so there only one is moved, and its frame is no wider for it.
+/// The most reads of one cell that are moved together. Each is a register that is held in the place
+/// of the cell's. A function that makes calls may have any number of frames, so there only one is moved
+/// up to another read, and its frame is no wider for it. To in front of an update they all are, as
+/// they are held over no call then.
 const GATHERED: usize = 3;
 
 /// Reads are moved in a function of at most so many locals. A frame has room for the registers
 /// that they take there.
-const LOCALS: usize = 200;
+pub(crate) const LOCALS: usize = 200;
 
 /// The most fields of a cell that a backend has a short way to take apart.
 const SHORT: usize = 8;
@@ -205,6 +208,28 @@ impl Frame {
                 (of == cell).then_some(field)
             }
             Frame::LetParts { .. } | Frame::SetGlobal { .. } | Frame::Join { .. } => None,
+        }
+    }
+
+    /// Whether it updates `cell`, and reads it for nothing else.
+    fn updates(&self, cell: LocalId) -> bool {
+        let Frame::Let {
+            rhs: Atom::Update { base, sets, .. },
+            ..
+        } = self
+        else {
+            return false;
+        };
+        *base == cell && sets.iter().all(|(_, l)| *l != cell)
+    }
+
+    /// Whether it calls a function and goes on behind that.
+    fn calls(&self) -> bool {
+        match self {
+            Frame::Let { rhs, .. } => matches!(rhs, Atom::Call { .. }),
+            Frame::LetParts { .. } => true,
+            Frame::Join { body, .. } => calls_one(body),
+            Frame::SetGlobal { .. } => false,
         }
     }
 }
@@ -602,10 +627,10 @@ impl Counter<'_> {
     }
 
     /// When the reads of `cell` in `run` are the last, move them, and those in `spine` behind which
-    /// nothing else names it, to behind the first of those that they can be moved to. The cell
-    /// ends there then, and what they read is held for as long as the cell was. It is done when
-    /// the cell ends quietly and there is something to gain, and over a join only when every way
-    /// through its body comes to them.
+    /// nothing else names it, to in front of an update of it, or else to behind the first of those
+    /// that they can be moved to. The cell ends there then, and what they read is held for as long as
+    /// the cell was. It is done when the cell ends quietly and there is something to gain, and over a
+    /// join only when every way through its body comes to them.
     fn gather(
         &mut self,
         cell: LocalId,
@@ -613,14 +638,22 @@ impl Counter<'_> {
         spine: &mut Vec<Frame>,
     ) -> Result<(), InternalLinkError> {
         let last: Vec<Read> = run.iter().copied().filter(|r| r.cell == cell).collect();
-        let Some((at, bodies)) = self.reach(cell, last.len(), spine) else {
+        let updated = self.updated(cell, last.len(), spine);
+        let reach = match updated {
+            Some(at) => Some((at, Vec::new())),
+            None => self.reach(cell, last.len(), spine),
+        };
+        let Some((at, bodies)) = reach else {
             return Ok(());
         };
         let ty = self.ty(cell)?;
         if !(self.quiet)(ty)? {
             return Ok(());
         }
-        if self.opened(cell, &last, spine, at)? || self.written(cell, spine, at, &bodies)? {
+        if updated.is_some()
+            || self.opened(cell, &last, spine, at)?
+            || self.written(cell, spine, at, &bodies)?
+        {
             run.retain(|read| read.cell != cell);
             let (moved, rest): (Vec<Frame>, Vec<Frame>) = spine
                 .drain(at..)
@@ -648,35 +681,70 @@ impl Counter<'_> {
                 moved = moved.saturating_add(1);
                 continue;
             }
-            let names = match frame {
-                Frame::Let { bind, rhs } => {
-                    let mut names = bind.id == cell;
-                    rhs.for_each_operand(|l| names |= l == cell);
-                    names
-                }
-                Frame::LetParts {
-                    binds,
-                    callee,
-                    args,
-                } => {
-                    let bound = binds.iter().any(|b| b.id == cell);
-                    bound || args.contains(&cell) || callee.local() == Some(cell)
-                }
-                Frame::Join { id, params, body } => {
-                    let body = reads(body);
-                    let named = body.contains(&cell);
-                    bodies.push(body);
-                    named || !self.reached.contains(id) || params.iter().any(|p| p.id == cell)
-                }
-                Frame::SetGlobal { .. } => true,
-            };
-            if names {
-                break;
+            match self.lets_by(frame, cell) {
+                Some(body) => bodies.extend(body),
+                None => break,
             }
         }
         let (at, over) = found?;
         bodies.truncate(over);
         Some((at, bodies))
+    }
+
+    /// Where in `spine` the update of `cell` is that its last `n` reads can be moved to in front of,
+    /// with those that are between. They are held from there to where they stood in the place of the
+    /// cell. That is over no call, so no level of a recursion holds more for it.
+    fn updated(&self, cell: LocalId, n: usize, spine: &[Frame]) -> Option<usize> {
+        let most = match self.gathered {
+            0 => 0,
+            _ => GATHERED,
+        };
+        let mut moved = n;
+        for (i, frame) in spine.iter().enumerate().rev() {
+            if frame.updates(cell) {
+                return (moved <= most).then_some(i);
+            }
+            if frame.field_of(cell).is_some() {
+                moved = moved.saturating_add(1);
+                continue;
+            }
+            if frame.calls() || self.lets_by(frame, cell).is_none() {
+                break;
+            }
+        }
+        None
+    }
+
+    /// Whether a read of `cell` can be moved to in front of `frame`, with what its body reads when
+    /// that is a join.
+    fn lets_by(&self, frame: &Frame, cell: LocalId) -> Option<Option<Live>> {
+        let mut body = None;
+        let names = match frame {
+            Frame::Let { bind, rhs } => {
+                let mut names = bind.id == cell;
+                rhs.for_each_operand(|l| names |= l == cell);
+                names
+            }
+            Frame::LetParts {
+                binds,
+                callee,
+                args,
+            } => {
+                let bound = binds.iter().any(|b| b.id == cell);
+                bound || args.contains(&cell) || callee.local() == Some(cell)
+            }
+            Frame::Join {
+                id,
+                params,
+                body: of,
+            } => {
+                let of = body.insert(reads(of));
+                let named = of.contains(&cell);
+                named || !self.reached.contains(id) || params.iter().any(|p| p.id == cell)
+            }
+            Frame::SetGlobal { .. } => true,
+        };
+        (!names).then_some(body)
     }
 
     /// Whether `cell` is taken apart at `at` in `spine` when the reads `last` of it and those in

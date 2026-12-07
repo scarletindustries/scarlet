@@ -465,6 +465,12 @@ Off the board, making a cell and taking it apart is 5% to 8% cheaper at every si
 
 **It did not pay if** nbody gains less than 3%.
 
+**What happened.** It is built, and the geomean is 0.996 of what it was after step 18, where 0.995 was expected. Nbody gains 7.4% and richards 1.3%. Storage gains nothing, because it has no record updates any more.
+
+Up to three last reads of a record go in front of an update of it. Reads are moved over no call at all, where one over a call was allowed above. A value that is held over a call can get a higher register than the record had, and then a recursion's frame is a register wider. Three programs of 200,000 levels took 2% more memory for that. In others that hand a record through a recursion it was worth a great deal, up to 42% of the machine instructions and a third of the memory. So it is worth another look by whoever makes the register allocator place what is held over calls first. Doing that for every function cost 0.06% more VM instructions, and was taken out again.
+
+Off the board, an update with one, two or three reads of the old record behind it is 54%, 35% and 15% cheaper when nothing else holds that. When something does, the update copies all the same, and the reads are no longer done in one go: that is up to 2.4% dearer than after step 18, and still cheaper than before step 17.
+
 ### Step 20. Lend a field that is read out of a local the frame owns
 
 **Build.** In `rc.rs` and `borrow.rs`, `x = Field(n)(y)` takes no count when every use of `x` only looks at it and `y` is held there anyway. Both checkers need to know which local a lent value hangs from, and refuse to give up, update or open that local while a lent part is live. `y` must not live longer than it does today, or handles close later and writes in place become copies. Build this simple case first. Taking a cell apart late, for deriv and cfold, comes second.
