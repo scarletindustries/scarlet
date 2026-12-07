@@ -144,12 +144,15 @@ fn an_audited_load_checks_what_is_written() {
         \tif n == 0 { x } else { go(n - 1, s, x, name) }\n}\n\
         fn make(k Int) Dot {\n\
         \tif k == 0 { Dot(Light, 1.5, 3, None) } else { make(k - 1) }\n}\n\
+        fn round(xs Array(Int), k Int) Int {\n\
+        \tmatch xs {\n\t\t[x, ..t] -> round(t, k + x)\n\t\t[] -> k\n\t}\n}\n\
         pub fn main() {\n\
         \td = make(2)\n\
         \ts = same(shade(d))\n\
         \tkept = [s, s]\n\
         \tprintln(go(n(d), s, at(d), \"\"))\n\
         \tprintln(kept)\n\
+        \tprintln(round([1], 2))\n\
         \tprintln((next(d), more(d), looked(map::set(map::new(), 1, s), 1)))\n\
         }\n";
     let code = load(&program(src), Audit::EachInstruction).expect("the program loads");
@@ -205,10 +208,12 @@ fn an_audited_load_checks_what_is_written() {
             });
         assert!(written.contains(&src.0), "{ins:?} {written:?}");
     }
-    // A loop goes back to its parameters' checks.
-    let go = named(&code, "go");
-    let mut back = body(&code, go).iter().flat_map(|i| targets(i, &code.lists));
-    assert!(back.any(|to| within(go, to) == 0));
+    // A loop that has nothing to test at its start goes back to its parameters' checks.
+    let round = named(&code, "round");
+    let mut back = body(&code, round)
+        .iter()
+        .flat_map(|i| targets(i, &code.lists));
+    assert!(back.any(|to| within(round, to) == 0));
 }
 
 /// A call by name holds where its callee starts, whether the callee is before
@@ -327,8 +332,8 @@ fn a_call_holds_where_its_callee_starts() {
     calls("early", "late");
     calls("late", "early");
     calls("late", "late");
-    // One that goes round does it with a jump to its own start.
-    let round = named(&code, ".round");
+    // One that goes round, and starts with no test, does it with a jump to its own start.
+    let round = named(&code, ".sum");
     let back = |ins: &&Ins<Reg>| matches!(ins, Ins::Jump { to } if to.index() == round.pc.index());
     assert_eq!(body(&code, round).iter().filter(back).count(), 1);
     calls("main", "round");
@@ -346,6 +351,7 @@ fn fitted(ins: Vec<Ins<VReg>>, regs: Vec<Option<Reg>>) -> Fitted {
         own: Room(5),
         closure: ReadsClosure::Nothing,
         lent: Lent::NONE,
+        turned: Vec::new(),
     };
     Fitted::new("f".to_string(), 1, 1, body)
 }

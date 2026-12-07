@@ -6,7 +6,7 @@
 //! something about an operand it picks an instruction for that: one that
 //! holds a constant, or one that compares and jumps.
 //!
-//! A function goes through seven passes, and each hands the next a value:
+//! A function goes through eight passes, and each hands the next a value:
 //!
 //! 1. [`translate`] makes its instructions, over values that have no register
 //!    yet ([`Draft`]).
@@ -20,7 +20,8 @@
 //! 5. [`kept`] says how much of the frame each call keeps.
 //! 6. [`layout`] puts what a probe does on a miss behind the rest, where that takes
 //!    a jump out of the hit ([`Fitted`]).
-//! 7. [`emit`] puts every function's instructions in one array, where a jump
+//! 7. [`turn`] puts the test that a loop starts with at its end too.
+//! 8. [`emit`] puts every function's instructions in one array, where a jump
 //!    and a call name a place in it.
 //!
 //! Before that, every constructor the program names is given what it is to the
@@ -69,6 +70,7 @@ mod regset;
 mod slots;
 mod spill;
 mod translate;
+mod turn;
 mod verify;
 
 pub(crate) use forms::{Built, CtorOf};
@@ -598,7 +600,7 @@ fn fit_core<'p>(
         let f = source.program.fns.get(func)?;
         Some(f.core.params.len())
     });
-    layout::lay_out(body, &misses)
+    turn::turn(layout::lay_out(body, &misses)?)
 }
 
 /// Whether the VM runs built-in `i` when called with `argc` arguments. A

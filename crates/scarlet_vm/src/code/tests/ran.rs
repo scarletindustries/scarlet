@@ -1,12 +1,15 @@
 //! Functions run over the values they name, and over registers and slots, for the tests of the
 //! passes.
 
+use std::cmp::Ordering;
+
 use super::super::ins::{Ins, Label, Leaves, Lists, Makes, Reg, Role, VReg};
 use super::super::moves::Body;
 use super::super::translate::{Draft, Step, TailTo};
 use super::random::variant;
 use super::targets;
 use crate::frame::{self, WINDOW};
+use crate::value::Tag;
 
 /// A value in what runs below: what made it, by a number that says so, and which
 /// cell it is when it is one.
@@ -35,11 +38,35 @@ fn gives(ins: &Ins<VReg>, read: &[u64], dst: u64) -> u64 {
     mix(read.iter().copied().chain(kind).chain([dst]))
 }
 
+/// Whether the comparison that `ins` jumps by holds, when its first operand stands in `order` to the
+/// second. `None` is that it jumps by none.
+pub(in super::super) fn holds(ins: &Ins<VReg>, order: Ordering) -> Option<bool> {
+    let name = ins.op().name();
+    let of = name.strip_prefix("JumpUnlessInt");
+    let of = of.or_else(|| name.strip_prefix("JumpUnlessFloat"))?;
+    match of.trim_end_matches('K') {
+        "Eq" => Some(order.is_eq()),
+        "Ne" => Some(order.is_ne()),
+        "Lt" => Some(order.is_lt()),
+        "Le" => Some(order.is_le()),
+        "Gt" => Some(order.is_gt()),
+        "Ge" => Some(order.is_ge()),
+        _ => None,
+    }
+}
+
 /// Where `ins` goes instead of on to the next, when it read `read`. No value in a cell
 /// goes where `words` says that there is none.
 fn goes(ins: &Ins<VReg>, read: &[u64], lists: &Lists<VReg>, words: &[Label]) -> Option<Label> {
     let mut to = targets(ins, lists);
     let fits = |l: &Label| read[0] % 4 == 1 || !words.contains(l);
+    // One that compares has as many outcomes for any two that it reads.
+    let order = read
+        .first()
+        .map(|a| (a % 3).cmp(&read.get(1).map_or(1, |b| b % 3)));
+    if let Some(holds) = order.and_then(|order| holds(ins, order)) {
+        return to.pop().filter(|_| !holds);
+    }
     match ins {
         Ins::Jump { .. } => to.pop(),
         Ins::Switch { table, .. } => {
@@ -230,10 +257,31 @@ pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, 
         assert!(!body.lent.has(at) || matches!(may, Makes::Lent | Makes::NoCell));
         f.regs[at_reg(*p)] = Some(value(may, mix([i]), &mut f.made));
     }
+    // What the parameters hold where the function starts again.
+    let again = |f: &mut Regs, here: usize| -> Result<Vec<u64>, String> {
+        let left = f.cells().find(|r| !(2..params + 2).contains(r));
+        if let Some(r) = left {
+            return Err(format!("{here}: r{r} is left with a cell"));
+        }
+        f.left(here)?;
+        let mixed = (0..params).find(|i| {
+            let m = f.regs[i + 2].expect("it is passed");
+            let (lent, held) = (m.lent, m.cell.is_some());
+            lent && !body.lent.has(*i) || held && body.lent.has(*i)
+        });
+        if let Some(i) = mixed {
+            return Err(format!("{here}: parameter {i} is not lent as it was"));
+        }
+        let passed = (0..params).map(|i| f.regs[i + 2].map_or(0, |m| m.by));
+        Ok(passed.collect())
+    };
     let mut at = 0;
     while trace.len() < TURNS {
         let ins = &body.ins[at];
         let here = at;
+        if body.turned.iter().any(|turn| turn.from == here) {
+            trace.push(('t', again(&mut f, here)?));
+        }
         at += 1;
         let mut read = Vec::new();
         let mut takes = Vec::new();
@@ -293,25 +341,10 @@ pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, 
         }
         let by: Vec<u64> = read.iter().map(|m| m.by).collect();
         if let Ins::Jump { to } = ins {
-            let to = body.labels[to.0 as usize];
-            if to < at {
-                let left = f.cells().find(|r| !(2..params + 2).contains(r));
-                if let Some(r) = left {
-                    return Err(format!("{here}: r{r} is left with a cell"));
-                }
-                f.left(here)?;
-                let mixed = (0..params).find(|i| {
-                    let m = f.regs[i + 2].expect("it is passed");
-                    let (lent, held) = (m.lent, m.cell.is_some());
-                    lent && !body.lent.has(*i) || held && body.lent.has(*i)
-                });
-                if let Some(i) = mixed {
-                    return Err(format!("{here}: parameter {i} is not lent as it was"));
-                }
-                let passed = (0..params).map(|i| f.regs[i + 2].map_or(0, |m| m.by));
-                trace.push(('t', passed.collect()));
+            at = body.labels[to.0 as usize];
+            if at == 0 {
+                trace.push(('t', again(&mut f, here)?));
             }
-            at = to;
             continue;
         }
         if let Ins::Enter { .. } = ins {
@@ -329,9 +362,31 @@ pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, 
             trace.push(('t', passed));
             return Ok(trace);
         }
-        if let Some(to) = goes(ins, &by, &body.lists, words) {
+        let mut to = goes(ins, &by, &body.lists, words);
+        // The test for a constructor that jumps where the function's first does not.
+        if let Ins::JumpIfTag {
+            src,
+            tag,
+            to: there,
+        } = ins
+        {
+            let turn = body.turned.iter().find(|turn| turn.test == here);
+            let first = &body.ins[turn.map(|turn| turn.test - turn.from).expect("a turn")];
+            let same = |of: VReg, is: Tag| at_reg(of) == at_reg(src.0) && is == *tag;
+            match first {
+                Ins::JumpUnlessTag { src, tag, .. } if same(src.0, *tag) => {
+                    let jumps = goes(first, &by, &body.lists, words).is_some();
+                    to = (!jumps).then_some(*there);
+                }
+                first => return Err(format!("{here}: no opposite of {first:?}")),
+            }
+        }
+        if let Some(to) = to {
             jumping.iter().for_each(|r| f.regs[*r] = None);
             at = body.labels[to.0 as usize];
+            if at == 0 {
+                trace.push(('t', again(&mut f, here)?));
+            }
             continue;
         }
         if !ins.falls_through() {

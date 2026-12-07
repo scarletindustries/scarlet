@@ -553,6 +553,21 @@ A turn of a loop that puts a letter on the end of a string of up to eight bytes 
 
 **It did not pay if** list gains less than 3%.
 
+**What happened.** It is built, and the geomean is 0.988 of what it was after step 22, where 0.990 was expected: list gains 6.6%, mandelbrot 3.3%, storage 2.7%, sieve 2.8%, nbody 2.4%, fannkuch 2.1%, spectral_norm 1.9%, string_keys 1.4%, json 1.3%, and richards and map_churn 0.5% to 0.7%. No row is dearer than 0.2%. Those are the numbers of its first form. The last one leaves out a jump to the next instruction, and fannkuch gains 0.9% more.
+
+Tak and towers gain 0.1% and 0.4%, where 2% each was expected. Few of their jumps go back to a function's start: tak runs 14.1M jumps where it ran 14.9M.
+
+Most small programs run about 0.2% more, because the code is longer and they do little but load. Of the 74 programs of the tests and the examples, 40 are more than 0.1% dearer, and the worst is 0.5% dearer. The geomean of all 74 is 0.997, after step 26 too, because a few of them are long loops.
+
+- **It is a pass of its own** (`code/turn.rs`), the last one, and not in `moves.rs`. Every pass in front of it can go on counting on jumps that go forward.
+- **Up to three instructions in front of the test are copied with it.** Fannkuch asks an array for an element first, json a binary for a byte, and nbody's square root has three sums. Those gained nothing with the test alone.
+- **Most loops go on where their test jumps**, as in `if n == 0 { acc } else { .. }`, and need no opposite. For those that go on where it does not, every comparison of numbers has an opposite already. A test for a constructor got one, `JumpIfTag`. A test of a Bool has none, and such a loop is as it was.
+- **No turn runs more than it did.** A turn that ends the loop runs its test and at most a jump, where it ran a jump and the test.
+- **The copies of one test go to at most 1,024 places together.** Past that a loop is left as it was. Without a limit, a match of 1,600 arms that each go round took four times the instructions and 30 times the memory to load.
+- **The checker does not look whether the copy is one.** It asks of the place where a copy starts what it asks of a jump to the function's start, and goes on from there as from the start. Where the copy goes it has to have what comes there from the real start.
+
+**What the steps behind this one should know.** A loop over an array (`[h, ..t]`) starts with an `ArrayUncons`, which goes on where it finds something, and has no form that jumps then. So it still runs a jump for each turn. Such a form would be worth about 3% of closures, 2% of bounce and 1% of nbody. A loop on `match a[i] { Some(x) -> .. None -> .. }` is the same, and gains 1% at most.
+
 ### Step 24. Leave the parts of a result where the callee has them
 
 **Build.** A worker returns its first part as a plain `Ret` does, and leaves the others in fixed registers of its own frame, which the caller's window reaches. The allocator, `code/verify.rs`, the audit and the poison words have to treat those as live. Today's form stays where the window is too small.

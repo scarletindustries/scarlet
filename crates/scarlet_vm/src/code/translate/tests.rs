@@ -1078,6 +1078,9 @@ fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
         Op::ConstOver,
         Op::RetDrop,
         Op::IntAddK,
+        Op::ArrayGet,
+        Op::Equal,
+        Op::JumpIfFalse,
         Op::Jump,
     ];
     let contains = &ops["contains"];
@@ -2250,11 +2253,9 @@ fn a_test_jumps_to_an_arm_that_only_jumps() {
                 .position(|op| *op == Op::IntRemK)
                 .expect("it is there");
             let got = &ops[at + 1..];
-            assert_eq!(
-                got,
-                [want, Op::IntAddK, Op::IntAddK, Op::Jump],
-                "{asks} {with}"
-            );
+            let round = [Op::JumpUnlessIntEqK, Op::Jump];
+            let turn = [&[want, Op::IntAddK, Op::IntAddK][..], &round].concat();
+            assert_eq!(got, turn, "{asks} {with}");
         }
     }
 }
@@ -2297,23 +2298,24 @@ fn a_function_is_lent_what_its_caller_holds() {
     let kinds = |ins: &[Ins<Reg>]| ins.iter().map(Ins::op).collect::<Vec<_>>();
     use Op::{
         Call2, Call4, CallWide, Const, Drop, Enter, Field, FieldLent, IntAdd, IntAddK, IntSubK,
-        Jump, JumpUnlessIntEqK, JumpUnlessTag, Move2, OpenSome2, Ret, RetDrop, Tuple3,
+        Jump, JumpIfTag, JumpUnlessIntEqK, JumpUnlessTag, Move2, OpenSome2, Ret, RetDrop, Tuple3,
     };
-    let walk = [JumpUnlessTag, OpenSome2, IntAddK, Jump, Ret];
+    let walk = [JumpUnlessTag, OpenSome2, IntAddK, JumpIfTag, Ret];
     assert_eq!(kinds(of("size", 0)), walk);
-    let lent = [JumpUnlessTag, FieldLent, IntAddK, Jump, Ret];
+    let lent = [JumpUnlessTag, FieldLent, IntAddK, JumpIfTag, Ret];
     assert_eq!(kinds(of("size", 1)), lent);
     // What is lent changes places with what else is, and is given up nowhere.
     let calls = [Const, Call2, Const, Call2];
     let four = [
         &[JumpUnlessIntEqK][..],
         &calls,
-        &[IntAdd, Ret, IntSubK, Move2, Jump],
+        &[IntAdd, Ret, IntSubK, Move2, JumpUnlessIntEqK, Jump],
     ];
     assert_eq!(kinds(of("four", 1)), four.concat());
     // What is kept of it on one way has a reference of its own.
     let kept = [JumpUnlessTag, Field, FieldLent, JumpUnlessIntEqK, Ret];
-    let kept = [&kept[..], &[IntSubK, Drop, Jump, Const, RetDrop]].concat();
+    let turn = [IntSubK, Drop, JumpIfTag, Const, RetDrop];
+    let kept = [&kept[..], &turn].concat();
     assert_eq!(kinds(of("last", 1)), kept);
     // A tail call lends what is lent.
     let held = [JumpUnlessIntEqK, Const, Enter, Enter];
@@ -2876,7 +2878,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
             "r7 = Const(false)",
             "r2 = ArraySet(move r2, end r6, move r7) -> 4",
             "r3 = IntAdd(end r3, r4)",
-            "Jump -> 0",
+            "JumpUnlessIntLt(end r5 if on, end r3 if on) -> 1",
             "RetDrop(move r2, drop r4)",
         ]
     );
@@ -2893,7 +2895,7 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
             "r7 = Const(false)",
             "r2 = ArraySet(move r2, end r6, move r7) -> 7",
             "r3 = IntAdd(end r3, r4)",
-            "Jump -> 0",
+            "JumpUnlessIntLt(end r5 if on, end r3 if on) -> 1",
             "RetDrop(move r2, drop r4)",
             "Drop(r2)",
             "r2 = Const(true)",

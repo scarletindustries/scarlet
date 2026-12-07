@@ -18,10 +18,10 @@ pub(crate) enum Holds {
 }
 
 /// The slots of a frame, and what they lend. Few frames have any.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Lending(Option<Box<Lent>>);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Lent {
     slots: Slots,
     /// The registers that hold what a slot lends, with the slot.

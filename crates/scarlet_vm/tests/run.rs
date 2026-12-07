@@ -4682,8 +4682,8 @@ fn a_counted_run_counts_the_same_every_time() {
     );
     assert_eq!(counted(src).1, first);
     assert_eq!(ran(&first, "Ctor2"), 3);
-    // Each turn but the last ends in a jump back to the first.
-    assert_eq!(ran(&first, "Jump"), 3);
+    // Each turn ends in the test of the next, and only the last one jumps, to the way out.
+    assert_eq!(ran(&first, "Jump"), 1);
     assert_eq!(ran(&first, "JumpUnlessIntEqK"), 4);
     assert!(first.cells_made >= 3, "{}", first.cells_made);
     // Word 0 and the three cells.
@@ -5521,9 +5521,8 @@ fn the_listing_marks_a_move_that_takes_its_source() {
     assert!(once.contains("r3 = Move(move r5)\n"), "{once}");
 }
 
-/// The listing shows a loop as a jump to its first instruction, after the moves
-/// that put the arguments in place, and a tail call to another function as the
-/// function it enters.
+/// The listing shows a loop as its test once more, after the moves that put the arguments in place,
+/// and a tail call to another function as the function it enters.
 #[test]
 fn the_listing_shows_a_tail_call_as_moves_and_a_jump() {
     let src = "fn down(n Int, a Int, b Int, c Int) Int {\n\
@@ -5546,18 +5545,22 @@ fn the_listing_shows_a_tail_call_as_moves_and_a_jump() {
          3  Enter(fn#1)\n    \
          4  r2 = IntSubK(end r2, 1)\n    \
          5  r3, r4, r5 = Move3(move r4, move r5, move r3)\n    \
-         6  Jump -> 0\n"
+         6  JumpUnlessIntEqK(end r2 if on, 0) -> 4\n    \
+         7  Jump -> 1\n"
     );
     let up = listing.function(1).expect("up is the second");
     assert!(
         up.ends_with(
-            "2  r2 = IntAdd(end r2, r3)\n    3  r3 = IntAddK(end r3, 1)\n    4  Jump -> 0\n"
+            "2  r2 = IntAdd(end r2, r3)\n    3  r3 = IntAddK(end r3, 1)\n    \
+             4  JumpUnlessIntGtK(end r2 if on, 9) -> 2\n    5  Jump -> 1\n"
         ),
         "{up}"
     );
     let turn = listing.function(2).expect("turn is the third");
     assert!(
-        turn.contains("1  r2, r3 = Move2(move r3, move r2)\n    2  Jump -> 0\n"),
+        turn.contains(
+            "1  r2, r3 = Move2(move r3, move r2)\n    2  JumpUnlessIntNe(r2, end r3 if on) -> 1\n"
+        ),
         "{turn}"
     );
 }
@@ -6209,7 +6212,7 @@ fn arms_that_share_a_local_are_gone_to_by_the_branch() {
         assert_eq!(out, "True\n");
         counts.ops.iter().map(|(_, n)| n).sum::<u64>()
     };
-    assert_eq!(all(1010) - all(10), 8 * 1000);
+    assert_eq!(all(1010) - all(10), 7 * 1000);
 }
 
 /// A closure called in tail position reads its captures, however many arguments

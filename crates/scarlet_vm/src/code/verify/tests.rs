@@ -12,6 +12,7 @@ use super::super::moves::expand;
 use super::super::tests::programs::every_program;
 use super::super::tests::random::random_function;
 use super::super::tests::{program, spilled};
+use super::super::turn as turns;
 use super::super::{
     Arg, Args, ReadsClosure, Source, Tables, Why, WhyId, add, emit, fit_core, literals, make,
 };
@@ -291,7 +292,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 (regs[*r], live[*r]) = (None, false);
             }
         };
-    let mut todo = vec![(0usize, regs, live, lent)];
+    let mut todo = vec![(0usize, regs, live, lent, Vec::new())];
     let mut steps = 0usize;
     let held = |r: Option<Makes>| matches!(r, Some(Makes::Int | Makes::Any));
     // Whether a parameter that may be `kind` may have what is `is`.
@@ -304,8 +305,44 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
         let params = made.params();
         params.map(|(r, kind)| (usize::from(r.0), kind)).collect()
     };
-    while let Some((mut at, mut regs, mut live, mut lent)) = todo.pop() {
+    // What is wrong with going back to the function's start.
+    let back = |regs: &[Option<Makes>], live: &[bool], lent: &[(usize, usize)]| {
+        let own = params(&f.made);
+        let passed = |r: &usize| own.iter().any(|(p, _)| p == r);
+        let closure = usize::from(CLOSURE.0);
+        if (0..regs.len()).any(|r| held(regs[r]) && !passed(&r) && r != closure) {
+            return Some(Bad::Left);
+        }
+        if !own.iter().all(|(r, _)| live[*r]) {
+            return Some(Bad::Read);
+        }
+        let of_slot = |r: usize| lent.iter().any(|(of, _)| *of == r);
+        let fits = |(r, kind): &(usize, Makes)| takes(*kind, regs[*r]) && !of_slot(*r);
+        (!own.iter().all(fits)).then_some(Bad::Lent)
+    };
+    while let Some((mut at, mut regs, mut live, mut lent, mut turned)) = todo.pop() {
         loop {
+            // The function starts again there, with nothing but what is passed. A way goes round by each
+            // turn once.
+            if f.starts_turn(at) {
+                if let Some(bad) = back(&regs, &live, &lent) {
+                    return (Some(bad), true);
+                }
+                if turned.contains(&at) {
+                    break;
+                }
+                turned.push(at);
+                let closure = usize::from(CLOSURE.0);
+                let mut passed = vec![None; regs.len()];
+                passed[closure] = regs[closure];
+                for (r, kind) in params(&f.made) {
+                    passed[r] = regs[r].map(|is| is.min(kind)).or(Some(kind));
+                }
+                let first = |r: usize| passed[r].is_some() && (r != closure || live[r]);
+                live = (0..live.len()).map(first).collect();
+                regs = passed;
+                lent.clear();
+            }
             steps += 1;
             if steps > most {
                 return (None, false);
@@ -414,33 +451,21 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 }
             };
             let mut next = lent.clone();
-            if let Some(r) = ins.no_cell_next() {
+            let behind = || f.no_cell_behind(at, f.turn_at(at)?, &room.words);
+            if let Some(r) = ins.no_cell_next().or_else(behind) {
                 no_cell(usize::from(r.0), &mut regs);
                 next.retain(|(_, by)| *by != usize::from(r.0));
             }
             for target in to {
                 if target == 0 {
-                    let own = params(&f.made);
-                    let passed = |r: &usize| own.iter().any(|(p, _)| p == r);
-                    let bad =
-                        (0..regs.len()).find(|r| held(there[*r]) && !passed(r) && *r != closure);
-                    if bad.is_some() {
-                        return (Some(Bad::Left), true);
-                    }
-                    if !own.iter().all(|(r, _)| live_there[*r]) {
-                        return (Some(Bad::Read), true);
-                    }
-                    let of_slot = |r: usize| lent.iter().any(|(of, _)| *of == r);
-                    if !own
-                        .iter()
-                        .all(|(r, kind)| takes(*kind, there[*r]) && !of_slot(*r))
-                    {
-                        return (Some(Bad::Lent), true);
+                    if let Some(bad) = back(&there, &live_there, &lent) {
+                        return (Some(bad), true);
                     }
                     continue;
                 }
                 let (mut regs, mut lent_there) = (there.clone(), lent.clone());
                 if let Ins::JumpUnlessTag { src, .. }
+                | Ins::JumpIfTag { src, .. }
                 | Ins::Switch { src, .. }
                 | Ins::SwitchInt { src, .. }
                 | Ins::SwitchIntFar { src, .. } = &ins
@@ -449,7 +474,8 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     no_cell(usize::from(src.0.0), &mut regs);
                     lent_there.retain(|(_, by)| *by != usize::from(src.0.0));
                 }
-                todo.push((target, regs, live_there.clone(), lent_there));
+                let live = live_there.clone();
+                todo.push((target, regs, live, lent_there, turned.clone()));
             }
             lent = next;
             match ins.callee() {
@@ -791,7 +817,7 @@ fn alone(body: Body) -> Made {
 /// write, a return or a drop.
 #[test]
 fn every_random_function_is_checked() {
-    let mut fit = 0;
+    let (mut fit, mut turned) = (0, 0);
     for seed in 0..12_000u64 {
         let steps = 3 + usize::try_from(seed % 50).expect("small");
         let params = 1 + u32::try_from(seed % 11).expect("small");
@@ -801,7 +827,9 @@ fn every_random_function_is_checked() {
         let body = allocate(d, &held).and_then(expand);
         let body = body
             .and_then(|body| lay_out(body, &misses))
+            .and_then(turns::turn)
             .expect("it is laid out");
+        turned += body.turned.len();
         let enters = |ins: &Ins<VReg>| matches!(ins, Ins::Enter { .. });
         // Nothing there is to be called.
         let of_value =
@@ -817,7 +845,7 @@ fn every_random_function_is_checked() {
             assert_eq!(ways(f, 20_000).0, None, "seed {seed}");
         });
     }
-    assert!(fit > 500, "{fit}");
+    assert!(fit > 500 && turned > 100, "{fit} {turned}");
 }
 
 // Changes to one instruction at a time.
@@ -1734,6 +1762,176 @@ fn a_value_with_no_fields_is_let_go() {
     assert_eq!(switches(let_go, held, &[0, 2]), Ok(()));
     assert_eq!(switches(let_go, let_go, &[0, 1, 2]), Ok(()));
     assert_eq!(switches(held, let_go, &[0, 1]), Ok(()));
+}
+
+/// The two parameters of [`small`] are an Int and anything. A loop of it that counts the first down,
+/// with its test at both ends, and what `change` makes of that.
+fn turned(change: impl FnOnce(&mut Vec<Ins<Reg>>, &mut Vec<Turn>)) -> Result<(), Found> {
+    use crate::value::{Amount, SmallInt};
+    let zero = SmallInt::new(0).expect("small").word();
+    let one = Amount::new(SmallInt::new(1).expect("small")).expect("above 0");
+    let until = |ends| Ins::JumpUnlessIntEqK {
+        a: IntSrc { reg: Reg(2), ends },
+        k: zero,
+        to: Pc(START + 2),
+    };
+    let mut ins = vec![
+        until(Some(On::Next)),
+        give_back(3, &[]),
+        Ins::IntSubK {
+            dst: Dst(Reg(2)),
+            a: IntSrc {
+                reg: Reg(2),
+                ends: Some(On::Every),
+            },
+            k: one,
+        },
+        until(Some(On::Next)),
+        Ins::Jump { to: Pc(START + 1) },
+    ];
+    let mut turned = vec![Turn {
+        from: 3,
+        test: 3,
+        last: 4,
+    }];
+    change(&mut ins, &mut turned);
+    let mut of = small(&ins, ReadsClosure::Nothing);
+    of.funcs.get_mut(FuncIdx(0)).expect("it").body.turned = turned;
+    of.nth(0, |f| f.checks())
+}
+
+/// A loop may end in the test that it starts with, where the registers are as they are at the
+/// start, and leave them as they are behind it.
+#[test]
+fn a_loop_may_end_in_its_test() {
+    let at = |at: u32| Pc(START + at);
+    assert_eq!(turned(|_, _| {}), Ok(()));
+    // One that is not said to be there is a loop like any.
+    assert_eq!(turned(|_, turned| turned.clear()), Err((1, Wrong::Loop)));
+    // What it goes back with has to be what comes there.
+    let other = |ins: &mut Vec<Ins<Reg>>, _: &mut Vec<Turn>| {
+        if let Ins::JumpUnlessIntEqK { a, .. } = &mut ins[3] {
+            a.ends = Some(On::Every);
+        }
+    };
+    assert_eq!(turned(other), Err((3, Wrong::Turn)));
+    let kept = |ins: &mut Vec<Ins<Reg>>, _: &mut Vec<Turn>| {
+        if let Ins::JumpUnlessIntEqK { a, .. } = &mut ins[3] {
+            a.ends = None;
+        }
+    };
+    assert_eq!(turned(kept), Err((4, Wrong::Turn)));
+    let swapped = |ins: &mut Vec<Ins<Reg>>, _: &mut Vec<Turn>| {
+        ins[4] = Ins::Jump { to: at(2) };
+    };
+    assert_eq!(turned(swapped), Err((3, Wrong::Turn)));
+    // What is held where it starts again is what the function is called with, and no more.
+    let more = |ins: &mut Vec<Ins<Reg>>, _: &mut Vec<Turn>| ins[2] = field(4, false);
+    assert_eq!(turned(more), Err((3, Wrong::Left(Reg(4)))));
+    let less = |ins: &mut Vec<Ins<Reg>>, _: &mut Vec<Turn>| ins[2] = drop(3);
+    assert_eq!(turned(less), Err((3, Wrong::Read(Reg(3)))));
+    // It does not go where nothing else does.
+    let nowhere = |ins: &mut Vec<Ins<Reg>>, _: &mut Vec<Turn>| {
+        ins[4] = Ins::Jump { to: at(5) };
+        ins.push(give_back(3, &[]));
+    };
+    assert_eq!(turned(nowhere), Err((4, Wrong::Loop)));
+    // Where there is no jump, the same goes for what comes next.
+    let next = |gone: &[u8], other: &[Ins<Reg>]| {
+        turned(|ins, turned| {
+            let k = crate::value::SmallInt::new(0).expect("small").word();
+            let a = IntSrc::kept(Reg(2));
+            ins[0] = Ins::JumpUnlessIntEqK { a, k, to: at(4) };
+            ins.remove(1);
+            ins[2] = Ins::JumpUnlessIntNeK { a, k, to: at(1) };
+            ins.truncate(3);
+            ins.push(give_back(3, gone));
+            ins.extend(other);
+            turned[0] = Turn {
+                from: 2,
+                test: 2,
+                last: 2,
+            };
+        })
+    };
+    let there = Ins::Jump { to: at(3) };
+    assert_eq!(next(&[2], &[there]), Ok(()));
+    assert_eq!(next(&[2], &[give_back(3, &[2])]), Err((2, Wrong::Loop)));
+    let more = [field(4, false), there];
+    assert_eq!(next(&[2, 4], &more), Err((2, Wrong::Turn)));
+}
+
+/// So it may with the other test for a constructor. What is no cell where the first goes on or
+/// jumps is none where the other jumps or goes on.
+#[test]
+fn a_loop_may_end_in_the_other_test_for_a_constructor() {
+    use crate::value::{Tag, Value};
+    let variant = scarlet_ir::core_ir::VariantRef {
+        type_id: scarlet_ir::TypeId(7),
+        variant_idx: 1,
+    };
+    let plain = Value::nullary(variant).tag();
+    let goes = |tag: Tag, at_end: Tag, word: bool, on: Label, gone: [&[u8]; 2]| {
+        let to = |at: u32| Pc(START + at);
+        let src = Src(Reg(3));
+        let ins = [
+            Ins::JumpUnlessTag {
+                src,
+                tag,
+                to: to(4),
+            },
+            // What is there goes on being there, if it is a cell.
+            Ins::JumpIfFalse {
+                cond: Src(Reg(3)),
+                to: to(5),
+            },
+            Ins::JumpIfTag {
+                src,
+                tag: at_end,
+                to: to(1),
+            },
+            Ins::Jump {
+                to: to(if on == Label(0) { 4 } else { 1 }),
+            },
+            give_back(2, gone[0]),
+            give_back(2, gone[1]),
+        ];
+        wrong_when(&ins, |body, _| {
+            body.ins[0] = Ins::JumpUnlessTag {
+                src: Src(VReg(1)),
+                tag,
+                to: Label(0),
+            };
+            body.ins[2] = Ins::JumpIfTag {
+                src: Src(VReg(1)),
+                tag: at_end,
+                to: Label(1),
+            };
+            body.ins[3] = Ins::Jump { to: on };
+            body.labels = vec![4, 1];
+            body.words = if word { vec![Label(0)] } else { Vec::new() };
+            body.turned = vec![Turn {
+                from: 2,
+                test: 2,
+                last: 3,
+            }];
+        })
+    };
+    let loops = |tag, at_end, word, gone| goes(tag, at_end, word, Label(0), gone);
+    let full = Tag::of_cell(1);
+    let other = Tag::of_cell(2);
+    assert_eq!(loops(full, full, false, [&[3], &[3]]), Ok(()));
+    assert_eq!(loops(full, full, true, [&[], &[3]]), Ok(()));
+    assert_eq!(loops(plain, plain, false, [&[3], &[]]), Ok(()));
+    // Another constructor says nothing of where the first test goes.
+    assert_eq!(loops(full, other, true, [&[], &[3]]), Err((3, Wrong::Turn)));
+    assert_eq!(
+        loops(plain, full, false, [&[3], &[]]),
+        Err((2, Wrong::Turn))
+    );
+    // What is behind the test is no cell only when the first jumps for those without fields.
+    let into = goes(plain, plain, false, Label(1), [&[3], &[]]);
+    assert_eq!(into, Err((2, Wrong::Turn)));
 }
 
 /// Where a switch on an Int goes only with a small one, there is nothing to give up. The place of

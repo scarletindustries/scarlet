@@ -24,6 +24,7 @@ fn body_of(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Body {
         own: room(2),
         closure: ReadsClosure::Nothing,
         lent: Lent::NONE,
+        turned: Vec::new(),
     }
 }
 
@@ -357,6 +358,7 @@ fn copy_of(body: &Body) -> Body {
         own: body.own,
         closure: body.closure,
         lent: body.lent,
+        turned: Vec::new(),
     }
 }
 

@@ -1375,6 +1375,11 @@ fn steps_in<'c>(
                     pc = to.index();
                 }
             }
+            Ins::JumpIfTag { src, tag, ref to } => {
+                if win.look(src).tag() == tag {
+                    pc = to.index();
+                }
+            }
             Ins::Switch { src, table } => {
                 pc = match table.at(win.look(src).tag().variant(), rest.tables) {
                     Some(to) => to.index(),

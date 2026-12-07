@@ -246,26 +246,26 @@ fn a_loop_that_keeps_a_value_in_one_branch_moves_nothing_in_the_other() {
     let best = |c: &str| format!("\t\tc = {c}\n\t\tgo(n - 1, c, b)\n");
     assert_eq!(
         ops(&best("if x > a { x } else { a }")),
-        "JumpUnlessIntLt Move IntSubK Jump"
+        "JumpUnlessIntLt Move IntSubK JumpUnlessIntEqK Jump"
     );
     assert_eq!(
         ops(&best("if a >= x { a } else { x }")),
-        "JumpUnlessIntLe Jump Move IntSubK Jump"
+        "JumpUnlessIntLe Jump Move IntSubK JumpUnlessIntEqK Jump"
     );
     assert_eq!(
         ops(&best("if x > a { a + 1 } else { a }")),
-        "JumpUnlessIntLt IntAddK IntSubK Jump"
+        "JumpUnlessIntLt IntAddK IntSubK JumpUnlessIntEqK Jump"
     );
     assert_eq!(
         ops(&best("if x > a { a } else { a + 1 }")),
-        "JumpUnlessIntLe IntAddK IntSubK Jump"
+        "JumpUnlessIntLe IntAddK IntSubK JumpUnlessIntEqK Jump"
     );
     let both = "\t\tc = if x < a { x } else { a }\n\
                 \t\td = if x > b { x } else { b }\n\
                 \t\tgo(n - 1, c, d)\n";
     assert_eq!(
         ops(both),
-        "JumpUnlessIntLt Move JumpUnlessIntLt Move IntSubK Jump"
+        "JumpUnlessIntLt Move JumpUnlessIntLt Move IntSubK JumpUnlessIntEqK Jump"
     );
 }
 

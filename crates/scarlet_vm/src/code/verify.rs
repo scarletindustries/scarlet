@@ -15,15 +15,18 @@
 //! register is [`State::left`]: what is in it may be given up, and may not be read. When the other
 //! way may have a stale word, it is [`State::torn`], and can be neither given up nor left.
 //!
-//! Every way on but two goes to an instruction that the walk has not been to. A block is gone over
-//! when every way to it has been, so each instruction is gone over once. The two are a jump back
+//! Every way on but three goes to an instruction that the walk has not been to. A block is gone over
+//! when every way to it has been, so each instruction is gone over once. The three are a jump back
 //! to the function's first instruction, where the registers have to be as they are when it is
-//! called, and one behind a probe's miss that [`super::layout`] has put behind the rest, which is
-//! no loop and comes in order with the others.
+//! called, one behind a probe's miss that [`super::layout`] has put behind the rest, which is
+//! no loop and comes in order with the others, and one from the function's first instructions where
+//! those are again ([`super::turn`]). The last finds the registers as they are there when the
+//! function starts, and has to leave them as they are behind its first instructions.
 //!
 //! What is not checked is what the types say a value may be ([`Body::kinds`]) and which
 //! constructors of a type have no fields ([`Body::words`]). An audited run checks the first.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -36,6 +39,7 @@ use super::ins::{Calls, EntryPc, Ins, Label, Makes, Pc, Reg, Role, Slot, VReg};
 use super::moves::{Body, Fitted};
 use super::regset::RegSet;
 use super::slots::{Holds, Lending, Slots, Unspilled};
+use super::turn::Turn;
 use super::{Code, Entry, Made, Room};
 use crate::frame::{self, CLOSURE, FIRST, LINK};
 use crate::stop::{Broken, Stop};
@@ -111,6 +115,7 @@ impl fmt::Display for Unchecked {
             Wrong::Frame => f.write_str("has the size of another frame"),
             Wrong::Target => f.write_str("goes on where its function has no instruction"),
             Wrong::Loop => f.write_str("is come to only from itself"),
+            Wrong::Turn => f.write_str("goes back to where the registers hold something else"),
         }
     }
 }
@@ -162,6 +167,9 @@ pub(crate) enum Wrong {
     Target,
     /// It goes round in a loop that is none of the function's start.
     Loop,
+    /// It goes back into the function's first instructions with other registers than come there
+    /// from the start.
+    Turn,
 }
 
 /// What was `made`, when each of its functions balances. With `maps` it is known afterwards what
@@ -201,7 +209,7 @@ pub(super) fn check(made: Made, maps: bool) -> Result<Checked, Stop> {
 
 /// What the registers and the slots of a frame hold. A register that is in none of these is
 /// stale.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct State {
     /// Those that hold something an instruction may read.
     full: RegSet,
@@ -381,6 +389,37 @@ struct Scratch {
     kinds: Vec<Makes>,
     /// The registers that a move or a call reads, with what it does with each and what they hold.
     passed: Vec<(Reg, Role, Makes)>,
+    /// The instructions that a [`Turn`] goes on at.
+    heads: BTreeMap<usize, Head>,
+}
+
+/// What comes to an instruction that a [`Turn`] goes on at.
+#[derive(Default)]
+struct Head {
+    /// From the function's start, once the walk has come there.
+    first: Option<State>,
+    /// From all the turns so far, with the instruction of one.
+    back: Option<(usize, State)>,
+}
+
+impl Head {
+    fn comes_back(&mut self, at: usize, state: &State) {
+        match &mut self.back {
+            None => self.back = Some((at, state.clone())),
+            Some((_, so_far)) if so_far == state => {}
+            Some((_, so_far)) => *so_far = so_far.or(state),
+        }
+    }
+
+    /// Whether what comes back is no other than what came first.
+    fn checks(&self) -> Result<(), Found> {
+        match (&self.first, &self.back) {
+            (Some(first), Some((_, back))) if first.or(back) == *first => Ok(()),
+            (Some(_), Some((at, _))) => Err((*at, Wrong::Turn)),
+            (None, Some((at, _))) => Err((*at, Wrong::Loop)),
+            (Some(_) | None, None) => Ok(()),
+        }
+    }
 }
 
 /// What is wrong, at which instruction.
@@ -461,6 +500,14 @@ impl Function<'_> {
         let mut walk = Some((0, self.at_start()));
         while let Some((at, mut state)) = walk.take() {
             let ins = *self.ins(at)?;
+            // The first instructions are here again, and find what they do where they start.
+            if self.starts_turn(at) {
+                self.goes_back(at, &state)?;
+                state = self.at_start();
+            }
+            if let Some(head) = room.heads.get_mut(&at) {
+                head.first = Some(state.clone());
+            }
             if let Some(maps) = maps.as_deref_mut() {
                 let pcs = self.laid.pcs(at);
                 let map = state.map();
@@ -468,24 +515,29 @@ impl Function<'_> {
             }
             let jumped = self.step(at, &ins, &mut state, room, maps.as_deref_mut())?;
             let targets = std::mem::take(&mut room.targets);
+            let turn = self.turn_at(at);
+            let by = goes_by(&ins);
             for target in &targets {
-                let mut there = jumped.as_ref().unwrap_or(&state).clone();
-                if let Ins::JumpUnlessTag { src, .. }
-                | Ins::Switch { src, .. }
-                | Ins::SwitchInt { src, .. }
-                | Ins::SwitchIntFar { src, .. } = ins
+                let mut there = Cow::Borrowed(jumped.as_ref().unwrap_or(&state));
+                if let Some(r) = by
                     && room.plain.binary_search(target).is_ok()
                 {
-                    there.no_cell(src.0);
+                    there.to_mut().no_cell(r);
                 }
                 match target {
+                    target if turn.is_some() => comes_back(room, at, *target, &there),
                     0 => self.goes_back(at, &there)?,
                     target => come(room, *target, &there),
                 }
             }
             room.targets = targets;
-            if ins.falls_through() {
-                let next = at.saturating_add(1);
+            if let Some(r) = turn.and_then(|turn| self.no_cell_behind(at, turn, &room.words)) {
+                state.no_cell(r);
+            }
+            let next = at.saturating_add(1);
+            if ins.falls_through() && turn.is_some_and(|turn| turn.last == at) {
+                comes_back(room, at, next, &state);
+            } else if ins.falls_through() {
                 // Nothing else comes there.
                 if room.to_come.get(next) == Some(&1) && !room.brought.contains_key(&next) {
                     if let Some(ways) = room.to_come.get_mut(next) {
@@ -502,10 +554,47 @@ impl Function<'_> {
             });
         }
         // What is left comes to itself.
-        match room.to_come.iter().position(|ways| *ways > 0) {
-            Some(at) => Err((at, Wrong::Loop)),
-            None => Ok(()),
+        if let Some(at) = room.to_come.iter().position(|ways| *ways > 0) {
+            return Err((at, Wrong::Loop));
         }
+        room.heads.values().try_for_each(Head::checks)
+    }
+
+    /// Whether the function's first instructions start again at `at`.
+    fn starts_turn(&self, at: usize) -> bool {
+        let turned = &self.made.body.turned;
+        turned.binary_search_by_key(&at, |turn| turn.from).is_ok()
+    }
+
+    /// The turn that the instruction at `at` is part of. The walk comes from the function's start to
+    /// wherever it goes on.
+    fn turn_at(&self, at: usize) -> Option<Turn> {
+        let turned = &self.made.body.turned;
+        let up_to_here = turned.partition_point(|turn| turn.from <= at);
+        let turn = up_to_here.checked_sub(1).and_then(|i| turned.get(i));
+        turn.copied().filter(|turn| at <= turn.last)
+    }
+
+    /// The register that holds no cell where the instruction at `at` goes on, when that is the test of
+    /// `turn`: the function's own test is for the same constructor, and jumps for those without
+    /// fields.
+    fn no_cell_behind(&self, at: usize, turn: Turn, words: &[bool]) -> Option<Reg> {
+        let first = turn
+            .test
+            .checked_sub(turn.from)
+            .filter(|_| at == turn.test)?;
+        let (
+            Ok(Ins::JumpIfTag { src, tag, .. }),
+            Ok(Ins::JumpUnlessTag {
+                src: of, tag: is, ..
+            }),
+            Some(Ins::JumpUnlessTag { to: Label(l), .. }),
+        ) = (self.ins(at), self.ins(first), self.made.body.ins.get(first))
+        else {
+            return None;
+        };
+        let word = words.get(*l as usize) == Some(&true);
+        (src.0 == of.0 && tag == is && word).then_some(src.0)
     }
 
     /// Count the ways to each instruction that can be come to at all, but for those back to the
@@ -515,8 +604,10 @@ impl Function<'_> {
             to_come,
             ready,
             targets,
+            heads,
             ..
         } = room;
+        heads.clear();
         to_come.clear();
         to_come.resize(self.made.body.ins.len(), 0);
         ready.clear();
@@ -525,6 +616,10 @@ impl Function<'_> {
             loop {
                 let ins = self.ins(at)?;
                 self.targets(at, ins, targets)?;
+                let turn = self.turn_at(at);
+                if turn.is_some() {
+                    heads.extend(targets.drain(..).map(|target| (target, Head::default())));
+                }
                 for target in targets.iter().filter(|target| **target != 0) {
                     if let Some(ways) = to_come.get_mut(*target) {
                         if *ways == 0 {
@@ -537,6 +632,10 @@ impl Function<'_> {
                     break;
                 }
                 let next = at.saturating_add(1);
+                if turn.is_some_and(|turn| turn.last == at) {
+                    heads.insert(next, Head::default());
+                    break;
+                }
                 let ways = to_come.get_mut(next).ok_or((at, Wrong::Target))?;
                 *ways = ways.saturating_add(1);
                 if *ways > 1 {
@@ -778,7 +877,11 @@ impl Function<'_> {
                 }
             }
         };
-        if matches!(ins, Ins::JumpUnlessTag { .. } | Ins::Switch { .. }) && !body.words.is_empty() {
+        if let Ins::JumpIfTag { tag, .. } = ins {
+            if let Some(ins) = body.ins.get(at) {
+                ins.targets(&body.lists, &mut |l| goes(l, !tag.is_cell()));
+            }
+        } else if ins.tag_of().is_some() && !body.words.is_empty() {
             if let Some(ins) = body.ins.get(at) {
                 ins.targets(&body.lists, &mut |l| {
                     goes(l, words.get(l.0 as usize) == Some(&true));
@@ -1064,6 +1167,21 @@ fn come(room: &mut Scratch, to: usize, state: &State) {
             room.ready.push(to);
         }
     }
+}
+
+/// Bring `state` to instruction `to` from a turn's instruction at `at`.
+fn comes_back(room: &mut Scratch, at: usize, to: usize, state: &State) {
+    room.heads.entry(to).or_default().comes_back(at, state);
+}
+
+/// The register of the value that says where `ins` goes on.
+fn goes_by(ins: &Ins<Reg>) -> Option<Reg> {
+    if let Ins::JumpIfTag { src, .. } | Ins::SwitchInt { src, .. } | Ins::SwitchIntFar { src, .. } =
+        ins
+    {
+        return Some(src.0);
+    }
+    ins.tag_of()
 }
 
 #[cfg(test)]

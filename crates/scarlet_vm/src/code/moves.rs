@@ -42,6 +42,7 @@ use super::ins::{
 use super::regset::RegSet;
 use super::slots::Lending;
 use super::translate::{Step, TailTo};
+use super::turn::Turn;
 use super::{ReadsClosure, Reg, Room, Unfit, WhyId, add};
 use crate::frame::{self, CLOSURE, FIRST, WINDOW};
 use crate::stop::{Broken, Stop};
@@ -65,6 +66,8 @@ pub(super) struct Body {
     pub(super) closure: ReadsClosure,
     /// The parameters that are lent to it.
     pub(super) lent: Lent,
+    /// Where it has its first instructions again.
+    pub(super) turned: Vec<Turn>,
 }
 
 /// A function ready to be given its place among the others.
@@ -107,6 +110,7 @@ impl Fitted {
             own: room(params.saturating_add(usize::from(FIRST.0))),
             closure: ReadsClosure::Nothing,
             lent,
+            turned: Vec::new(),
         };
         Fitted {
             name,
@@ -148,6 +152,7 @@ pub(super) fn expand(mut f: Assigned) -> Result<Body, Unfit> {
         own: f.own,
         closure: f.closure,
         lent: f.lent,
+        turned: Vec::new(),
     })
 }
 

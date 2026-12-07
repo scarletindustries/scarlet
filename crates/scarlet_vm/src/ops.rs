@@ -54,6 +54,16 @@ impl Order {
             Order::Ge => Order::Le,
         }
     }
+
+    /// The operator that holds where this one does not.
+    pub(crate) fn opposite(self) -> Order {
+        match self {
+            Order::Lt => Order::Ge,
+            Order::Le => Order::Gt,
+            Order::Gt => Order::Le,
+            Order::Ge => Order::Lt,
+        }
+    }
 }
 
 /// An operator on two numbers of one kind, for an instruction that finds out
@@ -95,6 +105,15 @@ impl Compare {
             Compare::Eq => Compare::Eq,
             Compare::Ne => Compare::Ne,
             Compare::Order(op) => Compare::Order(op.swapped()),
+        }
+    }
+
+    /// The operator that holds where this one does not.
+    pub(crate) fn opposite(self) -> Compare {
+        match self {
+            Compare::Eq => Compare::Ne,
+            Compare::Ne => Compare::Eq,
+            Compare::Order(op) => Compare::Order(op.opposite()),
         }
     }
 }

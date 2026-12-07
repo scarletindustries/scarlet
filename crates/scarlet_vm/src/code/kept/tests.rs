@@ -60,6 +60,7 @@ fn a_call_in_front_of_a_stop_keeps_everything() {
             own: Room(9),
             closure: ReadsClosure::Nothing,
             lent: Lent::NONE,
+            turned: Vec::new(),
         };
         shorten(&mut body, &|_| Some(0));
         let Some(Ins::Call0 { back, .. }) = body.ins.first() else {

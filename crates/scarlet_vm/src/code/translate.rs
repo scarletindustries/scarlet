@@ -2331,6 +2331,54 @@ fn float_order_k(op: Order, dst: D, a: S, k: Float) -> Ins<VReg> {
     float_compare_k!(instr_for op { dst, a, k })
 }
 
+/// The test that jumps to `to` where `ins` goes on at the next instruction, and goes on where that
+/// jumps. Only a comparison of numbers and a test for a constructor have one.
+pub(super) fn other_way(ins: &Ins<VReg>, to: Label) -> Option<Ins<VReg>> {
+    if let Ins::JumpUnlessTag { src, tag, .. } = *ins {
+        return Some(Ins::JumpIfTag { src, tag, to });
+    }
+    let cond = VReg(0);
+    let dst = Dst(cond);
+    macro_rules! ints {
+        ([] $($name:ident $jump:ident $op:path),*) => {
+            $(if let Ins::$jump { a, b, .. } = *ins {
+                // The two may change places, and of two that are one the second says if it ends.
+                let two = a.reg != b.reg;
+                let compare = int_compare($op.opposite(), dst, a.other_way(), b.other_way());
+                return jump_unless(&compare, cond, to).filter(|_| two);
+            })*
+        };
+    }
+    macro_rules! ints_k {
+        ([] $($name:ident $jump:ident $op:path),*) => {
+            $(if let Ins::$jump { a, k, .. } = *ins {
+                let k = SmallInt::new(k.get())?;
+                let compare = int_compare_k($op.opposite(), dst, a.other_way(), k);
+                return jump_unless(&compare, cond, to);
+            })*
+        };
+    }
+    macro_rules! floats {
+        ([] $($name:ident $jump:ident $op:path),*) => {
+            $(if let Ins::$jump { a, b, .. } = *ins {
+                return jump_unless(&float_order($op.opposite(), dst, a, b), cond, to);
+            })*
+        };
+    }
+    macro_rules! floats_k {
+        ([] $($name:ident $jump:ident $op:path),*) => {
+            $(if let Ins::$jump { a, k, .. } = *ins {
+                return jump_unless(&float_order_k($op.opposite(), dst, a, k), cond, to);
+            })*
+        };
+    }
+    int_compare!(ints);
+    int_compare_k!(ints_k);
+    float_compare!(floats);
+    float_compare_k!(floats_k);
+    None
+}
+
 /// The jump to `to` unless the comparison holds that `ins` stores in `cond`,
 /// or `None` when it stores no comparison of numbers there.
 fn jump_unless(ins: &Ins<VReg>, cond: VReg, to: Label) -> Option<Ins<VReg>> {

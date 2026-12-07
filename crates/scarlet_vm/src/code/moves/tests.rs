@@ -1,12 +1,14 @@
 use super::super::Op;
 use super::super::alloc::allocate;
 use super::super::ins::{Leaves, OwnRoom, Slot, Src, Table};
+use super::super::layout::lay_out;
 use super::super::live::settle;
 use super::super::tests::programs::every_draft;
 use super::super::tests::ran::{run_regs, run_values};
 use super::super::tests::random::{Random, random_function};
 use super::super::tests::{copy_of, draft, of, same_step, targets};
 use super::super::translate::Draft;
+use super::super::turn::turn;
 use super::*;
 use crate::stop::Limit;
 use crate::value::{Tag, Value};
@@ -1104,11 +1106,11 @@ fn one_tail_call_does_not_change_the_next() {
     assert_eq!(turns.iter().filter(turn).count(), 2, "{turns:?}");
 }
 
-/// Check that `d` does over registers what it does over values. Gives whether
-/// it fits.
-fn check(mut d: Draft, what: &str) -> bool {
+/// Check that `d` does over registers what it does over values. Gives how many of its jumps back end
+/// in a test, when it fits.
+fn check(mut d: Draft, what: &str) -> Option<usize> {
     let Ok(held) = settle(&mut d) else {
-        return false;
+        return None;
     };
     let before = copy_of(&d);
     let body = allocate(d, &held).and_then(expand);
@@ -1122,7 +1124,12 @@ fn check(mut d: Draft, what: &str) -> bool {
         }
     }
     assert_eq!(want, got, "{what}: {:?}", shown(&body));
-    true
+    // A loop that ends in its test does what it did.
+    let turned = lay_out(body, &before.misses).and_then(turn);
+    let turned = turned.unwrap_or_else(|why| panic!("{what}: {why:?}"));
+    let again = run_regs(&turned, &before.words);
+    assert_eq!(again, Ok(got), "{what}: {:?}", shown(&turned));
+    Some(turned.turned.len())
 }
 
 /// Every function of every program in the repository, and functions made at
@@ -1130,15 +1137,23 @@ fn check(mut d: Draft, what: &str) -> bool {
 /// cell where the frame that follows does not look.
 #[test]
 fn every_function_does_over_registers_what_it_does_over_values() {
-    every_draft(&mut |d, what| check(d, what));
+    let mut turned = 0;
+    every_draft(&mut |d, what| {
+        let turns = check(d, what);
+        turned += turns.unwrap_or(0);
+        turns.is_some()
+    });
+    assert!(turned > 300, "{turned}");
     let mut fit = 0;
     for seed in 0..6000u64 {
         let steps = 3 + usize::try_from(seed % 50).expect("small");
         let params = 1 + u32::try_from(seed % 11).expect("small");
         let d = random_function(seed + 100_000, params, steps);
-        fit += usize::from(check(d, &format!("seed {seed}")));
+        let turns = check(d, &format!("seed {seed}"));
+        fit += usize::from(turns.is_some());
+        turned += turns.unwrap_or(0);
     }
-    assert!(fit > 5900, "{fit} fit");
+    assert!(fit > 5900 && turned > 1000, "{fit} {turned}");
 }
 
 /// The run over registers finds a move that is missing or wrong, a cell left

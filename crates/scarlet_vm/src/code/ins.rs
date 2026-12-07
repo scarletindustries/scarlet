@@ -398,6 +398,8 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// Continue at `to` unless the top half of the word in `src` is `tag`,
     /// which says which variant of its type the value is. No cell is looked at.
     JumpUnlessTag { src: Src<R>, tag: Tag, to: R::To },
+    /// Continue at `to` when it is. Only a loop ends in one ([`super::turn`]).
+    JumpIfTag { src: Src<R>, tag: Tag, to: R::To },
     /// Continue where `table` says for the variant of its type that `src` is. No
     /// cell is looked at.
     Switch { src: Src<R>, table: Table } => ends,

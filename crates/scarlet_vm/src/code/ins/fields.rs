@@ -273,6 +273,15 @@ impl On {
         }
     }
 
+    /// The same ways on from an instruction that jumps where the other goes on.
+    fn other_way(self) -> On {
+        match self {
+            On::Every => On::Every,
+            On::Next => On::Jumping,
+            On::Jumping => On::Next,
+        }
+    }
+
     /// Whether the next instruction is one of them, when `next`, or a jump.
     pub(crate) fn goes(self, next: bool) -> bool {
         match next {
@@ -503,6 +512,12 @@ pub(crate) struct IntSrc<R> {
 impl<R> IntSrc<R> {
     pub(crate) fn kept(reg: R) -> IntSrc<R> {
         IntSrc { reg, ends: None }
+    }
+
+    /// The same, for an instruction that jumps where the other goes on.
+    pub(crate) fn other_way(self) -> IntSrc<R> {
+        let ends = self.ends.map(On::other_way);
+        IntSrc { ends, ..self }
     }
 }
 
