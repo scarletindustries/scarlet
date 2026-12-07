@@ -21,7 +21,15 @@ pub fn stdlib_modules() -> Vec<ModulePath> {
     stdlib::module_paths()
 }
 
+/// Writes the embedded stdlib out under `cache`, so an editor can open the
+/// source this compiler was built with, and returns the `src/std` directory
+/// it wrote. [`find_stdlib_root`] finds that directory from any file in it.
+pub fn write_stdlib(cache: &Path) -> std::io::Result<PathBuf> {
+    stdlib::write_out(cache)
+}
+
 const STDLIB_MARKER: &str = include_str!("../std/.scarlet-stdlib-root");
+const STDLIB_MARKER_FILE: &str = ".scarlet-stdlib-root";
 
 /// Walk up from `near` looking for a `src/std/.scarlet-stdlib-root` marker that
 /// matches the one embedded at build time, and return that `src/std` directory.
@@ -31,7 +39,7 @@ pub fn find_stdlib_root(near: &Path) -> Option<PathBuf> {
     let near = near.canonicalize().ok()?;
     let mut dir = near.parent()?.to_path_buf();
     loop {
-        let marker = dir.join("src/std/.scarlet-stdlib-root");
+        let marker = dir.join("src/std").join(STDLIB_MARKER_FILE);
         if let Ok(s) = std::fs::read_to_string(&marker)
             && s.trim() == STDLIB_MARKER.trim()
         {

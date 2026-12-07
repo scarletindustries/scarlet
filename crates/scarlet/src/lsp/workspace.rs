@@ -198,15 +198,15 @@ impl Root {
         })
     }
 
-    /// The file URI of graph module `id`. An embedded stdlib module opens its source when the
-    /// stdlib tree is on disk near `near`, and has no URI otherwise.
-    pub(super) fn uri_for(&self, id: ModuleId, near: Option<&Path>) -> Option<String> {
+    /// The file URI of graph module `id`. An embedded stdlib module opens its file in `std_src`,
+    /// from [`Workspace::stdlib_source`], and has no URI without one.
+    pub(super) fn uri_for(&self, id: ModuleId, std_src: Option<&Path>) -> Option<String> {
         let path = self.graph().module_path(id)?;
         if let Some(u) = self.uri_of(&ModuleKey::of(path)) {
             return Some(u);
         }
         if module::is_stdlib(path) {
-            let p = stdlib_file(path, near?)?;
+            let p = stdlib_file(path, std_src?)?;
             return Some(reference::path_to_uri(&p));
         }
         None
@@ -233,6 +233,12 @@ pub struct Workspace {
     /// Set once the one-time recursive workspace scan has run.
     scanned: bool,
     disk: DiskSources,
+    /// Where the embedded stdlib is written out for goto-def to open. With none, a jump into
+    /// the stdlib goes nowhere unless the compiler repo's own copy is around the document.
+    stdlib_cache: Option<PathBuf>,
+    /// The `src/std` written under `stdlib_cache`, set by the first jump that needs it. `None`
+    /// inside means the write failed, and the session doesn't try again.
+    stdlib_copy: OnceCell<Option<PathBuf>>,
 }
 
 /// Diagnostics to publish, as `(uri, diagnostics)` pairs.
@@ -246,12 +252,42 @@ impl Workspace {
             roots: HashMap::new(),
             scanned: false,
             disk: DiskSources::new(),
+            stdlib_cache: None,
+            stdlib_copy: OnceCell::new(),
         }
     }
 
     /// Registers a workspace root, as the client's `initialize` would.
     pub fn add_workspace_root(&mut self, root: PathBuf) {
         self.workspace_roots.push(root);
+    }
+
+    /// Sets the directory the embedded stdlib is written out under, for goto-def to open.
+    pub fn set_stdlib_cache(&mut self, dir: PathBuf) {
+        self.stdlib_cache = Some(dir);
+        self.stdlib_copy = OnceCell::new();
+    }
+
+    /// The stdlib source tree a jump from `uri` lands in. Inside the compiler repo that is the
+    /// repo's own `src/std`, the files a stdlib author edits. Anywhere else it is the embedded
+    /// stdlib written out under the cache, once per compiler build.
+    pub(super) fn stdlib_source(&self, uri: &str) -> Option<PathBuf> {
+        if let Some(root) = uri_to_path(uri).and_then(|p| module::find_stdlib_root(&p)) {
+            return Some(root);
+        }
+        self.stdlib_copy
+            .get_or_init(|| {
+                let cache = self.stdlib_cache.as_deref()?;
+                module::write_stdlib(cache)
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "[Scarlet LSP] could not write the stdlib out to {}: {e}",
+                            cache.display()
+                        );
+                    })
+                    .ok()
+            })
+            .clone()
     }
 
     /// The latest analysis of `uri`.
