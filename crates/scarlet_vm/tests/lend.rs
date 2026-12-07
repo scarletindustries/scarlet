@@ -453,3 +453,173 @@ fn a_lent_handle_closes_with_its_owner() {
         }
     }
 }
+
+/// A field that is only looked at gets no reference where the frame holds what it is read of.
+#[test]
+fn a_field_is_lent_by_what_the_frame_holds() {
+    let board = "type B {\n\trows Array(Int)\n\tnames Array(String)\n\tnext Option(B)\n}\n\
+        fn made(n Int) B { B([n, n + 1, n + 2], [\"a${n}\"], if n == 0 { None } else { Some(made(n - 1)) }) }\n";
+    // The board is read again behind each look, and is given up where the array has no more.
+    let sum = "fn sum(b B, i Int, acc Int) Int {\n\
+         \tmatch b.rows[i] {\n\
+         \t\tSome(x) -> sum(b, i + 1, acc + x)\n\
+         \t\tNone -> acc\n\
+         \t}\n\
+         }\n\
+         pub fn main() { println(sum(made(4), 0, 0)) }\n";
+    let src = format!("import scarlet/array\n{board}{sum}");
+    let (out, counts) = run(&src).expect("it runs");
+    assert_eq!((out.as_str(), counts.cells_live), ("15\n", 0));
+    assert_eq!(ran(&counts, "FieldLent"), 4);
+    // A part of a part, what is kept of one on one way, and what is changed behind a look.
+    let deep = "fn depth(b B, n Int) (Int, B) {\n\
+         \tm = match b.next {\n\
+         \t\tSome(c) -> match c.next {\n\
+         \t\t\tSome(d) -> array::length(d.rows) + n\n\
+         \t\t\tNone -> 1\n\
+         \t\t}\n\
+         \t\tNone -> 0\n\
+         \t}\n\
+         \t(m, b)\n\
+         }\n\
+         fn first(b B, n Int) String {\n\
+         \tif n == 0 { b.names[0] or \"none\" } else {\n\
+         \t\tk = array::length(b.names)\n\
+         \t\tc = B(..b, names: [\"z\", ..b.names])\n\
+         \t\t\"${k}${first(c, n - 1)}${array::length(c.names)}\"\n\
+         \t}\n\
+         }\n\
+         pub fn main() {\n\
+         \t(m, b) = depth(made(5), 2)\n\
+         \tprintln(\"${m} ${first(b, 2)} ${array::length(b.names)}\")\n\
+         }\n";
+    let src = format!("import scarlet/array\n{board}{deep}");
+    for src in [&src, &apart(&src)] {
+        let (out, counts) = run(src).unwrap_or_else(|why| panic!("{why:?}\n{src}"));
+        assert_eq!(
+            (out.as_str(), counts.cells_live),
+            ("5 12z32 1\n", 0),
+            "{src}"
+        );
+    }
+}
+
+/// A field that holds a handle is not lent where it is dropped behind its cell: it would be closed with
+/// the cell, in front of what else that holds.
+#[test]
+fn a_handle_dropped_behind_its_cell_is_not_lent() {
+    let ends = r#"
+type Box {
+	Box(s KIND, p Int)
+}
+fn ends(b Box, n Int) (Bool, Int) {
+	if n == 7 { ends(b, n + 1) } else {
+		s = b.s
+		println(n)
+		if n < 4 {
+			k = size(s)
+			(k == b.p, n)
+		} else { (False, n) }
+	}
+}
+pub fn main() {
+	match made(0) {
+		Ok(b) -> println(ends(b, 5))
+		Err(_) -> println("none")
+	}
+}
+"#;
+    let server = r#"import scarlet/net
+fn size(s net::Server) Int {
+	match net::local_addr(s) {
+		Ok(a) -> a.port
+		Err(_) -> 0
+	}
+}
+fn made(n Int) Result(Box, Nil) {
+	if n == 5 { made(n + 1) } else {
+		match net::listen("127.0.0.1", 0) {
+			Ok(s) -> Ok(Box(s, size(s)))
+			Err(_) -> Err(Nil)
+		}
+	}
+}
+"#;
+    let string = r#"import scarlet/string
+fn size(s String) Int { string::length(s) }
+fn made(n Int) Result(Box, Nil) {
+	if n == 5 { made(n + 1) } else if n > 9 { Err(Nil) } else { Ok(Box("ab${n}", 3)) }
+}
+"#;
+    for (first, kind, lent) in [(string, "String", 1), (server, "net::Server", 0)] {
+        let src = format!("{first}{}", ends.replace("KIND", kind));
+        let (out, counts) = run(&src).unwrap_or_else(|why| panic!("{why:?}\n{src}"));
+        assert_eq!(out, "5\n(False, 5)\n");
+        assert_eq!(ran(&counts, "FieldLent"), lent, "{src}");
+    }
+}
+
+/// A function of so many values is not simplified, so a value is asked again whether it has fields
+/// where some have been read of it. The way on which it has none is never taken, and what was read is
+/// there on it.
+#[test]
+fn a_field_is_read_where_its_cell_can_be_none() {
+    let looks = r#"
+	r = match t {
+		Named(name, _) -> match t {
+			Named(_, kids) if array::length(kids) > 0 -> string::length(name) + k
+			Named(..) -> 0 - k
+			Leaf -> string::length(name)
+		}
+		Leaf -> 0
+	}
+	(r, t == Leaf)
+}
+fn size(n Node) Int {
+	match n {
+		Named(name, kids) -> string::length(name) + array::length(kids)
+		Leaf -> 0
+	}
+}
+fn turn(n Int) Int { if n > 1000 { turn(n - 1000) } else { n } }
+pub fn main() {
+	println(look(Named("abc", [Leaf]), 3))
+	println(look(Named("abc", []), 4))
+	println(look(Leaf, 5))
+}
+"#;
+    let first = "import scarlet/array\nimport scarlet/string\n\
+        type Node {\n\tLeaf\n\tNamed(name String, kids Array(Node))\n}\n\
+        fn look(t Node, i Int) (Int, Bool) {\n";
+    // Below and above how many a function may have that is simplified, up to about what a frame has
+    // registers for.
+    for n in [3, 190, 199, 200, 201, 205, 220, 235, 245, 260] {
+        let table: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let table = format!("\ttable = [{}]\n\tk = table[i] or 0", table.join(", "));
+        let names: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        let values: String = (0..n)
+            .map(|i| format!("\tv{i} = turn(i + {i})\n"))
+            .collect();
+        // They are all read behind the match.
+        let sum = format!(
+            "(r + array::length([{}]) - {n}, t == Leaf)",
+            names.join(", ")
+        );
+        let held = looks.replace("(r, t == Leaf)", &sum);
+        for src in [
+            format!("{first}{table}{looks}"),
+            format!("{first}{values}\tk = i{held}"),
+        ] {
+            let (out, _) = run(&src).unwrap_or_else(|why| panic!("{n} {why:?}\n{src}"));
+            let at = |i: i64| {
+                if src.contains("table[i]") && i >= n {
+                    0
+                } else {
+                    i
+                }
+            };
+            let want = format!("({}, False)\n({}, False)\n(0, True)\n", 3 + at(3), -at(4));
+            assert_eq!(out, want, "{n}");
+        }
+    }
+}

@@ -3480,3 +3480,40 @@ fn a_cell_is_taken_apart_in_pieces() {
     ];
     assert_eq!(lines[..want.len()], want, "{lines:?}");
 }
+
+/// What an array or a tuple of numbers and strings holds is no handle. What a type of the program's
+/// holds, a function or a variable may be one, and so may what is deep in others.
+#[test]
+fn a_type_says_whether_it_may_hold_a_handle() {
+    let prims = scarlet_ir::rty::PrimIds::default();
+    let mut pool = ResolvedPool::new(prims);
+    let counted = |pool: &mut ResolvedPool, id, args: &[RTy]| {
+        pool.mk_con(id, Repr::Counted, args).expect("room")
+    };
+    let int = counted(&mut pool, prims.int, &[]);
+    let string = counted(&mut pool, prims.string, &[]);
+    let word = pool.mk_con(TypeId(5), Repr::Word, &[]).expect("room");
+    let record = counted(&mut pool, TypeId(6), &[int]);
+    let var = pool.mk_bound(0).expect("room");
+    let func = pool.mk_fun(&[int], int).expect("room");
+    let quiet = |pool: &ResolvedPool, t| is_quiet(pool, t, QUIET_DEPTH) == Ok(true);
+    for (t, is) in [
+        (int, true),
+        (string, true),
+        (word, true),
+        (record, false),
+        (var, false),
+        (func, false),
+    ] {
+        assert_eq!(quiet(&pool, t), is, "{t}");
+        let array = counted(&mut pool, prims.array, &[t]);
+        assert_eq!(quiet(&pool, array), is, "{t}");
+        let tuple = pool.mk_tuple(&[int, array, word]).expect("room");
+        assert_eq!(quiet(&pool, tuple), is, "{t}");
+    }
+    let mut deep = int;
+    for depth in 1..=QUIET_DEPTH + 2 {
+        deep = counted(&mut pool, prims.array, &[deep]);
+        assert_eq!(quiet(&pool, deep), depth <= QUIET_DEPTH, "{depth}");
+    }
+}

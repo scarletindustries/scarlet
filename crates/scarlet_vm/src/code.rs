@@ -61,6 +61,7 @@ mod forms;
 mod ins;
 mod kept;
 mod layout;
+mod lend;
 mod literals;
 mod live;
 mod moves;
@@ -586,8 +587,9 @@ fn fit_core<'p>(
     }
     let cells = narrow.map_or(Cells::Whole, |narrow| Cells::InPieces(narrow.piece));
     let mut draft = translate::translate(source, core, this, lent, cells, tables)?;
-    if let Some(Narrow { room, .. }) = narrow {
-        draft = spill::spill(draft, room)?;
+    match narrow {
+        Some(Narrow { room, .. }) => draft = spill::spill(draft, room)?,
+        None => lend::lend(&mut draft),
     }
     let misses = std::mem::take(&mut draft.misses);
     let held = live::settle(&mut draft)?;

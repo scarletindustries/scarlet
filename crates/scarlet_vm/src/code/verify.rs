@@ -219,6 +219,9 @@ struct State {
     torn: RegSet,
     /// Nothing is read of what a slot lends once the slot has given it up.
     lending: Lending,
+    /// Those of `lent` that hold a part of what another register holds, with that. They are stale
+    /// once that is.
+    parts: Vec<(Reg, Reg)>,
 }
 
 impl State {
@@ -265,6 +268,38 @@ impl State {
         self.clear.remove(r);
         self.torn.remove(r);
         self.lending.end(r);
+        self.parts.retain(|(part, _)| *part != r);
+        while let Some((part, _)) = self.parts.iter().find(|(_, of)| *of == r) {
+            self.stale(*part);
+        }
+    }
+
+    /// The register that holds what lends `r`, when one does.
+    fn lender(&self, r: Reg) -> Option<Reg> {
+        let of = self.parts.iter().find(|(part, _)| *part == r);
+        of.map(|(_, of)| *of)
+    }
+
+    /// The register that lends a part that is read of `r`.
+    fn lends_part(&self, r: Reg) -> Option<Reg> {
+        self.lender(r).or_else(|| self.any.has(r).then_some(r))
+    }
+
+    /// The parts that a register lends by one way or by both, of those in `full`. Where it is another
+    /// register by each, the part is in `full` no more.
+    fn parts_or(&self, other: &State, full: &mut RegSet) -> Vec<(Reg, Reg)> {
+        for (part, of) in &self.parts {
+            if other.lender(*part).is_some_and(|lender| lender != *of) {
+                full.remove(*part);
+            }
+        }
+        let mut all: Vec<(Reg, Reg)> = Vec::new();
+        for lent in self.parts.iter().chain(&other.parts) {
+            if full.has(lent.0) && !all.contains(lent) {
+                all.push(*lent);
+            }
+        }
+        all
     }
 
     /// `r` holds no cell, and nothing may read it.
@@ -273,9 +308,11 @@ impl State {
         self.clear.add(r);
     }
 
-    /// What `r` holds is no cell, and so is what is in the slot that lends it.
+    /// What `r` holds is no cell, and so is what is in the slot that lends it. It has no parts, so none
+    /// that is there is lent by it.
     fn no_cell(&mut self, r: Reg) {
         self.lending.no_cell(r);
+        self.parts.retain(|(_, of)| *of != r);
         match self.full.has(r) {
             true => self.fill(r, Makes::NoCell),
             false => self.clear(r),
@@ -301,6 +338,7 @@ impl State {
         let full = self.full.within(&other.full);
         let mut full = full.without(&held_here).without(&held_there);
         let lending = self.lending.or(&other.lending, &mut |r| full.remove(r));
+        let parts = self.parts_or(other, &mut full);
         let any = self.any.with(&other.any).within(&full);
         let int = self.int.with(&other.int).within(&full).without(&any);
         let held = self.held().with(&other.held()).without(&full);
@@ -317,6 +355,7 @@ impl State {
             clear: self.plain().within(&other.plain()).without(&full),
             torn,
             lending,
+            parts,
         }
     }
 }
@@ -545,8 +584,8 @@ impl Function<'_> {
                 | (Makes::Int | Makes::Any, Makes::NoCell | Makes::Int | Makes::Any)
                 | (Makes::NoCell, _) => {}
             }
-            // The slot is to hold nothing when the frame is another's.
-            if state.lending.lender(r).is_some() {
+            // Neither the slot nor the register is to hold anything when the frame is another's.
+            if state.lending.lender(r).is_some() || state.lender(r).is_some() {
                 return Err((at, Wrong::NotLent(r)));
             }
             left.remove(r);
@@ -896,8 +935,9 @@ impl Function<'_> {
     }
 
     /// Whether `ins`, which does `role` with `r`, may do that with what it holds. What is lent may
-    /// be looked at, lent on and shared. Only a move may take it, and only where it is not a slot
-    /// that lends it. A part that is lent is read of nothing else.
+    /// be looked at, lent on and shared. Only a move may take it, and only where it is not a slot or
+    /// a register that lends it. A part that is lent is read of what is lent, or of what the frame
+    /// holds in a register.
     fn lends(
         &self,
         at: usize,
@@ -911,12 +951,13 @@ impl Function<'_> {
         if lent_part && of_slot {
             return Err((at, Wrong::NotLent(r)));
         }
+        let of_frame = of_slot || state.lender(r).is_some();
         let wrong = match (state.kind(r), role) {
             (Makes::Lent, Role::End(_) | Role::Drop) => true,
-            (Makes::Lent, Role::Take | Role::Pass { moved: true }) => of_slot || !ins.moves(),
+            (Makes::Lent, Role::Take | Role::Pass { moved: true }) => of_frame || !ins.moves(),
             (Makes::Lent, Role::Look | Role::Share | Role::Pass { moved: false }) => false,
             (Makes::Lent, Role::Write { .. } | Role::WriteOnHit { .. }) => false,
-            (Makes::Int | Makes::Any, _) if lent_part => return Err((at, Wrong::NotLent(r))),
+            (Makes::Int, _) if lent_part => return Err((at, Wrong::NotLent(r))),
             (Makes::NoCell | Makes::Int | Makes::Any, _) => false,
         };
         match wrong {
@@ -944,6 +985,10 @@ impl Function<'_> {
         self.written_kinds(at, &mut room.kinds);
         let mut written = RegSet::default();
         let slot = self.unspills(at, ins, state)?;
+        let mut lender = None;
+        if let Ins::FieldLent { src, .. } = *ins {
+            lender = state.lends_part(src.0);
+        }
         let makes = slot.as_ref().map_or(ins.makes(), |slot| slot.makes);
         let writes = room.operands.iter().filter_map(|(r, role)| match role {
             Role::Write { over } | Role::WriteOnHit { over } => Some((*r, *over)),
@@ -976,6 +1021,11 @@ impl Function<'_> {
             state.fill(r, kind);
             if let Some(lender) = slot.as_ref().and_then(|slot| slot.lender) {
                 state.lending.lend(r, lender);
+            }
+            if let Some(of) = lender
+                && state.lent.has(r)
+            {
+                state.parts.push((r, of));
             }
         }
         Ok(())

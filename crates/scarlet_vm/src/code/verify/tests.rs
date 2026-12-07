@@ -281,8 +281,16 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
     let mut live: Vec<bool> = (0..=u8::MAX).map(readable).collect();
     regs.resize(WINDOW + slots, None);
     live.resize(WINDOW + slots, false);
-    // Each register that holds what a slot lends is beside that.
+    // Each register that holds what a slot or another register lends is beside that.
     let lent: Vec<(usize, usize)> = Vec::new();
+    let is_slot = |lender: usize| lender >= WINDOW;
+    // What `lender` lent is not there any more.
+    let gone =
+        |lender: usize, lent: &[(usize, usize)], regs: &mut [Option<Makes>], live: &mut [bool]| {
+            for (r, _) in lent.iter().filter(|(_, of)| *of == lender) {
+                (regs[*r], live[*r]) = (None, false);
+            }
+        };
     let mut todo = vec![(0usize, regs, live, lent)];
     let mut steps = 0usize;
     let held = |r: Option<Makes>| matches!(r, Some(Makes::Int | Makes::Any));
@@ -370,12 +378,13 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                         Role::Take | Role::Pass { moved: true } => ins.moves(),
                         _ => true,
                     },
-                    is => !held(is) || !matches!(ins, Ins::FieldLent { .. }),
+                    is => is != Some(Makes::Int) || !matches!(ins, Ins::FieldLent { .. }),
                 };
-                let of_slot = lent.iter().any(|(of, _)| *of == r);
+                let lender = lent.iter().find(|(of, _)| *of == r).map(|(_, of)| *of);
                 let hands = matches!(role, Role::Take | Role::Pass { moved: true });
                 let part = matches!(ins, Ins::FieldLent { .. });
-                let lent_on = of_slot && (hands || part) && regs[r] == Some(Makes::Lent);
+                let no_more = |of| hands || part && is_slot(of);
+                let lent_on = lender.is_some_and(no_more) && regs[r] == Some(Makes::Lent);
                 if !right || lent_on {
                     return (Some(Bad::Lent), true);
                 }
@@ -391,18 +400,23 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                         }
                     }
                     Role::Take | Role::Pass { moved: true } if no_cell => {}
-                    role if role.gives_away() => (regs[r], live[r]) = (None, false),
+                    role if role.gives_away() => {
+                        (regs[r], live[r]) = (None, false);
+                        gone(r, &lent, &mut regs, &mut live);
+                    }
                     _ => {}
                 }
             }
             let no_cell = |r: usize, regs: &mut Vec<Option<Makes>>| {
                 regs[r] = Some(Makes::NoCell);
-                for (_, slot) in lent.iter().filter(|(of, _)| *of == r) {
+                for (_, slot) in lent.iter().filter(|(of, by)| *of == r && is_slot(*by)) {
                     regs[*slot] = Some(Makes::NoCell);
                 }
             };
+            let mut next = lent.clone();
             if let Some(r) = ins.no_cell_next() {
                 no_cell(usize::from(r.0), &mut regs);
+                next.retain(|(_, by)| *by != usize::from(r.0));
             }
             for target in to {
                 if target == 0 {
@@ -425,7 +439,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     }
                     continue;
                 }
-                let mut regs = there.clone();
+                let (mut regs, mut lent_there) = (there.clone(), lent.clone());
                 if let Ins::JumpUnlessTag { src, .. }
                 | Ins::Switch { src, .. }
                 | Ins::SwitchInt { src, .. }
@@ -433,9 +447,11 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     && plain.contains(&target)
                 {
                     no_cell(usize::from(src.0.0), &mut regs);
+                    lent_there.retain(|(_, by)| *by != usize::from(src.0.0));
                 }
-                todo.push((target, regs, live_there.clone(), lent.clone()));
+                todo.push((target, regs, live_there.clone(), lent_there));
             }
+            lent = next;
             match ins.callee() {
                 Some(to @ (Calls::Named(_) | Calls::Own(_))) => {
                     let made = match to {
@@ -480,6 +496,12 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 None => {}
             }
             let mut lender = None;
+            if let Ins::FieldLent { src, .. } = ins {
+                let src = usize::from(src.0.0);
+                let by = lent.iter().find(|(of, _)| *of == src);
+                let own = || held(regs[src]).then_some(src);
+                lender = by.map(|(_, by)| *by).or_else(own);
+            }
             let mut unspilled = Makes::Any;
             if let Ins::Spill { to, .. } = ins {
                 let to = WINDOW + usize::from(to.0);
@@ -535,9 +557,10 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                     true => makes,
                     false => makes.min(kind),
                 };
+                gone(*r, &lent, &mut regs, &mut live);
                 (regs[*r], live[*r]) = (Some(kind), true);
-                lent.retain(|(of, _)| of != r);
-                lent.extend(lender.map(|slot| (*r, slot)));
+                lent.retain(|(of, by)| of != r && by != r);
+                lent.extend(lender.filter(|_| kind == Makes::Lent).map(|by| (*r, by)));
                 nth += 1;
             }
             // A callee writes what is past the frame.
@@ -1014,6 +1037,13 @@ fn registers(ins: &Ins<Reg>, own: usize) -> Vec<Ins<Reg>> {
         }
         Ins::Open2 { dsts, src, like } => {
             out.extend(others(src.0).map(|reg| Ins::Open2 {
+                dsts,
+                src: Taken(reg),
+                like,
+            }));
+        }
+        Ins::OpenSome2 { dsts, src, like } => {
+            out.extend(others(src.0).map(|reg| Ins::OpenSome2 {
                 dsts,
                 src: Taken(reg),
                 like,
@@ -1887,6 +1917,13 @@ fn wrong_lent(ins: &[Ins<Reg>]) -> Result<(), Found> {
     })
 }
 
+/// What is wrong with a function of these instructions that holds two parameters.
+fn wrong_held(ins: &[Ins<Reg>]) -> Result<(), Found> {
+    wrong_when(ins, |body, _| {
+        body.kinds = vec![Some(Makes::Any), Some(Makes::Any)];
+    })
+}
+
 fn moved(dst: u8, src: u8) -> Ins<Reg> {
     Ins::Move {
         dst: Dst(Reg(dst)),
@@ -1993,17 +2030,15 @@ fn what_is_lent_is_not_given_up() {
     assert_eq!(wrong_lent(&plain), Ok(()));
 }
 
-/// A part is read without a reference only of what is lent, and it is lent then.
+/// A part of what is lent is lent when it is read without a reference.
 #[test]
-fn only_a_part_of_what_is_lent_is_lent() {
+fn a_part_of_what_is_lent_is_lent() {
     let r = Reg;
     assert_eq!(wrong_lent(&[part(4, 2), give_back(3, &[])]), Ok(()));
     assert_eq!(
         wrong_lent(&[part(2, 2), part(2, 2), give_back(3, &[])]),
         Ok(())
     );
-    let held = wrong_lent(&[part(4, 3), give_back(3, &[])]);
-    assert_eq!(held, Err((0, Wrong::NotLent(r(3)))));
     let returned = wrong_lent(&[part(4, 2), give_back(4, &[3])]);
     assert_eq!(returned, Err((1, Wrong::Lent(r(4)))));
     let dropped = wrong_lent(&[part(4, 2), drop(4), give_back(3, &[])]);
@@ -2016,6 +2051,210 @@ fn only_a_part_of_what_is_lent_is_lent() {
     assert_eq!(wrong_lent(&[field, give_back(4, &[3])]), Ok(()));
     let left = wrong_lent(&[field, give_back(3, &[])]);
     assert_eq!(left, Err((1, Wrong::Left(r(4)))));
+}
+
+/// A part of what the frame holds is lent by that. It is there until that is given up, taken or
+/// written over, and so is a part of the part. It is given up by nothing, and handed on to nothing that
+/// goes on without the frame.
+#[test]
+fn a_part_is_lent_until_what_it_is_of_is_gone() {
+    let r = Reg;
+    let looks = |of: u8| Ins::ArrayLen {
+        dst: super::super::AnyDst::fresh(r(6)),
+        src: Src(r(of)),
+    };
+    // Two parameters that the frame holds, in r2 and r3.
+    let ends = give_back(6, &[2, 3]);
+    assert_eq!(wrong_held(&[part(4, 2), looks(4), ends]), Ok(()));
+    assert_eq!(
+        wrong_held(&[part(4, 2), part(5, 4), looks(5), ends]),
+        Ok(())
+    );
+    assert_eq!(
+        wrong_held(&[part(4, 2), part(4, 4), looks(4), ends]),
+        Ok(())
+    );
+    // A part of a part is there when the part is written over, and neither when their cell is gone.
+    let over = [part(4, 2), part(5, 4), constant(4, false), looks(5), ends];
+    assert_eq!(wrong_held(&over), Ok(()));
+    let copied = [
+        part(4, 2),
+        shared(5, 4),
+        drop(2),
+        looks(5),
+        give_back(6, &[3, 5]),
+    ];
+    assert_eq!(wrong_held(&copied), Ok(()), "it has a reference of its own");
+    let end = give_back(6, &[3]);
+    let gone = [
+        drop(2),
+        moved(5, 2),
+        Ins::Tuple2 {
+            dst: Dst(r(5)),
+            elements: [Taken(r(2)), Taken(r(3))],
+        },
+        constant(2, true),
+    ];
+    for ins in gone {
+        for (made, of) in [(vec![part(4, 2)], 4), (vec![part(4, 2), part(5, 4)], 5)] {
+            let mut all = made;
+            all.push(ins);
+            let at = all.len();
+            all.extend([looks(of), end]);
+            // The fifth is written by some of them.
+            if of == 5 && !matches!(ins, Ins::Drop { .. } | Ins::ConstOver { .. }) {
+                continue;
+            }
+            assert_eq!(wrong_held(&all), Err((at, Wrong::Read(r(of)))), "{ins:?}");
+        }
+    }
+    // It is no one's to give up, and it stays where it is.
+    let dropped = wrong_held(&[part(4, 2), drop(4), ends]);
+    assert_eq!(dropped, Err((1, Wrong::NotHeld(r(4)))));
+    let returned = wrong_held(&[part(4, 2), give_back(4, &[2, 3])]);
+    assert_eq!(returned, Err((1, Wrong::Lent(r(4)))));
+    let moves = wrong_held(&[part(4, 2), moved(5, 4), looks(5), ends]);
+    assert_eq!(moves, Err((1, Wrong::Lent(r(4)))));
+    let itself = wrong_held(&[part(2, 2), give_back(3, &[])]);
+    assert_eq!(
+        itself,
+        Err((0, Wrong::Over(r(2)))),
+        "what it is of would be lost"
+    );
+    // It is lent to a callee while the frame holds what it is of, and not to what comes in its place.
+    let (takes, lends) = (CallArg::takes, CallArg::lends);
+    let call = |b| [part(4, 3), call_it(5, lends(r(4)), b), give_back(5, &[3])];
+    assert_eq!(wrong_lent(&call(CallArg::shares(r(3)))), Ok(()));
+    let taken = [
+        part(4, 3),
+        call_it(5, lends(r(4)), takes(r(3))),
+        give_back(5, &[]),
+    ];
+    assert_eq!(wrong_lent(&taken), Err((1, Wrong::Read(r(4)))));
+    for back in [
+        Ins::Jump { to: Pc(START) },
+        Ins::Enter { to: EntryPc(START) },
+    ] {
+        let lent = wrong_lent(&[part(2, 3), back]);
+        assert_eq!(lent, Err((1, Wrong::NotLent(r(2)))));
+    }
+    // An Int is no cell that has parts.
+    let found = wrong(&[part(4, 2), give_back(3, &[2])]);
+    assert_eq!(found, Err((0, Wrong::NotLent(r(2)))));
+}
+
+/// Where two ways meet, a part is there unless it is lent by another register on each.
+#[test]
+fn a_part_is_lent_by_the_same_where_ways_meet() {
+    let r = Reg;
+    let meet = |first: &[Ins<Reg>], second: &[Ins<Reg>], behind: &[Ins<Reg>]| {
+        let to = |n: usize| Pc(START + u32::try_from(n).expect("a few"));
+        let test = Ins::JumpIfFalse {
+            cond: Src(r(3)),
+            to: to(first.len() + 2),
+        };
+        let on = Ins::Jump {
+            to: to(first.len() + 2 + second.len()),
+        };
+        let mut all = vec![test];
+        all.extend(first);
+        all.push(on);
+        all.extend(second);
+        all.extend(behind);
+        wrong_held(&all)
+    };
+    let looks = Ins::ArrayLen {
+        dst: super::super::AnyDst::fresh(r(6)),
+        src: Src(r(4)),
+    };
+    let ends = [looks, give_back(6, &[2, 3])];
+    assert_eq!(meet(&[part(4, 2)], &[part(4, 2)], &ends), Ok(()));
+    assert_eq!(meet(&[part(4, 2)], &[constant(4, false)], &ends), Ok(()));
+    assert_eq!(meet(&[constant(4, false)], &[part(4, 2)], &ends), Ok(()));
+    let unread = Err((4, Wrong::Read(r(4))));
+    assert_eq!(meet(&[part(4, 2)], &[part(4, 3)], &ends), unread);
+    assert_eq!(meet(&[part(4, 3)], &[part(4, 2)], &ends), unread);
+    // What is lent to the frame on one way is gone with what lends it on the other.
+    let of_frame = |behind: &[Ins<Reg>]| {
+        let test = Ins::JumpIfFalse {
+            cond: Src(r(3)),
+            to: Pc(START + 3),
+        };
+        let on = Ins::Jump { to: Pc(START + 4) };
+        let mut all = vec![test, part(4, 3), on, part(4, 2)];
+        all.extend(behind);
+        wrong_lent(&all)
+    };
+    assert_eq!(of_frame(&[looks, give_back(6, &[3])]), Ok(()));
+    let gone = of_frame(&[drop(3), looks, give_back(6, &[])]);
+    assert_eq!(gone, Err((5, Wrong::Read(r(4)))));
+    // It is lent by what both ways, or one, have given up.
+    let (kept, dropped) = ([part(4, 2)], [part(4, 2), drop(2)]);
+    let late = meet(&dropped, &dropped, &[looks, give_back(6, &[3])]);
+    assert_eq!(late, Err((6, Wrong::Read(r(4)))));
+    for late in [meet(&kept, &dropped, &ends), meet(&dropped, &kept, &ends)] {
+        assert_eq!(late, Err((5, Wrong::Read(r(4)))));
+    }
+    // And after they have met it is gone with what lends it.
+    let after = [drop(2), looks, give_back(6, &[3])];
+    let (lent, plain) = ([part(4, 2)], [constant(4, false)]);
+    for late in [meet(&lent, &plain, &after), meet(&plain, &lent, &after)] {
+        assert_eq!(late, Err((5, Wrong::Read(r(4)))));
+    }
+}
+
+/// Where a value has no fields, no part is lent by it, so a part that is there stays when its register is
+/// written. Where it has, the part goes with it.
+#[test]
+fn what_is_no_cell_lends_no_part() {
+    use crate::value::Tag;
+    let r = Reg;
+    let looks = Ins::ArrayLen {
+        dst: super::super::AnyDst::fresh(r(6)),
+        src: Src(r(4)),
+    };
+    let test = |tag| Ins::JumpUnlessTag {
+        src: Src(r(2)),
+        tag,
+        to: Pc(START + 5),
+    };
+    let none = [constant(2, false), looks, give_back(6, &[3])];
+    let some = [drop(2), looks, give_back(6, &[3])];
+    let read = |at| Err((at, Wrong::Read(r(4))));
+    // It goes on when there are no fields, or jumps.
+    let on_of = |of: u8, first: [Ins<Reg>; 3], then: &[Ins<Reg>]| {
+        let mut all = vec![part(4, of), test(a_tag())];
+        all.extend(first);
+        all.extend(then);
+        wrong_held(&all)
+    };
+    let jumps = |first: [Ins<Reg>; 3], then: &[Ins<Reg>]| {
+        let mut all = vec![part(4, 2), test(Tag::of_cell(1))];
+        all.extend(first);
+        all.extend(then);
+        wrong_when(&all, |body, _| {
+            body.kinds = vec![Some(Makes::Any), Some(Makes::Any)];
+            body.ins[1] = Ins::JumpUnlessTag {
+                src: Src(VReg(0)),
+                tag: Tag::of_cell(1),
+                to: Label(0),
+            };
+            body.labels = vec![5];
+            body.words = vec![Label(0)];
+        })
+    };
+    let held = [looks, give_back(6, &[2, 3])];
+    let on = |first, then: &[Ins<Reg>]| on_of(2, first, then);
+    assert_eq!(on(none, &held), Ok(()));
+    assert_eq!(on(none, &some), read(6));
+    // What another register lends goes with that one.
+    assert_eq!(
+        on_of(3, [drop(3), looks, give_back(6, &[])], &held),
+        read(3)
+    );
+    let [a, b] = held;
+    assert_eq!(jumps([a, b, b], &none), Ok(()));
+    assert_eq!(jumps(some, &none), read(3));
 }
 
 /// A turn and a jump into another function find each parameter lent or held as they take it.

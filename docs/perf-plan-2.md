@@ -483,6 +483,14 @@ Off the board, an update with one, two or three reads of the old record behind i
 
 **It did not pay if** queens gains less than 2.5%.
 
+**What happened.** The simple case is built, and the geomean is 0.995 of what it was after step 19, where 0.994 was expected for both. Queens gains 8.7%, richards 1.9% and permute 1.1%.
+
+It is in the loader (`code/lend.rs`) and not in `rc.rs` and `borrow.rs`. There it sees each read and each drop as it will run, and it only takes away a count and a drop that cancel out. So no value lives longer, and Core IR says what it did. The loader's own checker knows which register lends a part, and refuses a program that reads the part after that register was given up, taken from or written over. The checker of Core IR has nothing new to know: it goes on refusing a lent part of what the frame holds.
+
+**The checker first refused programs that are right.** A review found it, and no random program had. When `t` has been matched as a `Named(name, _)` and is matched again inside, the arm for a `Leaf` can't run, but it is there and may read `name`. The checker said that a value with no cell lends nothing, and so `name` was gone. The simplifier takes such an arm out, but leaves a function alone that would hold more than 200 values at once, and one of up to about 250 still has registers for all. Now the checker forgets what lends `name` there. `oracle117.py --wide` makes functions of that size, and it finds the fault in more than half of its programs when the rule is taken out.
+
+**The late case is not built.** Done by hand in deriv's source it is worth 3.6% there, which is 0.2% of the geomean at most. It needs a read to be copied into several arms with names of its own.
+
 ### Step 21. Do not ask again what a case has already said
 
 **Build.** In the simplifier, when a case on an Int, a `Bool` or a constructor decides the ways into a join, and the join's body does a case on the same local, copy the body to each way and fold the second case. Keep a size limit like `matching.rs`'s.

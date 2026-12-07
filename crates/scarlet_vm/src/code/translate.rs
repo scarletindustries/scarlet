@@ -129,6 +129,8 @@ pub(super) struct Draft {
     /// Whether each value, by its number, is a string or an Int. No handle closes where one
     /// of those ends.
     pub(super) closes_nothing: Vec<bool>,
+    /// Whether the type of each local, by its number, says that it holds no handle.
+    pub(super) quiet: Vec<bool>,
     /// What it reads of the closure it runs as.
     pub(super) closure: ReadsClosure,
     /// The parameters that are lent to it.
@@ -186,6 +188,7 @@ pub(super) fn translate<'c, 'p>(
         }
     }
     let closes_nothing = survey.closes_nothing(&source.program.pool, values)?;
+    let quiet = survey.quiet(&source.program.pool, values)?;
     let mut t = Translator {
         source,
         this,
@@ -224,6 +227,7 @@ pub(super) fn translate<'c, 'p>(
         words: t.words,
         kinds: t.kinds,
         closes_nothing: t.closes_nothing,
+        quiet,
         closure: t.closure,
         lent,
         misses: t.misses,
@@ -2373,6 +2377,26 @@ fn kind_of(pool: &ResolvedPool, ty: RTy) -> Result<Makes, ForeignRTy> {
     })
 }
 
+/// How deep a type is looked into for a handle.
+const QUIET_DEPTH: usize = 4;
+
+/// Whether a value of type `ty` holds no handle, as far as can be told without the types that the
+/// program declares: one with no cells, a string, a number, and an array or a tuple of those.
+fn is_quiet(pool: &ResolvedPool, ty: RTy, depth: usize) -> Result<bool, ForeignRTy> {
+    if pool.repr(ty)? == Repr::Word || pool.prim_of(ty)?.is_some() {
+        return Ok(true);
+    }
+    let array = pool.con_id(ty)? == Some(pool.prims().array);
+    let (Some(parts), Some(depth)) = (pool.parts(ty)?, depth.checked_sub(1)) else {
+        return Ok(false);
+    };
+    let mut quiet = array || pool.tuple_len(ty)?.is_some();
+    for part in parts {
+        quiet = quiet && is_quiet(pool, *part, depth)?;
+    }
+    Ok(quiet)
+}
+
 /// What one walk over a function's body finds out.
 #[derive(Default)]
 struct Survey<'e> {
@@ -2417,6 +2441,17 @@ impl<'e> Survey<'e> {
                     Some(Prim::Int | Prim::String) => true,
                     Some(Prim::Float) | None => false,
                 };
+            }
+        }
+        Ok(all)
+    }
+
+    /// [`Draft::quiet`] of the same.
+    fn quiet(&self, pool: &ResolvedPool, values: u32) -> Result<Vec<bool>, Unfit> {
+        let mut all = vec![false; values as usize];
+        for b in &self.binds {
+            if let Some(quiet) = all.get_mut(b.id.0 as usize) {
+                *quiet = is_quiet(pool, b.ty, QUIET_DEPTH).map_err(|_| Broken::NoType)?;
             }
         }
         Ok(all)
