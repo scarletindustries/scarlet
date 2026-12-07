@@ -100,6 +100,34 @@ fn a_record_is_taken_apart_for_enough_of_its_fields() {
     assert!(!got.iter().any(|l| l.contains("open")), "{got:?}");
 }
 
+/// A part of a record that is read twice, and taken apart each time, is whole when it is read again.
+#[test]
+fn a_part_that_is_read_again_is_still_there() {
+    let mut p = pool();
+    let int = int_ty(&mut p);
+    let t = con(&mut p, 50);
+    let lines = vec![
+        (bind(1, t), read(0, 0)),
+        (bind(2, int), read(1, 0)),
+        (bind(3, int), read(1, 1)),
+        (bind(4, t), read(0, 0)),
+        (bind(5, int), read(4, 0)),
+        (bind(6, int), read(4, 2)),
+        (bind(7, int), read(0, 3)),
+        (bind(8, t), tuple(&[2, 3, 5, 6, 7])),
+    ];
+    let f = func(vec![bind(0, t)], spine(lines, ret(8)), t);
+    assert_eq!(
+        moved(&p, &[], &f)[..4],
+        [
+            "open %0 50.0(0: %1, 3: %7)",
+            "let %4 = copy %1",
+            "open %1 50.0(0: %2, 1: %3)",
+            "open %4 50.0(0: %5, 2: %6)",
+        ]
+    );
+}
+
 /// Two records that end in one run of reads end in the order of their last reads when their ends
 /// may be seen. What a case says of one is no reason to end it in front of another.
 #[test]

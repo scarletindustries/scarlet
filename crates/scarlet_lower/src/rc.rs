@@ -588,7 +588,9 @@ impl Counter<'_> {
         for cell in cells {
             self.gather(cell, &mut run, spine)?;
         }
-        let mut nodes: Vec<Node> = Vec::with_capacity(run.len());
+        // Each node comes with the nodes that give a field it opens another name. Those go straight
+        // behind it, because the field may itself be opened further on, and is gone then.
+        let mut nodes: Vec<(Node, Vec<Node>)> = Vec::with_capacity(run.len());
         // Where the node is that opens each cell that dies.
         let mut opened: BTreeMap<LocalId, usize> = BTreeMap::new();
         for line in run.into_iter().rev() {
@@ -601,16 +603,18 @@ impl Counter<'_> {
             } = line;
             let dies = read.get(&cell).map(BTreeSet::len);
             if !dies.is_some_and(|read| by_case || self.pays(variant, read)) {
-                nodes.push(Node::Frame(line.frame()));
+                nodes.push((Node::Frame(line.frame()), Vec::new()));
                 continue;
             }
             let at = *opened.entry(cell).or_insert(nodes.len());
-            let Some(Node::Open { fields, .. }) = nodes.get_mut(at) else {
-                nodes.push(Node::Open {
+            let Some((Node::Open { fields, .. }, names)) = nodes.get_mut(at) else {
+                let fields = vec![(field, bind)];
+                let open = Node::Open {
                     cell,
                     variant,
-                    fields: vec![(field, bind)],
-                });
+                    fields,
+                };
+                nodes.push((open, Vec::new()));
                 continue;
             };
             let place = fields.partition_point(|(f, _)| *f < field);
@@ -618,12 +622,15 @@ impl Counter<'_> {
                 // A second read of a field is another name for it.
                 Some((f, first)) if *f == field => {
                     let rhs = Atom::Local(first.id);
-                    nodes.push(Node::Frame(Frame::Let { bind, rhs }));
+                    names.push(Node::Frame(Frame::Let { bind, rhs }));
                 }
                 Some(_) | None => fields.insert(place, (field, bind)),
             }
         }
-        Ok(nodes)
+        let each = nodes.into_iter();
+        Ok(each
+            .flat_map(|(node, names)| std::iter::once(node).chain(names))
+            .collect())
     }
 
     /// When the reads of `cell` in `run` are the last, move them, and those in `spine` behind which
