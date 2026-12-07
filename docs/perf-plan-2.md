@@ -604,6 +604,24 @@ Most small programs run about 0.2% more, because the code is longer and they do 
 
 **It did not pay if** map_churn gains less than 3%.
 
+**What happened.** It is built, and the geomean is 0.995 of what it was after step 23, where 0.996 was expected: richards gains about 7% and map_churn 3.5%. The cells, the heap and the order of every map are as they were.
+
+These are the machine instructions of one turn of a loop that does little else, before step 22 and now, so step 23's gain of about 10 is in them.
+
+| what a turn does | before | now |
+|---|---:|---:|
+| look up an Int in a map of 30 | 290 | 243 |
+| look up an Int in a map of 5,000 | 343 | 298 |
+| look up an Int that is not there | 241 | 201 |
+| set an Int that is there | 352 | 256 |
+| set it to a value that is still used afterwards | 315 | 221 |
+| put one key in and take another out, in a map of 30 | 1,159 | 1,131 |
+
+- **A key that the map has not gets its entry from the same walk.** The function that walked hands what it found to one that writes, as the last thing it does. That goes for a node with no room as well.
+- **Deletes are as they were.** In the same form they were dearer, because nearly every delete has words to move and so a call to make.
+- **`map::has` gains nothing.** It does not use this path.
+- **What is dearer:** a lookup of a big Int is 3% to 4% dearer, and one in an empty map 1.4%. Building a map of 2,000 Ints is 1.4% dearer, and one of 300 or fewer costs the same within 0.5% or is cheaper. A set in a map that something else holds, and keys that are no Ints, cost what they did or less.
+
 ### Step 27. Say in a short array's header that no element is a cell
 
 **Build.** Give class `ArrayFlat` a twin, one bit away. Freeing one of these only puts it on its free list, and copying one counts nothing. Makers set it when they saw no cell, writers clear it when they store one, and the audit checks it.

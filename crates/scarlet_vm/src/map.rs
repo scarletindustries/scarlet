@@ -37,6 +37,9 @@
 //! another and frees the first, and [`copied`] and [`with_word`] add a reference to each
 //! value that is in both then.
 //!
+//! A key that is a small Int is looked for with no calls ([`get_near`]), and so is its slot for a
+//! set ([`reach`]).
+//!
 //! An edit that finds no room in the heap has given up what it was handed and
 //! freed what it made. A map it was to change in place may then lack an entry that
 //! was to move to another node.
@@ -374,6 +377,186 @@ fn get_by(heap: &Heap, map: Cell, key: Value, hash: Hasher) -> Option<Value> {
     find(heap, d, key, h)
 }
 
+/// What a search that makes no calls came to.
+pub(crate) enum Near {
+    Found(Value),
+    /// The map has no such key.
+    Missing,
+    /// It is for [`get`] to say.
+    Other,
+}
+
+/// [`get`] of a key that is a small Int, with no calls.
+#[inline(always)]
+pub(crate) fn get_near(heap: &Heap, map: Value, key: Value) -> Near {
+    let (Some(map), Some(n)) = (map.as_cell(), key.small_int()) else {
+        return Near::Other;
+    };
+    let h = hash::number(n);
+    let mut found = heap.short_of(map, Kind::Map);
+    let mut shift = 0;
+    while let Some(d) = found
+        && let Some(masks) = d.first()
+    {
+        let used = Used::of_word(*masks);
+        let b = bit(h, shift);
+        if used.entries & b != 0 {
+            let i = index(used.entries, b);
+            // A small Int is the only key with its word.
+            return match d.get(entry_words(i)) {
+                Some([k, v]) if *k == key.bits() => Near::Found(Value::from_bits(*v)),
+                Some(_) => Near::Missing,
+                None => Near::Other,
+            };
+        }
+        if used.children & b == 0 {
+            return Near::Missing;
+        }
+        let Some(child) = word(d, used.child_at(b)).as_cell() else {
+            return Near::Other;
+        };
+        found = heap.short_of(child, Kind::MapNode);
+        shift = deeper(shift);
+    }
+    Near::Other
+}
+
+/// What is in a key's slot, in a map that nothing else holds any of the way down to. Each says where
+/// that is, and can be used once, to set the key there.
+pub(crate) enum Reached {
+    Own(Own),
+    Free(Free),
+    Crowded(Crowded),
+}
+
+/// The slot has the key's entry.
+pub(crate) struct Own {
+    node: Cell,
+    /// Which of the node's entries it is.
+    i: usize,
+}
+
+/// The slot has nothing, and its node has room for an entry.
+pub(crate) struct Free {
+    map: Cell,
+    node: Cell,
+    used: Used,
+    bit: u32,
+}
+
+/// The slot has another key's entry, or it has nothing and its node has no room.
+pub(crate) struct Crowded {
+    map: Cell,
+    node: Cell,
+    /// What places keys in the node.
+    shift: u32,
+}
+
+/// The slot of `key`, which is a small Int, in the map `given`, with no calls. It is `None` when
+/// something else holds a cell on the way.
+#[inline(always)]
+pub(crate) fn reach(heap: &Heap, given: &Given, key: Value) -> Option<Reached> {
+    let h = hash::number(key.small_int()?);
+    let map = given.value().as_cell()?;
+    let mut d = heap.alone_of(map, Kind::Map)?;
+    let (mut node, mut shift) = (map, 0);
+    loop {
+        let (used, bit) = (Used::of_word(*d.first()?), bit(h, shift));
+        let crowded = Crowded { map, node, shift };
+        if used.entries & bit != 0 {
+            let i = index(used.entries, bit);
+            // A small Int is the only key with its word.
+            return Some(match *d.get(key_at(i))? == key.bits() {
+                true => Reached::Own(Own { node, i }),
+                false => Reached::Crowded(crowded),
+            });
+        }
+        if used.children & bit == 0 {
+            let fits = used.len().wrapping_add(2) <= room(d.len(), shift == 0);
+            return Some(match fits {
+                true => Reached::Free(Free {
+                    map,
+                    node,
+                    used,
+                    bit,
+                }),
+                false => Reached::Crowded(crowded),
+            });
+        }
+        node = word(d, used.child_at(bit)).as_cell()?;
+        d = heap.alone_of(node, Kind::MapNode)?;
+        shift = deeper(shift);
+    }
+}
+
+impl Own {
+    /// The word of the key's value.
+    #[inline(always)]
+    pub(crate) fn value(self, heap: &mut Heap) -> Option<&mut u64> {
+        heap.word_mut(self.node, value_at(self.i))
+    }
+}
+
+impl Free {
+    /// Bind `key`, which is the one that was looked for, to `value`, whose reference passes to the map.
+    /// This gives the map.
+    #[inline(always)]
+    pub(crate) fn fill(self, heap: &mut Heap, key: Value, value: Value) -> Cell {
+        let Free {
+            map,
+            node,
+            used,
+            bit,
+        } = self;
+        let at = key_at(index(used.entries, bit));
+        let edit = Edit {
+            cut: at..at,
+            at,
+            put: [key.bits(), value.bits()],
+        };
+        reshape_to(heap.data_mut(node), used, used.with_entry(bit), &edit);
+        resized(heap, map, 1)
+    }
+}
+
+impl Crowded {
+    /// Bind `key`, which is the one that was looked for, to `value`. This is [`Sole::set`] from where
+    /// the search ended.
+    #[inline(always)]
+    pub(crate) fn fill(self, heap: &mut Heap, key: Value, value: Value) -> Result<Cell, Fault> {
+        let hash = hash::hash(heap, key);
+        let put = Put { key, value, hash };
+        let mut spot = Spot {
+            cell: self.node,
+            above: self.map,
+            word: 0,
+            shift: self.shift,
+        };
+        let (used, here) = (Used::of(heap.data(self.node)), bit(hash, self.shift));
+        if used.entries & here != 0 {
+            let found = Found::Entry {
+                used,
+                bit: here,
+                i: index(used.entries, here),
+                same: false,
+            };
+            return set_in_place(heap, Sole(self.map), spot, found, &put, hash::hash);
+        }
+        // The node will be another cell, and the one above has to name that.
+        let mut shift = 0;
+        while shift < self.shift {
+            let d = heap.data(spot.above);
+            spot.word = Used::of(d).child_at(bit(hash, shift));
+            shift = deeper(shift);
+            if shift < self.shift {
+                spot.above = word(d, spot.word).as_cell().ok_or(Fault::DeadCell)?;
+            }
+        }
+        let found = Found::Free { used, bit: here };
+        set_in_place(heap, Sole(self.map), spot, found, &put, hash::hash)
+    }
+}
+
 /// The words of `map`, when it has an entry. One that has none is asked for no key's hash.
 #[inline(always)]
 fn any_in(heap: &Heap, map: Cell) -> Option<&[u64]> {
@@ -445,7 +628,7 @@ impl Put {
 
 /// A map that an instruction was given the last reference to, so nothing else can see
 /// what is done to it. Outside this file only [`sole`] makes one, and a map is edited in place
-/// only through one.
+/// only through one, or through what [`reach`] found in such a map.
 pub(crate) struct Sole(Cell);
 
 /// `given`, when it is a map that nothing else holds.

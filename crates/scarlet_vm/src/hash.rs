@@ -74,8 +74,8 @@ pub(crate) fn hash(heap: &Heap, v: Value) -> u64 {
 }
 
 /// [`hash`] of an Int of 64 bits.
-#[inline]
-fn number(n: i64) -> u64 {
+#[inline(always)]
+pub(crate) fn number(n: i64) -> u64 {
     permute(n.cast_unsigned() ^ K0)
 }
 
@@ -98,6 +98,7 @@ fn other(heap: &Heap, v: Value) -> u64 {
 
 /// The splitmix64 finalizer, a bijection on 64-bit words: each step is a
 /// shift-xor or a multiply by an odd number, and each of those can be undone.
+#[inline(always)]
 fn permute(x: u64) -> u64 {
     let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);

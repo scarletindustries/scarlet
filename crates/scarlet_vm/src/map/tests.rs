@@ -1,4 +1,6 @@
 use super::*;
+use crate::code::Taken;
+use crate::frame::{FIRST, WINDOW, window};
 
 /// A key is the string `k<n>`, so keys are cells whose references count.
 fn key(heap: &mut Heap, n: u64) -> Value {
@@ -1255,4 +1257,178 @@ fn a_lone_entry_goes_up_into_the_map() {
             }
         }
     }
+}
+
+/// `cell` in a register that the running instruction takes.
+fn given(cell: Cell) -> Given {
+    let mut stack = vec![Value::NIL; WINDOW];
+    stack[usize::from(FIRST.0)] = Value::cell(cell);
+    let win = window(&mut stack, 0).expect("a window");
+    win.given(Taken(FIRST))
+}
+
+/// How often each thing was in the slot of a key: its entry, nothing with room, nothing with none or
+/// another's, and a cell that something else holds on the way.
+#[derive(Debug, Default)]
+struct Seen([usize; 4]);
+
+/// [`set_given`] of a key that is a small Int, as [`reach`] lets it be done.
+fn set_near(heap: &mut Heap, map: Cell, key: Value, value: Value, seen: &mut Seen) -> Cell {
+    let (map, what) = match reach(heap, &given(map), key) {
+        Some(Reached::Own(own)) => {
+            let word = own.value(heap).expect("a value");
+            let old = std::mem::replace(word, value.bits());
+            release(heap, Value::from_bits(old));
+            (map, 0)
+        }
+        Some(Reached::Free(free)) => (free.fill(heap, key, value), 1),
+        Some(Reached::Crowded(crowded)) => (crowded.fill(heap, key, value).expect("room"), 2),
+        None => {
+            let next = set_given(heap, map, key, value, hash::hash);
+            (next.expect("room"), 3)
+        }
+    };
+    seen.0[what] += 1;
+    map
+}
+
+/// What [`get_near`] finds, when it says.
+fn got_near(heap: &Heap, map: Cell, key: Value) -> Option<Option<u64>> {
+    match get_near(heap, Value::cell(map), key) {
+        Near::Found(v) => Some(Some(v.bits())),
+        Near::Missing => Some(None),
+        Near::Other => None,
+    }
+}
+
+/// A map of small Ints that is set where a key's slot is is the map that it would be, and what it has
+/// and has not is found there. One that something else holds, or any cell of it, is as it was.
+#[test]
+fn small_int_keys_are_set_and_found_near() {
+    let mut seen = Seen::default();
+    for (keys, steps) in [(3, 200), (40, 1500), (700, 6000), (40_000, 9000)] {
+        let mut heap = Heap::default();
+        let mut rng = Lcg(keys);
+        let mut model = std::collections::BTreeMap::new();
+        let mut map = empty(&mut heap).expect("room");
+        let mut other = empty(&mut heap).expect("room");
+        let mut held: Vec<(Cell, Vec<(i64, u64)>)> = Vec::new();
+        for step in 0..steps {
+            let k = i64::try_from(rng.below(keys)).expect("small") - 7;
+            let key = small(k * 1_000_003);
+            if rng.below(4) == 0 {
+                model.remove(&k);
+                map = delete_given(&mut heap, map, key, hash::hash).expect("room");
+                other = delete_given(&mut heap, other, key, hash::hash).expect("room");
+            } else {
+                // Some are cells, which each map has a reference to.
+                let v = match rng.below(2) {
+                    0 => small(i64::from(step)),
+                    _ => Value::cell(heap.string(format!("v{step}").as_bytes()).expect("room")),
+                };
+                heap.own(v).expect("live");
+                model.insert(k, v.bits());
+                map = set_near(&mut heap, map, key, v, &mut seen);
+                other = set_given(&mut heap, other, key, v, hash::hash).expect("room");
+            }
+            let want = model.get(&k).copied();
+            assert_eq!(got_near(&heap, map, key), Some(want), "{keys} {step}");
+            if step % (steps / 20) == 0 {
+                assert!(eq::equal(&heap, Value::cell(map), Value::cell(other)));
+                assert_eq!(entries(&heap, map).len(), model.len());
+                well_shaped(&heap, map, hash::hash);
+                for k in -9..i64::try_from(keys.min(800)).expect("small") {
+                    let found = got_near(&heap, map, small(k * 1_000_003));
+                    assert_eq!(found, Some(model.get(&k).copied()), "{keys} {step} {k}");
+                }
+                let was = model.iter().map(|(k, v)| (*k, *v)).collect();
+                heap.share(map).expect("live");
+                held.push((map, was));
+            }
+        }
+        let roots: Vec<Value> = held
+            .iter()
+            .map(|(map, _)| *map)
+            .chain([map, other])
+            .map(Value::cell)
+            .collect();
+        assert_eq!(heap.audit(roots.into_iter()), Ok(()));
+        for (map, was) in held {
+            for (k, v) in was {
+                let found = got_near(&heap, map, small(k * 1_000_003));
+                assert_eq!(found, Some(Some(v)));
+            }
+            heap.release(map).expect("live");
+        }
+        heap.release(map).expect("live");
+        heap.release(other).expect("live");
+        assert_eq!(heap.live(), 0);
+    }
+    assert!(seen.0.iter().all(|n| *n > 50), "{seen:?}");
+}
+
+/// What is no small Int, no map or a collision is for others to look for.
+#[test]
+fn other_keys_are_not_found_near() {
+    let mut heap = Heap::default();
+    let map = empty(&mut heap).expect("room");
+    let map = set(&mut heap, map, small(5), small(6)).expect("room");
+    let text = key(&mut heap, 1);
+    let big = crate::bigint::int(&mut heap, 1u64 << 60).expect("room");
+    for k in [text, big, Value::NIL, Value::float(5.0), Value::bool(true)] {
+        assert_eq!(got_near(&heap, map, k), None, "{k:?}");
+        assert!(reach(&heap, &given(map), k).is_none());
+    }
+    for v in [Value::NIL, small(5), text] {
+        assert!(matches!(get_near(&heap, v, small(5)), Near::Other));
+    }
+    let gone = empty(&mut heap).expect("room");
+    heap.release(gone).expect("live");
+    assert_eq!(got_near(&heap, gone, small(5)), None);
+    assert!(reach(&heap, &given(gone), small(5)).is_none());
+    // A child that is none of a map's nodes, which is what the last is of keys that clash.
+    let hash = hash::number(5);
+    let words = [
+        u64::from(bit(hash, 0)) << 32,
+        text.bits(),
+        Value::ZERO.bits(),
+    ];
+    let clash = heap.make(Kind::Map, &words).expect("room");
+    assert_eq!(got_near(&heap, clash, small(5)), None);
+    assert!(reach(&heap, &given(clash), small(5)).is_none());
+}
+
+/// A set that there is no room for, where another key has the slot or the node is full, gives its value up.
+/// The map is whole, and has what it had but for a key whose slot it was.
+#[test]
+fn a_crowded_slot_with_no_room_gives_the_value_up() {
+    let (mut full, mut others) = (0, 0);
+    for keys in 0..200 {
+        let mut heap = Heap::default();
+        let mut map = empty(&mut heap).expect("room");
+        for n in 0..keys {
+            map = set_given(&mut heap, map, small(n), small(n), hash::hash).expect("room");
+        }
+        let Some(Reached::Crowded(crowded)) = reach(&heap, &given(map), small(keys)) else {
+            continue;
+        };
+        let v = Value::cell(heap.string(b"a value").expect("room"));
+        heap.own(v).expect("live");
+        heap.limit_to(0);
+        let put = crowded.fill(&mut heap, small(keys), v);
+        if put.is_ok() {
+            // There was a freed cell for it.
+            continue;
+        }
+        assert_eq!(put, Err(Fault::Full));
+        assert_eq!(heap.held_by(v.as_cell().expect("a cell")), Some(1));
+        assert_eq!(heap.audit([Value::cell(map), v].into_iter()), Ok(()));
+        let left = (0..keys).filter(|n| get(&heap, map, small(*n)).is_some());
+        match keys - i64::try_from(left.count()).expect("a few") {
+            0 => full += 1,
+            1 => others += 1,
+            more => panic!("{more} of {keys}"),
+        }
+    }
+    assert!(full > 5 && others > 5, "{full} {others}");
 }

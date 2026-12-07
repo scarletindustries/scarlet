@@ -36,7 +36,9 @@ use crate::float;
 use crate::frame::{
     self, CLOSURE, FIRST, Given, LINK, Link, POISONS, RESULT, WINDOW, Window, window,
 };
-use crate::heap::{Cell, DeadCell, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape, Unshared};
+use crate::heap::{
+    Cell, DeadCell, Fault, Heap, Kind, Layout, NotCopied, Opened, STRIDE, Shape, Unshared,
+};
 use crate::host::Host;
 use crate::int;
 use crate::map;
@@ -1781,20 +1783,42 @@ fn steps_in<'c>(
                 map,
                 key,
                 value,
-            } => or_stop!(pc, base, map_set(win.lend(), rest, dst, map, key, value)),
+            } => {
+                if !map.moved || win.get(key.reg).small_int().is_none() {
+                    or_stop!(pc, base, map_set(win.lend(), rest, dst, map, key, value));
+                } else {
+                    match map_set_near(win.lend(), &mut rest.heap, i) {
+                        Set::Done => {}
+                        Set::Frees(old) => rest.heap.release_apart(old)?,
+                        Set::Other => or_stop!(pc, base, map_set_apart(win.lend(), rest, i)),
+                        Set::Refused(why) => return Err(Halted::at(At { pc, base }, fault(why))),
+                    }
+                }
+            }
             Ins::MapGet {
                 ref dst,
                 map,
                 ref key,
                 ref miss,
             } => {
-                let m = rest.map(win.look(map))?;
                 let k = win.look_int(key);
-                if key.ends.is_some() && k.as_cell().is_some() {
-                    if !get_ending(win.lend(), rest, dst, m, key)? {
+                if k.small_int().is_some() {
+                    match map_get_near(win.lend(), &mut rest.heap, i) {
+                        Got::Done => {}
+                        Got::Frees(old) => rest.heap.release_apart(old)?,
+                        Got::Missing => pc = miss.index(),
+                        Got::Other => {
+                            if !map_get(win.lend(), rest, i)? {
+                                pc = miss.index();
+                            }
+                        }
+                    }
+                } else if key.ends.is_some() && k.as_cell().is_some() {
+                    if !map_get(win.lend(), rest, i)? {
                         pc = miss.index();
                     }
                 } else {
+                    let m = rest.map(win.look(map))?;
                     match map::get(&rest.heap, m, k) {
                         Some(v) => {
                             if let Some(to) = dst.hit() {
@@ -4338,6 +4362,21 @@ fn map_set(
     Ok(())
 }
 
+/// [`map_set`], where that is seldom.
+#[inline(never)]
+fn map_set_apart(win: Window<'_>, rest: &mut Rest<'_, '_>, set: &Ins<Reg>) -> Result<(), Stop> {
+    let Ins::MapSet {
+        ref dst,
+        map,
+        key,
+        value,
+    } = *set
+    else {
+        return Err(Stop::broken(Broken::NoPlace));
+    };
+    map_set(win, rest, dst, map, key, value)
+}
+
 /// The key and the value that a set puts in a map, with a reference of each.
 #[inline(always)]
 fn entry(
@@ -4351,6 +4390,190 @@ fn entry(
         Ok(v) => Ok((k, v)),
         Err(dead) => Err(rest.give_back([k], dead.into())),
     }
+}
+
+/// What [`map_get_near`] came to.
+enum Got {
+    Done,
+    /// It is done, but that the register it went to held this, which is to be given up.
+    Frees(Cell),
+    /// The map has no such key.
+    Missing,
+    /// Nothing has changed, and it is for [`map_get`] to do.
+    Other,
+}
+
+/// What [`map_set_near`] came to.
+enum Set {
+    Done,
+    /// It is done, but that the map held this for the key, which is to be given up.
+    Frees(Cell),
+    /// Nothing has changed, and it is for [`map_set`] to do.
+    Other,
+    /// The heap has no room, or a cell is not there.
+    Refused(Fault),
+}
+
+/// [`Ins::MapGet`] of a key that is a small Int, which makes no calls.
+#[inline(never)]
+fn map_get_near(mut win: Window<'_>, heap: &mut Heap, get: &Ins<Reg>) -> Got {
+    let Ins::MapGet {
+        ref dst,
+        map,
+        ref key,
+        ..
+    } = *get
+    else {
+        return Got::Other;
+    };
+    let v = match map::get_near(heap, win.look(map), win.look_int(key)) {
+        map::Near::Found(v) => v,
+        map::Near::Missing => return Got::Missing,
+        map::Near::Other => return Got::Other,
+    };
+    let Some(to) = dst.hit() else {
+        return Got::Done;
+    };
+    if v.as_cell().is_some_and(|cell| !heap.count_up(cell)) {
+        return Got::Other;
+    }
+    let old = win.get(to.reg);
+    win.set(to.reg, v);
+    match old.as_cell().filter(|_| to.over) {
+        Some(old) => Got::Frees(old),
+        None => Got::Done,
+    }
+}
+
+/// [`Ins::MapSet`] of a key that is a small Int in a map that nothing else holds any of the way to it.
+/// It makes no calls, but for one that is the last thing it does.
+#[inline(never)]
+fn map_set_near(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>) -> Set {
+    let Ins::MapSet {
+        dst,
+        map,
+        key,
+        value,
+    } = *set
+    else {
+        return Set::Other;
+    };
+    if !map.moved {
+        return Set::Other;
+    }
+    let given = win.given(Taken(map.reg));
+    let own = match map::reach(heap, &given, win.get(key.reg)) {
+        Some(map::Reached::Own(own)) => own,
+        Some(map::Reached::Free(free)) => return map_fill(win, heap, set, free),
+        Some(map::Reached::Crowded(crowded)) => return map_grow(win, heap, set, crowded),
+        None => return Set::Other,
+    };
+    let v = win.get(value.reg);
+    if !shares(heap, value, v) {
+        return Set::Other;
+    }
+    let Some(slot) = own.value(heap) else {
+        return Set::Refused(Fault::DeadCell);
+    };
+    let old = Value::from_bits(std::mem::replace(slot, v.bits()));
+    win.handed(value);
+    win.handed(map);
+    win.put(dst, given.value());
+    match old.as_cell() {
+        Some(old) => Set::Frees(old),
+        None => Set::Done,
+    }
+}
+
+/// Add the reference that handing on `v` needs, which is in `value`, unless the register's own goes.
+/// `false` is that it has no count, and nothing has changed.
+#[inline(always)]
+fn shares(heap: &mut Heap, value: Arg<Reg>, v: Value) -> bool {
+    match v.as_cell() {
+        Some(cell) if !value.moved => heap.count_up(cell),
+        Some(_) | None => true,
+    }
+}
+
+/// The rest of [`map_set_near`], where the map has no such key.
+#[inline(never)]
+fn map_fill(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>, slot: map::Free) -> Set {
+    let Ins::MapSet {
+        dst,
+        map,
+        key,
+        value,
+    } = *set
+    else {
+        return Set::Other;
+    };
+    let (k, v) = (win.get(key.reg), win.get(value.reg));
+    if !shares(heap, value, v) {
+        return Set::Other;
+    }
+    win.handed(value);
+    let next = slot.fill(heap, k, v);
+    win.handed(map);
+    win.put(dst, Value::cell(next));
+    Set::Done
+}
+
+/// The same, where there is no room for it yet.
+#[inline(never)]
+fn map_grow(mut win: Window<'_>, heap: &mut Heap, set: &Ins<Reg>, slot: map::Crowded) -> Set {
+    let Ins::MapSet {
+        dst,
+        map,
+        key,
+        value,
+    } = *set
+    else {
+        return Set::Other;
+    };
+    let (k, v) = (win.get(key.reg), win.get(value.reg));
+    if !shares(heap, value, v) {
+        return Set::Other;
+    }
+    win.handed(value);
+    match slot.fill(heap, k, v) {
+        Ok(next) => {
+            win.handed(map);
+            win.put(dst, Value::cell(next));
+            Set::Done
+        }
+        Err(why) => Set::Refused(why),
+    }
+}
+
+/// [`Ins::MapGet`] of any key. Whether the map has it.
+#[inline(never)]
+fn map_get(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    get: &Ins<Reg>,
+) -> Result<bool, BadProgram> {
+    let Ins::MapGet {
+        ref dst,
+        map,
+        ref key,
+        ..
+    } = *get
+    else {
+        return Err(Broken::NoPlace.into());
+    };
+    let m = rest.map(win.look(map))?;
+    let k = win.look_int(key);
+    if key.ends.is_some() && k.as_cell().is_some() {
+        return Ok(get_ending(win, rest, dst, m, key)?);
+    }
+    let Some(v) = map::get(&rest.heap, m, k) else {
+        return Ok(false);
+    };
+    if let Some(to) = dst.hit() {
+        let v = rest.share(v)?;
+        win.hit_any(&mut rest.heap, to, v)?;
+    }
+    Ok(true)
 }
 
 /// Put what the map `m` has for `key`, a big Int that ends on some way on from here, in the

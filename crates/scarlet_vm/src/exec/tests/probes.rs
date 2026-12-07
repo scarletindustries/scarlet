@@ -732,6 +732,38 @@ fn a_lookup_finds_the_value_or_goes_on_at_its_miss() {
     }
 }
 
+/// A lookup into a register that holds nothing gives nothing up, whatever is left in it. What has moved
+/// out of one is still there to see.
+#[test]
+fn a_lookup_leaves_what_has_moved_away_alone() {
+    let hit = Ins::Bad { why: WhyId(0) };
+    let get = Ins::MapGet {
+        dst: MaybeAnyHit::new(Some(AWAY)),
+        map: Src(FROM),
+        key: Src(AT).into(),
+        miss: miss(),
+    };
+    let body = vec![get, hit, Ins::Bad { why: WhyId(9) }];
+    let code = function_that(ReadsClosure::Nothing, 2, 20, body);
+    assert!(!is_over(code, AWAY));
+    for k in [small(4), Value::NIL] {
+        on_a_machine(|m| {
+            let heap = &mut m.rest.heap;
+            let map = map::empty(heap).expect("room");
+            let map = with(heap, map, k, small(5));
+            let moved = a_cell(heap, 9);
+            m.rest.globals.push(moved);
+            let regs = registers(&[(FROM, Value::cell(map)), (AT, k), (AWAY, moved)]);
+            assert!(found(&run_with(m, code, &regs)));
+            assert_eq!(in_register(m, AWAY).bits(), small(5).bits());
+            let cell = moved.as_cell().expect("a cell");
+            assert_eq!(m.rest.heap.held_by(cell), Some(1), "{k:?}");
+            counted(m, "a lookup");
+            all_given_up(m, "a lookup");
+        });
+    }
+}
+
 /// A probe of what is no array or no map, or at what is no Int, stops the run and says
 /// what it found. It has changed nothing.
 #[test]

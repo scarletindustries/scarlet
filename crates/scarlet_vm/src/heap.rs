@@ -2103,6 +2103,28 @@ impl Heap {
         self.arena.get(words).unwrap_or_default()
     }
 
+    /// [`Self::short`] of a cell of `kind`.
+    #[inline(always)]
+    pub(crate) fn short_of(&self, cell: Cell, kind: Kind) -> Option<&[u64]> {
+        let at = cell.index().at();
+        let h = *self.arena.get(at)?;
+        if !class(h).is(kind) {
+            return None;
+        }
+        self.arena.get(at.wrapping_add(1)..at.wrapping_add(size(h)))
+    }
+
+    /// The same, when the cell has one holder too.
+    #[inline(always)]
+    pub(crate) fn alone_of(&self, cell: Cell, kind: Kind) -> Option<&[u64]> {
+        let at = cell.index().at();
+        let h = *self.arena.get(at)?;
+        if h & CLASS_AND_COUNT != with_class(1, Class::of(kind)) {
+            return None;
+        }
+        self.arena.get(at.wrapping_add(1)..at.wrapping_add(size(h)))
+    }
+
     /// [`Self::data_mut`] of a cell whose words are in the arena. A long cell has none.
     #[inline(always)]
     pub(crate) fn short_mut(&mut self, cell: Cell) -> &mut [u64] {
