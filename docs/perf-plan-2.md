@@ -580,6 +580,8 @@ Most small programs run about 0.2% more, because the code is longer and they do 
 
 **It did not pay if** two parts still cost more than 120, and then step 25 should use its fallback.
 
+**What happened.** It is not built, because it was only to be built with step 25, and that is not built either. What a call with parts costs has not changed: two parts are about 115 dearer than one result, and each further part 30 to 50.
+
 ### Step 25. Give back records and `Ok((a, b))` in registers
 
 **Build.** Widen `unbox.rs` from tuples to results with a few variants. The first part is the variant and the others are its payload, so the caller's match is a `Switch` on the first part and no return needs two ways back. Build `Ok((a, b))` first, and one-constructor records of up to 4 fields after it. If the shared slots are too hard to count, the fallback is one flat cell that holds the variant and the tuple's fields together.
@@ -591,6 +593,17 @@ Most small programs run about 0.2% more, because the code is longer and they do 
 **Risk.** How `rc` counts a slot that variants share. Records need a size gate, because towers got 6% dearer by hand. Check first that json's `<-` closures are inlined.
 
 **It did not pay if** json gains less than 4%.
+
+**What happened.** It is not built. Both programs were rewritten by hand again, and most of the reason for it is gone. No pass was written, so these numbers say how much it could gain at the most.
+
+- **permute gets nothing.** By hand it is 5.7% cheaper, where it was 15%, and half of that comes from passing a record's fields as arguments. Its record goes through a join, and the pass would leave it as it is.
+- **json gains 3.7%.** The hand version that gains 9.8% also changes the functions that give back a string and its end. `scan_string` ends in a call of a closure, so it can have no worker, and those results stay as they are. With only `read_value` and the functions around it changed, and the error's payload kept, json goes from 3,579M to 3,446M.
+- **storage gets nothing.** It makes no such results.
+- **Step 24 would add to that.** If it takes 100 off a call, json gains another 2.8% (1.02M calls), and nbody the 3.4% written there.
+
+That is about 0.4% of the geomean at best, where steps 24 and 25 were to give 1.35%. But a step also pays when one row gains 5% and none loses 1%, and json's 3.7% and 2.8% together are more than that. Step 24's share is an estimate, and nobody has measured what the other rows would lose. So it is the owner's choice: build the two together, mostly for json, or leave them because it is much work for one row.
+
+What would make the gain bigger is a `scan_string` with no closure in it: if the inliner took `<-` apart where a function calls itself behind it, json's other half would be within reach.
 
 ### Step 26. A path with no calls for maps with small Int keys
 
@@ -633,6 +646,28 @@ These are the machine instructions of one turn of a loop that does little else, 
 **Risk.** Every writer must keep the rule, and each pays about 3 for it. Measure what a free costs after step 18 and drop this step if it is under 60.
 
 **It did not pay if** queens gains less than 3%.
+
+**What happened.** It is not built, because the other rows pay more than queens and fannkuch gain. A free was still dear enough to try: without its walk over the slots, freeing an array of 8 is about 80 cheaper. Three forms were built and measured. The numbers are against the old binary, and the tree without this step was at 0.977 then.
+
+| form | geomean | queens | what it costs |
+|---|---:|---:|---|
+| the top bit of the header's scan | 0.979 | 0.929 | permute and bounce 2%, closures 2%, sieve 1.4%, json 1.3% |
+| the same, but not for the arrays that trees are made of, and with fewer tests | 0.981 | 0.946 | sieve 6.5%, permute 1.8%, storage 1.3% |
+| a bit of the class, with no words to walk, so freeing anything else costs nothing more | 0.983 | 0.946 | permute 6.5%, storage 6%, bounce 3%, sieve 1.9% |
+
+- **The price is in reading and writing, not in freeing.** Every write to a short array has to ask what it writes, and every read has to look past the bit. The plan's 3 for a writer is about right, but arrays are read and written far more often than they are freed.
+- **Looking at the slots when an array is freed** is no better. With eight asked at a time, queens and fannkuch gain 1.6% where the array is one of another's parts, and arrays of cells cost 2% to 5% more.
+- A later try would have to know the elements' type when the program is compiled, so that nothing is asked while it runs.
+
+**Steps 22 to 27 together.** Three of the six are built, and the 23 rows of the score run 0.975 of the machine instructions that they ran before, less startup. No row is dearer by more than 0.02%, and none makes more cells or a bigger heap. Against LuaJIT's interpreter the score goes from 0.564 to 0.550. The rows for steps 22 and 23 in this table are of their first forms. Both were changed later, and what that gave is counted under step 26.
+
+| after | against the start of step 22 | against the step before |
+|---|---:|---:|
+| step 22 | 0.992 | 0.992 |
+| step 23 | 0.980 | 0.988 |
+| steps 24 and 25 | not built | |
+| step 26 | 0.975 | 0.995 |
+| step 27 | not built | |
 
 ### Steps 28 to 33. Small things
 
