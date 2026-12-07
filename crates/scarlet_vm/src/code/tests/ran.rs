@@ -37,14 +37,9 @@ fn gives(ins: &Ins<VReg>, read: &[u64], dst: u64) -> u64 {
 
 /// Where `ins` goes instead of on to the next, when it read `read`. No value in a cell
 /// goes where `words` says that there is none.
-fn goes(
-    ins: &Ins<VReg>,
-    read: &[u64],
-    lists: &Lists<VReg>,
-    words: &[(Label, VReg)],
-) -> Option<Label> {
+fn goes(ins: &Ins<VReg>, read: &[u64], lists: &Lists<VReg>, words: &[Label]) -> Option<Label> {
     let mut to = targets(ins, lists);
-    let fits = |l: &Label| read[0] % 4 == 1 || !words.iter().any(|(word, _)| word == l);
+    let fits = |l: &Label| read[0] % 4 == 1 || !words.contains(l);
     match ins {
         Ins::Jump { .. } => to.pop(),
         Ins::Switch { table, .. } => {
@@ -211,7 +206,7 @@ impl Regs {
 /// Run `body` over registers, as the machine would, and say what is wrong: a
 /// register read that is empty or stale, a write over a cell that does not say so, or a cell
 /// that is left behind where a frame ends or starts again.
-pub(in super::super) fn run_regs(body: &Body, words: &[(Label, VReg)]) -> Result<Trace, String> {
+pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, String> {
     let params = body.params.len();
     let mut trace = Trace::new();
     let mut f = Regs {

@@ -120,9 +120,9 @@ pub(super) struct Draft {
     /// One past the highest value the function names.
     pub(super) values: u32,
     pub(super) params: Vec<VReg>,
-    /// Each label that only a switch jumps to, and only for constructors with no
-    /// fields, with the value it is on, where that is in a register. It holds no cell there.
-    pub(super) words: Vec<(Label, VReg)>,
+    /// Each label that only a switch jumps to, and only for constructors with no fields. What the
+    /// switch is on is no cell there.
+    pub(super) words: Vec<Label>,
     /// What each value may be by its type, by the value's number, and nothing that has a count
     /// when it is a constant. A number that no value has says nothing.
     pub(super) kinds: Vec<Option<Makes>>,
@@ -140,8 +140,6 @@ pub(super) struct Draft {
     pub(super) misses: Vec<Miss>,
     /// How many slots its frame has.
     pub(super) slots: usize,
-    /// The same labels where the value is in a slot.
-    pub(super) slot_words: Vec<Label>,
     /// The first value that is in a register only around one instruction, for which it comes
     /// out of a slot or goes to one ([`super::spill`]).
     pub(super) brief: VReg,
@@ -232,7 +230,6 @@ pub(super) fn translate<'c, 'p>(
         lent,
         misses: t.misses,
         slots: 0,
-        slot_words: Vec::new(),
         brief: VReg(t.values),
     })
 }
@@ -305,7 +302,7 @@ struct Translator<'c, 'p> {
     /// The joins in scope, for the jumps to them.
     joins: HashMap<JoinId, Join<'c>>,
     /// [`Draft::words`].
-    words: Vec<(Label, VReg)>,
+    words: Vec<Label>,
     /// [`Draft::closure`].
     closure: ReadsClosure,
     /// How many times each local is read.
@@ -1460,7 +1457,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                 self.expr(yes.e, None)?;
                 self.place(to);
                 if no.plain {
-                    self.words.push((to, of(scrut.local)));
+                    self.words.push(to);
                 }
                 return Ok(no.e);
             }
@@ -1474,7 +1471,7 @@ impl<'c, 'p> Translator<'c, 'p> {
             for outcome in &outcomes {
                 let to = self.label()?;
                 if outcome.plain {
-                    self.words.push((to, of(scrut.local)));
+                    self.words.push(to);
                 }
                 all.push((to, outcome.e));
             }

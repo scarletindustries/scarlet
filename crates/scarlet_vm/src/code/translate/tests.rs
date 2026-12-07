@@ -1448,30 +1448,21 @@ fn a_table_is_no_longer_than_its_cases_are_many() {
 fn a_case_for_constructors_with_no_fields_is_noted() {
     let noted = |core: &CoreFn| {
         let draft = drafted(core);
-        let mut at: Vec<_> = draft
-            .words
-            .iter()
-            .map(|(l, v)| (draft.labels[l.0 as usize], v.0))
-            .collect();
+        let places = draft.words.iter().map(|l| draft.labels[l.0 as usize]);
+        let mut at: Vec<_> = places.collect();
         at.sort_unstable();
         at
     };
     // Past a test that is not for the one with a field, and not past one that is.
-    assert_eq!(noted(&switching(TWO, &[(&[0], 1)], Some(2))), [(2, 0)]);
+    assert_eq!(noted(&switching(TWO, &[(&[0], 1)], Some(2))), [2]);
     assert_eq!(noted(&switching(TWO, &[(&[1], 1)], Some(2))), []);
     assert_eq!(noted(&switching(EIGHT, &[(&[3], 1)], Some(2))), []);
-    assert_eq!(noted(&switching(EIGHT, &[(&[0], 1)], Some(2))), [(2, 0)]);
+    assert_eq!(noted(&switching(EIGHT, &[(&[0], 1)], Some(2))), [2]);
     // In a table each case by itself, and the default.
     let arms: &[(&[u16], u32)] = &[(&[0, 1], 1), (&[2], 2), (&[3, 4], 3)];
-    assert_eq!(
-        noted(&switching(EIGHT, arms, Some(2))),
-        [(2, 0), (3, 0), (4, 0)]
-    );
+    assert_eq!(noted(&switching(EIGHT, arms, Some(2))), [2, 3, 4]);
     let arms: &[(&[u16], u32)] = &[(&[1], 1), (&[2], 2), (&[3, 4], 3)];
-    assert_eq!(
-        noted(&switching(EIGHT, arms, Some(2))),
-        [(1, 0), (2, 0), (3, 0)]
-    );
+    assert_eq!(noted(&switching(EIGHT, arms, Some(2))), [1, 2, 3]);
 }
 
 /// A switch on an Int with one key or two is a test for each, and so is one with a few

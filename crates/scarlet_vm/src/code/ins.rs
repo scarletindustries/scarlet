@@ -1011,6 +1011,14 @@ impl<R: Names> Ins<R> {
         None
     }
 
+    /// The register of the value whose constructor says where the instruction goes.
+    pub(super) fn tag_of(&self) -> Option<R> {
+        if let Ins::JumpUnlessTag { src, .. } | Ins::Switch { src, .. } = self {
+            return Some(src.0);
+        }
+        None
+    }
+
     /// The register that a switch on an Int goes by. `f` is called with each place it goes to, and
     /// whether that is the place of one Int that is small, which is no cell.
     pub(super) fn int_cases(&self, lists: &Lists<R>, f: &mut impl FnMut(R::To, bool)) -> Option<R> {

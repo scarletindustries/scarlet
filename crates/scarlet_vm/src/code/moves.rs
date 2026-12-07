@@ -137,8 +137,6 @@ pub(super) fn expand(mut f: Assigned) -> Result<Body, Unfit> {
         lists.regs.truncate(had);
         made = walk(&f, lists, &mut ends, &drops)?;
     }
-    let words = f.words.iter().map(|(l, _)| *l);
-    let words = words.chain(f.slot_words.iter().copied()).collect();
     Ok(Body {
         ins: made.ins,
         lists: made.lists,
@@ -146,7 +144,7 @@ pub(super) fn expand(mut f: Assigned) -> Result<Body, Unfit> {
         regs: made.regs,
         kinds: f.kinds,
         params: f.params,
-        words,
+        words: f.words,
         own: f.own,
         closure: f.closure,
         lent: f.lent,
@@ -474,9 +472,8 @@ struct Walk {
     brought: Vec<Option<Held>>,
     /// Every label with the step it stands at, the first last.
     labels: Vec<(usize, Label)>,
-    /// The register that can hold no cell where each label stands, because only a
-    /// switch jumps there, for what has no fields.
-    words: Vec<Option<Reg>>,
+    /// Whether each label is one that a switch jumps to only with what is no cell.
+    words: Vec<bool>,
     /// [`Assigned::over`], the first last.
     over: Vec<(usize, VReg)>,
 }
@@ -492,11 +489,10 @@ impl Walk {
                 held.set(r, kind(&f.kinds, *v)?);
             }
         }
-        let mut words = vec![None; f.labels.len()];
-        for (Label(l), v) in &f.words {
-            let reg = f.regs.get(v.0 as usize).copied().flatten();
+        let mut words = vec![false; f.labels.len()];
+        for Label(l) in &f.words {
             if let Some(word) = words.get_mut(*l as usize) {
-                *word = reg;
+                *word = true;
             }
         }
         Ok(Walk {
@@ -513,11 +509,7 @@ impl Walk {
     fn arrive(&mut self, i: usize, ends: &mut Ends) -> Option<Label> {
         let (_, label) = self.labels.pop_if(|(at, _)| *at <= i)?;
         let brought = self.brought.get_mut(label.0 as usize);
-        if let Some(mut brought) = brought.and_then(Option::take) {
-            // Only of those who jump to this label, and not of others who come here.
-            if let Some(Some(r)) = self.words.get(label.0 as usize) {
-                brought.set(*r, Makes::NoCell);
-            }
+        if let Some(brought) = brought.and_then(Option::take) {
             match self.reached {
                 true => self.held.or(&brought, ends),
                 false => self.held = brought,
@@ -624,18 +616,22 @@ impl Walk {
                 Role::End(_) | Role::Look | Role::Share | Role::Pass { .. } => {}
                 Role::Take | Role::Drop | Role::Write { .. } | Role::WriteOnHit { .. } => {}
             });
-            // Each place once, and first as one for any Int.
+            // Each place once, and first as one that may be come to with a cell.
             let mut places: SmallVec<[(Label, bool); 8]> = SmallVec::new();
-            let by = ins.int_cases(lists, &mut |l, small| places.push((l, small)));
+            let mut by = ins.int_cases(lists, &mut |l, small| places.push((l, small)));
             if by.is_none() {
-                ins.targets(lists, &mut |l| places.push((l, false)));
+                by = ins.tag_of();
+                ins.targets(lists, &mut |l| {
+                    let word = self.words.get(l.0 as usize) == Some(&true);
+                    places.push((l, word));
+                });
             }
             places.sort_unstable();
             places.dedup_by_key(|(l, _)| *l);
-            let mut small = None;
-            while let Some((Label(l), is_small)) = places.pop() {
-                let held = match by.and_then(reg).filter(|_| is_small) {
-                    Some(r) => small.get_or_insert_with(|| {
+            let mut plain = None;
+            while let Some((Label(l), no_cell)) = places.pop() {
+                let held = match by.and_then(reg).filter(|_| no_cell) {
+                    Some(r) => plain.get_or_insert_with(|| {
                         let mut held = jumped.clone();
                         held.no_cell(r);
                         held

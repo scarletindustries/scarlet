@@ -214,9 +214,9 @@ fn place(
         }
         out.push(step);
     }
-    for (l, v) in d.words.clone() {
+    for l in d.words.clone() {
         let ways = by_way.iter().filter(|((to, _), _)| *to == l);
-        d.words.extend(ways.map(|(_, here)| (*here, v)));
+        d.words.extend(ways.map(|(_, here)| *here));
     }
     let moved = d.labels.iter().map(|at| first[*at]);
     d.labels = moved.chain(stands.into_values()).collect();

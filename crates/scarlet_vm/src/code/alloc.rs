@@ -39,9 +39,7 @@ pub(super) struct Assigned {
     pub(super) kinds: Vec<Option<Makes>>,
     pub(super) params: Vec<VReg>,
     /// [`Draft::words`].
-    pub(super) words: Vec<(Label, VReg)>,
-    /// [`Draft::slot_words`].
-    pub(super) slot_words: Vec<Label>,
+    pub(super) words: Vec<Label>,
     /// The steps that write over a value that ends straight behind them, in order, with what they
     /// write there.
     pub(super) over: Vec<(usize, VReg)>,
@@ -90,7 +88,6 @@ pub(super) fn allocate(draft: Draft, held: &Held) -> Result<Assigned, Unfit> {
         kinds: draft.kinds,
         params: draft.params,
         words: draft.words,
-        slot_words: draft.slot_words,
         over: Vec::new(),
         own,
         closure: draft.closure,

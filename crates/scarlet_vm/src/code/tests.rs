@@ -251,7 +251,6 @@ pub(super) fn draft(
         lent: Lent::NONE,
         misses: Vec::new(),
         slots: 0,
-        slot_words: Vec::new(),
         brief: VReg(values),
     }
 }
@@ -305,7 +304,6 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
         lent: d.lent,
         misses: d.misses.clone(),
         slots: d.slots,
-        slot_words: d.slot_words.clone(),
         brief: d.brief,
     }
 }

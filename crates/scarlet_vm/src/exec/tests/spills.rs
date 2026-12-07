@@ -418,6 +418,31 @@ fn a_recursion_with_slots_makes_the_stack_longer() {
     }
 }
 
+/// A case for a constructor with no fields says that its value is no cell, also when that is in a
+/// slot. So nothing gives up what has the value from there. The function holds so much that the
+/// compiler leaves its matches as they are.
+#[test]
+fn a_case_for_no_fields_is_of_the_slot() {
+    let held: Vec<String> = (0..210).map(|i| format!("w{i}")).collect();
+    let made = held.iter().map(|w| format!("{w} = same(n + 1)\n"));
+    let src = format!(
+        "type T {{\nMore(next T)\nEnd\n}}\n\
+         fn same(n Int) Int {{ if n > 1000 {{ same(n - 1) }} else {{ n }} }}\n\
+         fn f(n Int, t T) Int {{\n{}\
+         k = match t {{\nMore(_) -> 1\nEnd -> {{\n\
+         u = if n % 5 == 3 {{ t }} else {{ t }}\n\
+         if n % 5 > 1 {{ 2 }} else {{\nmatch u {{\nMore(_) -> 3\nEnd -> 4\n}}\n}}\n}}\n}}\n\
+         s = {{\n{}}}\nk + s\n}}\n\
+         pub fn main() {{\nprintln(f(1, End))\nprintln(f(3, End))\nprintln(f(1, More(End)))\n}}\n",
+        made.collect::<String>(),
+        sum(&held),
+    );
+    for room in [0, 9] {
+        let code = spilled(&src, room, Audit::EachInstruction);
+        assert_eq!(prints(code), (Ok(()), "424\n842\n421\n".to_string()));
+    }
+}
+
 /// Where there is no room for a frame's slots the run stops as a full stack. With a little more it
 /// goes a little further, until it has the room that it needs.
 #[test]

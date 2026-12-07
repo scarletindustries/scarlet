@@ -370,17 +370,6 @@ fn a_parameter_in_a_slot_is_not_there_on_a_way_that_stops() {
     assert!(allocate(d, &held).is_ok());
 }
 
-/// A case of a constructor with no fields says that its value is no cell, in a slot as elsewhere.
-#[test]
-fn a_case_for_no_fields_is_of_the_slot() {
-    let mut d = draft(2, 2, vec![of::unless(0, 0), of::ret(0), of::ret(1)], &[2]);
-    d.words = vec![(Label(0), VReg(0))];
-    let spilled = spilled(&d, 0);
-    assert_eq!(spilled.slot_words, [Label(0)]);
-    // No register is taken for one that holds no cell.
-    assert_eq!(spilled.words, []);
-}
-
 /// What goes to many places gives nothing away, so there is no way round to one of them.
 #[test]
 fn a_switch_that_gave_a_value_away_is_refused() {

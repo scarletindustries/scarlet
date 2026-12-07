@@ -204,11 +204,6 @@ struct Rewrite {
 impl Rewrite {
     fn new(mut draft: Draft, slots: Vec<Option<Slot>>, used: usize) -> Rewrite {
         draft.slots = used;
-        draft.words.retain(|(l, v)| {
-            let slot = slots.get(v.0 as usize).copied().flatten();
-            draft.slot_words.extend(slot.map(|_| *l));
-            slot.is_none()
-        });
         Rewrite {
             steps: Vec::with_capacity(draft.steps.len()),
             labels: vec![0; draft.labels.len()],

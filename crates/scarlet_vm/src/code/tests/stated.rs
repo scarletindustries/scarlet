@@ -96,10 +96,12 @@ fn ends_once(d: &Draft, what: &str) -> usize {
         }
         step.targets(&d.lists, &mut |Label(l)| {
             let mut there = jumped.clone();
-            for (Label(at), v) in &d.words {
-                if *at == l && there.get(v) == Some(&Is::Owned) {
-                    there.insert(*v, Is::Plain);
-                }
+            if let Step::Ins(ins) = step
+                && let Some(v) = ins.tag_of()
+                && d.words.contains(&Label(l))
+                && there.get(&v) == Some(&Is::Owned)
+            {
+                there.insert(v, Is::Plain);
             }
             let to = &d.steps[d.labels[l as usize]];
             let place = &mut brought[l as usize];

@@ -35,7 +35,7 @@ struct Maker {
     labels: Vec<usize>,
     lists: Lists<VReg>,
     /// [`Draft::words`].
-    words: Vec<(Label, VReg)>,
+    words: Vec<Label>,
     /// [`Draft::misses`].
     misses: Vec<Miss>,
     /// The numbers no value has yet, in no order, so that a value written late
@@ -190,7 +190,7 @@ impl Maker {
                 for side in &sides {
                     let mut of = (0..len).filter(|v| to[*v] == *side).peekable();
                     if of.peek().is_some() && of.all(|v| v % 4 == 1) {
-                        self.words.push((*side, VReg(on)));
+                        self.words.push(*side);
                     }
                 }
                 self.push(Ins::Switch { src, table });

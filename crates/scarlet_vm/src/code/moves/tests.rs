@@ -66,7 +66,6 @@ fn tail_call(params: u32, values: u32, step: Step) -> Body {
         over: Vec::new(),
         params: (0..params).map(VReg).collect(),
         words: Vec::new(),
-        slot_words: Vec::new(),
         own: room(values as usize + 2),
         closure: ReadsClosure::Nothing,
         lent: Lent::NONE,
@@ -619,7 +618,6 @@ fn a_tail_call_with_an_argument_that_has_no_place_is_refused() {
             over: Vec::new(),
             params: vec![VReg(0), VReg(1)],
             words: Vec::new(),
-            slot_words: Vec::new(),
             own: room(4),
             closure: ReadsClosure::Nothing,
             lent: Lent::NONE,
@@ -766,7 +764,7 @@ fn a_case_for_no_fields_is_no_cell() {
         ];
         let mut d = draft(2, 2, steps, &[1, 3]);
         d.lists = lists();
-        d.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
+        d.words = words.iter().copied().map(Label).collect();
         let body = expanded(d).expect("it fits");
         let ins = shown(&body);
         assert_eq!(
@@ -785,7 +783,7 @@ fn a_case_for_no_fields_is_no_cell() {
         let steps = vec![switch.into(), ended(1), of::enter(1, &[0])];
         let mut d = draft(2, 2, steps, &[1, 1]);
         d.lists = lists();
-        d.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
+        d.words = words.iter().copied().map(Label).collect();
         shown(&expanded(d).expect("it fits")).len()
     };
     assert_eq!(here(&[]), 3);
@@ -805,7 +803,7 @@ fn a_case_for_no_fields_is_no_cell() {
         ];
         let mut d = draft(2, 2, steps, &[2, 3]);
         d.lists = lists();
-        d.words = words.iter().map(|l| (Label(*l), VReg(1))).collect();
+        d.words = words.iter().copied().map(Label).collect();
         let ins = shown(&expanded(d).expect("it fits"));
         ins.iter().filter(|i| *i == "Drop 3").count()
     };
