@@ -602,9 +602,12 @@ impl Tx<'_, '_, '_, '_> {
                 func_idx: self.cx.symbols.func(name)?,
                 captures: Vec::new(),
             },
-            Var::Const(name) => TypedExpr::Var {
-                ty,
-                place: ValueRef::Global(self.cx.symbols.const_slot(name)?),
+            Var::Const(name) => match self.literal(name, ty)? {
+                Some(literal) => literal,
+                None => TypedExpr::Var {
+                    ty,
+                    place: ValueRef::Global(self.cx.symbols.const_slot(name)?),
+                },
             },
             Var::Builtin(intrinsic) => {
                 let intrinsic = *intrinsic;
@@ -630,6 +633,43 @@ impl Tx<'_, '_, '_, '_> {
                 }
             }
         })
+    }
+
+    /// What const `name` is, when that is a number, a string or a constructor with no fields. It is as
+    /// if the program spelt it where it reads the const.
+    fn literal(&mut self, name: &ValueName, ty: RTy) -> R<Option<TypedExpr>> {
+        let Some(value) = self.cx.symbols.const_value(&self.m.key, name) else {
+            return Ok(None);
+        };
+        if let ExprKind::Var(Var::Ctor(ctor)) = &value.kind {
+            let makes = self.pool().fun_ret(ty).map_err(InternalLinkError::from)?;
+            let variant = self.cx.ids.ctor_ref(&ctor.type_name, ctor.variant)?;
+            let args = Vec::new();
+            return Ok(makes
+                .is_none()
+                .then_some(TypedExpr::Ctor { ty, variant, args }));
+        }
+        let mut number = &value.kind;
+        let mut minus = false;
+        if let ExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } = number
+        {
+            (number, minus) = (&operand.kind, true);
+        }
+        let constant = if let ExprKind::Int(i) = number {
+            let i = if minus { i.checked_neg() } else { Some(*i) };
+            i.map(Const::Int)
+        } else if let ExprKind::Float(f) = number {
+            Some(Const::Float(if minus { -f } else { *f }))
+        } else if let ExprKind::String(s) = &value.kind {
+            Some(Const::String(s.clone()))
+        } else {
+            None
+        };
+        let value = constant.map(|c| self.constant(c)).transpose()?;
+        Ok(value.map(|value| TypedExpr::Const { ty, value }))
     }
 
     /// A function that takes `ty`'s parameters and gives `body` of them: a

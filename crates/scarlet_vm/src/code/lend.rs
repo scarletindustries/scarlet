@@ -1,10 +1,12 @@
-//! Fields that are read without a reference, because what they are read of is held for longer.
+//! Fields and globals that are read without a reference, because what they are read of is held for
+//! longer.
 //!
 //! A field that is read gets a reference of its own, and that is given up where the field ends. When
 //! the frame holds the cell from the read to there anyway, the cell's reference to the field is
 //! enough, and the field needs none: it is lent by the cell ([`Ins::FieldLent`]). What is done with
 //! it until then is only to look at it and to make other references to it. Of a lent field another
-//! can be read and be lent in turn, by the same cell.
+//! can be read and be lent in turn, by the same cell. A global is there until the run ends, so one
+//! that is only looked at is lent too ([`Ins::GetGlobalLent`]).
 //!
 //! The compiler has said where each value ends, and nothing ends elsewhere for this. So nothing lives
 //! longer, what can be changed in place still can, and no handle is closed at another time.
@@ -18,10 +20,10 @@ use super::translate::{Draft, Step};
 /// the function.
 const MOST: usize = 64;
 
-/// A field that may be lent.
+/// A field or a global that may be lent.
 #[derive(Debug, Clone, Copy)]
 struct Part {
-    /// What it is read of.
+    /// What it is read of. For a global that is itself, and so is what lends it.
     of: VReg,
     /// The value that the frame holds and that lends it. It is `of`, or lends that.
     lender: VReg,
@@ -29,10 +31,20 @@ struct Part {
     refused: bool,
 }
 
-/// Lend each field in `draft` that can be.
+impl Part {
+    fn new(of: VReg, lender: VReg) -> Part {
+        Part {
+            of,
+            lender,
+            refused: false,
+        }
+    }
+}
+
+/// Lend each field and each global in `draft` that can be.
 pub(super) fn lend(draft: &mut Draft) {
-    // Most functions read no field, and loading them is to cost no more for this.
-    let reads = |step: &Step| matches!(step, Step::Ins(Ins::Field { .. }));
+    // Most functions read neither, and loading them is to cost no more for this.
+    let reads = |step: &Step| matches!(step, Step::Ins(Ins::Field { .. } | Ins::GetGlobal { .. }));
     if !draft.steps.iter().any(reads) {
         return;
     }
@@ -70,11 +82,16 @@ pub(super) fn lend(draft: &mut Draft) {
     }
     draft.steps.retain(|step| !ended(step));
     for step in &mut draft.steps {
-        if let Step::Ins(ins) = step
-            && let Ins::Field { dst, src, at } = *ins
+        let Step::Ins(ins) = step else { continue };
+        if let Ins::Field { dst, src, at } = *ins
             && lent.contains(&dst.0)
         {
             *ins = Ins::FieldLent { dst, src, at };
+        }
+        if let Ins::GetGlobal { dst, slot } = *ins
+            && lent.contains(&dst.0)
+        {
+            *ins = Ins::GetGlobalLent { dst, slot };
         }
     }
 }
@@ -160,6 +177,9 @@ impl Walk {
             if let Step::Ins(Ins::Field { dst, src, .. }) = step {
                 self.part(draft, *dst, *src, &mut here);
             }
+            if let Step::Ins(Ins::GetGlobal { dst, .. }) = step {
+                self.global(draft, *dst, &mut here);
+            }
             falls = step.falls_through();
         }
     }
@@ -220,11 +240,18 @@ impl Walk {
             true => self.parts.get(&of).map_or(of, |part| part.lender),
             false => of,
         };
-        let part = Part {
-            of,
-            lender,
-            refused: false,
-        };
+        self.add(dst, Part::new(of, lender), here);
+    }
+
+    /// Note that `dst` may be lent, which is read of a global.
+    fn global(&mut self, draft: &Draft, Dst(dst): Dst<VReg>, here: &mut Vec<VReg>) {
+        let kind = draft.kinds.get(dst.0 as usize).copied().flatten();
+        if kind == Some(Makes::Any) && here.len() < MOST {
+            self.add(dst, Part::new(dst, dst), here);
+        }
+    }
+
+    fn add(&mut self, dst: VReg, part: Part, here: &mut Vec<VReg>) {
         match self.parts.insert(dst, part) {
             // It is read in two places.
             Some(_) => {

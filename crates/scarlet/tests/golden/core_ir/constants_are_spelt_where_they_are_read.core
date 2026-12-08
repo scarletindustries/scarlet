@@ -1,0 +1,133 @@
+fn main.numbers(%0:t0, %1:t1) -> :t2
+  let %2:t0 = c0
+  let %3:t0 = IntMul(give %0, give %2)
+  let %4:t0 = c1
+  let %5:t0 = IntSub(give %3, give %4)
+  let %6:t0 = c0
+  let %7:t0 = IntAdd(give %5, give %6)
+  let %8:t1 = c2
+  let %9:t1 = FloatAdd(%1, %8)
+  let %10:t1 = c3
+  let %11:t2 = MakeTuple(%7, %9, %10)
+  ret %11
+
+fn main.words(%0:t3) -> :t3
+  let %2:t3 = c4
+  let %3:t3 = StringConcat(%2, give %0)
+  ret %3
+
+fn main.made(%0:t4) -> :t5
+  let %1:t4 = ctor 10.0()
+  let %2:t6 = Eq(give %0, give %1)
+  if %2
+    let %3:t5 = ctor 7.1()
+    ret %3
+  else
+    let %4:t4 = ctor 10.0()
+    let %5:t5 = ctor 7.0(%4)
+    ret %5
+
+fn main.others(%0:t0) -> :t7
+  let %1:t8 = global0
+  let %2:t4 = call %1(%0)
+  let %3:t0 = global1
+  let %4:t3 = global2
+  let %5:t4 = global3
+  let %6:t7 = MakeTuple(%2, %3, %4, %5)
+  ret %6
+
+fn main.closed(%0:t0) -> :t9
+  let %1:t9 = closure fn#0(%0)
+  ret %1
+
+fn main.main() -> :t10
+  let %0:t0 = c0
+  let %1:t1 = c5
+  let %14:t0 = c0
+  let %15:t0 = IntMul(give %0, give %14)
+  let %16:t0 = c1
+  let %17:t0 = IntSub(give %15, give %16)
+  let %18:t0 = c0
+  let %19:t0 = IntAdd(give %17, give %18)
+  let %20:t1 = c2
+  let %21:t1 = FloatAdd(%1, %20)
+  let %22:t1 = c3
+  let %23:t2 = MakeTuple(%19, %21, %22)
+  let %3:t3 = c6
+  let %25:t3 = c4
+  let %26:t3 = StringConcat(%25, give %3)
+  let %5:t4 = ctor 10.1()
+  join j2(%6:t5) after
+    let %27:t4 = ctor 10.0()
+    let %28:t6 = Eq(give %5, give %27)
+    if %28
+      let %29:t5 = ctor 7.1()
+      jump j2(%29)
+    else
+      let %30:t4 = ctor 10.0()
+      let %31:t5 = ctor 7.0(%30)
+      jump j2(%31)
+  let %7:t0 = c7
+  let %32:t8 = global0
+  let %33:t4 = call %32(%7)
+  let %34:t0 = global1
+  let %35:t3 = global2
+  let %36:t4 = global3
+  let %37:t7 = MakeTuple(%33, %34, %35, %36)
+  let %41:t0 = c8
+  let %12:t11 = MakeTuple(%23, %26, %6, %37, %41)
+  let %13:t10 = Println(give %12)
+  ret %13
+
+fn main.fn() -> :t0
+  let %0:t0 = capture0
+  let %1:t0 = c0
+  let %2:t0 = IntAdd(give %0, give %1)
+  ret %2
+
+fn main.ctor(%0:t0) -> :t4
+  let %1:t4 = ctor 10.2(%0)
+  ret %1
+
+toplevel:
+fn main.__main__() -> :t10
+  let %0:t0 = c0
+  set global4 = %0
+  let %2:t0 = c1
+  set global5 = %2
+  let %3:t1 = c2
+  set global6 = %3
+  let %5:t1 = c3
+  set global7 = %5
+  let %6:t3 = c4
+  set global8 = %6
+  let %7:t6 = true
+  set global9 = %7
+  let %8:t4 = ctor 10.0()
+  set global10 = %8
+  let %9:t12 = ctor 7.1()
+  set global11 = %9
+  let %10:t0 = c0
+  set global12 = %10
+  let %11:t8 = closure fn#1()
+  set global0 = %11
+  let %14:t0 = c7
+  set global1 = %14
+  let %15:t0 = c0
+  let %16:t3 = ToString(give %15)
+  set global2 = %16
+  let %17:t0 = c0
+  let %18:t4 = ctor 10.2(%17)
+  set global3 = %18
+  let %19:t10 = nil
+  ret %19
+where
+  c0 = Int(1)
+  c1 = Int(-7)
+  c2 = Float(0.5)
+  c3 = Float(-0.0)
+  c4 = String("é")
+  c5 = Float(2.0)
+  c6 = String("a")
+  c7 = Int(2)
+  c8 = Int(4)

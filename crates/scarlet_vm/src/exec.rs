@@ -767,6 +767,13 @@ fn steps_in<'c>(
                 let v = rest.share(v)?;
                 win.put(*dst, v);
             }
+            Ins::GetGlobalLent { ref dst, slot } => {
+                let v = global(slot)
+                    .and_then(|i| rest.globals.get(i))
+                    .copied()
+                    .unwrap_or(Value::NIL);
+                win.put(*dst, v);
+            }
             Ins::SetGlobal { slot, src } => {
                 let v = win.pass(&mut rest.heap, src)?;
                 // A global is set once.
@@ -1379,7 +1386,7 @@ fn steps_in<'c>(
                     pc = to.index();
                 }
             }
-            Ins::JumpIfTag { src, tag, ref to } => {
+            Ins::JumpIfTag { src, tag, to } => {
                 if win.look(src).tag() == tag {
                     pc = to.index();
                 }

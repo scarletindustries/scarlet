@@ -20,7 +20,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use scarlet_check::CleanModule;
-use scarlet_check::typed::{BinderId, Expr, FnBody, Function, TypedModule};
+use scarlet_check::typed::{BinderId, Expr, ExprKind, FnBody, Function, TypedModule, Var};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
     Abi, AddressTypes, Borrows, CaptureIdx, CloneName, CloneOf, Const, ConstId, CoreFn, FuncIdx,
@@ -699,7 +699,8 @@ pub(crate) struct Site<'m> {
 /// known before any body is translated.
 pub(crate) struct Symbols<'m> {
     fns: HashMap<ValueName, FuncIdx>,
-    consts: HashMap<ValueName, GlobalSlot>,
+    /// Each const's slot, and what it is.
+    consts: HashMap<ValueName, (GlobalSlot, &'m Expr)>,
     binders: HashMap<(ModuleKey, BinderId), GlobalSlot>,
     /// Each module function, in `FuncIdx` order.
     sites: Vec<Site<'m>>,
@@ -738,8 +739,9 @@ impl<'m> Symbols<'m> {
                 }
             }
             for c in &m.consts {
+                let slot = global(&mut s.globals)?;
                 s.consts
-                    .insert(value_name(&m.key, &c.name), global(&mut s.globals)?);
+                    .insert(value_name(&m.key, &c.name), (slot, &c.value));
             }
             for (i, b) in m.binders.iter().enumerate() {
                 if b.module_scope {
@@ -761,8 +763,29 @@ impl<'m> Symbols<'m> {
     pub fn const_slot(&self, name: &ValueName) -> Result<GlobalSlot, LinkError> {
         self.consts
             .get(name)
-            .copied()
+            .map(|(slot, _)| *slot)
             .ok_or_else(|| InternalLinkError::NoConst(name.clone()).into())
+    }
+
+    /// What const `name` is, for code of `module`. One that is another const is what that is.
+    /// `None` when it is another module's, which can be replaced while `module` is not.
+    pub fn const_value<'n>(
+        &'n self,
+        module: &ModuleKey,
+        mut name: &'n ValueName,
+    ) -> Option<&'m Expr> {
+        // A const that is itself comes to nothing.
+        for _ in 0..self.consts.len() {
+            let (_, value) = self.consts.get(name)?;
+            if !inline::same_unit(module, &name.module) {
+                return None;
+            }
+            let ExprKind::Var(Var::Const(other)) = &value.kind else {
+                return Some(value);
+            };
+            name = other;
+        }
+        None
     }
 
     /// The global slot of a module-scope binder. Any other binder is a local

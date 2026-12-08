@@ -855,6 +855,34 @@ core_golden!(
      }\n"
 );
 
+// A const that is a number, a string or a constructor with no fields is spelt where it is read, and
+// so is one that is such a const. Any other is read from where it was put.
+core_golden!(
+    constants_are_spelt_where_they_are_read,
+    "type Shade {\n\tDark\n\tLight\n\tOther(n Int)\n}\n\
+     const one = 1\n\
+     const less = -7\n\
+     const half = 0.5\n\
+     const below = -0.0\n\
+     const name = \"é\"\n\
+     const yes = True\n\
+     const dark = Dark\n\
+     const none = None\n\
+     const same = one\n\
+     const make = Other\n\
+     const sum = one + 1\n\
+     const text = \"${one}\"\n\
+     const other = Other(1)\n\
+     fn numbers(x Int, y Float) (Int, Float, Float) { (x * one - less + same, y + half, below) }\n\
+     fn words(s String) String { if yes { name + s } else { s } }\n\
+     fn made(s Shade) Option(Shade) { if s == dark { none } else { Some(dark) } }\n\
+     fn others(x Int) (Shade, Int, String, Shade) { (make(x), sum, text, other) }\n\
+     fn closed(x Int) fn() Int { fn() { x + one } }\n\
+     pub fn main() {\n\
+     \tprintln((numbers(1, 2.0), words(\"a\"), made(Light), others(2), closed(3)()))\n\
+     }\n"
+);
+
 // `True`, `False` and `Nil` are immediates, never the prelude's
 // constructors, and a match on a Bool is an `if`. A match on Nil is its arm,
 // and a lone arm that binds the value binds it.

@@ -687,6 +687,14 @@ Each of steps 28 to 32 is under the stop rule by itself, and together they are w
 | 32. Compile only what a program reaches | Do not check or lower a stdlib function that the program never names. | Checking sieve takes 10M more than the empty program, and running a program that only calls `array::length` takes 14.6M more (measured). The score counts this. How much is never named is an estimate. | 0.3%, sieve 3.5, json 1 | A stdlib function no program names must still be checked in the tests. The passes of steps 7 to 9, 12, 15, 21 and 25 push the other way. |
 | 33. Put an Int behind a binary without making a binary | Add a `BitsOp` that appends an Int to a binary that nothing else holds. | A byte made from an Int is 632 to append, and a string's byte is 231 (measured). | 0 of the score, string_build 15 | Low, and outside the loop. |
 
+### Step 31
+
+**What happened.** It is built, and the geomean is 0.9963 of what it was after step 23b, where 0.9975 was expected: string_keys gains 5.1%, richards 1.8%, string_build 2.7% and strings 0.3%. No row is dearer by 0.2% or more.
+
+- **A const is spelt where it is read** when it is a number, a string or a constructor with no fields (`translate.rs` of the lowering). So it is as if the program had written the number there: an instruction can hold it, and a test of it can be done when the program is compiled. A negative number is one constant too. A const of another module is still read from its global, unless that is the standard library's, as the inliner does it.
+- **A global is lent by the loader's own pass** (`code/lend.rs`), which lends fields. A global that a function only looks at is a `GetGlobalLent`, which makes no reference, and there is none to give up. It needs no new rule in either checker, because a global is there until the run ends and so is like a lent parameter. A function of more than 254 values does not have it, as for fields.
+- **`JumpIfTag` now always runs the same 7 instructions.** It shared its end with `JumpUnlessTag`, and with this step's new arm that one had to jump to it, which made list 1.8% dearer. Now `JumpIfTag` picks where to go without a branch.
+
 ## Steps that wait for the owner
 
 The steps above need no new decision. The ones here do. In the order we would build them:

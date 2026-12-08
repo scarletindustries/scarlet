@@ -102,7 +102,7 @@ const TRIES: u32 = 3;
 /// Whether code of `callee` may be a part of code of `caller`. A module can then be
 /// replaced while a program runs without the modules that use it, unless it is one of the
 /// standard library's.
-fn same_unit(caller: &ModuleKey, callee: &ModuleKey) -> bool {
+pub(crate) fn same_unit(caller: &ModuleKey, callee: &ModuleKey) -> bool {
     caller == callee || callee.is_stdlib()
 }
 

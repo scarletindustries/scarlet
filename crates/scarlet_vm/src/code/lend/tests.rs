@@ -1,3 +1,5 @@
+use scarlet_ir::core_ir::GlobalSlot;
+
 use super::super::ins::{Arg, FieldAt, Taken};
 use super::super::tests::{draft, of};
 use super::*;
@@ -10,10 +12,17 @@ fn field(dst: u32, src: u32) -> Ins<VReg> {
     }
 }
 
+fn global(dst: u32) -> Ins<VReg> {
+    Ins::GetGlobal {
+        dst: Dst(VReg(dst)),
+        slot: GlobalSlot(0),
+    }
+}
+
 /// The values that `draft` reads without a reference.
 fn lent(draft: &Draft) -> Vec<u32> {
     let lent = draft.steps.iter().filter_map(|step| match step {
-        Step::Ins(Ins::FieldLent { dst, .. }) => Some(dst.0.0),
+        Step::Ins(Ins::FieldLent { dst, .. } | Ins::GetGlobalLent { dst, .. }) => Some(dst.0.0),
         _ => None,
     });
     lent.collect()
@@ -317,4 +326,48 @@ fn there_is_an_end_to_what_is_lent_at_once() {
     lend(&mut d);
     assert_eq!(lent(&d).len(), MOST);
     assert_eq!(dropped(&d).len(), 11);
+}
+
+/// A global that is only looked at is lent, and has no end. A field of it is lent by the frame's
+/// reference to it, or with it.
+#[test]
+fn a_global_that_is_only_looked_at_is_lent() {
+    use of::{drop, len, mv, push, ret};
+    let d = of_steps(&[global(2), len(20, 2), drop(2), ret(1)], &[]);
+    assert_eq!((lent(&d), dropped(&d)), (vec![2], vec![]));
+    assert_eq!(d.kinds[2], Some(Makes::Lent));
+    // A reference that is made of it is another.
+    let d = of_steps(
+        &[global(2), mv(3, 2), push(4, 1, 2), drop(2), drop(3), ret(4)],
+        &[],
+    );
+    assert_eq!((lent(&d), dropped(&d)), (vec![2], vec![3]));
+    // One that is taken is not.
+    let d = of_steps(&[global(2), ret(2)], &[]);
+    assert_eq!(lent(&d), []);
+    let d = of_steps(&[global(2), global(3), len(20, 3), drop(3), ret(2)], &[]);
+    assert_eq!((lent(&d), dropped(&d)), (vec![3], vec![]));
+    // Nor is one that may be taken on a way on from there.
+    let steps = [
+        global(2),
+        len(20, 2),
+        of::unless(20, 0),
+        drop(2),
+        ret(1),
+        drop(1),
+        ret(2),
+    ];
+    assert_eq!(lent(&of_steps(&steps, &[5])), []);
+    // What is read of it is lent, whether it is or not.
+    let steps = [global(2), field(3, 2), len(20, 3), drop(3), drop(2), ret(1)];
+    let d = of_steps(&steps, &[]);
+    assert_eq!((lent(&d), dropped(&d)), (vec![2, 3], vec![]));
+    let steps = [global(2), field(3, 2), len(20, 3), drop(3), drop(1), ret(2)];
+    assert_eq!(lent(&of_steps(&steps, &[])), [3]);
+    // It is read where the global is there no more.
+    let steps = [global(2), field(3, 2), drop(2), len(20, 3), drop(3), ret(1)];
+    assert_eq!(lent(&of_steps(&steps, &[])), [2]);
+    // A number is left as it is.
+    let d = of_steps(&[global(20), ret(1)], &[]);
+    assert_eq!(lent(&d), []);
 }

@@ -500,6 +500,9 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
     /// reference.
     FieldLent { dst: Dst<R>, src: Src<R>, at: FieldAt },
+    /// [`Ins::GetGlobal`] for a frame that only looks at it. A global is there until the run ends, so
+    /// it is lent to the frame and gets no reference.
+    GetGlobalLent { dst: Dst<R>, slot: GlobalSlot },
     /// Put the value in `src` in slot `to` of the frame. Only a function that holds more than a window does has these ([`super::spill`]).
     Spill { own: R::Own, to: Slot, src: Taken<R> },
     /// `dst` gets the value in slot `from`.
@@ -859,6 +862,7 @@ impl<R: Names> Ins<R> {
         } else if matches!(
             self,
             Ins::FieldLent { .. }
+                | Ins::GetGlobalLent { .. }
                 | Ins::Unspill {
                     leaves: Leaves::Value,
                     ..

@@ -343,6 +343,31 @@ fn a_value_named_like_a_module_does_not_hide_it() {
     run_project_outputs(&proj, "run", "main.sca", "7\n9\n7\n");
 }
 
+/// A module's own consts are spelt where they are read. Another's are read from where they are, as that
+/// module can be replaced without this one.
+#[test]
+fn a_const_of_another_module_is_read_where_it_is() {
+    let proj = Project::new("consts");
+    proj.write(
+        "one.sca",
+        "pub const n = 41\npub const xs = [\"a\"]\nconst own = n\npub fn get() Int { own }\n",
+    );
+    proj.write(
+        "main.sca",
+        "import ./one\nconst m = one::n\nconst k = 41\nfn theirs() Int { one::n }\nfn renamed() Int { m }\nfn mine() Int { k }\n\npub fn main() {\n\tprintln(theirs() + renamed() + mine() + one::get())\n\tprintln(one::xs)\n}\n",
+    );
+    run_project_outputs(&proj, "run", "main.sca", "164\n[a]\n");
+    let dis = run_al("dis", &proj.dir.join("main.sca"));
+    let function = |name: &str| {
+        let from = dis.stdout.split(&format!("fn main.{name}(")).nth(1);
+        let body = from.and_then(|from| from.split("\n\n").next());
+        body.expect("it is listed").to_string()
+    };
+    assert!(function("theirs").contains("global"), "{}", dis.stdout);
+    assert!(function("renamed").contains("global"), "{}", dis.stdout);
+    assert!(!function("mine").contains("global"), "{}", dis.stdout);
+}
+
 /// `.` on a module's name isn't a member access, so the error says to use `::`.
 #[test]
 fn a_dot_on_a_module_points_at_colons() {

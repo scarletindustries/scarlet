@@ -673,7 +673,8 @@ fn an_operator_holds_a_constant_it_can() {
 #[test]
 fn a_constant_something_reads_is_put_in_a_register() {
     let ops = loaded(
-        "const kept = 7\n\
+        "const kept = alone()\n\
+         const spelt = 7\n\
          fn pair(x Int) (Int, Int) {\n\
          \tk = 7\n\
          \t(k, x + k)\n\
@@ -687,12 +688,14 @@ fn a_constant_something_reads_is_put_in_a_register() {
          \tk * k\n\
          }\n\
          fn global(x Int) Int { x + kept }\n\
+         fn literal(x Int) Int { x + spelt }\n\
          pub fn main() { Nil }\n",
     );
     assert_eq!(ops["pair"], [Op::Const, Op::IntAddK, Op::Tuple2, Op::Ret]);
     assert_eq!(ops["twice"], [Op::IntMulK, Op::IntAddK, Op::Ret]);
     assert_eq!(ops["alone"], [Op::Const, Op::IntMulK, Op::Ret]);
     assert_eq!(ops["global"], [Op::GetGlobal, Op::IntAdd, Op::Ret]);
+    assert_eq!(ops["literal"], [Op::IntAddK, Op::Ret]);
 }
 
 /// A constant that nothing reads is no instruction, even one no operator

@@ -796,6 +796,8 @@ fn last(c Chain, text String) String {
 	}
 }
 
+const names = ["a", "b"]
+
 fn joined(xs Array(String), text String) String {
 	match xs {
 		[x, ..rest] -> joined(rest, x)
@@ -807,6 +809,8 @@ pub fn main() {
 	s = "${1 + 2} of them"
 	println(last(chain(s, 3, End), s))
 	println(joined([s, "a", s + "b"], s))
+	println(names[1] or s)
+	println([..names, s])
 	println(ints(3, 4))
 	println(int_tests(3, 4) + int_tests(5, 5))
 	println(floats(1.5, 2.5))
