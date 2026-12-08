@@ -568,7 +568,7 @@ Most small programs run about 0.2% more, because the code is longer and they do 
 
 **What the steps behind this one should know.** A loop over an array (`[h, ..t]`) starts with an `ArrayUncons`, which goes on where it finds something, and has no form that jumps then. So it still runs a jump for each turn. Such a form would be worth about 3% of closures, 2% of bounce and 1% of nbody. A loop on `match a[i] { Some(x) -> .. None -> .. }` is the same, and gains 1% at most.
 
-**Step 23b.** That form is built, and is called `ArrayNext`. A turn of a loop over an array is 7 machine instructions cheaper, of 91 to 144. Closures gains 2.4%, where 3% was expected, bounce 1.3% where it was 2%, strings 0.4% and nbody 0.1%, where 1% was expected: only a fifth of nbody's steps over an array go round to the start of their function. The geomean is 0.9989 of what it was. No row is dearer by more than 0.6%, and what is dearer runs the same VM instructions as before.
+**Step 23b.** That form is built, and is called `ArrayNext`. A turn of a loop over an array is 7 machine instructions cheaper, of 91 to 144. Closures gains 2.4%, where 3% was expected, bounce 1.3% where it was 2%, strings 0.4% and nbody 0.1%, where 1% was expected: only a fifth of nbody's steps over an array go round to the start of their function. The geomean is 0.9989 of what it was, which is just short of half of what was expected. It was kept because it is small, its two rows gain more than half of theirs, and no row loses 1%. No row is dearer by more than 0.6%, and what is dearer runs the same VM instructions as before.
 
 - **A new arm made `Const` dearer by one.** The compiler shares the ends of arms, and which of two arms has to jump to the shared end is as good as random. `Const` runs so often that this alone cost binary_trees 0.9%. It now reads its register first and then its value, so its end is like no other's and is not shared.
 - **What a walk finds is still checked by `--audit=each`.** The check was behind the instruction. For this one it is where the instruction jumps to.
@@ -687,6 +687,21 @@ Each of steps 28 to 32 is under the stop rule by itself, and together they are w
 | 32. Compile only what a program reaches | Do not check or lower a stdlib function that the program never names. | Checking sieve takes 10M more than the empty program, and running a program that only calls `array::length` takes 14.6M more (measured). The score counts this. How much is never named is an estimate. | 0.3%, sieve 3.5, json 1 | A stdlib function no program names must still be checked in the tests. The passes of steps 7 to 9, 12, 15, 21 and 25 push the other way. |
 | 33. Put an Int behind a binary without making a binary | Add a `BitsOp` that appends an Int to a binary that nothing else holds. | A byte made from an Int is 632 to append, and a string's byte is 231 (measured). | 0 of the score, string_build 15 | Low, and outside the loop. |
 
+### Step 28
+
+**What happened.** It was built, measured and taken out, because it makes json slower. Json ran 6% fewer machine instructions with it and took 12% more CPU cycles (678M before, 760M to 786M with it). The CPU guesses a row of tests well, because nearly every character fails all of them the same way. It can't guess where one jump through a table goes.
+
+So a table is for cases that really differ from turn to turn, and not for a few rare ones. This is also the first step where machine instructions and cycles disagreed, so the steps behind this one should look at both. A difference in cycles of up to 10% on one row can be luck with where the code lies: tak takes 1,006M to 1,128M cycles in builds that run the same instructions. What tells the two apart is whether the instructions of that row changed.
+
+### Step 29
+
+**What happened.** It is built, and the geomean is 0.9987 of what it was before, where 0.999 was expected. Json gains 3.1%, where 2% was expected, because it makes 0.8M cells fewer, and no other row moves.
+
+- **It is a pass of its own** (`sink.rs` of the lowering), the last one before the arguments of tail calls are put in order. A constructor or a tuple that stands in front of a branch, with nothing between them that has an effect, is moved into the one way on that reads it. The constants that it alone reads go along.
+- **No frame gets wider.** What the cell is made of is held where the cell was, so at most one value may be held for it that nothing else keeps. `ParseError(start, Utf8)` has one, as the other is a constant.
+- **Nothing is seen to end elsewhere.** The cell is moved only when its parts hold no handle, no function and no value of an unknown type.
+- **Its time is bounded.** It looks at no more than 64 lines in front of each branch, and it numbers the blocks of a function once to know who reads what. So it takes time in proportion to the function's length. The first build read the rest of the function again at each branch, and compiled a chain of 100 branches 38% slower. Now 75 more branches in such a chain take 8.9M machine instructions more to compile, and they took 7.2M before these steps.
+
 ### Step 30
 
 **What happened.** It is built, and the geomean is 0.9972 of what it was after step 32, where 0.998 was expected: storage gains 3.6%, sieve 2.9%, strings 0.2% and bounce 0.15%, and string_build 1%. No row is dearer.
@@ -717,6 +732,30 @@ Each of steps 28 to 32 is under the stop rule by itself, and together they are w
 - **What is left of a small program's start** is mostly the scanner and the parser. Scanning takes about 620 machine instructions for a token, and parsing about 440 for a byte of source.
 
 The tests of the loader now also go over a program that names every function of the standard library, because no other program has them all any more.
+
+### Step 33
+
+**What happened.** It is built. String_build gains 20%, where 15% was expected, and no row of the score moves. A byte made from an Int is 324 machine instructions to put behind a binary, and it was 650. String_build makes 0.2M cells where it made 2.2M.
+
+- **It is the operation `AppendInt` of the instruction `Bits`,** so the main loop has no new arm. A pass of the lowering (`append.rs`) makes it out of the two operations that `<<acc:binary, n:8>>` was.
+- **Only an Int that is the second of two parts.** With more parts, `acc` would be copied once for each where something else holds it. `binary::append(acc, <<n:8>>)` is as it was.
+- **A big Int, and more than 64 bits, are still made a binary first,** and that goes behind `acc` in its cell. The first build made a new `acc` for each of those, so a loop of them took time with the square of its turns.
+
+**Steps 23b and 28 to 33 together.** Six of the seven are built, step 32 by half, and step 28 is out. The 23 rows of the score run 0.986 of the machine instructions that they ran before, less startup, and string_build runs 0.760. No row is dearer by more than 0.4%, which is towers. Against LuaJIT's interpreter the score goes from 0.550 to 0.543, both measured in one run.
+
+The rows below were measured when each step was built, but for the last, which is the finished tree.
+
+| after | against the start of step 23b | against the step before |
+|---|---:|---:|
+| step 23b | 0.9989 | 0.9989 |
+| step 31 | 0.9951 | 0.9963 |
+| step 32 | 0.9905 | 0.9953 |
+| step 30 | 0.9877 | 0.9972 |
+| step 28 | taken out later | |
+| step 29 | 0.9864 | 0.9987 |
+| step 33 | 0.9863 | 0.9999 |
+
+**What costs more than before.** A const that is an Int of more than 51 bits is about 14 dearer to read, of 264, because it is spelt and each read counts it. A loop that ends before its first turn is 11 dearer. Tak takes about 10% more cycles and fib 4%, and list takes 10% fewer. All three run the same machine instructions as before, so that is luck with where the code lies (see step 28).
 
 ## Steps that wait for the owner
 
