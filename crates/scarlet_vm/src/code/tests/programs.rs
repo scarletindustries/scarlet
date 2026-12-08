@@ -81,6 +81,28 @@ pub(in super::super) fn every_program(each: &mut impl FnMut(&Program, &str)) {
     }
     assert!(programs > 60, "{programs} programs");
     each(&program(SHAPES), "shapes");
+    each(&program(&whole_library()), "the standard library");
+}
+
+/// A program that names every function of the standard library, so that it has them all.
+fn whole_library() -> String {
+    let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scarlet_core/src/std");
+    let (mut imports, mut named) = (String::new(), String::new());
+    for path in scarlet_core::module::stdlib_modules() {
+        let file = std.join(path.join("/")).with_extension("sca");
+        let text = std::fs::read_to_string(file).expect("a module");
+        let alias = path.join("_");
+        // The prelude is imported as it is, and what it has are built in.
+        if path.len() > 1 {
+            imports += &format!("import {} as {alias}\n", path.join("/"));
+            for line in text.lines().filter_map(|l| l.strip_prefix("pub fn ")) {
+                let name = line.split('(').next().expect("a name");
+                named += &format!("\tkeep({alias}::{name})\n");
+            }
+        }
+    }
+    assert!(named.lines().count() > 300, "{named}");
+    format!("{imports}fn keep(x a) Nil {{ println(x) }}\npub fn main() {{\n{named}}}\n")
 }
 
 /// Give `check` the draft of every function of every program in the repository

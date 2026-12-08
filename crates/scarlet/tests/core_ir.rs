@@ -1865,8 +1865,6 @@ mod unlowerable {
 #[test]
 fn every_constructor_has_names() {
     let src = "import scarlet/http\n\
-               import scarlet/json\n\
-               import scarlet/map\n\
                import scarlet/string\n\
                type Shape {\n\
                \tCircle(radius Int)\n\
@@ -1874,6 +1872,7 @@ fn every_constructor_has_names() {
                }\n\
                pub fn main() {\n\
                \tprintln(string::inspect(Circle(radius: 1)))\n\
+               \tprintln((http::serve, http::serve_on))\n\
                }\n";
     let r = scarlet::compile::compile_text(src, None);
     assert!(r.success(), "{:?}", r.diagnostics());

@@ -22,7 +22,7 @@ use scarlet_types::name::{CtorName, ValueName};
 use scarlet_types::ty::Type;
 
 use crate::program::{
-    Ids, InternalLinkError, LinkError, Minted, Named, Prelude, Site, Symbols, Table,
+    Ids, InternalLinkError, LinkError, Minted, Named, Prelude, Runs, Site, Symbols, Table,
 };
 use crate::typed_ir::{
     BindingId, Gives, PatRest, TypedArm, TypedArrayElem, TypedBinPatSeg, TypedBinSeg, TypedBind,
@@ -38,6 +38,7 @@ pub(crate) struct Cx<'x, 'd> {
     pub prelude: &'x Prelude,
     pub symbols: &'x Symbols<'x>,
     pub minted: &'x mut Minted,
+    pub runs: Runs,
 }
 
 /// The function at `site`.
@@ -46,6 +47,7 @@ pub(crate) fn function(cx: &mut Cx<'_, '_>, site: &Site<'_>) -> R<Named> {
         module: m,
         function: f,
         body,
+        ..
     } = *site;
     let mut tx = Tx {
         cx,
@@ -599,7 +601,7 @@ impl Tx<'_, '_, '_, '_> {
             Var::Local(b) => self.load(fx, *b, ty)?,
             Var::Fn(name) => TypedExpr::Closure {
                 ty,
-                func_idx: self.cx.symbols.func(name)?,
+                func_idx: self.cx.symbols.func(name, self.cx.runs)?,
                 captures: Vec::new(),
             },
             Var::Const(name) => match self.literal(name, ty)? {
@@ -770,7 +772,9 @@ impl Tx<'_, '_, '_, '_> {
             ExprKind::Var(Var::Fn(name)) if fx.self_fn.as_ref() == Some(name) => {
                 Some(TypedCallee::SelfRec)
             }
-            ExprKind::Var(Var::Fn(name)) => Some(TypedCallee::Known(self.cx.symbols.func(name)?)),
+            ExprKind::Var(Var::Fn(name)) => Some(TypedCallee::Known(
+                self.cx.symbols.func(name, self.cx.runs)?,
+            )),
             ExprKind::Var(Var::Local(b)) if fx.self_name == Some(*b) && !fx.own.contains_key(b) => {
                 Some(TypedCallee::SelfRec)
             }

@@ -42,6 +42,7 @@ use crate::inline::{Cloned, Code, Host, Parts, Passes};
 use crate::lower::{Around, Lowered};
 use crate::matching::Allowance;
 use crate::quiet::Quiet;
+use crate::reach::Reach;
 use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::{Key, Shape};
 use crate::split::{self, Split};
@@ -693,17 +694,29 @@ pub(crate) struct Site<'m> {
     pub function: &'m Function,
     /// The function's Scarlet body. Only a function with one gets a site.
     pub body: &'m Expr,
+    pub runs: Runs,
+}
+
+/// Whether the program can run a function ([`Reach`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Runs {
+    Yes,
+    /// It is translated for the types that it asks for, and thrown away.
+    No,
 }
 
 /// Every module function's index and every module-level value's slot, all
 /// known before any body is translated.
 pub(crate) struct Symbols<'m> {
-    fns: HashMap<ValueName, FuncIdx>,
+    /// The index of each module function, for those that run.
+    fns: HashMap<ValueName, Option<FuncIdx>>,
     /// Each const's slot, and what it is.
     consts: HashMap<ValueName, (GlobalSlot, &'m Expr)>,
     binders: HashMap<(ModuleKey, BinderId), GlobalSlot>,
-    /// Each module function, in `FuncIdx` order.
+    /// Each module function that is translated. Those that run are in `FuncIdx` order.
     sites: Vec<Site<'m>>,
+    /// How many of them run. Every minted function comes after those.
+    count: u32,
     globals: u32,
 }
 
@@ -714,6 +727,7 @@ impl<'m> Symbols<'m> {
             consts: HashMap::new(),
             binders: HashMap::new(),
             sites: Vec::new(),
+            count: 0,
             globals: 0,
         };
         // A slot is an `i32`, and the count of them a `u32`, so both must fit.
@@ -724,17 +738,29 @@ impl<'m> Symbols<'m> {
             *n = n.checked_add(1).ok_or(LinkError::TooMany(Table::Globals))?;
             Ok::<_, LinkError>(g)
         };
+        let reach = Reach::of(modules);
         for &m in modules {
             for f in &m.functions {
                 if let FnBody::Expr(body) = &f.body {
-                    let idx = u32::try_from(s.sites.len())
-                        .map(FuncIdx)
-                        .map_err(|_| LinkError::TooMany(Table::Functions))?;
-                    s.fns.insert(value_name(&m.key, &f.name), idx);
+                    let name = value_name(&m.key, &f.name);
+                    let runs = reach.runs(&name);
+                    let mut idx = None;
+                    if runs == Runs::Yes {
+                        idx = Some(FuncIdx(s.count));
+                        let next = s.count.checked_add(1);
+                        s.count = next.ok_or(LinkError::TooMany(Table::Functions))?;
+                    }
+                    s.fns.insert(name, idx);
+                    // A type has its id by when it is first asked for, and a function that does not run
+                    // asks for some too. The order of a map may go by them.
+                    if runs == Runs::No && !reach.sets_maps() {
+                        continue;
+                    }
                     s.sites.push(Site {
                         module: m,
                         function: f,
                         body,
+                        runs,
                     });
                 }
             }
@@ -753,11 +779,15 @@ impl<'m> Symbols<'m> {
         Ok(s)
     }
 
-    pub fn func(&self, name: &ValueName) -> Result<FuncIdx, LinkError> {
-        self.fns
-            .get(name)
-            .copied()
-            .ok_or_else(|| InternalLinkError::NoFunction(name.clone()).into())
+    /// The function `name`, for code that runs or not. In code that does not, one that does not run
+    /// either has the index that comes after all of them.
+    pub fn func(&self, name: &ValueName, by: Runs) -> Result<FuncIdx, LinkError> {
+        let found = match (self.fns.get(name).copied(), by) {
+            (Some(Some(idx)), Runs::Yes | Runs::No) => Some(idx),
+            (Some(None), Runs::No) => Some(FuncIdx(self.count)),
+            (Some(None), Runs::Yes) | (None, Runs::Yes | Runs::No) => None,
+        };
+        found.ok_or_else(|| InternalLinkError::NoFunction(name.clone()).into())
     }
 
     pub fn const_slot(&self, name: &ValueName) -> Result<GlobalSlot, LinkError> {
@@ -793,12 +823,6 @@ impl<'m> Symbols<'m> {
     pub fn binder_slot(&self, module: &ModuleKey, b: BinderId) -> Option<GlobalSlot> {
         self.binders.get(&(module.clone(), b)).copied()
     }
-
-    /// How many module functions there are. Every minted function comes
-    /// after them.
-    fn fn_count(&self) -> Result<u32, LinkError> {
-        u32::try_from(self.sites.len()).map_err(|_| LinkError::TooMany(Table::Functions))
-    }
 }
 
 fn value_name(module: &ModuleKey, name: &scarlet_types::name::Name) -> ValueName {
@@ -826,6 +850,13 @@ pub(crate) struct Minted {
 }
 
 impl Minted {
+    fn new(base: u32) -> Minted {
+        Minted {
+            base,
+            fns: Vec::new(),
+        }
+    }
+
     /// Every function index, minted or declared, fits in a `FuncIdx`, so the
     /// program's function table can name all of them.
     pub fn push(&mut self, f: Named) -> Result<FuncIdx, LinkError> {
@@ -1196,27 +1227,38 @@ pub(crate) fn typed<'a>(
     let mut ids = Ids::new(defs);
     let prelude = Prelude::resolve(&mut ids)?;
     let symbols = Symbols::of(modules)?;
-    let mut minted = Minted {
-        base: symbols.fn_count()?,
-        fns: Vec::new(),
-    };
+    let mut minted = Minted::new(symbols.count);
+    let mut unused = Minted::new(symbols.count);
+    let mut fns: Vec<Named> = Vec::new();
+    for site in &symbols.sites {
+        let mut cx = crate::translate::Cx {
+            ids: &mut ids,
+            prelude: &prelude,
+            symbols: &symbols,
+            minted: match site.runs {
+                Runs::Yes => &mut minted,
+                Runs::No => &mut unused,
+            },
+            runs: site.runs,
+        };
+        let function = crate::translate::function(&mut cx, site)?;
+        if site.runs == Runs::Yes {
+            fns.push(function);
+        }
+    }
     let mut cx = crate::translate::Cx {
         ids: &mut ids,
         prelude: &prelude,
         symbols: &symbols,
         minted: &mut minted,
+        runs: Runs::Yes,
     };
-    let mut fns: Vec<Named> = symbols
-        .sites
-        .iter()
-        .map(|site| crate::translate::function(&mut cx, site))
-        .collect::<Result<_, _>>()?;
     let tops: Vec<TypedFn> = modules
         .iter()
         .map(|m| crate::translate::toplevel(&mut cx, m))
         .collect::<Result<_, _>>()?;
     fns.extend(minted.fns);
-    let main = main.map(|m| symbols.func(m)).transpose()?;
+    let main = main.map(|m| symbols.func(m, Runs::Yes)).transpose()?;
     let abi = Abi {
         some: prelude.ctors.some,
         none: prelude.ctors.none,

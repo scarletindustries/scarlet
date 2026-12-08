@@ -203,3 +203,28 @@ fn a_type_that_nothing_says_anything_of_is_an_error() {
     let text = "internal compiler error: nothing says what a value of `Lost` is";
     assert_eq!(LinkError::from(why).to_string(), text);
 }
+
+/// Code that runs finds no function that does not. Code that is thrown away may name any.
+#[test]
+fn what_runs_names_only_what_runs() {
+    let of = |name: &str| ValueName {
+        module: ModuleKey::main(),
+        name: Name::from(name),
+    };
+    let symbols = Symbols {
+        fns: HashMap::from([(of("runs"), Some(FuncIdx(3))), (of("left"), None)]),
+        consts: HashMap::new(),
+        binders: HashMap::new(),
+        sites: Vec::new(),
+        count: 5,
+        globals: 0,
+    };
+    let none = |name| Err(LinkError::from(InternalLinkError::NoFunction(of(name))));
+    let func = |name, by| symbols.func(&of(name), by);
+    assert_eq!(func("runs", Runs::Yes), Ok(FuncIdx(3)));
+    assert_eq!(func("runs", Runs::No), Ok(FuncIdx(3)));
+    assert_eq!(func("left", Runs::Yes), none("left"));
+    assert_eq!(func("left", Runs::No), Ok(FuncIdx(5)));
+    assert_eq!(func("gone", Runs::Yes), none("gone"));
+    assert_eq!(func("gone", Runs::No), none("gone"));
+}

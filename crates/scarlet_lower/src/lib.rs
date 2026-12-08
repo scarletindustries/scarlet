@@ -41,6 +41,7 @@ mod nodes;
 pub mod program;
 mod quiet;
 pub(crate) mod rc;
+mod reach;
 mod simplify;
 mod specialise;
 mod spine;

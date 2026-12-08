@@ -156,6 +156,20 @@ fn a_probe_with_a_name_of_the_sessions_is_stored() {
 }
 
 /// Replaying a bare expression would repeat its effects on every later entry.
+/// Each entry has the functions of the standard library that it names, called or as values, and those that
+/// earlier ones name.
+#[test]
+fn an_entry_has_the_library_functions_it_names() {
+    let out = repl(
+        "import scarlet/array\nimport scarlet/int\narray::reverse([1, 2])\n\
+         pick = int::max\nflip = fn(xs Array(Int)) array::reverse(xs)\npick(3, 4)\nflip([5, 6])\n\
+         array::sort([8, 7], int::compare)\n",
+    );
+    for line in ["[2, 1]", "4", "[6, 5]", "[7, 8]"] {
+        assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+    }
+}
+
 #[test]
 fn a_bare_expression_is_not_replayed() {
     let out = repl("println(\"once\")\nprintln(\"twice\")\n");

@@ -178,7 +178,7 @@ fn every_reference_ends_by_an_instruction() {
             }
         }
     });
-    assert!(functions > 3000 && ended > 30_000, "{functions} {ended}");
+    assert!(functions > 3000 && ended > 20_000, "{functions} {ended}");
     assert!(cut > 300, "{cut}");
 }
 

@@ -408,7 +408,7 @@ pub enum BinSegPat {
 impl Expr {
     /// Visit every expression in the tree below and including this one, outer
     /// first.
-    pub(crate) fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
+    pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
         f(self);
         self.for_each_child(&mut |e| e.walk(f));
     }
@@ -548,7 +548,8 @@ impl Stmt {
         self.for_each_expr(&mut |e| e.for_each_bound(f));
     }
 
-    pub(crate) fn for_each_expr<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
+    /// The expressions directly in the statement.
+    pub fn for_each_expr<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
         match self {
             Stmt::Let { pattern, value } => {
                 pattern.for_each_expr(f);

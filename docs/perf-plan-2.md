@@ -695,6 +695,19 @@ Each of steps 28 to 32 is under the stop rule by itself, and together they are w
 - **A global is lent by the loader's own pass** (`code/lend.rs`), which lends fields. A global that a function only looks at is a `GetGlobalLent`, which makes no reference, and there is none to give up. It needs no new rule in either checker, because a global is there until the run ends and so is like a lent parameter. A function of more than 254 values does not have it, as for fields.
 - **`JumpIfTag` now always runs the same 7 instructions.** It shared its end with `JumpUnlessTag`, and with this step's new arm that one had to jump to it, which made list 1.8% dearer. Now `JumpIfTag` picks where to go without a branch.
 
+### Step 32
+
+**What happened.** Half of it is built: a function of the standard library that the program does not name is checked, but not compiled or loaded. The geomean is 0.9953 of what it was after step 31, where 0.997 was expected: sieve gains 5.4%, permute, queens and fannkuch 0.8% to 0.9%, strings, closures, bounce, string_build and nbody 0.3% to 0.6%, and json 0.3%. No row is dearer. Of the 74 programs of the tests and the examples most do little but start, and they run 0.90 of the machine instructions that they ran, and the best 0.79.
+
+- **It is one walk over the checked program** (`reach.rs` of the lowering), from its own functions, its consts and its scripts' statements. All of its own functions are compiled, so that `scarlet dis` lists them.
+- **The order of maps had to be kept.** A key that is a constructor is hashed by its type's number, and a type has its number by when the first function that is compiled asks for it. So in a program that can put something in a map, a function that does not run is still translated, and thrown away before it costs much. One order did change: a function as a key is hashed by its number, so a map with functions as keys may list its entries in another order than before.
+- **A function that does not run has no number.** Code that runs and names one is a typed error of the compiler, and only code that is thrown away may name one.
+- **What the steps behind this one should know.** When closures can be sent between programs, one program may name a function of the standard library that the other left out.
+- **Checking only what is named is not built.** It would save at most 3.6M of sieve's 205M, and 5M of json's, which is 0.15% of the geomean. A module is checked before those that import it, so what they name is not known then, and it would have to be checked twice or in another order.
+- **What is left of a small program's start** is mostly the scanner and the parser. Scanning takes about 620 machine instructions for a token, and parsing about 440 for a byte of source.
+
+The tests of the loader now also go over a program that names every function of the standard library, because no other program has them all any more.
+
 ## Steps that wait for the owner
 
 The steps above need no new decision. The ones here do. In the order we would build them:
