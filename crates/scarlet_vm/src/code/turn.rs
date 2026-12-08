@@ -6,6 +6,8 @@
 //! one instruction fewer. Where the loop goes on is most often one way of the test. That one the
 //! copy jumps to, and behind it is a jump to the other, unless that comes next anyway.
 //!
+//! A constant that each turn makes is made in front of the loop then ([`constants`]).
+//!
 //! This is the last thing done to a function, because it makes jumps back that are not to the start.
 
 use super::Unfit;
@@ -13,10 +15,15 @@ use super::add;
 use super::ins::{Ins, Label, Role};
 use super::moves::Body;
 use super::translate::other_way;
+use crate::stop::Broken;
+
+mod constants;
 
 /// A copy of a function's first instructions, up to its test, in the place of a jump to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Turn {
+    /// How many constants are in front of them in the function, which the loop keeps.
+    pub(super) kept: usize,
     /// The first of them.
     pub(super) from: usize,
     pub(super) test: usize,
@@ -34,38 +41,32 @@ const PLACES: usize = 1024;
 
 /// Put a copy of the test that `body` starts with in the place of each jump to its start.
 pub(super) fn turn(mut body: Body) -> Result<Body, Unfit> {
-    let Some(at) = test(&body) else {
+    let back: Vec<usize> = goes_back(&body).collect();
+    let Some(test) = test(&body, 0).and_then(|at| body.ins.get(at).copied()) else {
         return Ok(body);
     };
-    let back: Vec<usize> = (at..body.ins.len())
-        .filter(|at| goes_back(&body, *at))
-        .collect();
-    let (false, Some(first), Some(test)) = (
-        back.is_empty(),
-        body.ins.get(..at),
-        body.ins.get(at).copied(),
-    ) else {
-        return Ok(body);
-    };
-    let first = first.to_vec();
-    let next = at.saturating_add(1);
     let (mut to, mut places) = (None, 0usize);
     test.targets(&body.lists, &mut |l| {
         to = Some(l);
         places = places.saturating_add(1);
     });
-    if places.saturating_mul(back.len()) > PLACES {
+    if back.is_empty() || places.saturating_mul(back.len()) > PLACES {
         return Ok(body);
     }
+    let kept = constants::keep(&mut body, &back);
+    let back: Vec<usize> = goes_back(&body).collect();
+    let at = self::test(&body, kept).ok_or(Broken::NoPlace)?;
+    let first = body.ins.get(kept..at).ok_or(Broken::NoPlace)?.to_vec();
+    let next = at.saturating_add(1);
     // Where the test goes on, and the same test that goes there.
     let mut other = None;
     if let (true, Some(to)) = (test.falls_through(), to) {
         let there = add(&mut body.labels, next).map(Label)?;
         other = Some((to, there, other_way(&test, there)));
     }
-    let from_next = reached(&body, next);
+    let from_next = come_to(&body, next, None);
     let jumped = to.and_then(|Label(l)| body.labels.get(l as usize).copied());
-    let from_jump = jumped.map(|jumped| reached(&body, jumped));
+    let from_jump = jumped.map(|jumped| come_to(&body, jumped, None));
     let mut out = Vec::with_capacity(body.ins.len());
     let mut moved_to = Vec::with_capacity(body.ins.len());
     let mut jumps = back.into_iter().peekable();
@@ -95,7 +96,12 @@ pub(super) fn turn(mut body: Body) -> Result<Body, Unfit> {
         out.push(copy);
         out.extend(then.map(|to| Ins::Jump { to }));
         let last = out.len().saturating_sub(1);
-        body.turned.push(Turn { from, test, last });
+        body.turned.push(Turn {
+            kept,
+            from,
+            test,
+            last,
+        });
     }
     for at in &mut body.labels {
         if let Some(to) = moved_to.get(*at) {
@@ -106,19 +112,22 @@ pub(super) fn turn(mut body: Body) -> Result<Body, Unfit> {
     Ok(body)
 }
 
-/// Whether instruction `at` of `body` is a jump to its start.
-fn goes_back(body: &Body, at: usize) -> bool {
-    match body.ins.get(at) {
-        Some(Ins::Jump { to }) => body.labels.get(to.0 as usize) == Some(&0),
-        Some(_) | None => false,
-    }
+/// The jumps of `body` to its start.
+fn goes_back(body: &Body) -> impl Iterator<Item = usize> {
+    let all = body.ins.iter().enumerate();
+    all.filter_map(|(at, ins)| {
+        let Ins::Jump { to } = ins else {
+            return None;
+        };
+        (body.labels.get(to.0 as usize) == Some(&0)).then_some(at)
+    })
 }
 
-/// The test that `body` starts with: the first instruction that only says where the run goes on, with
-/// no more than a few in front.
-fn test(body: &Body) -> Option<usize> {
-    let few = body.ins.iter().take(IN_FRONT.saturating_add(1));
-    for (at, ins) in few.enumerate() {
+/// The test that `body` starts with behind its first `kept` instructions: the first that only says where
+/// the run goes on, with no more than a few in front.
+fn test(body: &Body, kept: usize) -> Option<usize> {
+    let few = body.ins.iter().enumerate().skip(kept);
+    for (at, ins) in few.take(IN_FRONT.saturating_add(1)) {
         if matches!(ins, Ins::Jump { .. }) || ins.calls() {
             return None;
         }
@@ -142,12 +151,12 @@ fn test(body: &Body) -> Option<usize> {
 }
 
 /// Which instructions of `body` can be come to from the one at `from`, without going to its start
-/// again.
-fn reached(body: &Body, from: usize) -> Vec<bool> {
+/// again and past the one at `but`.
+fn come_to(body: &Body, from: usize, but: Option<usize>) -> Vec<bool> {
     let mut all = vec![false; body.ins.len()];
     let mut todo = vec![from];
     while let Some(at) = todo.pop() {
-        let Some(seen) = all.get_mut(at) else {
+        let Some(seen) = all.get_mut(at).filter(|_| Some(at) != but) else {
             continue;
         };
         if std::mem::replace(seen, true) {

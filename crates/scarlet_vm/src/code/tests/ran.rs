@@ -375,7 +375,9 @@ pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, 
         } = ins
         {
             let turn = body.turned.iter().find(|turn| turn.test == here);
-            let first = &body.ins[turn.map(|turn| turn.test - turn.from).expect("a turn")];
+            let first = &body.ins[turn
+                .map(|turn| turn.kept + turn.test - turn.from)
+                .expect("a turn")];
             let same = |of: VReg, is: Tag| at_reg(of) == at_reg(src.0) && is == *tag;
             match first {
                 Ins::JumpUnlessTag { src, tag, .. } if same(src.0, *tag) => {

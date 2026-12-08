@@ -44,7 +44,12 @@ fn turned(ins: Vec<Ins<VReg>>, labels: &[usize]) -> (Vec<String>, Vec<Turn>) {
 }
 
 fn at(from: usize, test: usize, last: usize) -> Turn {
-    Turn { from, test, last }
+    Turn {
+        kept: 0,
+        from,
+        test,
+        last,
+    }
 }
 
 fn k(n: i64) -> SmallInt {

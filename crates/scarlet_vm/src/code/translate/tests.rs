@@ -2877,12 +2877,12 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
     assert_eq!(
         text(strike),
         [
+            "r8 = Const(false)",
             "JumpUnlessIntLe(end r3 if not, end r5 if not) -> 6",
             "r6 = IntSubK(r3, 1)",
-            "r7 = Const(false)",
-            "r2 = ArraySet(move r2, end r6, move r7) -> 4",
+            "r2 = ArraySet(move r2, end r6, move r8) -> 4",
             "r3 = IntAdd(end r3, r4)",
-            "JumpUnlessIntLt(end r5 if on, end r3 if on) -> 1",
+            "JumpUnlessIntLt(end r5 if on, end r3 if on) -> 2",
             "RetDrop(move r2, drop r4)",
         ]
     );
@@ -2894,12 +2894,12 @@ fn what_a_probe_finds_has_the_register_of_what_dies() {
     assert_eq!(
         text(&checked),
         [
+            "r8 = Const(false)",
             "JumpUnlessIntLe(end r3 if not, end r5 if not) -> 6",
             "r6 = IntSubK(r3, 1)",
-            "r7 = Const(false)",
-            "r2 = ArraySet(move r2, end r6, move r7) -> 7",
+            "r2 = ArraySet(move r2, end r6, move r8) -> 7",
             "r3 = IntAdd(end r3, r4)",
-            "JumpUnlessIntLt(end r5 if on, end r3 if on) -> 1",
+            "JumpUnlessIntLt(end r5 if on, end r3 if on) -> 2",
             "RetDrop(move r2, drop r4)",
             "Drop(r2)",
             "r2 = Const(true)",

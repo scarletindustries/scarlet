@@ -501,9 +501,8 @@ impl Function<'_> {
         while let Some((at, mut state)) = walk.take() {
             let ins = *self.ins(at)?;
             // The first instructions are here again, and find what they do where they start.
-            if self.starts_turn(at) {
-                self.goes_back(at, &state)?;
-                state = self.at_start();
+            if let Some(turn) = self.turn_at(at).filter(|turn| turn.from == at) {
+                state = self.starts_again(at, turn, &state)?;
             }
             if let Some(head) = room.heads.get_mut(&at) {
                 head.first = Some(state.clone());
@@ -560,12 +559,6 @@ impl Function<'_> {
         room.heads.values().try_for_each(Head::checks)
     }
 
-    /// Whether the function's first instructions start again at `at`.
-    fn starts_turn(&self, at: usize) -> bool {
-        let turned = &self.made.body.turned;
-        turned.binary_search_by_key(&at, |turn| turn.from).is_ok()
-    }
-
     /// The turn that the instruction at `at` is part of. The walk comes from the function's start to
     /// wherever it goes on.
     fn turn_at(&self, at: usize) -> Option<Turn> {
@@ -579,10 +572,8 @@ impl Function<'_> {
     /// `turn`: the function's own test is for the same constructor, and jumps for those without
     /// fields.
     fn no_cell_behind(&self, at: usize, turn: Turn, words: &[bool]) -> Option<Reg> {
-        let first = turn
-            .test
-            .checked_sub(turn.from)
-            .filter(|_| at == turn.test)?;
+        let first = turn.test.checked_sub(turn.from)?.checked_add(turn.kept);
+        let first = first.filter(|_| at == turn.test)?;
         let (
             Ok(Ins::JumpIfTag { src, tag, .. }),
             Ok(Ins::JumpUnlessTag {
@@ -665,6 +656,24 @@ impl Function<'_> {
         let mut left = self.passes(at, state, &self.made)?;
         left.remove(CLOSURE);
         self.none_left(at, left, state)
+    }
+
+    /// What the registers hold where the function's first instructions are again, as `turn` says, when
+    /// they are as they have to be there. Beside what they hold where the function starts are the
+    /// constants that its loop keeps.
+    fn starts_again(&self, at: usize, turn: Turn, state: &State) -> Result<State, Found> {
+        self.goes_back(at, state)?;
+        let mut start = self.at_start();
+        for i in 0..turn.kept {
+            let Ins::Const { dst, .. } = self.ins(i)? else {
+                return Err((at, Wrong::Turn));
+            };
+            if !state.full.has(dst.0) || state.kind(dst.0) != Makes::NoCell {
+                return Err((at, Wrong::Turn));
+            }
+            start.fill(dst.0, Makes::NoCell);
+        }
+        Ok(start)
     }
 
     /// The registers that hold something beside what is passed to `to`, whose parameters hold

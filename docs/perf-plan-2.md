@@ -687,6 +687,16 @@ Each of steps 28 to 32 is under the stop rule by itself, and together they are w
 | 32. Compile only what a program reaches | Do not check or lower a stdlib function that the program never names. | Checking sieve takes 10M more than the empty program, and running a program that only calls `array::length` takes 14.6M more (measured). The score counts this. How much is never named is an estimate. | 0.3%, sieve 3.5, json 1 | A stdlib function no program names must still be checked in the tests. The passes of steps 7 to 9, 12, 15, 21 and 25 push the other way. |
 | 33. Put an Int behind a binary without making a binary | Add a `BitsOp` that appends an Int to a binary that nothing else holds. | A byte made from an Int is 632 to append, and a string's byte is 231 (measured). | 0 of the score, string_build 15 | Low, and outside the loop. |
 
+### Step 30
+
+**What happened.** It is built, and the geomean is 0.9972 of what it was after step 32, where 0.998 was expected: storage gains 3.6%, sieve 2.9%, strings 0.2% and bounce 0.15%, and string_build 1%. No row is dearer.
+
+- **It is a part of the pass that puts a loop's test at its end** (`code/turn/constants.rs`), and not in `code/translate.rs`. By then each value has a register, and the pass gives the constant another one that nothing has. So register allocation and liveness know nothing of it.
+- **A constant is kept** when no way round the loop is without it, and when nothing reads its register for another value as long as it is there. What a tail call passes stays where it is.
+- **Only in a function that makes no calls.** There a wider frame has no other above it, so no recursion takes more of the stack. A loop that calls would also have to keep the constant over the call.
+- **What it costs:** a call that goes round no turn at all makes the constant for nothing, which is about 11 machine instructions. At most eight constants of a function are looked at, so that a long function takes no longer to load.
+- **The checker knows how many constants a loop keeps.** Where the loop starts again, the register of each has to hold something that is no cell. That it is still the constant is not checked, and rests on the pass.
+
 ### Step 31
 
 **What happened.** It is built, and the geomean is 0.9963 of what it was after step 23b, where 0.9975 was expected: string_keys gains 5.1%, richards 1.8%, string_build 2.7% and strings 0.3%. No row is dearer by 0.2% or more.

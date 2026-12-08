@@ -326,3 +326,83 @@ fn a_walk_runs_no_jump() {
     assert!(ran(&counts, "Jump") <= 4, "{counts:?}");
     assert!(ran(&counts, "ArrayNext") >= 1000, "{counts:?}");
 }
+
+/// How many constants a loop of 100 turns makes whose turn is `turn`, less what the same program makes when the
+/// loop has none.
+fn constants_made(ty: &str, turn: &str, want: &str) -> i64 {
+    let made = |n: u32| {
+        let src = format!(
+            "import scarlet/array\ntype Shade {{\n\tDark\n\tLight\n}}\n\
+             fn calls(n Int) Int {{ if n < 2 {{ n }} else {{ calls(n / 2) + calls(n / 3) }} }}\n\
+             fn go(n Int, all Array({ty})) Array({ty}) {{\n\
+             \tif n == 0 {{ all }} else {{ {turn} }}\n}}\n\
+             fn same(xs Array({ty})) Int {{ match xs {{\n\t[x, ..t] -> {{ if x == {want} {{ 1 }} else {{ 0 }} }} + same(t)\n\t[] -> 0\n}} }}\n\
+             pub fn main() {{\n\tall = go({n}, [])\n\tprintln(array::length(all))\n\tprintln(same(array::take(all, 10)) > {})\n}}\n",
+            if n == 0 { -1 } else { 1 }
+        );
+        let (out, counts) = run(&src);
+        assert_eq!(out, format!("{n}\nTrue\n"), "{src}");
+        assert!(ran(&counts, "ArrayPush") >= u64::from(n), "{src}");
+        i64::try_from(ran(&counts, "Const")).expect("a few")
+    };
+    // The ten that `same` looks at make it 20 more at the most.
+    made(100) - made(0)
+}
+
+/// A loop that makes a constant in each turn makes it once, whatever it is and whatever is done with it.
+#[test]
+fn a_loop_makes_its_constants_once() {
+    for (item, ty) in [
+        ("7", "Int"),
+        ("-1.5", "Float"),
+        ("True", "Bool"),
+        ("\"é and more\"", "String"),
+        ("[]", "Array(Int)"),
+        ("None", "Option(Int)"),
+        ("Light", "Shade"),
+        ("Nil", "Nil"),
+    ] {
+        let made = constants_made(ty, &format!("go(n - 1, [..all, {item}])"), item);
+        assert!((1..=21).contains(&made), "{item}: {made}");
+    }
+}
+
+/// A constant that a turn may be without, and one of a loop that calls, is made where it was.
+#[test]
+fn a_constant_of_some_turns_is_made_in_those() {
+    let some = "if n % 2 == 0 { go(n - 1, [..all, True]) } else { go(n - 1, [..all, n > 50]) }";
+    let made = constants_made("Bool", some, "True");
+    assert!(made >= 50, "{made}");
+    let calls = "go(n - 1, [..all, { if calls(n) > 0 { 7 } else { 7 } }])";
+    let made = constants_made("Int", calls, "7");
+    assert!(made >= 100, "{made}");
+}
+
+/// Loops whose constants have other things done to them, or are in the way of other values.
+#[test]
+fn a_constant_is_the_same_in_each_turn() {
+    let src = "import scarlet/array\nimport scarlet/map\n\
+        fn sets(n Int, xs Array(Int)) Array(Int) { if n < 0 { xs } else { sets(n - 1, array::put(xs, n, 4)) } }\n\
+        fn two(n Int, xs Array(Int), ys Array(String)) (Array(Int), Array(String)) {\n\
+        \tif n == 0 { (xs, ys) } else { two(n - 1, [..xs, 1, 2], [\"b\", ..ys]) }\n}\n\
+        fn keys(n Int, m map::Map(String, Int)) map::Map(String, Int) {\n\
+        \tif n == 0 { m } else { keys(n - 1, map::set(m, \"k\", { map::get(m, \"k\") or 0 } + n)) }\n}\n\
+        fn either(n Int, xs Array(Int)) Array(Int) {\n\
+        \tif n == 0 { xs } else { if n % 2 == 0 { either(n - 1, [..xs, 7]) } else { either(n - 1, [..xs, 8]) } }\n}\n\
+        fn picks(n Int, last Int, xs Array(Int)) Array(Int) {\n\
+        \tif n == 0 { [..xs, last] } else {\n\t\tx = if n % 3 == 0 { 5 } else { n }\n\t\tpicks(n - 1, 9, [..xs, x, last])\n\t}\n}\n\
+        fn swaps(n Int, a Int, b Int) (Int, Int) { if n == 0 { (a, b) } else { swaps(n - 1, b, 3) } }\n\
+        fn round(n Int, a Array(Int)) Array(Int) { match a {\n\
+        \t[x, ..t] -> if x == 6 { round(n, t) } else { if n == 0 { a } else { round(n - 1, [..t, 6]) } }\n\t[] -> if n == 0 { a } else { round(n - 1, [6, n]) }\n} }\n\
+        fn text(n Int, s String) String { if n == 0 { s } else { text(n - 1, s + \"ab\" + \"${n}\") } }\n\
+        fn ends(n Int, xs Array(Int)) Array(Int) { if n == 0 { [..xs, 1] } else { if n == 50 { array::reverse(xs) } else { ends(n - 1, [..xs, 2]) } } }\n\
+        fn closed(k Int) Int {\n\tf = fn(n, xs) { if n == 0 { array::length(xs) + k } else { f(n - 1, [..xs, 4]) } }\n\tf(10, [])\n}\n\
+        pub fn main() {\n\
+        \tprintln(sets(3, [0, 0, 0, 0, 0]))\n\tprintln(two(2, [], []))\n\tprintln(keys(4, map::new()))\n\
+        \tprintln(either(3, []))\n\tprintln(picks(4, 0, []))\n\tprintln(swaps(1, 1, 2))\n\tprintln(swaps(5, 1, 2))\n\
+        \tprintln(round(4, [1, 6, 2]))\n\tprintln(text(2, \"\"))\n\tprintln(ends(2, []))\n\tprintln(ends(0, []))\n\tprintln(array::length(ends(52, [])))\n\tprintln(closed(5))\n}\n";
+    let (out, _) = run(src);
+    let out: String = out.split_whitespace().collect();
+    let want = "[4,4,4,4,0]([1,2,1,2],[b,b]){k:10}[8,7,8][4,0,5,9,2,9,1,9,9](2,3)(3,3)[]ab2ab1[2,2,1][1]215";
+    assert_eq!(out, want);
+}

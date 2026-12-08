@@ -21,7 +21,7 @@ use super::*;
 use crate::Audit;
 use crate::frame::WINDOW;
 use crate::heap::{Layout, ReadyCtor};
-use scarlet_ir::core_ir::{FuncIdx, Lent, Program};
+use scarlet_ir::core_ir::{FuncIdx, GlobalSlot, Lent, Program};
 
 impl Checked {
     /// `code` as it is, with no maps, for a test of what the interpreter does with it.
@@ -324,7 +324,7 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
         loop {
             // The function starts again there, with nothing but what is passed. A way goes round by each
             // turn once.
-            if f.starts_turn(at) {
+            if let Some(turn) = f.turn_at(at).filter(|turn| turn.from == at) {
                 if let Some(bad) = back(&regs, &live, &lent) {
                     return (Some(bad), true);
                 }
@@ -337,6 +337,17 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 passed[closure] = regs[closure];
                 for (r, kind) in params(&f.made) {
                     passed[r] = regs[r].map(|is| is.min(kind)).or(Some(kind));
+                }
+                // So are the constants in front.
+                for at in 0..turn.kept {
+                    let Ok(Ins::Const { dst, .. }) = f.ins(at) else {
+                        return (Some(Bad::Read), true);
+                    };
+                    let r = usize::from(dst.0.0);
+                    if !live[r] || regs[r] != Some(Makes::NoCell) {
+                        return (Some(Bad::Read), true);
+                    }
+                    passed[r] = regs[r];
                 }
                 let first = |r: usize| passed[r].is_some() && (r != closure || live[r]);
                 live = (0..live.len()).map(first).collect();
@@ -1800,6 +1811,7 @@ fn turned(change: impl FnOnce(&mut Vec<Ins<Reg>>, &mut Vec<Turn>)) -> Result<(),
         Ins::Jump { to: Pc(START + 1) },
     ];
     let mut turned = vec![Turn {
+        kept: 0,
         from: 3,
         test: 3,
         last: 4,
@@ -1858,6 +1870,7 @@ fn a_loop_may_end_in_its_test() {
             ins.push(give_back(3, gone));
             ins.extend(other);
             turned[0] = Turn {
+                kept: 0,
                 from: 2,
                 test: 2,
                 last: 2,
@@ -1921,6 +1934,7 @@ fn a_loop_may_end_in_the_other_test_for_a_constructor() {
             body.labels = vec![4, 1];
             body.words = if word { vec![Label(0)] } else { Vec::new() };
             body.turned = vec![Turn {
+                kept: 0,
                 from: 2,
                 test: 2,
                 last: 3,
@@ -1970,6 +1984,7 @@ fn a_walk_may_end_in_its_step() {
         change(&mut ins);
         wrong_when(&ins, |body, _| {
             body.turned = vec![Turn {
+                kept: 0,
                 from: 2,
                 test: 2,
                 last: 2,
@@ -2011,6 +2026,68 @@ fn a_walk_may_end_in_its_step() {
         }
     };
     assert_eq!(walk(&kept), Err((2, Wrong::Over(Reg(3)))));
+}
+
+/// A loop may keep constants that the function starts with, in registers that still hold no cell where it
+/// goes round.
+#[test]
+fn a_loop_may_keep_constants() {
+    let constant = |r| Ins::Const {
+        dst: Dst(Reg(r)),
+        value: crate::value::Value::NIL,
+    };
+    let loops = |kept: usize, r: u8, then: Ins<Reg>| {
+        let test = |to| Ins::JumpIfFalse {
+            cond: Src(Reg(3)),
+            to: Pc(START + to),
+        };
+        let reads = Ins::JumpIfFalse {
+            cond: Src(Reg(r)),
+            to: Pc(START + 3),
+        };
+        let ins = [
+            constant(r),
+            test(6),
+            reads,
+            then,
+            test(6),
+            Ins::Jump { to: Pc(START + 2) },
+            give_back(3, &[2]),
+        ];
+        wrong_when(&ins, |body, _| {
+            body.turned = vec![Turn {
+                kept,
+                from: 4,
+                test: 4,
+                last: 5,
+            }];
+        })
+    };
+    let nothing = constant(9);
+    assert_eq!(loops(1, 5, nothing), Ok(()));
+    // It is in the register only where the function starts.
+    assert_eq!(loops(0, 5, nothing), Err((5, Wrong::Turn)));
+    // What comes behind is no constant.
+    assert_eq!(loops(2, 5, nothing), Err((4, Wrong::Turn)));
+    // The register has something else by then.
+    assert_eq!(loops(1, 5, field(5, false)), Err((4, Wrong::Left(Reg(5)))));
+    let emptied = Ins::IntAdd {
+        dst: Dst(Reg(2)),
+        a: IntSrc {
+            reg: Reg(2),
+            ends: Some(On::Every),
+        },
+        b: IntSrc {
+            reg: Reg(5),
+            ends: Some(On::Every),
+        },
+    };
+    assert_eq!(loops(1, 5, emptied), Err((4, Wrong::Turn)));
+    let lent = Ins::GetGlobalLent {
+        dst: Dst(Reg(5)),
+        slot: GlobalSlot(0),
+    };
+    assert_eq!(loops(1, 5, lent), Err((4, Wrong::Turn)));
 }
 
 /// Where a switch on an Int goes only with a small one, there is nothing to give up. The place of
