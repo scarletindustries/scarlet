@@ -44,6 +44,7 @@ pub(crate) mod held;
 mod known;
 mod tree;
 
+pub(crate) use back::has_no_effect;
 use tree::{Apart, Block, Boxes};
 
 type R<T> = Result<T, LinkError>;

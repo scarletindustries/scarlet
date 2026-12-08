@@ -47,7 +47,7 @@ use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::{Key, Shape};
 use crate::split::{self, Split};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, inline, lower, rc, simplify, tail_args, told, unbox};
+use crate::{immediates, inline, lower, rc, simplify, sink, tail_args, told, unbox};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -1033,6 +1033,13 @@ impl<'t> Middle<'t, '_> {
         })
     }
 
+    /// [`Self::told`] of `simple`, with each cell made where it is read.
+    fn settled(&mut self, simple: Lowered, done: Done) -> Result<(Lowered, Done), LinkError> {
+        let (mut simple, done) = self.told(simple, done)?;
+        sink::sink(&mut simple, &mut |ty| self.ends_quietly(ty))?;
+        Ok((simple, done))
+    }
+
     /// `simple` with each question asked once ([`told`]), when that is for the better.
     fn told(&mut self, simple: Lowered, mut done: Done) -> Result<(Lowered, Done), LinkError> {
         if !told::asks_again(&simple.core.body) {
@@ -1145,7 +1152,7 @@ impl Passes for Middle<'_, '_> {
         match code {
             Code::Function(f) => {
                 let Named { name, module, .. } = self.named(f)?;
-                let (simple, done) = self.told(simple, done)?;
+                let (simple, done) = self.settled(simple, done)?;
                 let body = self.finished(name.clone(), module, simple, done)?;
                 self.finished.insert(f, body);
             }
@@ -1169,7 +1176,7 @@ impl Passes for Middle<'_, '_> {
     ) -> Result<(), LinkError> {
         let Cloned { key, .. } = of;
         let name = self.clone_name(key)?;
-        let (simple, done) = self.told(simple, done)?;
+        let (simple, done) = self.settled(simple, done)?;
         let body = self.finished(name, &key.module, simple, done)?;
         let with = key.with.iter().flat_map(|(_, shape)| shape.funcs());
         let origin = Origin::Clone(CloneOf {
@@ -1209,7 +1216,7 @@ impl Passes for Middle<'_, '_> {
         done: Done,
     ) -> Result<(), LinkError> {
         let Named { name, module, .. } = self.named(of)?;
-        let (simple, done) = self.told(simple, done)?;
+        let (simple, done) = self.settled(simple, done)?;
         let body = self.finished(name.clone(), module, simple, done)?;
         let origin = Origin::Rest(of);
         self.finished.insert(f, Finished { origin, ..body });

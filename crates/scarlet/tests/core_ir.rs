@@ -883,6 +883,22 @@ core_golden!(
      }\n"
 );
 
+// A cell that one way on from a branch reads is made there, unless it holds what may be seen to end.
+core_golden!(
+    cells_are_made_where_they_are_read,
+    "type Wrong {\n\tat Int\n}\n\
+     type Held {\n\tof fn() Int\n}\n\
+     fn moved(r Result(Int, Nil), at Int) Result(Int, Wrong) {\n\
+     \tw = Wrong(at)\n\
+     \tmatch r {\n\t\tOk(a) -> Ok(a)\n\t\tErr(Nil) -> Err(w)\n\t}\n}\n\
+     fn stays(r Result(Int, Nil), f fn() Int) Result(Int, Held) {\n\
+     \tw = Held(f)\n\
+     \tmatch r {\n\t\tOk(a) -> Ok(a)\n\t\tErr(Nil) -> Err(w)\n\t}\n}\n\
+     pub fn main() {\n\
+     \tprintln((moved(Ok(1), 2), stays(Err(Nil), fn() { 3 })))\n\
+     }\n"
+);
+
 // `True`, `False` and `Nil` are immediates, never the prelude's
 // constructors, and a match on a Bool is an `if`. A match on Nil is its arm,
 // and a lone arm that binds the value binds it.

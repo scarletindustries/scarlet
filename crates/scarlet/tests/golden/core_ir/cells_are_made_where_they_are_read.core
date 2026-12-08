@@ -1,0 +1,43 @@
+fn main.moved(%0:t0, %1:t1) -> :t2
+  switch %0
+    | 8.0 ->
+      drop %1
+      ret %0
+    | 8.1 ->
+      drop %0
+      let %2:t3 = ctor 10.0(%1)
+      let %5:t2 = ctor 8.1(%2)
+      ret %5
+
+fn main.stays(%0:t0, %1:t4) -> :t5
+  let %2:t6 = ctor 11.0(%1)
+  switch %0
+    | 8.0 ->
+      drop %2
+      ret %0
+    | 8.1 ->
+      drop %0
+      let %5:t5 = ctor 8.1(%2)
+      ret %5
+
+fn main.main() -> :t7
+  let %0:t1 = c0
+  let %1:t0 = ctor 8.0(%0)
+  let %6:t4 = closure fn#0()
+  let %14:t6 = ctor 11.0(%6)
+  let %17:t5 = ctor 8.1(%14)
+  let %8:t8 = MakeTuple(%1, %17)
+  let %9:t7 = Println(give %8)
+  ret %9
+
+fn main.fn() -> :t1
+  let %0:t1 = c1
+  ret %0
+
+toplevel:
+fn main.__main__() -> :t7
+  let %0:t7 = nil
+  ret %0
+where
+  c0 = Int(1)
+  c1 = Int(3)

@@ -43,6 +43,7 @@ mod quiet;
 pub(crate) mod rc;
 mod reach;
 mod simplify;
+mod sink;
 mod specialise;
 mod spine;
 mod split;

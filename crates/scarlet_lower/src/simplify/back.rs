@@ -411,7 +411,7 @@ pub(super) fn first_branch(mut block: &Block) -> Option<LocalId> {
 
 /// Whether a program can tell that `atom` is worked out by nothing but the room it
 /// takes. An Int operation may stop the run when a big Int finds none, and is kept.
-fn has_no_effect(atom: &Atom) -> bool {
+pub(crate) fn has_no_effect(atom: &Atom) -> bool {
     match atom {
         Atom::Local(_)
         | Atom::Const(_)
