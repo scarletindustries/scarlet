@@ -73,9 +73,10 @@ impl PrimOp {
             PrimOp::ToString => Shares,
             PrimOp::BinaryTake | PrimOp::BinaryView => first(i, Shares),
             // The others may go behind the first in its cell.
-            PrimOp::StringConcat | PrimOp::StringConcatMany | PrimOp::BinaryConcatMany => {
-                first(i, Keeps)
-            }
+            PrimOp::StringConcat
+            | PrimOp::StringConcatMany
+            | PrimOp::BinaryConcatMany
+            | PrimOp::BinaryAppendInt => first(i, Keeps),
             PrimOp::MakeTuple
             | PrimOp::MakeArray
             | PrimOp::ArrayPrepend

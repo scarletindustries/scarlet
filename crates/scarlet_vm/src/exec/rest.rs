@@ -784,7 +784,8 @@ impl<'c> Rest<'c, '_> {
     ) -> Result<Value, Stop> {
         let args = Operands { frame, regs };
         match op {
-            BitsOp::FromInt => self.bits_of_int(args),
+            BitsOp::FromInt => self.bits_of_int(args.get(0), args.get(1)),
+            BitsOp::AppendInt => self.append_int(args),
             BitsOp::Take => self.take_bits(args),
             BitsOp::FromString => self.binary_of(args.get(0)),
             BitsOp::Concat | BitsOp::Append => self.join_bits(args),
@@ -805,9 +806,9 @@ impl<'c> Rest<'c, '_> {
     }
 
     #[inline(never)]
-    fn bits_of_int(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
-        let n = self.int_of(args.get(0))?;
-        let width = self.width(args.get(1))?;
+    pub(super) fn bits_of_int(&mut self, n: Value, width: Value) -> Result<Value, Stop> {
+        let n = self.int_of(n)?;
+        let width = self.width(width)?;
         if width > binary::MAX_BITS {
             return Err(Stop::HeapFull);
         }
@@ -822,6 +823,15 @@ impl<'c> Rest<'c, '_> {
             }
         };
         Ok(Value::cell(cell.map_err(fault)?))
+    }
+
+    /// A new binary of the first of `args` and the bits of the Int behind it.
+    #[inline(never)]
+    fn append_int(&mut self, args: Operands<'_>) -> Result<Value, Stop> {
+        let more = self.bits_of_int(args.get(1), args.get(2))?;
+        let joined = self.append(args.get(0), more);
+        self.release(more)?;
+        joined
     }
 
     #[inline(never)]

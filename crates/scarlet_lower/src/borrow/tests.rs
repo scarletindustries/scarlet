@@ -150,12 +150,13 @@ fn what_is_a_part_of_a_join_can_be_lent() {
     };
     let prim = |op| move |args| Atom::prim(op, args);
     type Make<'a> = &'a dyn Fn(Vec<LocalId>) -> Atom;
-    let joins: [(Make<'_>, usize); 6] = [
+    let joins: [(Make<'_>, usize); 7] = [
         (&prim(PrimOp::StringConcat), 2),
         (&prim(PrimOp::StringConcatMany), 2),
         (&prim(PrimOp::StringConcatMany), 5),
         (&prim(PrimOp::BinaryConcatMany), 2),
         (&prim(PrimOp::BinaryConcatMany), 5),
+        (&prim(PrimOp::BinaryAppendInt), 3),
         (&append, 2),
     ];
     let (p, t, int, _) = pool();

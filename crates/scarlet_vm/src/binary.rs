@@ -561,6 +561,21 @@ impl Sole {
         self.put(heap, more)
     }
 
+    /// Put the first `len` bits of `word` behind it, one at least and no more than there are, when there is
+    /// room for them or its box can be made longer, and say whether they are there. There are zeros behind
+    /// them in `word`.
+    #[inline(always)]
+    pub(crate) fn push_word(self, heap: &mut Heap, word: u64, len: u64) -> bool {
+        let put = put_word(heap.short_mut(self.0), word, len);
+        put.is_some() || self.push_long(heap, word, len)
+    }
+
+    /// [`Self::push_word`] of one in a box.
+    #[inline(never)]
+    fn push_long(self, heap: &mut Heap, word: u64, len: u64) -> bool {
+        self.make_room(heap, len).is_some() && put_word(heap.data_mut(self.0), word, len).is_some()
+    }
+
     /// Put all of `parts` behind it, when it is in a box and there is room for them, and say
     /// whether they are there.
     pub(crate) fn extend(
@@ -614,6 +629,15 @@ impl Sole {
         *now = end;
         Some(())
     }
+}
+
+/// [`Sole::push_word`] of an owner whose words are `owner`, its length first.
+#[inline(always)]
+fn put_word(owner: &mut [u64], word: u64, len: u64) -> Option<()> {
+    let (now, words) = owner.split_first_mut()?;
+    put_behind(words, *now, word, len)?;
+    *now = now.wrapping_add(len);
+    Some(())
 }
 
 /// Put the `len` bits of `word`, one at least and with zeros behind them, at bit `at` of
@@ -811,6 +835,12 @@ pub(crate) fn small_uint(heap: &Heap, v: Value, at: Value, width: Value) -> Opti
     i64::try_from(n).ok().and_then(Value::int)
 }
 
+/// The low `width` bits of `n` as a word of an owner, of which there is one at least and no more than 64.
+#[inline(always)]
+pub(crate) fn int_word(n: i64, width: u64) -> u64 {
+    (n.cast_unsigned() << (64u64.abs_diff(width) & 63)).swap_bytes()
+}
+
 /// A new owner of the low `width` bits of `n`, most significant first. A negative `n` is
 /// written as its two's complement, extended as far as `width` asks, so
 /// `<<-1:size(12)>>` is twelve ones.
@@ -818,10 +848,7 @@ pub(crate) fn of_int(heap: &mut Heap, n: i64, width: u64) -> Result<Cell, Fault>
     let low = n.cast_unsigned();
     match width {
         0 => owner(heap, &[0]),
-        1..=64 => {
-            let first = low << 64u64.abs_diff(width);
-            owner(heap, &[width, first.swap_bytes()])
-        }
+        1..=64 => owner(heap, &[width, int_word(n, width)]),
         65..=MAX_BITS => joined(heap, width, |_, out| {
             let before = width.abs_diff(64);
             if n < 0 {

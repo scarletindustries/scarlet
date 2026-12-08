@@ -1991,8 +1991,9 @@ impl<'c, 'p> Translator<'c, 'p> {
         let regs: Vec<VReg> = args.iter().map(|x| of(x.local)).collect();
         let takes = regs.len() > 1 && self.takes_first(args.first());
         let args = match op {
-            BitsOp::Append if takes => Joins::taking(&regs),
+            BitsOp::Append | BitsOp::AppendInt if takes => Joins::taking(&regs),
             BitsOp::Append
+            | BitsOp::AppendInt
             | BitsOp::FromInt
             | BitsOp::Take
             | BitsOp::FromString
@@ -2104,6 +2105,7 @@ impl<'c, 'p> Translator<'c, 'p> {
                 };
                 self.bits(dst, op, args)
             }
+            PrimOp::BinaryAppendInt => bits(self, BitsOp::AppendInt, Arity::Three),
             PrimOp::BinaryBitSize => bits(self, BitsOp::BitSize, Arity::One),
             PrimOp::BinaryView => bits(self, BitsOp::View, Arity::Three),
             PrimOp::BinaryMatchPrefix => bits(self, BitsOp::MatchPrefix, Arity::Three),

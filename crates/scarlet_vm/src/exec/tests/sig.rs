@@ -434,6 +434,14 @@ fn rows() -> Vec<(Op, Vec<Vec<&'static str>>)> {
             &["bits", "binary"],
         ],
     );
+    add(
+        Op::Prim(P::BinaryAppendInt),
+        &[
+            &["binary", "int", "eight"],
+            &["binary", "big", "many"],
+            &["bits", "int", "two"],
+        ],
+    );
     add(Op::Prim(P::BinaryBitSize), &[&["binary"], &["bits"]]);
     add(
         Op::Prim(P::BinaryView),

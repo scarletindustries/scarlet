@@ -381,6 +381,10 @@ fn the_loader_hands_an_append_its_first_binary() {
          \tb = binary::append(a, <<1>>)\n\
          \t(a, b)\n\
          }\n\
+         fn kept_spelt(a Binary, n Int) (Binary, Binary) {\n\
+         \tb = <<a:binary, n:8>>\n\
+         \t(a, b)\n\
+         }\n\
          fn cut(a Binary) Binary {\n\
          \tmatch a {\n\
          \t\t<<_x:8, ..rest>> -> binary::append(a, rest)\n\
@@ -399,7 +403,7 @@ fn the_loader_hands_an_append_its_first_binary() {
     let appends = |name: &str| -> Vec<bool> {
         let append = |i: &Ins<Reg>| match i {
             Ins::Bits {
-                op: BitsOp::Append,
+                op: BitsOp::Append | BitsOp::AppendInt,
                 args,
                 ..
             } => Some(args.taken().is_some()),
@@ -415,7 +419,13 @@ fn the_loader_hands_an_append_its_first_binary() {
     ] {
         assert_eq!(appends(name), [true], "{name}");
     }
-    for name in [".literal", ".named_literal", ".same", ".kept"] {
+    for name in [
+        ".literal",
+        ".named_literal",
+        ".same",
+        ".kept",
+        ".kept_spelt",
+    ] {
         assert_eq!(appends(name), [false], "{name}");
     }
     let none = [

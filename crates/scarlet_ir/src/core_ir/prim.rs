@@ -132,6 +132,9 @@ pub enum PrimOp {
     BinaryFromString,
     /// Every arg joined in order: a binary literal's segments.
     BinaryConcatMany,
+    /// `<<bin:binary, v:size(b)>>`: `bin` with the low `b` bits of Int `v` behind it. Args:
+    /// `bin`, `v`, `b`.
+    BinaryAppendInt,
     /// A Binary's length in bits.
     BinaryBitSize,
     /// `len` bits of `bin` from bit `at`, shared rather than copied. Args:

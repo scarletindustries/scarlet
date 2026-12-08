@@ -1386,6 +1386,8 @@ fn steps_in<'c>(
                     pc = to.index();
                 }
             }
+            // It reads where it may go in any case. Then it picks that without a branch, and its end
+            // is no other arm's.
             Ins::JumpIfTag { src, tag, to } => {
                 if win.look(src).tag() == tag {
                     pc = to.index();
@@ -2842,6 +2844,9 @@ fn bits(
     if op == BitsOp::Append {
         return append_bits(win, rest, dst, args);
     }
+    if op == BitsOp::AppendInt {
+        return append_int(win, rest, dst, args);
+    }
     let v = rest.bits_op(op, win.regs(), args.regs())?;
     Ok(win.put_any(&mut rest.heap, dst, v)?)
 }
@@ -2881,6 +2886,53 @@ fn append_bits(
         win.drop_given(&mut rest.heap, given)?;
     }
     Ok(win.put_any(&mut rest.heap, dst, v)?)
+}
+
+/// The binary in `args` with the bits of the Int there behind it. When the binary is taken and nothing else
+/// holds it, they go behind it in its cell if they have room there.
+#[inline(never)]
+fn append_int(
+    mut win: Window<'_>,
+    rest: &mut Rest<'_, '_>,
+    dst: &AnyDst<Reg>,
+    args: &Joins<Reg, 8>,
+) -> Result<(), Stop> {
+    let (Some(taken), [first, n, width]) = (args.taken(), args.regs()) else {
+        let v = rest.bits_op(BitsOp::AppendInt, win.regs(), args.regs())?;
+        return Ok(win.put_any(&mut rest.heap, dst, v)?);
+    };
+    let (first, n, width) = (win.get(*first), win.get(*n), win.get(*width));
+    let given = win.given(taken);
+    if put_int(&mut rest.heap, &given, n, width) {
+        return put_given(win, rest, dst, given);
+    }
+    // More than a word of bits, or a big Int's, go there as a binary of their own does.
+    let more = rest.bits_of_int(n, width)?;
+    let put = put_bits(&mut rest.heap, &given, more);
+    let joined = match put {
+        true => None,
+        false => Some(rest.append(first, more)),
+    };
+    rest.release(more)?;
+    match joined {
+        None => put_given(win, rest, dst, given),
+        Some(v) => {
+            win.drop_given(&mut rest.heap, given)?;
+            Ok(win.put_any(&mut rest.heap, dst, v?)?)
+        }
+    }
+}
+
+/// Put the low `width` bits of the Int `n` behind `given` in its cell, when nothing else holds it, there is
+/// room and they are no more than a word, and say whether they are there.
+#[inline(always)]
+fn put_int(heap: &mut Heap, given: &Given, n: Value, width: Value) -> bool {
+    let (Some(n), Some(width @ 1..=64)) = (n.small_int(), width.small_int()) else {
+        return false;
+    };
+    let width = width.cast_unsigned();
+    let sole = binary::sole(heap, given);
+    sole.is_some_and(|sole| sole.push_word(heap, binary::int_word(n, width), width))
 }
 
 /// [`append_bits`] of more than two, which go behind the first only where it is in a box.

@@ -220,7 +220,11 @@ impl<'f> Walk<'_, 'f> {
             Atom::Load(Load::Capture(_) | Load::SelfClosure) => self.out.closure = true,
             // A join only looks at what is lent to it.
             Atom::PrimOp {
-                op: PrimOp::StringConcat | PrimOp::StringConcatMany | PrimOp::BinaryConcatMany,
+                op:
+                    PrimOp::StringConcat
+                    | PrimOp::StringConcatMany
+                    | PrimOp::BinaryConcatMany
+                    | PrimOp::BinaryAppendInt,
                 ..
             }
             | Atom::Intrinsic {

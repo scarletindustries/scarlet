@@ -31,6 +31,7 @@
     )
 )]
 
+mod append;
 mod borrow;
 mod callgraph;
 pub mod immediates;

@@ -47,7 +47,7 @@ use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::{Key, Shape};
 use crate::split::{self, Split};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{immediates, inline, lower, rc, simplify, sink, tail_args, told, unbox};
+use crate::{append, immediates, inline, lower, rc, simplify, sink, tail_args, told, unbox};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -1033,9 +1033,11 @@ impl<'t> Middle<'t, '_> {
         })
     }
 
-    /// [`Self::told`] of `simple`, with each cell made where it is read.
+    /// [`Self::told`] of `simple`, with each cell made where it is read and what makes a binary of an Int to
+    /// put it behind another left out.
     fn settled(&mut self, simple: Lowered, done: Done) -> Result<(Lowered, Done), LinkError> {
         let (mut simple, done) = self.told(simple, done)?;
+        append::ints(&mut simple.core.body);
         sink::sink(&mut simple, &mut |ty| self.ends_quietly(ty))?;
         Ok((simple, done))
     }

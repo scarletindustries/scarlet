@@ -1913,6 +1913,9 @@ pub(crate) enum BitsOp {
     /// the others go behind that in its cell if nothing else holds it and there is room. One of
     /// too many for [`Joins`] takes nothing.
     Append,
+    /// A binary with an Int's low bits behind it, as many as the third says. It may take the binary, as
+    /// [`BitsOp::Append`] may.
+    AppendInt,
     BitSize,
     /// `len` bits from bit `at`, shared, for a pattern.
     View,

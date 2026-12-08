@@ -227,6 +227,85 @@ fn an_append_puts_the_other_binary_behind_the_first() {
     }
 }
 
+/// An Int goes behind a binary as a binary of its bits does, whatever it is and however many those are,
+/// when the binary is taken and when it is only looked at. Where it goes in the binary's cell, no cell is
+/// made.
+#[test]
+fn an_int_goes_behind_a_binary() {
+    let put = |dst: u8, args| Ins::Bits {
+        dst: Dst(r(dst)).into(),
+        op: BitsOp::AppendInt,
+        args,
+    };
+    let regs = [0, 1, 2].map(r);
+    let takes = || Joins::taking(&regs).expect("three");
+    let looks = || Joins::looking(&regs).expect("three");
+    for len in [0u64, 1, 3, 8, 56, 57, 60, 64, 100, 127, 128, 8000, 16_200] {
+        for n in [0i64, 1, -1, 0x5A, 300, -77, 0x0123_4567_89AB, -(1 << 49)] {
+            for width in [0i64, 1, 3, 7, 8, 9, 16, 50, 63, 64, 65, 130, -4] {
+                let more = u64::try_from(width).unwrap_or(0);
+                let mut want = first_bits(&text(len.div_ceil(8) as usize), len);
+                want.extend((0..more).rev().map(|i| n >> i.min(63) & 1 == 1));
+                // A cell has room to the end of its words, which the long one has spare ones of.
+                let room = len > 0 && (len % 64 + more <= 64 && len % 64 > 0 || len >= 8000);
+                let fast = room && (1..=64).contains(&more);
+                for dst in [0, 3] {
+                    let body = vec![int(1, n), int(2, width), put(dst, takes()), ret(dst)];
+                    // A binary of them is made first otherwise, which one in a box takes.
+                    let made = match fast {
+                        true => 1,
+                        false if len == 16_200 || more == 0 => 2,
+                        false => 3,
+                    };
+                    over(len, audited(body), |m, got| ends_as(m, got, &want, made));
+                }
+                let body = vec![
+                    int(1, n),
+                    int(2, width),
+                    put(3, looks()),
+                    drop_of(0),
+                    ret(3),
+                ];
+                over(len, audited(body), |m, got| ends_as(m, got, &want, 3));
+            }
+        }
+    }
+}
+
+/// What is no Int and what is no binary stop the run.
+#[test]
+fn only_an_int_goes_behind_only_a_binary() {
+    let call = |args: [fn(&mut Heap) -> Value; 3]| {
+        let mut host = OsHost::new(Vec::new(), Vec::new(), Vec::new());
+        let put = Ins::Bits {
+            dst: Dst(r(3)).into(),
+            op: BitsOp::AppendInt,
+            args: Joins::taking(&[0, 1, 2].map(r)).expect("three"),
+        };
+        let code = function(3, 6, vec![put, ret(3)]);
+        let mut m = Machine::new(code, &mut host);
+        let args = args.map(|of| of(&mut m.rest.heap));
+        (m.calls(&code.toplevels[0], &args).err(), args)
+    };
+    let owner = |heap: &mut Heap| Value::cell(binary::from_bytes(heap, b"ab").expect("room"));
+    let string = |heap: &mut Heap| Value::cell(heap.string(b"ab").expect("room"));
+    let eight = |_: &mut Heap| Value::int(8).expect("small");
+    let nil = |_: &mut Heap| Value::NIL;
+    for first in [string, eight, nil] {
+        let (stop, args) = call([first, eight, eight]);
+        let why = Broken::NotBinary(args[0].view());
+        assert_eq!(stop, Some(Stop::broken(why)));
+    }
+    for wrong in [string, nil] {
+        let (stop, args) = call([owner, wrong, eight]);
+        let why = Broken::IntOperation(args[1].view());
+        assert_eq!(stop, Some(Stop::broken(why)));
+        let (stop, args) = call([owner, eight, wrong]);
+        let why = Broken::IntOperation(args[2].view());
+        assert_eq!(stop, Some(Stop::broken(why)));
+    }
+}
+
 /// The first's register is empty behind the append, whether a new binary was made or not, and
 /// the one that the append was not put in is given up.
 #[test]
