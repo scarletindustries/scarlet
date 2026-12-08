@@ -144,15 +144,18 @@ fn an_audited_load_checks_what_is_written() {
         \tif n == 0 { x } else { go(n - 1, s, x, name) }\n}\n\
         fn make(k Int) Dot {\n\
         \tif k == 0 { Dot(Light, 1.5, 3, None) } else { make(k - 1) }\n}\n\
-        fn round(xs Array(Int), k Int) Int {\n\
-        \tmatch xs {\n\t\t[x, ..t] -> round(t, k + x)\n\t\t[] -> k\n\t}\n}\n\
+        fn round(n Int, k Int) Int {\n\
+        \ta = n * k + 3\n\tb = a * n - k\n\
+        \tif b % 7 == 0 { a } else { round(b, a) }\n}\n\
+        fn each(xs Array(Int), k Int) Int {\n\
+        \tmatch xs {\n\t\t[x, ..t] -> each(t, k + x)\n\t\t[] -> k\n\t}\n}\n\
         pub fn main() {\n\
         \td = make(2)\n\
         \ts = same(shade(d))\n\
         \tkept = [s, s]\n\
         \tprintln(go(n(d), s, at(d), \"\"))\n\
         \tprintln(kept)\n\
-        \tprintln(round([1], 2))\n\
+        \tprintln(each([1], 2) + round(1, 2))\n\
         \tprintln((next(d), more(d), looked(map::set(map::new(), 1, s), 1)))\n\
         }\n";
     let code = load(&program(src), Audit::EachInstruction).expect("the program loads");
@@ -208,12 +211,28 @@ fn an_audited_load_checks_what_is_written() {
             });
         assert!(written.contains(&src.0), "{ins:?} {written:?}");
     }
-    // A loop that has nothing to test at its start goes back to its parameters' checks.
+    // A loop whose test is not near its start goes back to its parameters' checks.
     let round = named(&code, "round");
     let mut back = body(&code, round)
         .iter()
         .flat_map(|i| targets(i, &code.lists));
     assert!(back.any(|to| within(round, to) == 0));
+    // What a walk finds is checked where it goes on when it has found something, and not where it
+    // has found nothing.
+    let each = named(&code, "each");
+    let walk = body(&code, each);
+    let at = |op| walk.iter().position(|i| i.op() == op).expect("it has one");
+    let next = at(Op::ArrayNext);
+    assert_eq!(walk[next + 1].op(), Op::Audit);
+    let Ins::ArrayNext { head, hit, .. } = walk[next] else {
+        panic!("it is one");
+    };
+    let head = head.hit().expect("a head").0;
+    let found =
+        |at: usize| matches!(walk[at], Ins::AuditMade { src, may } if src.0 == head && may == int);
+    let first = at(Op::ArrayUncons) + 1;
+    assert!(found(first) && found(within(each, hit)));
+    assert_eq!(within(each, hit), first + 1);
 }
 
 /// A call by name holds where its callee starts, whether the callee is before
@@ -244,12 +263,13 @@ fn a_call_holds_where_its_callee_starts() {
         \tif n == 0 { f(n, 1, 2, 3, 4, 5, 6) } else { f(1, 2, 3, 4, 5, 6, n) + 1 }\n}\n\
         fn pair(n Int) (Int, Int) { if n == 0 { (n, 1) } else { pair(n - 1) } }\n\
         fn five(n Int) (Int, Int, Int, Int, Int) { if n == 0 { (n, 1, 2, 3, 4) } else { five(n - 1) } }\n\
-        fn sum(xs Array(Int), n Int) Int {\n\
-         \tmatch xs {\n\t\t[x, ..rest] -> sum(rest, n + x)\n\t\t[] -> n\n\t}\n}\n\
+        fn sum(n Int, k Int) Int {\n\
+         \ta = n * k + 3\n\tb = a * n - k\n\
+         \tif b % 7 == 0 { a } else { sum(b, a) }\n}\n\
          pub fn main() {\n\
         \t(p, q) = pair(2)\n\
         \t(r, s, t, u, v) = five(2)\n\
-        \tprintln(p + q + r + s + t + u + v + sum([p, q], 0) + taken(p, q, r, s))\n\
+        \tprintln(p + q + r + s + t + u + v + sum(p, q) + taken(p, q, r, s))\n\
         \tk = none()\n\
         \tsmall = fn(n) { if n == 0 { k } else { small(n - 1) + 1 } }\n\
         \tlong = fn(a, b, c, d, e, f, g) {\n\
@@ -332,7 +352,7 @@ fn a_call_holds_where_its_callee_starts() {
     calls("early", "late");
     calls("late", "early");
     calls("late", "late");
-    // One that goes round, and starts with no test, does it with a jump to its own start.
+    // One that goes round, and has no test near its start, does it with a jump to that.
     let round = named(&code, ".sum");
     let back = |ins: &&Ins<Reg>| matches!(ins, Ins::Jump { to } if to.index() == round.pc.index());
     assert_eq!(body(&code, round).iter().filter(back).count(), 1);

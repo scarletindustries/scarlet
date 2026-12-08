@@ -727,7 +727,9 @@ fn steps_in<'c>(
                 win = window(stack, base).ok_or_else(lost_window)?;
             }
             Ins::AuditMade { src, may } => check_made(&rest.heap, win.look(src), may)?,
-            Ins::Const { ref dst, value } => win.put(*dst, value),
+            // Where it reads its register last it ends as other arms do, and the compiler may have it
+            // jump to the end of one of them.
+            Ins::Const { dst, ref value } => win.put(dst, *value),
             Ins::ConstOver { ref dst, value } => {
                 win.put_over(&mut rest.heap, dst.0, value)?;
             }
@@ -1609,6 +1611,33 @@ fn steps_in<'c>(
                     Stepped::Other => {
                         if !or_stop!(pc, base, array_uncons(win.lend(), rest, i)) {
                             pc = miss.index();
+                        }
+                    }
+                }
+            }
+            Ins::ArrayNext {
+                ref head,
+                ref tail,
+                src,
+                ref hit,
+            } => {
+                let near = match src.moved {
+                    true => {
+                        let of = win.get(src.reg);
+                        uncons_near(win.lend(), &mut rest.heap, *head, *tail, of, src)
+                    }
+                    false => Stepped::Other,
+                };
+                match near {
+                    Stepped::Done => pc = hit.index(),
+                    Stepped::Frees(first) => {
+                        rest.heap.release_apart(first)?;
+                        pc = hit.index();
+                    }
+                    Stepped::Empty => {}
+                    Stepped::Other => {
+                        if or_stop!(pc, base, array_uncons(win.lend(), rest, i)) {
+                            pc = hit.index();
                         }
                     }
                 }
@@ -3579,12 +3608,18 @@ fn array_uncons(
     rest: &mut Rest<'_, '_>,
     uncons: &Ins<Reg>,
 ) -> Result<bool, Stop> {
-    let Ins::ArrayUncons {
+    let (Ins::ArrayUncons {
         ref head,
         ref tail,
         src,
         ..
-    } = *uncons
+    }
+    | Ins::ArrayNext {
+        ref head,
+        ref tail,
+        src,
+        ..
+    }) = *uncons
     else {
         return Err(Stop::broken(Broken::NoPlace));
     };

@@ -2337,6 +2337,18 @@ pub(super) fn other_way(ins: &Ins<VReg>, to: Label) -> Option<Ins<VReg>> {
     if let Ins::JumpUnlessTag { src, tag, .. } = *ins {
         return Some(Ins::JumpIfTag { src, tag, to });
     }
+    if let Ins::ArrayUncons {
+        head, tail, src, ..
+    } = *ins
+    {
+        let hit = to;
+        return Some(Ins::ArrayNext {
+            head,
+            tail,
+            src,
+            hit,
+        });
+    }
     let cond = VReg(0);
     let dst = Dst(cond);
     macro_rules! ints {

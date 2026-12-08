@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use super::super::ReadsClosure;
 use super::super::alloc::room;
-use super::super::ins::{IntSrc, Lists, On, Src, Table, VReg};
+use super::super::ins::{Arg, Hit, IntSrc, Lists, MaybeAnyHit, MaybeHit, On, Src, Table, VReg};
 use super::super::tests::ran::holds;
 use super::super::tests::{of, targets};
 use super::*;
@@ -117,6 +117,35 @@ fn a_loop_ends_in_the_opposite_of_its_test() {
     assert_eq!(turned(ins, &[0, 3]), (same.to_vec(), Vec::new()));
     let ins = vec![of::unless(0, 1), of::ret(1), of::add(0, 0, 1), of::jump(0)];
     assert_eq!(turned(ins, &[0, 2]).0[3], "JumpIfFalse -> 2");
+}
+
+/// A walk over an array ends in what takes the next element, which jumps where there is one. Where it
+/// is the end of the array that goes round, it is taken apart as at the start.
+#[test]
+fn a_walk_ends_in_its_step() {
+    let uncons = |miss| Ins::ArrayUncons {
+        head: MaybeHit::new(Some(VReg(1))),
+        tail: Hit(VReg(0)),
+        src: Arg::moved(VReg(0)),
+        miss: Label(miss),
+    };
+    let ins = vec![uncons(1), of::add(2, 2, 1), of::jump(0), of::ret(2)];
+    let (got, turns) = turned(ins, &[0, 3]);
+    assert_eq!(got, ["ArrayUncons -> 3", "IntAdd", "ArrayNext -> 1", "Ret"]);
+    assert_eq!(turns, [at(2, 2, 2)]);
+    let ins = vec![uncons(1), of::ret(1), of::drop(2), of::jump(0)];
+    let (got, turns) = turned(ins, &[0, 2]);
+    assert_eq!(got[2..], ["Drop", "ArrayUncons -> 2", "Jump -> 1"]);
+    assert_eq!(turns, [at(3, 3, 4)]);
+    // Another probe is no test.
+    let get = Ins::ArrayGet {
+        dst: MaybeAnyHit::new(Some(VReg(1))),
+        src: Src(VReg(0)),
+        index: IntSrc::kept(VReg(2)),
+        miss: Label(1),
+    };
+    let ins = vec![get, of::add(2, 2, 1), of::jump(0), of::ret(2)];
+    assert_eq!(turned(ins, &[0, 3]).0[2], "Jump -> 0");
 }
 
 /// Where both ways of the test come to a jump back, that ends in the test as it is. Each jump back

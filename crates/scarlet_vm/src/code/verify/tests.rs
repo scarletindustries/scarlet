@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use super::super::alloc::allocate;
 use super::super::ins::{
-    Back, BlockId, CaptureAt, Dead, DeadList, Dst, DstList, FieldAt, Fields, Gone, GoneList,
-    IntTable, Leaves, Lists, MaybeAnyHit, MaybeDst, On, Over, Parts, PlaceList, Room, Src, Taken,
-    TakenList, Takens,
+    Back, BlockId, CaptureAt, Dead, DeadList, Dst, DstList, FieldAt, Fields, Gone, GoneList, Hit,
+    IntTable, Leaves, Lists, MaybeAnyHit, MaybeDst, MaybeHit, On, Over, Parts, PlaceList, Room,
+    Src, Taken, TakenList, Takens,
 };
 use super::super::layout::lay_out;
 use super::super::live::settle;
@@ -456,7 +456,10 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 no_cell(usize::from(r.0), &mut regs);
                 next.retain(|(_, by)| *by != usize::from(r.0));
             }
-            for target in to {
+            // One that jumps where it has done something goes on as if it had not.
+            let walks = ins.hit().is_some();
+            let missed = walks.then(|| (there.clone(), live_there.clone(), lent.clone()));
+            for target in to.iter().copied().filter(|_| !walks) {
                 if target == 0 {
                     if let Some(bad) = back(&there, &live_there, &lent) {
                         return (Some(bad), true);
@@ -588,6 +591,13 @@ fn ways(f: &Function<'_>, most: usize) -> (Option<Bad>, bool) {
                 lent.retain(|(of, by)| of != r && by != r);
                 lent.extend(lender.filter(|_| kind == Makes::Lent).map(|by| (*r, by)));
                 nth += 1;
+            }
+            if let Some(missed) = missed {
+                for target in to {
+                    let (regs, live) = (regs.clone(), live.clone());
+                    todo.push((target, regs, live, lent.clone(), turned.clone()));
+                }
+                (regs, live, lent) = missed;
             }
             // A callee writes what is past the frame.
             if ins.calls() {
@@ -1932,6 +1942,75 @@ fn a_loop_may_end_in_the_other_test_for_a_constructor() {
     // What is behind the test is no cell only when the first jumps for those without fields.
     let into = goes(plain, plain, false, Label(1), [&[3], &[]]);
     assert_eq!(into, Err((2, Wrong::Turn)));
+}
+
+/// A walk over an array may end in what takes the next element. That jumps with the element and the
+/// rest of the array, and goes on with the array as it was.
+#[test]
+fn a_walk_may_end_in_its_step() {
+    let walk = |change: &dyn Fn(&mut Vec<Ins<Reg>>)| {
+        let (head, tail) = (MaybeHit::new(Some(Reg(4))), Hit(Reg(3)));
+        let src = Arg::moved(Reg(3));
+        let mut ins = vec![
+            Ins::ArrayUncons {
+                head,
+                tail,
+                src,
+                miss: Pc(START + 3),
+            },
+            drop(4),
+            Ins::ArrayNext {
+                head,
+                tail,
+                src,
+                hit: Pc(START + 1),
+            },
+            give_back(3, &[2]),
+        ];
+        change(&mut ins);
+        wrong_when(&ins, |body, _| {
+            body.turned = vec![Turn {
+                from: 2,
+                test: 2,
+                last: 2,
+            }];
+        })
+    };
+    assert_eq!(walk(&|_| {}), Ok(()));
+    // The element is there where it jumps, and has to end.
+    let held = |ins: &mut Vec<Ins<Reg>>| ins[1] = field(5, false);
+    assert_eq!(walk(&held), Err((2, Wrong::Left(Reg(5)))));
+    // It is not there where it goes on.
+    let read = |ins: &mut Vec<Ins<Reg>>| ins[3] = give_back(4, &[2, 3]);
+    assert_eq!(walk(&read), Err((3, Wrong::Read(Reg(4)))));
+    // It jumps to where the first goes on, and nowhere else.
+    let to = |to: u32| {
+        walk(&|ins| {
+            if let Ins::ArrayNext { hit, .. } = &mut ins[2] {
+                *hit = Pc(START + to);
+            }
+        })
+    };
+    assert_eq!(to(3), Err((2, Wrong::Turn)));
+    // It finds what the first does.
+    let otherwise = |ins: &mut Vec<Ins<Reg>>| {
+        if let Ins::ArrayNext { head, .. } = &mut ins[2] {
+            *head = MaybeHit::new(Some(Reg(5)));
+        }
+    };
+    assert_eq!(walk(&otherwise), Err((2, Wrong::Turn)));
+    let none = |ins: &mut Vec<Ins<Reg>>| {
+        if let Ins::ArrayNext { head, .. } = &mut ins[2] {
+            *head = MaybeHit::new(None);
+        }
+    };
+    assert_eq!(walk(&none), Err((2, Wrong::Turn)));
+    let kept = |ins: &mut Vec<Ins<Reg>>| {
+        if let Ins::ArrayNext { src, .. } = &mut ins[2] {
+            src.moved = false;
+        }
+    };
+    assert_eq!(walk(&kept), Err((2, Wrong::Over(Reg(3)))));
 }
 
 /// Where a switch on an Int goes only with a small one, there is nothing to give up. The place of

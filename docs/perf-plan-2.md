@@ -568,6 +568,11 @@ Most small programs run about 0.2% more, because the code is longer and they do 
 
 **What the steps behind this one should know.** A loop over an array (`[h, ..t]`) starts with an `ArrayUncons`, which goes on where it finds something, and has no form that jumps then. So it still runs a jump for each turn. Such a form would be worth about 3% of closures, 2% of bounce and 1% of nbody. A loop on `match a[i] { Some(x) -> .. None -> .. }` is the same, and gains 1% at most.
 
+**Step 23b.** That form is built, and is called `ArrayNext`. A turn of a loop over an array is 7 machine instructions cheaper, of 91 to 144. Closures gains 2.4%, where 3% was expected, bounce 1.3% where it was 2%, strings 0.4% and nbody 0.1%, where 1% was expected: only a fifth of nbody's steps over an array go round to the start of their function. The geomean is 0.9989 of what it was. No row is dearer by more than 0.6%, and what is dearer runs the same VM instructions as before.
+
+- **A new arm made `Const` dearer by one.** The compiler shares the ends of arms, and which of two arms has to jump to the shared end is as good as random. `Const` runs so often that this alone cost binary_trees 0.9%. It now reads its register first and then its value, so its end is like no other's and is not shared.
+- **What a walk finds is still checked by `--audit=each`.** The check was behind the instruction. For this one it is where the instruction jumps to.
+
 ### Step 24. Leave the parts of a result where the callee has them
 
 **Build.** A worker returns its first part as a plain `Ret` does, and leaves the others in fixed registers of its own frame, which the caller's window reaches. The allocator, `code/verify.rs`, the audit and the poison words have to treat those as live. Today's form stays where the window is too small.

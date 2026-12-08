@@ -34,6 +34,10 @@ fn gives(ins: &Ins<VReg>, read: &[u64], dst: u64) -> u64 {
     // One whose operands are in a list does the same.
     let kind = ins.op().name().trim_end_matches("Wide");
     let kind = kind.trim_end_matches("Over");
+    let kind = match kind {
+        "ArrayNext" => "ArrayUncons",
+        kind => kind,
+    };
     let kind = kind.bytes().map(u64::from);
     mix(read.iter().copied().chain(kind).chain([dst]))
 }
@@ -381,6 +385,14 @@ pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, 
                 first => return Err(format!("{here}: no opposite of {first:?}")),
             }
         }
+        // It goes on where the first would jump, and jumps behind what it does.
+        let mut hit = None;
+        if let Some(there) = ins.hit() {
+            if to.is_some() {
+                continue;
+            }
+            hit = Some(body.labels[there.0 as usize]);
+        }
         if let Some(to) = to {
             jumping.iter().for_each(|r| f.regs[*r] = None);
             at = body.labels[to.0 as usize];
@@ -459,6 +471,7 @@ pub(in super::super) fn run_regs(body: &Body, words: &[Label]) -> Result<Trace, 
         if cells.len() < all {
             return Err(format!("{here}: two registers have one reference"));
         }
+        at = hit.unwrap_or(at);
     }
     Ok(trace)
 }

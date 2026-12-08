@@ -259,3 +259,70 @@ fn a_big_int_ends_in_each_turn() {
         assert!(counts.heap_words < 60, "{}", counts.heap_words);
     }
 }
+
+/// A walk over an array, short and long, of Ints, of cells and a range, with nothing else that holds
+/// it and with something that does, whose elements are read or not, that is left early, that keeps
+/// what is left, that goes round from several places, and that asks for more than one element.
+#[test]
+fn a_walk_goes_round_for_each_element() {
+    let src = "import scarlet/array\n\
+        fn sum(xs Array(Int), a Int) Int { match xs {\n\t[x, ..t] -> sum(t, a * 3 % 1000003 + x)\n\t[] -> a\n} }\n\
+        fn count(xs Array(a), n Int) Int { match xs {\n\t[] -> n\n\t[_, ..t] -> count(t, n + 1)\n} }\n\
+        fn text(xs Array(String), a String) String { match xs {\n\t[x, ..t] -> text(t, a + x)\n\t[] -> a\n} }\n\
+        fn find(xs Array(Int), k Int, n Int) Array(Int) { match xs {\n\
+        \t[x, ..t] -> if x == k { [n, ..t] } else { find(t, k, n + 1) }\n\t[] -> [0 - n]\n} }\n\
+        fn split(xs Array(Int), a Array(Int), b Array(Int)) (Array(Int), Array(Int)) { match xs {\n\
+        \t[x, ..t] -> if x % 2 == 0 { split(t, [..a, x], b) } else { split(t, a, [..b, x]) }\n\t[] -> (a, b)\n} }\n\
+        fn pairs(xs Array(Int), a Int) Int { match xs {\n\t[x, y, ..t] -> pairs(t, a + x * y)\n\t[x] -> a + x\n\t[] -> a\n} }\n\
+        fn rests(xs Array(Int), a Int) Int { match xs {\n\t[_, ..t] -> rests(t, a + sum(t, 0) + array::length(xs))\n\t[] -> a\n} }\n\
+        fn again(xs Array(Int), n Int) Int { match xs {\n\t[] -> if n == 0 { 7 } else { again([n], n - 1) }\n\t[_, ..t] -> again(t, n)\n} }\n\
+        fn empty(xs Array(Int), n Int) Int { match xs {\n\t[] -> if n == 0 { 9 } else { empty(xs, n - 1) }\n\t[x, ..] -> x\n} }\n\
+        pub fn main() {\n\
+        \tshort = [5, 1, 4]\n\tlong = array::map(0..200, fn(x) { x * 7 % 50 })\n\
+        \tprintln(sum(short, 0))\n\tprintln(sum(long, 0))\n\tprintln(sum(long, 1))\n\tprintln(sum(0..70, 0))\n\tprintln(sum([], 3))\n\
+        \tprintln(sum([2000000000000000, 1], 0))\n\
+        \tprintln(count(short, 0))\n\tprintln(count([\"a${short[0]}\", \"b\"], 0))\n\tprintln(count(0..33, 0))\n\
+        \tprintln(text(array::map(short, fn(x) { \"<${x}>\" }), \"\"))\n\
+        \tprintln(find(short, 1, 0))\n\tprintln(find(short, 9, 0))\n\tprintln(array::length(find(long, 49, 0)))\n\
+        \t(a, b) = split(0..9, [], [])\n\tprintln(a)\n\tprintln(b)\n\
+        \tprintln(pairs([1, 2, 3, 4, 5], 0))\n\tprintln(rests(short, 0))\n\tprintln(again([1, 2], 3))\n\tprintln(empty([], 4))\n\
+        \tprintln(short)\n}\n";
+    let (out, counts) = run(src);
+    let want: Vec<i64> = vec![5, 1, 4];
+    let sum = |xs: &[i64], a: i64| xs.iter().fold(a, |a, x| a * 3 % 1_000_003 + x);
+    let long: Vec<i64> = (0..200).map(|x| x * 7 % 50).collect();
+    let range: Vec<i64> = (0..70).collect();
+    let at = long.iter().position(|x| *x == 49).expect("it is there");
+    let lines = [
+        sum(&want, 0).to_string(),
+        sum(&long, 0).to_string(),
+        sum(&long, 1).to_string(),
+        sum(&range, 0).to_string(),
+        "3".to_string(),
+        sum(&[2_000_000_000_000_000, 1], 0).to_string(),
+        "3\n2\n33\n<5><1><4>".to_string(),
+        "[1, 4]\n[-3]".to_string(),
+        (long.len() - at).to_string(),
+        "[0, 2, 4, 6, 8]\n[1, 3, 5, 7]".to_string(),
+        (2 + 12 + 5).to_string(),
+        (sum(&[1, 4], 0) + 4 + 6).to_string(),
+        "7\n9\n[5, 1, 4]".to_string(),
+    ];
+    let lines: Vec<&str> = lines.iter().flat_map(|l| l.lines()).collect();
+    assert_eq!(out.lines().collect::<Vec<_>>(), lines);
+    // The big Int that the program spells is kept.
+    assert_eq!(counts.cells_live, 1);
+    assert!(ran(&counts, "ArrayNext") > 700, "{counts:?}");
+}
+
+/// A walk runs one instruction for the array in each turn, and no jump.
+#[test]
+fn a_walk_runs_no_jump() {
+    let src = "import scarlet/array\n\
+        fn sum(xs Array(Int), a Int) Int { match xs {\n\t[x, ..t] -> sum(t, a + x)\n\t[] -> a\n} }\n\
+        pub fn main() {\n\txs = array::map(0..1000, fn(x) { x + 1 })\n\tprintln(sum(xs, 0))\n}\n";
+    let (out, counts) = run(src);
+    assert_eq!(out, "500500\n");
+    assert!(ran(&counts, "Jump") <= 4, "{counts:?}");
+    assert!(ran(&counts, "ArrayNext") >= 1000, "{counts:?}");
+}

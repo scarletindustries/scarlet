@@ -326,6 +326,8 @@ impl Moved<'_> {
         }
         self.check_slots(before, after);
         let jumped = !entered && self.next.pc != self.at.pc + 1;
+        // Where this one jumps it does what the others do where they go on.
+        let jumped = jumped != matches!(self.ins, Ins::ArrayNext { .. });
         let mut roles: BTreeMap<usize, Vec<_>> = BTreeMap::new();
         self.ins.operands(self.lists, &mut |r, role| {
             let of = roles.entry(usize::from(r.0)).or_default();
@@ -774,8 +776,37 @@ fn deep(n Int) Int {
 	}
 }
 
+type Chain {
+	End
+	Link(text String, next Chain)
+}
+
+fn chain(s String, n Int, next Chain) Chain {
+	if n == 0 {
+		next
+	} else {
+		chain(s, n - 1, Link(s, next))
+	}
+}
+
+fn last(c Chain, text String) String {
+	match c {
+		Link(text, next) -> last(next, text)
+		End -> text
+	}
+}
+
+fn joined(xs Array(String), text String) String {
+	match xs {
+		[x, ..rest] -> joined(rest, x)
+		[] -> text
+	}
+}
+
 pub fn main() {
 	s = "${1 + 2} of them"
+	println(last(chain(s, 3, End), s))
+	println(joined([s, "a", s + "b"], s))
 	println(ints(3, 4))
 	println(int_tests(3, 4) + int_tests(5, 5))
 	println(floats(1.5, 2.5))

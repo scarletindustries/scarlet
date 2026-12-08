@@ -182,13 +182,16 @@ impl Plan {
         let (each, with_count) = if extra.audits_each() { (2, 4) } else { (1, 2) };
         let mut end = start;
         let mut places = Vec::with_capacity(body.ins.len());
+        let hit = hit(body);
         for (i, (ins, head)) in body.ins.iter().zip(&heads).enumerate() {
             places.push(position(end)?);
             end = end.saturating_add(if head.is_some() { with_count } else { each });
             if extra.audits_each() {
                 let params = if i == 0 { audits(body, None).len() } else { 0 };
                 end = end.saturating_add(params);
-                end = end.saturating_add(audits(body, Some(ins)).len());
+                let found = hit.filter(|(at, _)| *at == i);
+                end = end.saturating_add(found.map_or(0, |(_, ins)| audits(body, Some(ins)).len()));
+                end = end.saturating_add(behind(body, ins).len());
             }
         }
         position(end)?;
@@ -316,18 +319,22 @@ impl Out<'_, '_> {
         }
         let each = self.extra.audits_each();
         let audit = each.then_some(Ins::Audit);
-        let made = |out: &mut Vec<Ins<Reg>>, ins| {
+        let made = |out: &mut Vec<Ins<Reg>>, of: &dyn Fn() -> Vec<Ins<VReg>>| {
             if each {
-                for check in audits(body, ins) {
+                for check in of() {
                     out.push(check.place(&at).map_err(stop)?);
                 }
             }
             Ok::<(), Stop>(())
         };
-        made(out, None)?;
+        made(out, &|| audits(body, None))?;
         let mut block = Block::default();
         let mut real = Vec::with_capacity(body.ins.len());
-        for (ins, head) in body.ins.iter().zip(&plan.heads) {
+        let hit = hit(body);
+        for (i, (ins, head)) in body.ins.iter().zip(&plan.heads).enumerate() {
+            if let Some((_, ins)) = hit.filter(|(at, _)| *at == i) {
+                made(out, &|| audits(body, Some(ins)))?;
+            }
             if let Some(number) = head {
                 Self::close(self.extra, &mut block);
                 out.extend(audit);
@@ -340,7 +347,7 @@ impl Out<'_, '_> {
             out.extend(audit);
             real.push(position(out.len())?);
             out.push(ins.place(&at).map_err(stop)?);
-            made(out, Some(ins))?;
+            made(out, &|| behind(body, ins))?;
         }
         Self::close(self.extra, &mut block);
         let starts = plan.places.clone();
@@ -387,6 +394,24 @@ fn audits(body: &Body, ins: Option<&Ins<VReg>>) -> Vec<Ins<VReg>> {
         }),
     }
     checks
+}
+
+/// The checks that go behind `ins`. What one that jumps on a hit writes is checked where it jumps to.
+fn behind(body: &Body, ins: &Ins<VReg>) -> Vec<Ins<VReg>> {
+    match ins.hit() {
+        Some(_) => Vec::new(),
+        None => audits(body, Some(ins)),
+    }
+}
+
+/// Where the loop of `body` jumps on a hit, and an instruction that does.
+fn hit(body: &Body) -> Option<(usize, &Ins<VReg>)> {
+    body.turned.iter().find_map(|turn| {
+        let ins = body.ins.get(turn.test)?;
+        let Label(hit) = ins.hit()?;
+        let at = body.labels.get(hit as usize)?;
+        Some((*at, ins))
+    })
 }
 
 /// How the load stops for an instruction that gets no place.

@@ -218,7 +218,7 @@ pub(crate) enum Role {
     /// Writes it. When `over`, what it held ends there and is given up, and
     /// otherwise it held no reference.
     Write { over: bool },
-    /// The same, unless the instruction jumps.
+    /// The same, unless the instruction misses. Then it jumps, but for an [`Ins::ArrayNext`].
     WriteOnHit { over: bool },
 }
 

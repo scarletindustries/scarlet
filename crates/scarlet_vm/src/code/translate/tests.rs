@@ -1094,6 +1094,7 @@ fn what_is_compared_and_is_no_number_is_given_up_in_front_of_the_branch() {
         Op::Drop,
         Op::JumpIfFalse,
         Op::IntAddK,
+        Op::ArrayNext,
         Op::Jump,
         Op::RetDrop,
         Op::RetDrop,
@@ -3135,8 +3136,8 @@ fn listed(src: &str) -> Vec<String> {
     lines.collect()
 }
 
-/// A walk is one instruction for the array at each turn, which takes it, and nothing is
-/// asked at its end.
+/// A walk is one instruction for the array at each turn, which takes it and goes round, and nothing
+/// is asked at its end.
 #[test]
 fn a_walk_takes_its_array_apart_in_one_instruction() {
     let walk = |pattern: &str, next: &str| {
@@ -3150,7 +3151,7 @@ fn a_walk_takes_its_array_apart_in_one_instruction() {
         [
             "r4, r2 = ArrayUncons(move r2) -> 3",
             "r3 = IntAdd(end r3, end r4)",
-            "Jump -> 0",
+            "r4, r2 = ArrayNext(move r2) -> 1",
             "RetDrop(move r3, drop r2)",
         ]
     );

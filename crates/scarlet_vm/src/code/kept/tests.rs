@@ -135,8 +135,12 @@ fn needed(code: &Code, entry: &Entry, at: usize, r: Reg) -> bool {
         if writes {
             continue;
         }
-        ins.targets(&code.lists, &mut |to| work.push(to.index()));
-        if ins.falls_through() && !on_hit {
+        // This one jumps on a hit, and the others on a miss.
+        let walks = ins.hit().is_some();
+        if !(on_hit && walks) {
+            ins.targets(&code.lists, &mut |to| work.push(to.index()));
+        }
+        if ins.falls_through() && (walks || !on_hit) {
             work.push(at + 1);
         }
         assert!((entry.pc.index()..entry.end.index()).contains(&at));

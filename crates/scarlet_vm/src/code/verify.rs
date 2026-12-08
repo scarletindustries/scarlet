@@ -785,6 +785,10 @@ impl Function<'_> {
         if ins.leaves_frame() {
             self.none_left(at, state.held().with(&state.torn), state)?;
         }
+        // It jumps where it has done something.
+        if let (Some(_), Some(jumped)) = (ins.hit(), &mut jumped) {
+            std::mem::swap(state, jumped);
+        }
         Ok(jumped)
     }
 

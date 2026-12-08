@@ -129,7 +129,9 @@ fn test(body: &Body) -> Option<usize> {
             Role::Share | Role::Pass { .. } | Role::Take => looks = false,
             Role::Drop | Role::Write { .. } | Role::WriteOnHit { .. } => looks = false,
         });
-        if jumps && looks {
+        // This one says where the run goes on and takes the array apart for it.
+        let walks = matches!(ins, Ins::ArrayUncons { .. });
+        if jumps && (looks || walks) {
             return Some(at);
         }
         if !ins.falls_through() {

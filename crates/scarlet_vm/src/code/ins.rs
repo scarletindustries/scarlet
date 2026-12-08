@@ -494,6 +494,9 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// The string in `first` with the one in `more` behind it, which is most often short. It goes
     /// behind `first` in its cell if nothing else holds that and it has room there.
     Append { dst: AnyDst<R>, first: Taken<R>, more: Src<R> },
+    /// [`Ins::ArrayUncons`] that continues at `hit` when the array has an element, and at the next
+    /// instruction when it has none. Only a loop ends in one ([`super::turn`]).
+    ArrayNext { head: MaybeHit<R>, tail: Hit<R>, src: Arg<R>, hit: R::To },
     /// [`Ins::Field`] of what is lent to the frame. The field is lent with it and gets no
     /// reference.
     FieldLent { dst: Dst<R>, src: Src<R>, at: FieldAt },
@@ -1016,6 +1019,14 @@ impl<R: Names> Ins<R> {
             && n.is_small()
         {
             return Some(src.reg);
+        }
+        None
+    }
+
+    /// Where the instruction continues when it has found something, for one that jumps then.
+    pub(super) fn hit(&self) -> Option<R::To> {
+        if let Ins::ArrayNext { hit, .. } = self {
+            return Some(*hit);
         }
         None
     }
