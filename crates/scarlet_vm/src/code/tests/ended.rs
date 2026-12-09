@@ -58,8 +58,8 @@ pub(super) fn ended(mut d: Draft, random: &mut Random) -> Draft {
     place(d, steps, &jumps, &falls, random)
 }
 
-/// A value that nothing but constants makes has no count, and one that nothing but sums make is
-/// an Int.
+/// A value that nothing but constants makes has no count, and one that sums make, and nothing else but
+/// constants, is an Int.
 fn kinds(d: &mut Draft, random: &mut Random) {
     let mut made: BTreeMap<VReg, BTreeSet<u8>> = BTreeMap::new();
     for step in &d.steps {
@@ -78,7 +78,7 @@ fn kinds(d: &mut Draft, random: &mut Random) {
         let kinds: Vec<u8> = kinds.into_iter().collect();
         d.kinds[v as usize] = Some(match kinds[..] {
             [0] => Makes::NoCell,
-            [1] => Makes::Int,
+            [1] | [0, 1] => Makes::Int,
             _ => Makes::Any,
         });
         d.closes_nothing[v as usize] = kinds == [1] || random.below(3) == 0;

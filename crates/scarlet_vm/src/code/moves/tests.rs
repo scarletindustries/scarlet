@@ -1,4 +1,5 @@
 use super::super::Op;
+use super::super::ahead;
 use super::super::alloc::allocate;
 use super::super::ins::{Leaves, OwnRoom, Slot, Src, Table};
 use super::super::layout::lay_out;
@@ -6,9 +7,8 @@ use super::super::live::settle;
 use super::super::tests::programs::every_draft;
 use super::super::tests::ran::{run_regs, run_values};
 use super::super::tests::random::{Random, random_function};
-use super::super::tests::{copy_of, draft, of, same_step, targets};
+use super::super::tests::{copy_of, draft, of, same_body, same_step, targets, turned};
 use super::super::translate::Draft;
-use super::super::turn::turn;
 use super::*;
 use crate::stop::Limit;
 use crate::value::{Tag, Value};
@@ -1124,9 +1124,21 @@ fn check(mut d: Draft, what: &str) -> Option<usize> {
         }
     }
     assert_eq!(want, got, "{what}: {:?}", shown(&body));
+    let fits = |body: Result<Body, Unfit>| body.unwrap_or_else(|why| panic!("{what}: {why:?}"));
+    let laid = fits(lay_out(body, &before.misses));
+    // So it does with what its jumps go to in their place. The sum of a constant is another instruction then,
+    // and here those give other values.
+    let copied = fits(ahead::copy(same_body(&laid)));
+    let sums = |body: &Body| {
+        let sum = |ins: &Ins<VReg>| matches!(ins, Ins::IntAddK { .. } | Ins::IntSubK { .. });
+        body.ins.iter().any(sum)
+    };
+    if !sums(&copied) {
+        let again = run_regs(&copied, &before.words);
+        assert_eq!(again.as_ref(), Ok(&got), "{what}: {:?}", shown(&copied));
+    }
     // A loop that ends in its test does what it did.
-    let turned = lay_out(body, &before.misses).and_then(turn);
-    let turned = turned.unwrap_or_else(|why| panic!("{what}: {why:?}"));
+    let turned = fits(turned(laid));
     let again = run_regs(&turned, &before.words);
     assert_eq!(again, Ok(got), "{what}: {:?}", shown(&turned));
     Some(turned.turned.len())

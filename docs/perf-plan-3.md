@@ -28,7 +28,9 @@ None needs the owner or a new VM instruction. "Built" is a prototype on the whol
 
 ## What happened
 
-The gains are the final binary of each step against the one before it, less the empty program.
+The gains of a step are its build against the one before it, less the empty program, from when it was built. Later the steps were made narrower where they had made something else dearer, and no row of the board changed for that by more than 0.4%.
+
+**All six together** run 0.965 of the machine instructions of the binary from before step 39, and 0.957 of the cycles. So the score goes from 0.543 to about 0.524. No row lost. The rows that gained 1% or more are permute 13.1%, bounce 12.0%, nbody 11.2%, json 10.8%, strings 9.8%, towers 7.1%, binary_trees 5.1%, cfold 3.2%, deriv 3.1% and tak 1.7%. The 75 programs of the tests and the examples print what they did. They take 0.2% more on average, which is mostly compiling and loading them, and 0.8% at most.
 
 ### Step 39
 
@@ -73,6 +75,16 @@ Built, and kept: strings 10.1% (cycles 11), json 4.5% (cycles 4), bounce 1.3%, r
 - **The dispatcher only jumps**, so there is one jump by a table for all those that have a function. There are 23 of them and not nine: every cheap one that was left behind a second jump was 3% dearer, and now none is.
 - **Searching by words** gave strings 4.2% more, and keeping up to eight pieces on the stack 1%. The first try of the search was 75% dearer for `aaaaaaab` in 64 times `a`, so it also asks for the needle's last byte. For one byte it stops at 32, where `memchr` is as good. A needle that overlaps itself was up to 35% dearer to split at, as eight spaces are in an indented line, until the search went on behind each place that it found.
 - **`ArraySplit` was not touched.** Taking `[k, v]` apart is still about 260.
+
+### Step 44
+
+Built, and kept: binary_trees 5.2% (cycles 9), cfold 3.2% (cycles 2), deriv 3.1% (cycles 3), tak 1.7% (cycles 3), bounce and permute 0.5%, storage 0.4%, 0.66% of the geomean. No row lost.
+
+- **Nothing that gives up a register is copied**, and the checker did not change. That is what the nine programs of the prototype fell over. Leaving out only the useless drops would need to know what each register holds on each way, and it gains nothing on the board: without any of those copies the gain is the same.
+- **A constant goes into the sum**: 1.8% of binary_trees, and it is the part of `Const` then `IntAdd` that is safe. But the constant itself may be left out only where its register is written before anything names it. At first it was left out wherever nothing read it, and some ordinary programs did not load: another way had left a string in that register, for the return to give up. Making one constant of `Const` then `IntAddK` is not done. Where every way to a place made a constant of it, a drop behind would find nothing to drop.
+- **Three instructions in front of the last** are as good as five, and one is worth 0.5% less of these rows.
+- **A loop's constants are found first.** A constant in a copy is there twice, so the loop made it again in each turn (up to 8% dearer).
+- **Nothing is copied up to an `ArraySet` and the like.** They go on when they find what they look for, so no jump is left out.
 
 ## Questions for the owner
 

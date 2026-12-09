@@ -203,7 +203,7 @@ fn two_spellings_of_a_branch_make_the_same_number_of_cells() {
          \tprintln(a)\n\
          }\n",
         "1\n1\n1\n1\nTrue\n[1, 2, 3, 9]\n",
-        &["Call1", "Call2", "JumpIfFalse", "Jump"],
+        &["Call1", "Call2", "JumpIfFalse"],
     );
 }
 
@@ -309,7 +309,7 @@ fn if_picks_a_branch_in_both_positions() {
          \tprintln(if max(1, 2) == 2 { 7 } else { 8 })\n\
          }\n",
         "14\n7\n",
-        &["JumpUnlessIntEqK", "JumpUnlessIntLt", "Jump"],
+        &["JumpUnlessIntEqK", "JumpUnlessIntLt"],
     );
 }
 

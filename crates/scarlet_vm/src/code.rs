@@ -55,6 +55,7 @@ use crate::stop::{Broken, Limit, Missing, Stop};
 use crate::value::Value;
 use crate::word::{high_u32, low_u32};
 
+mod ahead;
 mod alloc;
 mod emit;
 mod forms;
@@ -600,7 +601,9 @@ fn fit_core<'p>(
         let f = source.program.fns.get(func)?;
         Some(f.core.params.len())
     });
-    turn::turn(layout::lay_out(body, &misses)?)
+    let mut body = layout::lay_out(body, &misses)?;
+    let kept = turn::keep(&mut body);
+    turn::turn(ahead::copy(body)?, kept)
 }
 
 /// Whether the VM runs built-in `i` when called with `argc` arguments. A

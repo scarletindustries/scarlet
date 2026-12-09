@@ -1,5 +1,6 @@
 use super::ins::{Label, MaybeDst, MaybeHit, VReg};
-use super::translate::{Draft, Step, TailTo};
+use super::moves::Body;
+use super::translate::{Draft, Miss, Step, TailTo};
 use super::*;
 use crate::array::End;
 use crate::frozen::Lit;
@@ -308,6 +309,39 @@ pub(super) fn copy_of(d: &Draft) -> Draft {
     }
 }
 
+/// `d` as far as a body that is not laid out, when it fits.
+pub(super) fn expanded(mut d: Draft) -> Option<(Body, Vec<Miss>)> {
+    let misses = std::mem::take(&mut d.misses);
+    let body = live::settle(&mut d).and_then(|held| moves::expand(alloc::allocate(d, &held)?));
+    match body {
+        Ok(body) => Some((body, misses)),
+        Err(Unfit::TooMany(Limit::Values)) => None,
+        Err(why) => panic!("{why:?}"),
+    }
+}
+
+/// `body` as a loop that ends in its test.
+pub(super) fn turned(mut body: Body) -> Result<Body, Unfit> {
+    let kept = turn::keep(&mut body);
+    turn::turn(body, kept)
+}
+
+pub(super) fn same_body(body: &Body) -> Body {
+    Body {
+        ins: body.ins.clone(),
+        lists: copy_lists(&body.lists),
+        labels: body.labels.clone(),
+        regs: body.regs.clone(),
+        kinds: body.kinds.clone(),
+        words: body.words.clone(),
+        params: body.params.clone(),
+        own: body.own,
+        closure: body.closure,
+        lent: body.lent,
+        turned: body.turned.clone(),
+    }
+}
+
 /// Each place an instruction may continue at instead of at the next one, in the
 /// order it names them.
 pub(super) fn targets<R: super::ins::Names>(ins: &Ins<R>, lists: &Lists<R>) -> Vec<R::To> {
@@ -326,6 +360,13 @@ pub(super) mod of {
         Ins::Const {
             dst: Dst(VReg(dst)),
             value: Value::NIL,
+        }
+    }
+
+    pub(crate) fn int(dst: u32, n: i64) -> Ins<VReg> {
+        Ins::Const {
+            dst: Dst(VReg(dst)),
+            value: Value::int(n).expect("it is small"),
         }
     }
 

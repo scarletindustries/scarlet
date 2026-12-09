@@ -1,18 +1,15 @@
 use std::collections::BTreeSet;
 
-use super::super::alloc::allocate;
+use super::super::ahead;
 use super::super::ins::{
     Back, BlockId, CaptureAt, Dead, DeadList, Dst, DstList, FieldAt, Fields, Gone, GoneList, Hit,
     IntTable, Leaves, Lists, MaybeAnyHit, MaybeDst, MaybeHit, On, Over, Parts, PlaceList, Room,
     Src, Taken, TakenList, Takens,
 };
 use super::super::layout::lay_out;
-use super::super::live::settle;
-use super::super::moves::expand;
 use super::super::tests::programs::every_program;
-use super::super::tests::random::random_function;
-use super::super::tests::{program, spilled};
-use super::super::turn as turns;
+use super::super::tests::random::{random_function, random_sums};
+use super::super::tests::{expanded, program, spilled, turned as loop_of};
 use super::super::{
     Arg, Args, ReadsClosure, Source, Tables, Why, WhyId, add, emit, fit_core, literals, make,
 };
@@ -838,19 +835,38 @@ fn alone(body: Body) -> Made {
 /// write, a return or a drop.
 #[test]
 fn every_random_function_is_checked() {
-    let (mut fit, mut turned) = (0, 0);
-    for seed in 0..12_000u64 {
+    let (fit, turns) = all_check(12_000, &|seed| {
         let steps = 3 + usize::try_from(seed % 50).expect("small");
         let params = 1 + u32::try_from(seed % 11).expect("small");
-        let mut d = random_function(seed + 900_000, params, steps);
-        let misses = std::mem::take(&mut d.misses);
-        let Ok(held) = settle(&mut d) else { continue };
-        let body = allocate(d, &held).and_then(expand);
-        let body = body
-            .and_then(|body| lay_out(body, &misses))
-            .and_then(turns::turn)
-            .expect("it is laid out");
-        turned += body.turned.len();
+        let (body, misses) = expanded(random_function(seed + 900_000, params, steps))?;
+        Some(loop_of(lay_out(body, &misses).expect("it is laid out")).expect("it is turned"))
+    });
+    assert!(fit > 500 && turns > 100, "{fit} {turns}");
+}
+
+/// So do those with what jumps go to in their place, and constants in the sums there.
+#[test]
+fn every_random_function_with_copies_is_checked() {
+    let held = std::cell::Cell::new(0);
+    let (fit, _) = all_check(600, &|seed| {
+        let steps = 3 + usize::try_from(seed % 8).expect("small");
+        let (body, misses) = expanded(random_sums(seed, 2, steps))?;
+        let body = lay_out(body, &misses).expect("it is laid out");
+        let body = loop_of(ahead::copy(body).expect("it fits")).expect("it is turned");
+        let adds = |ins: &&Ins<VReg>| matches!(ins, Ins::IntAddK { .. });
+        held.update(|n| n + body.ins.iter().filter(adds).count());
+        Some(body)
+    });
+    assert!(fit > 400 && held.get() > 100, "{fit} {held:?}");
+}
+
+/// Check the functions that `make` makes of the seeds up to `n`. Gives how many there are, and how often they
+/// have their first instructions again.
+fn all_check(n: u64, make: &dyn Fn(u64) -> Option<Body>) -> (usize, usize) {
+    let (mut fit, mut turns) = (0, 0);
+    for seed in 0..n {
+        let Some(body) = make(seed) else { continue };
+        turns += body.turned.len();
         let enters = |ins: &Ins<VReg>| matches!(ins, Ins::Enter { .. });
         // Nothing there is to be called.
         let of_value =
@@ -866,7 +882,7 @@ fn every_random_function_is_checked() {
             assert_eq!(ways(f, 20_000).0, None, "seed {seed}");
         });
     }
-    assert!(fit > 500 && turned > 100, "{fit} {turned}");
+    (fit, turns)
 }
 
 // Changes to one instruction at a time.

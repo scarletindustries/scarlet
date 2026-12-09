@@ -4,7 +4,7 @@ use super::super::ReadsClosure;
 use super::super::alloc::room;
 use super::super::ins::{Arg, Hit, IntSrc, Lists, MaybeAnyHit, MaybeHit, On, Src, Table, VReg};
 use super::super::tests::ran::holds;
-use super::super::tests::{of, targets};
+use super::super::tests::{of, targets, turned as made_turn};
 use super::*;
 use crate::value::{Float, SmallInt, Tag};
 use scarlet_ir::core_ir::Lent;
@@ -32,7 +32,7 @@ fn body_of(ins: Vec<Ins<VReg>>, labels: &[usize]) -> Body {
 /// What is made of `ins`, each by its kind and where it goes, and where the turns are. The first
 /// label is the start.
 fn turned(ins: Vec<Ins<VReg>>, labels: &[usize]) -> (Vec<String>, Vec<Turn>) {
-    let body = turn(body_of(ins, labels)).expect("it fits");
+    let body = made_turn(body_of(ins, labels)).expect("it fits");
     let show = |ins: &Ins<VReg>| {
         let to = targets(ins, &body.lists);
         let to = to
@@ -257,7 +257,7 @@ fn a_wide_loop_from_many_places_is_left() {
         ins.resize(turns + 1, of::jump(0));
         let mut body = body_of(ins, &[0, 1, 2]);
         body.lists.tables = vec![Label(1); usize::from(cases)];
-        let body = turn(body).expect("it fits");
+        let body = made_turn(body).expect("it fits");
         (body.ins.len(), body.turned.len())
     };
     for (cases, turns) in [(32, 32), (1024, 1), (256, 4), (2, 512)] {

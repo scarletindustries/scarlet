@@ -250,7 +250,7 @@ fn a_loop_that_keeps_a_value_in_one_branch_moves_nothing_in_the_other() {
     );
     assert_eq!(
         ops(&best("if a >= x { a } else { x }")),
-        "JumpUnlessIntLe Jump Move IntSubK JumpUnlessIntEqK Jump"
+        "JumpUnlessIntLe IntSubK JumpUnlessIntEqK Jump Move IntSubK JumpUnlessIntEqK Jump"
     );
     assert_eq!(
         ops(&best("if x > a { a + 1 } else { a }")),

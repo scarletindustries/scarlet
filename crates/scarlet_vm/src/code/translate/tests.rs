@@ -1158,7 +1158,7 @@ fn a_string_that_a_return_gives_up_gets_no_drop() {
 }
 
 /// An `if` right after a branch that gives its condition is not the branch's
-/// last comparison, because the other side jumps to the `if`.
+/// last comparison, because the other side jumps to the `if`, or has it for itself.
 #[test]
 fn a_branch_on_what_a_branch_gives_reads_it() {
     let ops = loaded(
@@ -1168,7 +1168,7 @@ fn a_branch_on_what_a_branch_gives_reads_it() {
          pub fn main() { Nil }\n",
     );
     let jumps = ops["either"].iter().filter(|op| **op == Op::JumpIfFalse);
-    assert_eq!(jumps.count(), 2, "{:?}", ops["either"]);
+    assert_eq!(jumps.count(), 3, "{:?}", ops["either"]);
 }
 
 /// A draft says of each value what its type does.
@@ -2364,9 +2364,9 @@ fn a_function_is_lent_what_its_caller_holds() {
     let held = [JumpUnlessIntEqK, Const, Enter, Enter];
     assert_eq!(kinds(of("held", 2)), held);
     // It has itself in it once.
-    let level = [IntSubK, JumpUnlessIntEqK, Const, Call2, Jump];
-    let ends = [Call2, IntAddK, IntAddK, Ret];
-    let rest = [&level[..], &level, &ends].concat();
+    let level = [IntSubK, JumpUnlessIntEqK, Const, Call2];
+    let ends = [IntAddK, IntAddK, Ret];
+    let rest = [&level[..], &ends[1..], &level, &ends, &[Call2], &ends].concat();
     assert_eq!(kinds(of("held", 3)), rest);
     assert_eq!(kinds(of("some", 0)), [Const, Call4, Tuple3, Ret]);
     let wide = [Const, Const, Const, CallWide, Tuple3, Ret];

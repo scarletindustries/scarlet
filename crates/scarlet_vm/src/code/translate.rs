@@ -2286,7 +2286,7 @@ fn int_arith_k(op: Arith, dst: D, a: I, k: SmallInt) -> Option<Ins<VReg>> {
 
 /// `a + k` or `a - k`. One of a number below 0 is the other of what is as far above 0, and no small
 /// Int is as far above 0 as the lowest is below.
-fn int_step(op: Arith, dst: D, a: I, k: SmallInt) -> Option<Ins<VReg>> {
+pub(super) fn int_step(op: Arith, dst: D, a: I, k: SmallInt) -> Option<Ins<VReg>> {
     if let Some(k) = Amount::new(k) {
         return Some(int_step!(instr_for op { dst, a, k }
             Arith::Mul | Arith::Div | Arith::Rem => return None));

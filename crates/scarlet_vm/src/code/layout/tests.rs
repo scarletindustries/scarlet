@@ -1,14 +1,10 @@
 use super::super::ReadsClosure;
-use super::super::alloc::{allocate, room};
+use super::super::alloc::room;
 use super::super::ins::{Lists, VReg};
-use super::super::live::settle;
-use super::super::moves::expand;
 use super::super::tests::programs::every_draft;
 use super::super::tests::random::{Random, random_function};
-use super::super::tests::{of, targets};
-use super::super::translate::Draft;
+use super::super::tests::{expanded, of, same_body, targets};
 use super::*;
-use crate::stop::Limit;
 use scarlet_ir::core_ir::Lent;
 
 /// The body of `ins`, with a register for no value.
@@ -325,43 +321,6 @@ fn a_body_that_cannot_be_is_refused() {
     assert_eq!(refused(vec![of::len(1, 0)], &[0], &[(0, 0)]), runs_off);
 }
 
-/// `d` as far as a body that is not laid out, when it fits.
-fn expanded(mut d: Draft) -> Option<(Body, Vec<Miss>)> {
-    let misses = std::mem::take(&mut d.misses);
-    let body = settle(&mut d).and_then(|held| expand(allocate(d, &held)?));
-    match body {
-        Ok(body) => Some((body, misses)),
-        Err(Unfit::TooMany(Limit::Values)) => None,
-        Err(why) => panic!("{why:?}"),
-    }
-}
-
-fn copy_of(body: &Body) -> Body {
-    Body {
-        ins: body.ins.clone(),
-        lists: Lists {
-            regs: body.lists.regs.clone(),
-            args: body.lists.args.clone(),
-            calls: body.lists.calls.clone(),
-            dsts: body.lists.dsts.clone(),
-            sets: body.lists.sets.clone(),
-            tables: body.lists.tables.clone(),
-            places: body.lists.places.clone(),
-            gone: Vec::new(),
-            splits: body.lists.splits.clone(),
-        },
-        labels: body.labels.clone(),
-        regs: body.regs.clone(),
-        kinds: body.kinds.clone(),
-        words: body.words.clone(),
-        params: body.params.clone(),
-        own: body.own,
-        closure: body.closure,
-        lent: body.lent,
-        turned: Vec::new(),
-    }
-}
-
 /// How many instructions a way is followed for.
 const FAR: usize = 150;
 
@@ -401,7 +360,7 @@ fn way(body: &Body, misses: &[Miss], seed: u64, miss: bool) -> (Vec<String>, usi
 /// Hold `body` to what it is laid out as, and give how many jumps that took away from
 /// the ways that find everything.
 fn check(body: &Body, misses: &[Miss], what: &str, ways: u64) -> usize {
-    let after = lay_out(copy_of(body), misses).expect("it is laid out");
+    let after = lay_out(same_body(body), misses).expect("it is laid out");
     let jump = |ins: &&Ins<VReg>| matches!(ins, Ins::Jump { .. });
     let jumps = |body: &Body| body.ins.iter().filter(jump).count();
     let show = || format!("{what}\n{:#?}\n{:#?}", shown(body), shown(&after));

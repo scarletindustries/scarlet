@@ -6,13 +6,13 @@
 //! one instruction fewer. Where the loop goes on is most often one way of the test. That one the
 //! copy jumps to, and behind it is a jump to the other, unless that comes next anyway.
 //!
-//! A constant that each turn makes is made in front of the loop then ([`constants`]).
+//! A constant that each turn makes is made in front of the loop then ([`keep`]).
 //!
 //! This is the last thing done to a function, because it makes jumps back that are not to the start.
 
 use super::Unfit;
 use super::add;
-use super::ins::{Ins, Label, Role};
+use super::ins::{Ins, Label, Role, VReg};
 use super::moves::Body;
 use super::translate::other_way;
 use crate::stop::Broken;
@@ -39,23 +39,26 @@ const IN_FRONT: usize = 3;
 /// a match of very many that goes round from each is left as it is.
 const PLACES: usize = 1024;
 
-/// Put a copy of the test that `body` starts with in the place of each jump to its start.
-pub(super) fn turn(mut body: Body) -> Result<Body, Unfit> {
+/// Have `body` make the constants that each turn of it makes at its start, if it is a loop that [`turn`] has
+/// end in its test. Says how many those are.
+pub(super) fn keep(body: &mut Body) -> usize {
+    let back: Vec<usize> = goes_back(body).collect();
+    match turned(body, 0, back.len()) {
+        Some(_) => constants::keep(body, &back),
+        None => 0,
+    }
+}
+
+/// Put a copy of the test that `body` starts with, behind the `kept` constants of [`keep`], in the place of
+/// each jump to its start.
+pub(super) fn turn(mut body: Body, kept: usize) -> Result<Body, Unfit> {
     let back: Vec<usize> = goes_back(&body).collect();
-    let Some(test) = test(&body, 0).and_then(|at| body.ins.get(at).copied()) else {
+    let Some(at) = turned(&body, kept, back.len()) else {
         return Ok(body);
     };
-    let (mut to, mut places) = (None, 0usize);
-    test.targets(&body.lists, &mut |l| {
-        to = Some(l);
-        places = places.saturating_add(1);
-    });
-    if back.is_empty() || places.saturating_mul(back.len()) > PLACES {
-        return Ok(body);
-    }
-    let kept = constants::keep(&mut body, &back);
-    let back: Vec<usize> = goes_back(&body).collect();
-    let at = self::test(&body, kept).ok_or(Broken::NoPlace)?;
+    let test = body.ins.get(at).copied().ok_or(Broken::NoPlace)?;
+    let mut to = None;
+    test.targets(&body.lists, &mut |l| to = Some(l));
     let first = body.ins.get(kept..at).ok_or(Broken::NoPlace)?.to_vec();
     let next = at.saturating_add(1);
     // Where the test goes on, and the same test that goes there.
@@ -112,6 +115,17 @@ pub(super) fn turn(mut body: Body) -> Result<Body, Unfit> {
     Ok(body)
 }
 
+/// The test of `body` behind its first `kept` instructions, when that is to be in the place of each of the
+/// `back` jumps to its start.
+fn turned(body: &Body, kept: usize, back: usize) -> Option<usize> {
+    let at = test(body, kept).filter(|_| back > 0)?;
+    let mut places = 0usize;
+    body.ins.get(at)?.targets(&body.lists, &mut |_| {
+        places = places.saturating_add(1);
+    });
+    (places.saturating_mul(back) <= PLACES).then_some(at)
+}
+
 /// The jumps of `body` to its start.
 fn goes_back(body: &Body) -> impl Iterator<Item = usize> {
     let all = body.ins.iter().enumerate();
@@ -131,16 +145,8 @@ fn test(body: &Body, kept: usize) -> Option<usize> {
         if matches!(ins, Ins::Jump { .. }) || ins.calls() {
             return None;
         }
-        let (mut jumps, mut looks) = (false, true);
-        ins.targets(&body.lists, &mut |_| jumps = true);
-        ins.operands(&body.lists, &mut |_, role| match role {
-            Role::Look | Role::End(_) => {}
-            Role::Share | Role::Pass { .. } | Role::Take => looks = false,
-            Role::Drop | Role::Write { .. } | Role::WriteOnHit { .. } => looks = false,
-        });
         // This one says where the run goes on and takes the array apart for it.
-        let walks = matches!(ins, Ins::ArrayUncons { .. });
-        if jumps && (looks || walks) {
+        if asks(body, ins) || matches!(ins, Ins::ArrayUncons { .. }) {
             return Some(at);
         }
         if !ins.falls_through() {
@@ -150,9 +156,21 @@ fn test(body: &Body, kept: usize) -> Option<usize> {
     None
 }
 
+/// Whether `ins` may jump, and does nothing else but look at what it asks.
+pub(super) fn asks(body: &Body, ins: &Ins<VReg>) -> bool {
+    let (mut jumps, mut looks) = (false, true);
+    ins.targets(&body.lists, &mut |_| jumps = true);
+    ins.operands(&body.lists, &mut |_, role| match role {
+        Role::Look | Role::End(_) => {}
+        Role::Share | Role::Pass { .. } | Role::Take => looks = false,
+        Role::Drop | Role::Write { .. } | Role::WriteOnHit { .. } => looks = false,
+    });
+    jumps && looks
+}
+
 /// Which instructions of `body` can be come to from the one at `from`, without going to its start
 /// again and past the one at `but`.
-fn come_to(body: &Body, from: usize, but: Option<usize>) -> Vec<bool> {
+pub(super) fn come_to(body: &Body, from: usize, but: Option<usize>) -> Vec<bool> {
     let mut all = vec![false; body.ins.len()];
     let mut todo = vec![from];
     while let Some(at) = todo.pop() {

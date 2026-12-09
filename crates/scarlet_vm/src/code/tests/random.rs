@@ -1,8 +1,8 @@
 //! Functions made at random, for the tests of the passes.
 
 use super::super::ins::{
-    Arg, HitList, Ins, IntTable, Label, Length, Lists, MaybeHit, PlaceList, Split, SplitWide, Src,
-    Table, VReg,
+    Arg, Dst, HitList, Ins, IntSrc, IntTable, Label, Length, Lists, MaybeHit, On, PlaceList, Split,
+    SplitWide, Src, Table, VReg,
 };
 use super::super::translate::{Draft, Miss, Step};
 use super::ended::ended;
@@ -41,6 +41,9 @@ struct Maker {
     /// The numbers no value has yet, in no order, so that a value written late
     /// may have a lower number than one that is held then.
     numbers: Vec<u32>,
+    /// Whether it is mostly `if`s, each with an Int for its sides to give that is added behind it, and calls
+    /// nothing.
+    sums: bool,
 }
 
 impl Maker {
@@ -76,7 +79,11 @@ impl Maker {
             let a = self.random.of(scope);
             let b = self.random.of(scope);
             let c = self.random.of(scope);
-            match self.random.below(16) {
+            let kind = match self.sums {
+                true => self.random.of(&[0, 3, 7, 9, 10, 11, 11, 12, 13, 15]),
+                false => self.random.below(16),
+            };
+            match kind {
                 0 | 1 => {
                     let v = self.value();
                     self.push(of::constant(v));
@@ -117,6 +124,11 @@ impl Maker {
                     scope.extend(dsts.into_iter().flatten());
                 }
                 10 if depth < 4 && self.random.below(2) == 0 => self.switch(depth, scope),
+                10 | 11 if depth < 4 && self.sums => {
+                    let v = self.value();
+                    self.sum(depth, scope, v);
+                    scope.push(v);
+                }
                 10 | 11 if depth < 4 => self.branch(depth, scope),
                 12 if depth < 4 && self.random.below(2) == 0 => self.find(depth, scope),
                 12 if depth < 4 => self.probe(depth, scope, theirs),
@@ -129,6 +141,40 @@ impl Maker {
                 }
             }
         }
+    }
+
+    /// An `if` whose two sides give an Int, which is added to another to make `dst`.
+    fn sum(&mut self, depth: usize, scope: &[u32], dst: u32) {
+        let (cond, of) = (self.random.of(scope), self.random.of(scope));
+        let (more, given) = (self.value(), self.value());
+        self.push(of::add(more, of, of));
+        let (other, after) = (self.label(), self.label());
+        self.push(of::unless(cond, other));
+        for side in 0..2 {
+            let mut inner = scope.to_vec();
+            let n = self.random.below(4);
+            self.steps(n, depth + 1, &mut inner, scope.len());
+            let from = self.random.of(&inner);
+            match self.random.below(3) {
+                0 => self.push(of::int(given, 7)),
+                1 if depth < 4 => self.sum(depth + 1, &inner, given),
+                _ => self.push(of::add(given, from, from)),
+            }
+            self.push(of::jump(after));
+            if side == 0 {
+                self.place(other);
+            }
+        }
+        self.place(after);
+        let ending = |v| IntSrc {
+            reg: VReg(v),
+            ends: Some(On::Every),
+        };
+        self.push(Ins::IntAdd {
+            dst: Dst(VReg(dst)),
+            a: ending(more),
+            b: ending(given),
+        });
     }
 
     /// An `if` whose two sides give one value, or leave the function.
@@ -379,7 +425,7 @@ impl Maker {
         let own = self.some_of(scope, self.params as usize);
         match self.random.below(5) {
             0 | 1 => self.steps.push(of::again(&own)),
-            2 => {
+            2 if !self.sums => {
                 let n = self.random.below(9);
                 let args = self.some_of(scope, n);
                 self.steps.push(of::enter(7, &args));
@@ -401,8 +447,22 @@ impl Maker {
 
 /// A function of `params` parameters and about so many steps.
 pub(in super::super) fn random_function(seed: u64, params: u32, steps: usize) -> Draft {
+    made_at_random(seed, params, steps, false)
+}
+
+/// The same, which is mostly `if`s, each with an Int for its sides to give that is added behind it, and calls
+/// nothing.
+pub(in super::super) fn random_sums(seed: u64, params: u32, steps: usize) -> Draft {
+    let mut d = made_at_random(seed, params, steps, true);
+    // So what ends may be left where it is.
+    d.closes_nothing.fill(true);
+    d
+}
+
+fn made_at_random(seed: u64, params: u32, steps: usize, sums: bool) -> Draft {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let values = u32::try_from(40_000.min(params as usize + steps * 150)).expect("few");
+    let each = if sums { 1_000 } else { 150 };
+    let values = u32::try_from(40_000.min(params as usize + steps * each)).expect("few");
     let mut numbers: Vec<u32> = (params..values).collect();
     for i in (1..numbers.len()).rev() {
         numbers.swap(i, random.below(i + 1));
@@ -416,6 +476,7 @@ pub(in super::super) fn random_function(seed: u64, params: u32, steps: usize) ->
         words: Vec::new(),
         misses: Vec::new(),
         numbers,
+        sums,
     };
     let mut scope: Vec<u32> = (0..params).collect();
     m.steps(steps, 0, &mut scope, 0);
