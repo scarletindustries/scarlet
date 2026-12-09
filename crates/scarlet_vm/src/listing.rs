@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
-use scarlet_ir::core_ir::{ConstId, FuncIdx, GlobalSlot, Program};
+use scarlet_ir::core_ir::{ConstId, FuncIdx, GlobalSlot, Program, Whole};
 use scarlet_ir::intrinsic::Intrinsic;
 
 use crate::array::End;
@@ -650,7 +650,10 @@ impl Show for Layout {
     fn show(self, line: &mut Line<'_>) {
         match line.code.ctors.laid_out(self) {
             Some(v) => line.part(format_args!("{}.{}", v.type_id.0, v.variant_idx)),
-            None => line.part("?"),
+            None => match self.tuple() {
+                Some(len) => line.part(format_args!("{}", Whole::Tuple(len))),
+                None => line.part("?"),
+            },
         }
     }
 }

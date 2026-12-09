@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::spine::{End, Frame, peel};
 use super::{
     Atom, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, JoinId, Lent, LocalId, Pass,
-    PrimOp, ProbeOp, Takes, Use, VariantRef,
+    PrimOp, ProbeOp, Takes, Use, VariantRef, Whole,
 };
 use crate::borrow::{Lending, Version};
 use crate::nodes;
@@ -133,7 +133,7 @@ pub(crate) fn count(
         },
         locals,
         part_of: BTreeMap::new(),
-        updates: updates_one(&f.body),
+        notes_parts: notes_parts(&f.body),
         unread: BTreeSet::new(),
         reached,
         lent,
@@ -191,9 +191,9 @@ struct Counter<'p> {
     quiet: &'p mut dyn FnMut(RTy) -> Result<bool, InternalLinkError>,
     locals: TiVec<LocalId, RTy>,
     /// The field that each local is which is one, and what it is of, in a function that updates
-    /// anything.
+    /// anything or reads of a tuple.
     part_of: BTreeMap<LocalId, (u16, LocalId)>,
-    updates: bool,
+    notes_parts: bool,
     /// The locals that nothing reads and that a cell is taken apart into all the same. A backend
     /// has a shorter way for a cell when it wants all of its fields.
     unread: BTreeSet<LocalId>,
@@ -228,12 +228,12 @@ enum Says {
     Nothing,
 }
 
-/// A read of a field of a cell whose constructor is known.
+/// A read of a field of a cell when it is known what that is.
 #[derive(Clone, Copy)]
 struct Read {
     bind: CoreBind,
     cell: LocalId,
-    variant: VariantRef,
+    whole: Whole,
     /// Whether a case says that it is this constructor. Otherwise its type does.
     by_case: bool,
     field: u16,
@@ -241,9 +241,13 @@ struct Read {
 
 impl Read {
     fn frame(self) -> Frame {
+        let op = match self.whole {
+            Whole::Ctor(_) => PrimOp::Field(self.field),
+            Whole::Tuple(_) => PrimOp::TupleField(self.field),
+        };
         Frame::Let {
             bind: self.bind,
-            rhs: Atom::prim(PrimOp::Field(self.field), vec![self.cell]),
+            rhs: Atom::prim(op, vec![self.cell]),
         }
     }
 }
@@ -306,7 +310,7 @@ enum Node {
     /// A [`CoreExpr::Open`].
     Open {
         cell: LocalId,
-        variant: VariantRef,
+        whole: Whole,
         fields: Vec<(u16, CoreBind)>,
     },
 }
@@ -373,7 +377,7 @@ impl Counter<'_> {
     }
 
     fn note_parts(&mut self, spine: &[Frame]) {
-        if !self.updates {
+        if !self.notes_parts {
             return;
         }
         let reads = spine.iter().filter_map(Frame::reads);
@@ -459,7 +463,7 @@ impl Counter<'_> {
         let mut held: BTreeMap<u16, RTy> = BTreeMap::new();
         for (cell, part) in parts {
             let ends = !named.contains(&cell) && !self.is_live(live, cell);
-            let opened = part.read.by_case || self.pays(part.read.variant, part.reads.len());
+            let opened = part.read.by_case || self.pays(part.read.whole, part.reads.len());
             if ends && opened {
                 held.insert(part.field, self.ty(cell)?);
                 at = at.min(part.first);
@@ -491,7 +495,7 @@ impl Counter<'_> {
                 Some(_) => Some((field, *held.get(&field)?)),
             })
             .collect();
-        if !self.pays(variant, have.len().saturating_add(more.len())) {
+        if !self.pays(Whole::Ctor(variant), have.len().saturating_add(more.len())) {
             return Ok(());
         }
         let mut kept = Vec::with_capacity(more.len());
@@ -584,9 +588,9 @@ impl Counter<'_> {
             }
             Node::Open {
                 cell,
-                variant,
+                whole,
                 fields,
-            } => return self.open(cell, variant, fields, out, live),
+            } => return self.open(cell, whole, fields, out, live),
         })
     }
 
@@ -595,7 +599,7 @@ impl Counter<'_> {
     fn open(
         &self,
         cell: LocalId,
-        variant: VariantRef,
+        whole: Whole,
         mut fields: Vec<(u16, CoreBind)>,
         out: Body,
         live: &mut Live,
@@ -615,7 +619,7 @@ impl Counter<'_> {
         Ok(CoreExpr::Open {
             rc: (),
             cell,
-            variant,
+            whole,
             fields,
             body: Box::new(out),
         })
@@ -767,9 +771,9 @@ impl Counter<'_> {
         Ok(passes)
     }
 
-    /// The read of a field that `frame` is, when it is one of a cell whose constructor is known. Its
-    /// type says it only of a cell that ends quietly, because a run of reads ends its cells in
-    /// another order than the reads by themselves would.
+    /// The read of a field that `frame` is, when it is one of a tuple, or of a cell whose constructor is
+    /// known. Its type says it only of a cell that ends quietly, because a run of reads ends its cells
+    /// in another order than the reads by themselves would.
     fn part_read(&mut self, frame: &Frame) -> Result<Option<Read>, InternalLinkError> {
         let Frame::Let { bind, rhs } = frame else {
             return Ok(None);
@@ -778,21 +782,24 @@ impl Counter<'_> {
             return Ok(None);
         };
         let case = self.known.get(&cell).copied();
-        let variant = match case {
-            Some(variant) => Some(variant),
+        let whole = match case {
+            Some(variant) => Some(Whole::Ctor(variant)),
             None => {
                 let ty = self.ty(cell)?;
-                let only = self.shapes.only(self.pool, ty)?;
-                match only {
-                    Some(variant) if (self.quiet)(ty)? => Some(variant),
+                let is = match self.pool.tuple_len(ty)? {
+                    Some(len) => Some(Whole::Tuple(len)),
+                    None => self.shapes.only(self.pool, ty)?.map(Whole::Ctor),
+                };
+                match is {
+                    Some(whole) if (self.quiet)(ty)? => Some(whole),
                     Some(_) | None => None,
                 }
             }
         };
-        Ok(variant.map(|variant| Read {
+        Ok(whole.map(|whole| Read {
             bind: *bind,
             cell,
-            variant,
+            whole,
             by_case: case.is_some(),
             field,
         }))
@@ -824,7 +831,7 @@ impl Counter<'_> {
         }
         let cells: Vec<LocalId> = read.keys().copied().collect();
         for cell in cells {
-            self.gather(cell, &mut run, spine)?;
+            self.gather(cell, &mut run, spine, live)?;
         }
         // Each node comes with the nodes that give a field it opens another name. Those go straight
         // behind it, because the field may itself be opened further on, and is gone then.
@@ -835,12 +842,12 @@ impl Counter<'_> {
             let Read {
                 bind,
                 cell,
-                variant,
-                by_case,
+                whole,
                 field,
+                ..
             } = line;
             let dies = read.get(&cell).map(BTreeSet::len);
-            if !dies.is_some_and(|read| by_case || self.pays(variant, read)) {
+            if !dies.is_some_and(|read| self.is_opened(&line, read, live)) {
                 nodes.push((Node::Frame(line.frame()), Vec::new()));
                 continue;
             }
@@ -849,7 +856,7 @@ impl Counter<'_> {
                 let fields = vec![(field, bind)];
                 let open = Node::Open {
                     cell,
-                    variant,
+                    whole,
                     fields,
                 };
                 nodes.push((open, Vec::new()));
@@ -881,6 +888,7 @@ impl Counter<'_> {
         cell: LocalId,
         run: &mut Vec<Read>,
         spine: &mut Vec<Frame>,
+        live: &Live,
     ) -> Result<(), InternalLinkError> {
         let last: Vec<Read> = run.iter().copied().filter(|r| r.cell == cell).collect();
         let updated = self.updated(cell, last.len(), spine);
@@ -896,7 +904,7 @@ impl Counter<'_> {
             return Ok(());
         }
         if updated.is_some()
-            || self.opened(cell, &last, spine, at)?
+            || self.opened(cell, &last, spine, at, live)?
             || self.written(cell, spine, at, &bodies)?
         {
             run.retain(|read| read.cell != cell);
@@ -1000,6 +1008,7 @@ impl Counter<'_> {
         last: &[Read],
         spine: &[Frame],
         at: usize,
+        live: &Live,
     ) -> Result<bool, InternalLinkError> {
         let mut fields: BTreeSet<u16> = last.iter().map(|read| read.field).collect();
         let passed = spine.iter().skip(at);
@@ -1012,7 +1021,7 @@ impl Counter<'_> {
                 fields.insert(read.field);
             }
         }
-        let opens = |read: &Read| read.by_case || self.pays(read.variant, fields.len());
+        let opens = |read: &Read| self.is_opened(read, fields.len(), live);
         Ok(last.iter().any(opens))
     }
 
@@ -1057,15 +1066,47 @@ impl Counter<'_> {
         Ok(!int && self.pool.repr(ty)? == Repr::Counted)
     }
 
-    /// Whether a cell that is `variant`, and that no case has looked at, is taken apart for so many
-    /// of its fields. Where something else holds it that is dearer than a few reads. So it is done
-    /// for half of them, and for more than [`SHORT`] of a cell that is longer than that.
-    fn pays(&self, variant: VariantRef, read: usize) -> bool {
-        let shape = self.shapes.of(variant.type_id);
-        let Some(all) = shape.and_then(|shape| shape.fields(variant.variant_idx)) else {
-            return false;
+    /// Whether the cell that `read` is of is taken apart for so many of its fields, which end it, with
+    /// `live` live behind. A tuple that is a part of what is live there is not. That goes on holding it, so
+    /// a backend can read the tuple and its parts and count none of them.
+    fn is_opened(&self, read: &Read, fields: usize, live: &Live) -> bool {
+        let held = || match read.whole {
+            Whole::Ctor(_) => false,
+            Whole::Tuple(_) => self.is_part_of_live(read.cell, live),
         };
-        read.saturating_mul(2) >= all && (all <= SHORT || read > SHORT)
+        read.by_case || self.pays(read.whole, fields) && !held()
+    }
+
+    /// Whether `l` is a part of anything that is live where `live` is.
+    fn is_part_of_live(&self, mut l: LocalId, live: &Live) -> bool {
+        while let Some((_, of)) = self.part_of.get(&l) {
+            if self.is_live(live, *of) {
+                return true;
+            }
+            l = *of;
+        }
+        false
+    }
+
+    /// Whether a cell that is a `whole`, and that no case has looked at, is taken apart for so many
+    /// of its fields. Where something else holds it that is dearer than a few reads. So it is done
+    /// for half of them, and for more than [`SHORT`] of a cell that is longer than that. An array
+    /// goes on holding the tuples that are in it, so a tuple is for more than half, and a long one
+    /// is not.
+    fn pays(&self, whole: Whole, read: usize) -> bool {
+        match whole {
+            Whole::Ctor(VariantRef {
+                type_id,
+                variant_idx,
+            }) => {
+                let shape = self.shapes.of(type_id);
+                let all = shape.and_then(|shape| shape.fields(variant_idx));
+                all.is_some_and(|all| {
+                    read.saturating_mul(2) >= all && (all <= SHORT || read > SHORT)
+                })
+            }
+            Whole::Tuple(len) => read.saturating_mul(2) > len && len <= SHORT,
+        }
     }
 
     /// The body of the join `id`, whose continuation has `live` live where it
@@ -1354,7 +1395,7 @@ impl Counter<'_> {
 fn read_of(rhs: &Atom) -> Option<(u16, LocalId)> {
     match rhs {
         Atom::PrimOp {
-            op: PrimOp::Field(field),
+            op: PrimOp::Field(field) | PrimOp::TupleField(field),
             args,
         } => match args.as_slice() {
             [cell] => Some((*field, *cell)),
@@ -1412,19 +1453,23 @@ pub(crate) fn calls_one(e: &CoreExpr) -> bool {
     false
 }
 
-/// Whether `e` updates anything.
-fn updates_one(e: &CoreExpr) -> bool {
-    let mut updates = false;
+/// Whether `e` updates anything or reads of a tuple.
+fn notes_parts(e: &CoreExpr) -> bool {
+    let mut notes = false;
     nodes::each_ref(e, &mut |e| {
-        updates |= matches!(
+        notes |= matches!(
             e,
             CoreExpr::Let {
-                rhs: Atom::Update { .. },
+                rhs: Atom::Update { .. }
+                    | Atom::PrimOp {
+                        op: PrimOp::TupleField(_),
+                        ..
+                    },
                 ..
             }
         );
     });
-    updates
+    notes
 }
 
 /// Whether `rhs` may write to one of `parts`. What only stores one does not.

@@ -207,7 +207,7 @@ fn if_and_switch_indent() {
     let opened = CoreExpr::Open {
         rc: (),
         cell: LocalId(0),
-        variant: vref(4, 1),
+        whole: Whole::Ctor(vref(4, 1)),
         fields: vec![(0, bind(5, RTy(2))), (2, bind(6, RTy(3)))],
         body: Box::new(CoreExpr::TailCall {
             callee: Callee::Self_,
@@ -263,7 +263,7 @@ fn a_switch_and_an_open_mention_their_variants() {
     let open = |idx, body| CoreExpr::Open {
         rc: (),
         cell: LocalId(0),
-        variant: vref(7, idx),
+        whole: Whole::Ctor(vref(7, idx)),
         fields: vec![(0, bind(1, RTy(0)))],
         body: Box::new(body),
     };
@@ -271,9 +271,21 @@ fn a_switch_and_an_open_mention_their_variants() {
         ty: TypeId(8),
         arms: vec![(vec![2, 5], ret()), (vec![1], open(3, ret()))],
     };
-    let ints = Cases::Int(vec![(vec![1], switch(inner, Some(open(4, ret()))))]);
+    let pair = |body| CoreExpr::Open {
+        rc: (),
+        cell: LocalId(0),
+        whole: Whole::Tuple(2),
+        fields: vec![(1, bind(2, RTy(0)))],
+        body: Box::new(body),
+    };
+    let ints = Cases::Int(vec![(vec![1], switch(inner, Some(pair(open(4, ret())))))]);
+    let body = switch(ints, Some(ret()));
+    assert!(
+        body.to_string().contains("open %0 tuple2(1: %2:0)"),
+        "{body}"
+    );
     let mut all = Vec::new();
-    switch(ints, Some(ret())).for_each_variant(|v| all.push((v.type_id.0, v.variant_idx)));
+    body.for_each_variant(|v| all.push((v.type_id.0, v.variant_idx)));
     all.sort_unstable();
     assert_eq!(all, [(7, 3), (7, 4), (8, 1), (8, 2), (8, 5)]);
 }
@@ -406,7 +418,7 @@ fn a_join_is_always_reached_when_no_way_leaves_its_body() {
             body: Box::new(CoreExpr::Open {
                 rc: (),
                 cell: LocalId(8),
-                variant: vref(0, 0),
+                whole: Whole::Tuple(2),
                 fields: Vec::new(),
                 body: Box::new(CoreExpr::Drop {
                     rc: (),

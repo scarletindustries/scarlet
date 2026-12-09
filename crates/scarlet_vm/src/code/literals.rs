@@ -17,9 +17,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use scarlet_ir::core_ir::{
-    CoreBind, GlobalSlot, JoinId, LocalId, Pass, PrimOp, Takes, Use, VariantRef,
-};
+use scarlet_ir::core_ir::{CoreBind, GlobalSlot, JoinId, LocalId, Pass, PrimOp, Takes, Use, Whole};
 use scarlet_ir::rty::{RTy, Repr, ResolvedPool};
 
 use super::{Atom, Callee, CoreExpr, CoreFn};
@@ -229,7 +227,7 @@ enum Step {
     SetGlobal(GlobalSlot, Use),
     Join(JoinId, Vec<CoreBind>, CoreExpr),
     Drop(Vec<LocalId>),
-    Open(LocalId, VariantRef, Vec<(u16, CoreBind)>),
+    Open(LocalId, Whole, Vec<(u16, CoreBind)>),
 }
 
 impl Step {
@@ -264,10 +262,10 @@ impl Step {
                 locals,
                 body: rest,
             },
-            Step::Open(cell, variant, fields) => CoreExpr::Open {
+            Step::Open(cell, whole, fields) => CoreExpr::Open {
                 rc: (),
                 cell,
-                variant,
+                whole,
                 fields,
                 body: rest,
             },
@@ -370,11 +368,11 @@ impl Cut<'_> {
                 }
                 CoreExpr::Open {
                     cell,
-                    variant,
+                    whole,
                     fields,
                     body,
                     ..
-                } => (Step::Open(*cell, *variant, fields.clone()), body),
+                } => (Step::Open(*cell, *whole, fields.clone()), body),
                 CoreExpr::Switch {
                     scrut,
                     cases,

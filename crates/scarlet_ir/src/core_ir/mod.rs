@@ -136,6 +136,26 @@ pub struct VariantRef {
     pub variant_idx: u16,
 }
 
+/// What an [`CoreExpr::Open`] takes apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whole {
+    Ctor(VariantRef),
+    /// A tuple of so many elements.
+    Tuple(usize),
+}
+
+impl fmt::Display for Whole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Whole::Ctor(VariantRef {
+                type_id,
+                variant_idx,
+            }) => write!(f, "{}.{variant_idx}", type_id.0),
+            Whole::Tuple(len) => write!(f, "tuple{len}"),
+        }
+    }
+}
+
 /// How a set of constructors names each one. A constructor with no fields is
 /// a value by itself, and one with `N` fields has a cell to make, so the two
 /// need not be named by the same thing.
@@ -870,14 +890,14 @@ pub enum CoreExpr<S: Stage = Raw> {
         locals: Vec<LocalId>,
         body: Box<CoreExpr<S>>,
     },
-    /// Reads of `cell`, which is a `variant`, where it ends. The frame gives up its
+    /// Reads of `cell`, which is a `whole`, where it ends. The frame gives up its
     /// reference to the cell, and each local in `fields` gets the field with that
     /// index, with a reference of its own. Each field is there once, in order, and
     /// there is at least one. Only a counted body has it.
     Open {
         rc: S::Rc,
         cell: LocalId,
-        variant: VariantRef,
+        whole: Whole,
         fields: Vec<(u16, CoreBind)>,
         body: Box<CoreExpr<S>>,
     },
@@ -940,8 +960,11 @@ impl<S: Stage> CoreExpr<S> {
                 CoreExpr::SetGlobal { body, .. }
                 | CoreExpr::Drop { body, .. }
                 | CoreExpr::LetParts { body, .. } => work.push(body),
-                CoreExpr::Open { variant, body, .. } => {
-                    f(*variant);
+                CoreExpr::Open { whole, body, .. } => {
+                    match whole {
+                        Whole::Ctor(variant) => f(*variant),
+                        Whole::Tuple(_) => {}
+                    }
                     work.push(body);
                 }
                 CoreExpr::Switch { cases, default, .. } => {
@@ -1424,16 +1447,12 @@ impl<S: Stage> fmt::Display for Indented<'_, S> {
                 }
                 CoreExpr::Open {
                     cell,
-                    variant,
+                    whole,
                     fields,
                     body,
                     ..
                 } => {
-                    let VariantRef {
-                        type_id,
-                        variant_idx,
-                    } = variant;
-                    write!(f, "open {cell} {}.{variant_idx}(", type_id.0)?;
+                    write!(f, "open {cell} {whole}(")?;
                     for (i, (field, bind)) in fields.iter().enumerate() {
                         let comma = if i > 0 { ", " } else { "" };
                         write!(f, "{comma}{field}: {bind}")?;

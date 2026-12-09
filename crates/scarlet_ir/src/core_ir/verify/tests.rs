@@ -210,7 +210,7 @@ fn open(cell: u32, variant: u16, fields: &[(u16, u32)], body: Expr) -> Expr {
     CoreExpr::Open {
         rc: (),
         cell: l(cell),
-        variant: v(variant),
+        whole: Whole::Ctor(v(variant)),
         fields: fields.iter().map(|(i, b)| (*i, bind(*b, CELL))).collect(),
         body: Box::new(body),
     }
@@ -547,7 +547,7 @@ fn a_cell_is_taken_apart_as_what_it_is() {
             switch(0, arms, Some(drop(&[0], bound(9, CELL, Atom::Nil, ret(9))))),
         )
     };
-    let opened = |v| Some(Wrong::Opened(l(0), super::tests::v(v)));
+    let opened = |v| Some(Wrong::Opened(l(0), Whole::Ctor(super::tests::v(v))));
     assert_eq!(
         of(vec![0], open(0, 0, &[(0, 1), (2, 2)], drop(&[2], ret(1)))),
         None
@@ -581,22 +581,26 @@ fn a_cell_is_taken_apart_as_what_it_is() {
 /// A value whose type has one constructor is taken apart as that, with no case around it.
 #[test]
 fn a_cell_is_taken_apart_as_the_one_thing_it_can_be() {
-    let open = |ty: RTy, id: i32, variant_idx: u16, fields: &[(u16, u32)]| {
-        let variant = VariantRef {
-            type_id: TypeId(id),
-            variant_idx,
-        };
+    let as_a = |ty: RTy, whole: Whole, fields: &[(u16, u32)]| {
         let names: Vec<Use> = fields.iter().map(|(_, b)| give(*b)).collect();
         let fields = fields.iter().map(|(i, b)| (*i, bind(*b, CELL)));
         let body = CoreExpr::Open {
             rc: (),
             cell: l(0),
-            variant,
+            whole,
             fields: fields.collect(),
             body: Box::new(bound(9, PAIR, tuple(&names), ret(9))),
         };
-        (wrong(&[ty], body), Wrong::Opened(l(0), variant))
+        (wrong(&[ty], body), Wrong::Opened(l(0), whole))
     };
+    let open = |ty: RTy, id: i32, variant_idx: u16, fields: &[(u16, u32)]| {
+        let variant = VariantRef {
+            type_id: TypeId(id),
+            variant_idx,
+        };
+        as_a(ty, Whole::Ctor(variant), fields)
+    };
+    let tuple_of = |ty: RTy, len: usize, fields: &[(u16, u32)]| as_a(ty, Whole::Tuple(len), fields);
     let fine = |(got, _): (Option<Wrong>, Wrong)| assert_eq!(got, None);
     let refused = |(got, why): (Option<Wrong>, Wrong)| assert_eq!(got, Some(why));
     fine(open(RECORD, 9, 0, &[(0, 1), (1, 2)]));
@@ -610,6 +614,17 @@ fn a_cell_is_taken_apart_as_the_one_thing_it_can_be() {
     refused(open(OTHER, 11, 0, &[(0, 1)]));
     refused(open(VAR, 9, 0, &[(0, 1)]));
     refused(open(PAIR, 9, 0, &[(0, 1)]));
+    // A tuple is one of as many elements as its type says.
+    fine(tuple_of(PAIR, 2, &[(0, 1), (1, 2)]));
+    fine(tuple_of(PAIR, 2, &[(1, 2)]));
+    fine(tuple_of(NINE, 9, &[(8, 1)]));
+    refused(tuple_of(PAIR, 2, &[(2, 1)]));
+    refused(tuple_of(PAIR, 2, &[]));
+    refused(tuple_of(PAIR, 2, &[(1, 1), (0, 2)]));
+    refused(tuple_of(PAIR, 3, &[(0, 1)]));
+    refused(tuple_of(PAIR, 1, &[(0, 1)]));
+    refused(tuple_of(RECORD, 2, &[(0, 1)]));
+    refused(tuple_of(VAR, 2, &[(0, 1)]));
     // With several constructors only a case says which it is.
     refused(open(CELL, 7, 0, &[(0, 1)]));
     // It ends there, and what is lent is not the frame's to take apart.
@@ -620,7 +635,7 @@ fn a_cell_is_taken_apart_as_the_one_thing_it_can_be() {
     let opened = |body: Expr| CoreExpr::Open {
         rc: (),
         cell: l(0),
-        variant: record,
+        whole: Whole::Ctor(record),
         fields: vec![(0, bind(1, CELL))],
         body: Box::new(body),
     };

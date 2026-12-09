@@ -2597,6 +2597,55 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
     );
 }
 
+/// A tuple is taken apart by one instruction, whether something else holds it or not, and one that may
+/// hold a handle by a read of each part.
+#[test]
+fn a_tuple_is_taken_apart() {
+    let make = "fn make(n Int, s String) (Int, String, Array(Int)) {\n\
+                \tif n < 0 { make(n + 1, s) } else { (n, \"${s}${n}\", [n, n + 1]) }\n}\n";
+    let text = "fn text(p (Int, String, Array(Int)), n Int) String {\n\
+                \tif n > 0 { text(p, n - 1) } else {\n\
+                \t\t(a, b, c) = p\n\t\t\"${a} ${b} ${c}\"\n\t}\n}\n";
+    let alone = format!("{make}{text}pub fn main() {{ println(text(make(3, \"x\"), 2)) }}\n");
+    prints_audited(&alone, "3 x3 [3, 4]\n");
+    prints_by(&alone, "3 x3 [3, 4]\n", &["Open3"]);
+    let held = format!(
+        "{make}{text}pub fn main() {{\n\tall = [make(1, \"y\"), make(2, \"z\")]\n\
+         \tfor(all)\n\tfor(all)\n}}\n\
+         fn for(all Array((Int, String, Array(Int)))) Nil {{\n\
+         \tmatch all {{\n\t\t[] -> Nil\n\t\t[p, ..rest] -> {{\n\
+         \t\t\tprintln(text(p, 1))\n\t\t\tfor(rest)\n\t\t}}\n\t}}\n}}\n"
+    )
+    .replace("for(", "each(");
+    let once = "1 y1 [1, 2]\n2 z2 [2, 3]\n";
+    let want = format!("{once}{once}");
+    prints_audited(&held, &want);
+    prints_by(&held, &want, &["Open3"]);
+    // Nobody knows of a function what it captured.
+    let loud = "fn make(n Int, k Int) (Int, fn() Int) {\n\
+                \tif n < 0 { make(n + 1, k) } else { (n, fn() { n + k }) }\n}\n\
+                fn call(p (Int, fn() Int), n Int) Int {\n\
+                \tif n > 0 { call(p, n - 1) } else {\n\t\t(a, f) = p\n\t\ta + f()\n\t}\n}\n\
+                pub fn main() { println(call(make(3, 4), 2)) }\n";
+    prints_audited(loud, "10\n");
+    let (_, counts) = counted(&apart(loud));
+    assert_eq!(ran(&counts, "Open2"), 0);
+    // What a record holds that is read again is only looked at.
+    let lent = "type R {\n\tp (String, Int, String)\n\tq Int\n}\n\
+                fn go(n Int, t Int, r R) Int {\n\tif n == 0 { t + r.q } else {\n\
+                \t\t(a, _, c) = r.p\n\t\tif a == c { go(n - 1, t + 1, r) } else { go(n - 1, t + 2, r) }\n\t}\n}\n\
+                fn mk(n Int) R { if n < 0 { mk(n + 1) } else { R((\"a${n}\", n, \"a${n}\"), n) } }\n\
+                pub fn main() { println(go(10, 0, mk(3))) }\n";
+    prints_audited(lent, "13\n");
+    let (_, counts) = counted(&apart(lent));
+    assert_eq!(ran(&counts, "FieldLent"), 30, "{:?}", counts.ops);
+    assert_eq!(ran(&counts, "Drop"), 0, "{:?}", counts.ops);
+    // The listing says what is taken apart.
+    let listing = scarlet_vm::listing(&compile(&apart(&alone))).expect("it loads");
+    let all: String = (0..).map_while(|i| listing.function(i)).collect();
+    assert!(all.contains("tuple3)"), "{all}");
+}
+
 /// A record that is read and updated is taken apart and made again, whether something else holds it
 /// or not. Where what it is set to comes out of what it holds, the record is first.
 #[test]

@@ -152,6 +152,12 @@ impl Layout {
         class(self.alone())
     }
 
+    /// How many elements the cell has, when it is a tuple that is no long one.
+    pub(crate) fn tuple(self) -> Option<usize> {
+        let len = self.scan();
+        (len > 0 && self == Layout::of(Shape::TUPLE, len)).then_some(len)
+    }
+
     /// The header of a cell laid out so that nothing else holds.
     #[inline(always)]
     pub(crate) fn unshared(self) -> Unshared {

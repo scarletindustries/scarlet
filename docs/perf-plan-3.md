@@ -49,6 +49,15 @@ Built, and kept: permute 12.7% (cycles 9), 0.58% of the geomean. No other row mo
 - **Compile time.** Looking costs one walk over a function. Only a function that has such a cell is cloned and simplified again. Compiling takes up to 0.7% more with all six steps (`scarlet dis` of six programs).
 - **For later:** `s = S(..)` in front of `if n % 2 == 0` is left as it is, because an Int operation may stop the run and nothing is moved past it.
 
+### Step 41
+
+Built, and kept: json 6.5% (cycles 6), 0.30% of the geomean. No other row moved.
+
+- **An `Open` names what it takes apart**, a constructor or a tuple of so many (`Whole`). The Core checker asks the tuple's type for its length, and the VM compares the header as it does for a constructor.
+- **Tuples have a rule of their own.** With the rule for records, a loop over an array of pairs that reads one of the two was 9% dearer, because the array goes on holding the pair. So more than half of a tuple has to be read. A loop that reads both is 3 to 8% cheaper, and reading two of three is 1 to 3% dearer there. A tuple that nothing else holds is 9 to 24% cheaper, with all that is around it in the loop.
+- **A tuple of more than eight is left alone**: one that is held was 5% dearer.
+- **So is a tuple in a record that is kept.** The VM reads that and its parts with no count (`FieldLent`), and opening it was up to 19% dearer.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*

@@ -1706,7 +1706,7 @@ fn what_is_live_around_a_join_is_found_either_way() {
             quiet: &mut |_| Ok(false),
             locals: types_of(f),
             part_of: BTreeMap::new(),
-            updates: false,
+            notes_parts: false,
             unread: BTreeSet::new(),
             gathered: 0,
             reached: &BTreeSet::new(),

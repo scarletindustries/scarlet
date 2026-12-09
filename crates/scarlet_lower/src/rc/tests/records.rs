@@ -101,6 +101,141 @@ fn a_record_is_taken_apart_for_enough_of_its_fields() {
     assert!(!got.iter().any(|l| l.contains("open")), "{got:?}");
 }
 
+/// A tuple of up to eight is taken apart for more than half of it.
+#[test]
+fn a_tuple_is_taken_apart_for_more_than_half_of_it() {
+    let mut p = pool();
+    let int = int_ty(&mut p);
+    for len in 2..=10u16 {
+        let t = p.mk_tuple(&vec![int; usize::from(len)]).unwrap();
+        for n in 1..=len {
+            let of = |i| Atom::prim(PrimOp::TupleField(i), vec![local(0)]);
+            let mut lines: Vec<(CoreBind, Atom)> = Vec::new();
+            for (id, i) in (1..).zip(0..n) {
+                lines.push((bind(id, int), of(i)));
+            }
+            let args = lines.iter().map(|(b, _)| b.id).collect();
+            lines.push((bind(90, t), Atom::prim(PrimOp::MakeArray, args)));
+            let f = func(vec![bind(0, t)], spine(lines, ret(90)), t);
+            let got = moved(&p, &[], &f);
+            let whole = format!("open %0 tuple{len}(0: %1");
+            let open = got.iter().any(|l| l.starts_with(&whole));
+            assert_eq!(open, n * 2 > len && len <= 8, "{n} of {len}: {got:?}");
+            assert_eq!(
+                got.iter().any(|l| l.contains("TupleField")),
+                !open,
+                "{got:?}"
+            );
+            // It is left as it is when its end may be seen.
+            let got = moved(&p, &[t], &f);
+            assert!(!got.iter().any(|l| l.contains("open")), "{got:?}");
+        }
+    }
+    // Reads that are moved together are still of a tuple.
+    let pair = p.mk_tuple(&[int, int]).unwrap();
+    let part = |i| Atom::prim(PrimOp::TupleField(i), vec![local(0)]);
+    let lines = |kept: u32| {
+        vec![
+            (bind(2, int), part(0)),
+            (bind(3, int), tuple(&[kept])),
+            (bind(4, int), part(1)),
+            (bind(5, pair), tuple(&[2, 3, 4])),
+        ]
+    };
+    let of = |kept| {
+        let params = vec![bind(0, pair), bind(1, pair)];
+        func(params, spine(lines(kept), ret(5)), pair)
+    };
+    assert_eq!(
+        moved(&p, &[], &of(1))[..2],
+        ["open %0 tuple2(0: %2, 1: %4)", "let %3 = MakeTuple(%1)"]
+    );
+    assert_eq!(
+        moved(&p, &[], &of(0))[1..4],
+        [
+            "let %2 = TupleField(0)(%0)",
+            "let %3 = MakeTuple(copy %0)",
+            "let %4 = TupleField(1)(give %0)",
+        ]
+    );
+}
+
+/// A tuple that is a part of something is taken apart when that is over, and otherwise it is left to be read
+/// without a count.
+#[test]
+fn a_tuple_that_something_goes_on_holding_is_left_whole() {
+    let mut p = pool();
+    let (int, t) = (int_ty(&mut p), con(&mut p, 50));
+    let pair = p.mk_tuple(&[int, int]).unwrap();
+    let outer = p.mk_tuple(&[pair, int]).unwrap();
+    let part = |of: u32, i| Atom::prim(PrimOp::TupleField(i), vec![local(of)]);
+    // %0 is a record, %1 is something else, %2 is a tuple of the record, and %7 is all that is read. `behind` is
+    // what is read behind those.
+    let of = |behind: &[u32], between: Vec<(CoreBind, Atom)>| {
+        let mut lines = vec![(bind(2, pair), read(0, 0))];
+        lines.extend(between);
+        lines.extend([(bind(3, int), part(2, 0)), (bind(4, int), part(2, 1))]);
+        lines.push((bind(7, int), tuple(&[3, 4])));
+        lines.push((bind(90, t), tuple(behind)));
+        func(vec![bind(0, t), bind(1, t)], spine(lines, ret(90)), t)
+    };
+    let opened = |got: &[String], cell: &str| {
+        let open = format!("open {cell} tuple2");
+        got.iter().any(|l| l.contains(&open))
+    };
+    let goes = |f: &CoreFn| opened(&moved(&p, &[], f), "%2");
+    assert!(goes(&of(&[7, 1], vec![])));
+    assert!(!goes(&of(&[7, 0], vec![])));
+    // It does not matter where the record is read, and the tuple is not over either.
+    let other = || vec![(bind(5, int), tuple(&[1]))];
+    assert!(goes(&of(&[7, 5], other())));
+    assert!(!goes(&of(&[7, 5, 0], other())));
+    assert!(!goes(&of(&[7, 2], vec![])));
+    // Reads that stand apart are not moved together for it.
+    let apart = |behind: &[u32]| {
+        let lines = vec![
+            (bind(2, pair), read(0, 0)),
+            (bind(3, int), part(2, 0)),
+            (bind(5, int), tuple(&[1])),
+            (bind(4, int), part(2, 1)),
+            (bind(90, t), tuple(behind)),
+        ];
+        func(vec![bind(0, t), bind(1, t)], spine(lines, ret(90)), t)
+    };
+    assert!(goes(&apart(&[3, 4, 5])));
+    assert!(!goes(&apart(&[3, 4, 5, 0])));
+    // A tuple in a tuple.
+    let nested = |behind: &[u32]| {
+        let lines = vec![
+            (bind(2, outer), read(0, 0)),
+            (bind(3, pair), part(2, 0)),
+            (bind(4, int), part(2, 1)),
+            (bind(5, int), part(3, 0)),
+            (bind(6, int), part(3, 1)),
+            (bind(90, t), tuple(behind)),
+        ];
+        let f = func(vec![bind(0, t), bind(1, t)], spine(lines, ret(90)), t);
+        let got = moved(&p, &[], &f);
+        (opened(&got, "%2"), opened(&got, "%3"))
+    };
+    assert_eq!(nested(&[4, 5, 6]), (true, true));
+    assert_eq!(nested(&[4, 5, 6, 0]), (false, false));
+    // A record in a record is taken apart as it was.
+    let lines = vec![
+        (bind(5, int), part(1, 0)),
+        (bind(2, t), read(0, 0)),
+        (bind(3, int), read(2, 0)),
+        (bind(4, int), read(2, 1)),
+        (bind(90, t), tuple(&[3, 4, 5, 0])),
+    ];
+    let f = func(vec![bind(0, t), bind(1, pair)], spine(lines, ret(90)), t);
+    let got = moved(&p, &[], &f);
+    assert!(
+        got.iter().any(|l| l.starts_with("open %2 50.0")),
+        "{got:#?}"
+    );
+}
+
 /// A part of a record that is read twice, and taken apart each time, is whole when it is read again.
 #[test]
 fn a_part_that_is_read_again_is_still_there() {

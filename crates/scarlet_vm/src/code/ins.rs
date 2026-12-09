@@ -284,10 +284,10 @@ macro_rules! each_instruction {($then:ident) => {$then! {
     /// The same, of the constructor in `base`, laid out as `layout` says, for
     /// more fields and for a long constructor.
     UpdateWide { dst: Dst<R>, base: Arg<R>, layout: Layout, sets: AssignList },
-    /// Take the constructor in `src` apart. `src` gives up its reference to the
+    /// Take the constructor or the tuple in `src` apart. `src` gives up its reference to the
     /// cell, and each field goes to its register with a reference of its own.
     /// When `src` held the only one, the fields' references move and the cell
-    /// is freed. The constructor is as `like` says, as the test in front found.
+    /// is freed. It is as `like` says, as the test in front found or its type says.
     /// One with a number at its end has that many fields.
     Open1 { dsts: [Dst<R>; 1], src: Taken<R>, like: Unshared },
     Open2 { dsts: [Dst<R>; 2], src: Taken<R>, like: Unshared },

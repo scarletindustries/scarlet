@@ -2604,7 +2604,7 @@ fn not_copied(heap: &Heap, v: Value, why: NotCopied) -> Stop {
     }
 }
 
-/// Take the constructor in `src` apart, which is as `like` says. Each field goes to its register in
+/// Take the constructor or the tuple in `src` apart, which is as `like` says. Each field goes to its register in
 /// `dsts`.
 ///
 /// First the fields have their references: the cell's own when nothing else held
@@ -2826,7 +2826,7 @@ fn unless(dead: bool) -> Result<(), DeadCell> {
     if dead { Err(DeadCell) } else { Ok(()) }
 }
 
-/// The stop for taking `v` apart as a constructor it is not.
+/// The stop for taking `v` apart as a constructor or a tuple it is not.
 #[cold]
 #[inline(never)]
 fn opened_other(v: Value) -> BadProgram {

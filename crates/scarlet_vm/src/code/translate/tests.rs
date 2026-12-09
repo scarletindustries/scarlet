@@ -822,19 +822,20 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
         let ty = variant.type_id;
         function(1, switch(0, Cases::Variant { ty, arms }, Some(gives(0))))
     };
-    let opens = |variant, fields: &[u16]| {
+    let opens_as = |whole, fields: &[u16]| {
         let fields = fields.iter().map(|i| (*i, bind(u32::from(*i) + 1)));
         function(
             1,
             CoreExpr::Open {
                 rc: (),
                 cell: LocalId(0),
-                variant,
+                whole,
                 fields: fields.collect(),
                 body: Box::new(gives(1)),
             },
         )
     };
+    let opens = |variant, fields: &[u16]| opens_as(Whole::Ctor(variant), fields);
     let wrong = |ctor, got, want| Some(Unfit::Broken(Broken::CtorFields { ctor, got, want }));
     for (variant, got, want) in [(2, 1, 2), (2, 3, 2), (2, 0, 2), (0, 1, 0)] {
         let ctor = with_fields(variant);
@@ -853,12 +854,17 @@ fn a_constructor_the_program_does_not_list_does_not_load() {
         (9, &[9]),
     ] {
         let ctor = with_fields(variant);
-        let odd = Some(Unfit::Broken(Broken::OpenFields(ctor)));
+        let odd = Some(Unfit::Broken(Broken::OpenFields(Whole::Ctor(ctor))));
         assert_eq!(
             load(&opens(ctor, fields)).err(),
             odd,
             "{variant} {fields:?}"
         );
+    }
+    for fields in [&[][..], &[2], &[0, 2], &[0, 0], &[1, 0]] {
+        let pair = Whole::Tuple(2);
+        let odd = Some(Unfit::Broken(Broken::OpenFields(pair)));
+        assert_eq!(load(&opens_as(pair, fields)).err(), odd, "{fields:?}");
     }
     let past = with_fields(11);
     let no_type = VariantRef {
@@ -1918,12 +1924,15 @@ fn shown(ins: &Ins<VReg>, lists: &Lists<VReg>) -> String {
         .to_string()
 }
 
-/// Every number of fields is taken apart, those that do not fit in the
+/// Every number of fields is taken apart, of a constructor and of a tuple, those that do not fit in the
 /// instruction through a list. A field that is not read has no register.
 #[test]
 fn a_constructor_of_any_number_of_fields_is_taken_apart() {
-    for n in 1..=10u32 {
-        for skip in 0..=n {
+    for (n, skip) in (1..=10u32).flat_map(|n| (0..=n).map(move |skip| (n, skip))) {
+        for whole in [
+            Whole::Ctor(with_fields(n as usize)),
+            Whole::Tuple(n as usize),
+        ] {
             let read = |i: &u32| *i != skip;
             let fields: Vec<_> = (1..=n)
                 .filter(read)
@@ -1940,9 +1949,9 @@ fn a_constructor_of_any_number_of_fields_is_taken_apart() {
             let open = CoreExpr::Open {
                 rc: (),
                 cell: LocalId(0),
-                variant: with_fields(n as usize),
-                fields,
-                body: Box::new(returning(kept)),
+                whole,
+                fields: fields.clone(),
+                body: Box::new(returning(kept.clone())),
             };
             let draft = drafted(&function(1, open));
             let got = shown(&instructions(&draft)[0], &draft.lists);
@@ -1964,6 +1973,26 @@ fn a_constructor_of_any_number_of_fields_is_taken_apart() {
             assert_eq!(got, format!("{} {name} 0", dsts.join(" ")));
         }
     }
+}
+
+/// What takes a pair apart looks for a pair, which then needs no other way.
+#[test]
+fn a_tuple_is_taken_apart_as_it_is_laid_out() {
+    let args = vec![copied(1), copied(2)];
+    let op = PrimOp::MakeTuple;
+    let open = CoreExpr::Open {
+        rc: (),
+        cell: LocalId(0),
+        whole: Whole::Tuple(2),
+        fields: vec![(0, bind(1)), (1, bind(2))],
+        body: Box::new(returning(Atom::PrimOp { op, args })),
+    };
+    let draft = drafted(&function(1, open));
+    let first = &instructions(&draft)[0];
+    let Ins::Open2 { like, .. } = first else {
+        panic!("{first:?}");
+    };
+    assert_eq!(*like, Layout::of(Shape::TUPLE, 2).unshared());
 }
 
 /// An instruction with more operands than it has room for takes them from a

@@ -4,7 +4,7 @@
 use std::fmt;
 
 use scarlet_ir::core_ir::{
-    ConstId, FuncIdx, MAX_PARAMS, OwnershipError, PrimOp, ProbeOp, VariantRef,
+    ConstId, FuncIdx, MAX_PARAMS, OwnershipError, PrimOp, ProbeOp, VariantRef, Whole,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 
@@ -240,7 +240,7 @@ pub(crate) enum Broken {
     NoField {
         index: u16,
     },
-    /// A value is taken apart as a constructor it is not.
+    /// A value is taken apart as a constructor or a tuple it is not.
     OpenedOther(View),
     /// A value is updated as a constructor it is not.
     UpdatedOther(View),
@@ -249,9 +249,9 @@ pub(crate) enum Broken {
     /// The program updates a constructor at no field, at one that it does not
     /// list, or at fields out of order.
     UpdateFields(VariantRef),
-    /// The program takes a constructor apart into no field, into one that it does
-    /// not list, or into fields out of order.
-    OpenFields(VariantRef),
+    /// The program takes a constructor or a tuple apart into no field, into one that it
+    /// does not have, or into fields out of order.
+    OpenFields(Whole),
     /// The program builds or matches a constructor with another number of
     /// fields than it lists, or the VM builds one so.
     CtorFields {
@@ -470,11 +470,16 @@ impl fmt::Display for BadProgram {
                 "{} updated at fields that it does not have, or that are not in order",
                 name(*v)
             ),
-            Broken::OpenFields(v) => write!(
-                f,
-                "{} taken apart into fields that it does not have, or that are not in order",
-                name(*v)
-            ),
+            Broken::OpenFields(whole) => {
+                let name = match whole {
+                    Whole::Ctor(v) => name(*v),
+                    Whole::Tuple(len) => format!("a tuple of {len}"),
+                };
+                write!(
+                    f,
+                    "{name} taken apart into fields that it does not have, or that are not in order"
+                )
+            }
             Broken::NoCtor(v) => write!(f, "{}, which the program does not list", name(*v)),
             Broken::CtorFields { ctor, got, want } => {
                 write!(f, "{} with {got} fields, not {want}", name(*ctor))

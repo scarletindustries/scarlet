@@ -8,8 +8,7 @@ fn main.g(%0:t0) -> :t1
       ret %2
 
 fn main.f(%0:t2) -> :t1
-  let %1:t0 = TupleField(0)(%0)
-  let %2:t0 = TupleField(1)(give %0)
+  open %0 tuple2(0: %1:t0, 1: %2:t0)
   let %3:t1 = call fn#0(%1)
   let %4:t1 = call fn#0(%2)
   let %5:t1 = IntAdd(give %3, give %4)

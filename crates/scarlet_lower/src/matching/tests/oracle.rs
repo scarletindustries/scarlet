@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
     Atom, Callee, Cases, Const, ConstId, CoreExpr, CoreFn, FuncIdx, JoinId, LocalId, Operand,
-    PrimOp, ProbeOp, Stage,
+    PrimOp, ProbeOp, Stage, Whole,
 };
 
 use crate::testkit::Dice;
@@ -426,15 +426,22 @@ impl Machine<'_> {
                 }
                 CoreExpr::Open {
                     cell,
-                    variant,
+                    whole,
                     fields,
                     body,
                     ..
                 } => {
-                    let Some(Val::Ctor(ty, idx, parts)) = env.remove(cell) else {
-                        panic!("{cell} is taken apart and is no constructor")
+                    let parts = match (env.remove(cell), whole) {
+                        (Some(Val::Ctor(ty, idx, parts)), Whole::Ctor(variant)) => {
+                            assert_eq!((ty, idx), (variant.type_id, variant.variant_idx), "{cell}");
+                            parts
+                        }
+                        (Some(Val::Tuple(parts)), Whole::Tuple(len)) => {
+                            assert_eq!(parts.len(), *len, "{cell}");
+                            parts
+                        }
+                        (other, _) => panic!("{cell} is taken apart and is {other:?}"),
                     };
-                    assert_eq!((ty, idx), (variant.type_id, variant.variant_idx), "{cell}");
                     for (i, bind) in fields {
                         env.insert(bind.id, parts[usize::from(*i)].clone());
                     }

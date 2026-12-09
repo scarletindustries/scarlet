@@ -27,7 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use scarlet_ir::TypeId;
 use scarlet_ir::core_ir::{
     Const, ConstId, CoreBind, FloatKey, FuncIdx, JoinId, Lent, Load, LocalId, MAX_PARAMS, Pass,
-    PrimOp, ProbeOp, Use, VariantRef,
+    PrimOp, ProbeOp, Use, VariantRef, Whole,
 };
 use scarlet_ir::intrinsic::Intrinsic;
 use scarlet_ir::rty::{ForeignRTy, Prim, RTy, Repr, ResolvedPool};
@@ -852,12 +852,12 @@ impl<'c, 'p> Translator<'c, 'p> {
                 }
                 CoreExpr::Open {
                     cell,
-                    variant,
+                    whole,
                     fields,
                     body,
                     ..
                 } => {
-                    self.open(*cell, *variant, fields)?;
+                    self.open(*cell, *whole, fields)?;
                     e = body;
                 }
                 CoreExpr::Switch {
@@ -1307,17 +1307,21 @@ impl<'c, 'p> Translator<'c, 'p> {
         })
     }
 
-    /// Take the `variant` in `cell` apart, each of `fields` to its local. Any other
+    /// Take the `whole` in `cell` apart, each of `fields` to its local. Any other
     /// field goes nowhere.
     fn open(
         &mut self,
         cell: LocalId,
-        variant: VariantRef,
+        whole: Whole,
         fields: &[(u16, CoreBind)],
     ) -> Result<(), Unfit> {
-        let odd = || Unfit::Broken(Broken::OpenFields(variant));
-        let Form::Fields { ctor, fields: n } = self.source.forms.get(variant)? else {
-            return Err(odd());
+        let odd = || Unfit::Broken(Broken::OpenFields(whole));
+        let (like, n) = match whole {
+            Whole::Ctor(variant) => match self.source.forms.get(variant)? {
+                Form::Fields { ctor, fields } => (Layout::new(ctor, fields), fields),
+                Form::Plain(_) => return Err(odd()),
+            },
+            Whole::Tuple(len) => (Layout::of(Shape::TUPLE, len), len),
         };
         if fields.is_empty() || !fields.is_sorted_by(|(a, _), (b, _)| a < b) {
             return Err(odd());
@@ -1339,7 +1343,6 @@ impl<'c, 'p> Translator<'c, 'p> {
                 }))*
             };
         }
-        let like = Layout::new(ctor, n);
         let alone = like.unshared();
         let all: Option<Vec<Dst<VReg>>> = dsts.iter().map(|dst| dst.dst().copied()).collect();
         let few = match &all {

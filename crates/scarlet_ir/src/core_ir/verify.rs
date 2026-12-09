@@ -18,7 +18,7 @@ use std::fmt;
 use super::{
     Arms, Atom, Borrows, Callee, Cases, CoreBind, CoreExpr, CoreFn, Counted, FuncIdx, GlobalSlot,
     JoinId, Lent, Load, LocalId, LoweredFn, MAX_PARTS, Pass, PrimOp, ProbeOp, Program, Results,
-    Takes, Use, VariantRef,
+    Takes, Use, VariantRef, Whole,
 };
 use crate::TypeId;
 use crate::rty::{ForeignRTy, RTy, Repr};
@@ -76,7 +76,7 @@ pub enum Wrong {
     /// A jump to it has other arguments than it takes.
     JumpArgs(JoinId),
     /// It is taken apart as what no case and not its type says it is, or into fields it has not.
-    Opened(LocalId, VariantRef),
+    Opened(LocalId, Whole),
     /// It has no such part.
     NoPart(LocalId, u16),
     /// The cases of a switch on it are not its type's, or some are there twice or not at all.
@@ -147,13 +147,7 @@ impl fmt::Display for Wrong {
             Wrong::NoJoin(id) => write!(f, "{id} is not in scope"),
             Wrong::JoinTwice(id) => write!(f, "{id} is declared twice"),
             Wrong::JumpArgs(id) => write!(f, "{id} is given other arguments than it takes"),
-            Wrong::Opened(l, v) => {
-                let VariantRef {
-                    type_id,
-                    variant_idx,
-                } = v;
-                write!(f, "{l} is taken apart as {}.{variant_idx}", type_id.0)
-            }
+            Wrong::Opened(l, whole) => write!(f, "{l} is taken apart as {whole}"),
             Wrong::NoPart(l, i) => write!(f, "{l} has no part {i}"),
             Wrong::Cases(l) => write!(f, "a switch on {l} has the wrong cases"),
             Wrong::Probe(op) => write!(f, "a probe {op:?} is of other operands"),
@@ -711,12 +705,12 @@ impl<'p> Checker<'p> {
                 }
                 CoreExpr::Open {
                     cell,
-                    variant,
+                    whole,
                     fields,
                     body,
                     ..
                 } => {
-                    self.open(*cell, *variant, fields)?;
+                    self.open(*cell, *whole, fields)?;
                     e = body;
                 }
                 CoreExpr::Switch {
@@ -919,17 +913,19 @@ impl<'p> Checker<'p> {
         }
     }
 
-    fn open(&mut self, cell: LocalId, variant: VariantRef, fields: &[(u16, CoreBind)]) -> R<()> {
-        let known = match self.known(cell) {
-            Some(said) => Some(said),
+    fn open(&mut self, cell: LocalId, whole: Whole, fields: &[(u16, CoreBind)]) -> R<()> {
+        let is = match self.known(cell) {
+            Some(said) => Some(Whole::Ctor(said)),
             None => self.only(cell)?,
         };
-        let known = known == Some(variant);
         let in_order = fields.is_sorted_by(|(a, _), (b, _)| a < b);
         let last = fields.last().map(|(field, _)| usize::from(*field));
-        let all = self.fields(variant);
-        if !known || !in_order || last.is_none() || last >= all {
-            return Err(Wrong::Opened(cell, variant));
+        let all = match whole {
+            Whole::Ctor(variant) => self.fields(variant),
+            Whole::Tuple(len) => Some(len),
+        };
+        if is != Some(whole) || !in_order || last.is_none() || last >= all {
+            return Err(Wrong::Opened(cell, whole));
         }
         self.end(cell)?;
         fields.iter().try_for_each(|(_, b)| self.bind(b))
@@ -967,16 +963,21 @@ impl<'p> Checker<'p> {
         })
     }
 
-    /// The constructor that `l` is, when its type has no other.
-    fn only(&self, l: LocalId) -> R<Option<VariantRef>> {
+    /// What `l` is, when its type says it: a tuple, or the one constructor that there is.
+    fn only(&self, l: LocalId) -> R<Option<Whole>> {
         let Some(ty) = self.local(l).ty else {
             return Ok(None);
         };
+        if let Some(len) = self.program.pool.tuple_len(ty)? {
+            return Ok(Some(Whole::Tuple(len)));
+        }
         let of = self.program.pool.con_id(ty)?;
         let only = of.filter(|id| self.sizes.get(id).is_some_and(|sizes| sizes.all == 1));
-        Ok(only.map(|type_id| VariantRef {
-            type_id,
-            variant_idx: 0,
+        Ok(only.map(|type_id| {
+            Whole::Ctor(VariantRef {
+                type_id,
+                variant_idx: 0,
+            })
         }))
     }
 
