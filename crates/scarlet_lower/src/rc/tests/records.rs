@@ -7,16 +7,17 @@ use scarlet_ir::intrinsic::Intrinsic;
 
 /// What the pass makes of `f`, as lines, when each value of a type in `loud` may be seen to end.
 /// Both checkers have to pass it.
-fn moved(pool: &ResolvedPool, loud: &[RTy], f: &CoreFn) -> Vec<String> {
+pub(super) fn moved(pool: &ResolvedPool, loud: &[RTy], f: &CoreFn) -> Vec<String> {
     let f = quietly(pool, loud, f);
     checked(pool, &f, Body::Function);
     assert_eq!(Ways::check(pool, &fields, &f), Ok(()), "{f}");
     untyped(&f)
 }
 
-fn quietly(pool: &ResolvedPool, loud: &[RTy], f: &CoreFn) -> CoreFn<Counted> {
+pub(super) fn quietly(pool: &ResolvedPool, loud: &[RTy], f: &CoreFn) -> CoreFn<Counted> {
     let types = Types {
         pool,
+        any: ANY,
         shapes: &shapes(),
         quiet: &mut |ty| Ok(!loud.contains(&ty)),
     };
@@ -25,12 +26,12 @@ fn quietly(pool: &ResolvedPool, loud: &[RTy], f: &CoreFn) -> CoreFn<Counted> {
 }
 
 /// `let` each of `lines`, in front of `end`.
-fn spine(lines: Vec<(CoreBind, Atom)>, end: CoreExpr) -> CoreExpr {
+pub(super) fn spine(lines: Vec<(CoreBind, Atom)>, end: CoreExpr) -> CoreExpr {
     let lines = lines.into_iter().rev();
     lines.fold(end, |rest, (bind, rhs)| bound(bind, rhs, rest))
 }
 
-fn read(cell: u32, i: u16) -> Atom {
+pub(super) fn read(cell: u32, i: u16) -> Atom {
     Atom::prim(PrimOp::Field(i), vec![local(cell)])
 }
 
@@ -181,6 +182,7 @@ fn what_cannot_be_asked_is_an_error() {
         let foreign = InternalLinkError::NotAround(JoinId(7));
         let types = Types {
             pool: &p,
+            any: ANY,
             shapes: &shapes(),
             quiet: &mut |_| match lost {
                 true => Err(foreign.clone()),
@@ -210,6 +212,7 @@ fn what_cannot_be_asked_is_an_error() {
     let f = func(vec![bind(0, cased), bind(1, t)], switch(0, arms, None), t);
     let types = Types {
         pool: &p,
+        any: ANY,
         shapes: &shapes(),
         quiet: &mut |_| Err(InternalLinkError::NotAround(JoinId(7))),
     };
@@ -285,7 +288,10 @@ fn a_read_behind_a_write_is_moved_to_the_one_in_front() {
 
 /// An update of %`base`, a record of type 50, that sets its first field to %`to`.
 fn update(base: u32, to: u32) -> Atom {
-    let of = TypeId(50);
+    update_of(TypeId(50), base, to)
+}
+
+fn update_of(of: TypeId, base: u32, to: u32) -> Atom {
     Atom::Update {
         base: local(base),
         variant: VariantRef {
@@ -301,7 +307,9 @@ fn update(base: u32, to: u32) -> Atom {
 #[test]
 fn a_read_behind_an_update_is_moved_in_front_of_it() {
     let mut p = pool();
-    let (t, int) = (con(&mut p, 50), int_ty(&mut p));
+    let (t, int) = (con(&mut p, 52), int_ty(&mut p));
+    // A record of so many fields is not made again.
+    let update = |base, to| update_of(TypeId(52), base, to);
     // What is done to %0 in front of the reads of it that are the last, and what is behind.
     let f = |between: Vec<(CoreBind, Atom)>, more: u32| {
         let mut lines = between;
@@ -318,7 +326,7 @@ fn a_read_behind_an_update_is_moved_in_front_of_it() {
         moved(&p, &[], &f(vec![set()], 1)),
         [
             "let %60 = Field(1)(%0)",
-            "let %3 = update 50.0(..%0, 0: %1)",
+            "let %3 = update 52.0(..%0, 0: %1)",
             "let %90 = MakeTuple(%3, %60)",
             "ret %90",
         ]
@@ -327,11 +335,11 @@ fn a_read_behind_an_update_is_moved_in_front_of_it() {
     assert_eq!(
         moved(&p, &[t], &f(vec![set()], 1))[..2],
         [
-            "let %3 = update 50.0(..copy %0, 0: %1)",
+            "let %3 = update 52.0(..copy %0, 0: %1)",
             "let %60 = Field(1)(give %0)",
         ]
     );
-    let given = |got: &[String]| got.iter().any(|l| l.contains("update 50.0(..%0,"));
+    let given = |got: &[String]| got.iter().any(|l| l.contains("update 52.0(..%0,"));
     let called = || (bind(40, int), call(&[]));
     for more in 1..=5 {
         let got = moved(&p, &[], &f(vec![set()], more));
@@ -359,7 +367,7 @@ fn a_read_behind_an_update_is_moved_in_front_of_it() {
         [
             "let %50 = Field(2)(%0)",
             "let %60 = Field(1)(%0)",
-            "let %3 = update 50.0(..%0, 0: %1)",
+            "let %3 = update 52.0(..%0, 0: %1)",
         ]
     );
     assert!(given(&moved(&p, &[], &f(between.clone(), 2))));
@@ -370,10 +378,10 @@ fn a_read_behind_an_update_is_moved_in_front_of_it() {
     assert_eq!(
         got[..4],
         [
-            "let %4 = update 50.0(..copy %0, 0: copy %1)",
+            "let %4 = update 52.0(..copy %0, 0: copy %1)",
             "drop %4",
             "let %60 = Field(1)(%0)",
-            "let %3 = update 50.0(..%0, 0: %1)",
+            "let %3 = update 52.0(..%0, 0: %1)",
         ]
     );
     // An update that stores it too, one of another record and a line that keeps it do not let them by.
@@ -424,7 +432,7 @@ fn apart(t: RTy, int: RTy, between: Vec<(CoreBind, Atom)>, more: u32) -> CoreFn 
 }
 
 /// A tuple of `of`, which calls nothing.
-fn tuple(of: &[u32]) -> Atom {
+pub(super) fn tuple(of: &[u32]) -> Atom {
     let of = of.iter().copied().map(LocalId).collect();
     Atom::prim(PrimOp::MakeTuple, of)
 }
@@ -971,11 +979,12 @@ fn what_is_lent_is_left_whole() {
     };
     let types = Types {
         pool: &p,
+        any: ANY,
         shapes: &shapes(),
         quiet: &mut |_| Ok(true),
     };
     let reached = BTreeSet::new();
-    let got = count(types, &types_of(&f), &reached, f.clone(), calls).expect("it is typed");
+    let got = count(types, types_of(&f), &reached, f.clone(), calls).expect("it is typed");
     let got = untyped(&got);
     assert!(!got.iter().any(|l| l.contains("open")), "{got:#?}");
     let of = |l: &str| got.iter().position(|line| line.contains(l)).unwrap();
@@ -991,8 +1000,14 @@ fn nothing_ends_later_for_being_moved() {
     let mut p = pool();
     let int = int_ty(&mut p);
     let records = [50, 51, 52, 53, 99].map(|id| con(&mut p, id));
-    let [mut opened, mut earlier, mut over_calls, mut freed] = [0; 4];
-    for seed in 0..6_000 {
+    let [
+        mut opened,
+        mut earlier,
+        mut over_calls,
+        mut freed,
+        mut again,
+    ] = [0; 5];
+    for seed in 0..9_000 {
         let mut dice = Dice(seed);
         let params: Vec<CoreBind> = (0..3).map(|id| bind(id, *dice.pick(&records))).collect();
         let mut cells = params.clone();
@@ -1039,9 +1054,15 @@ fn nothing_ends_later_for_being_moved() {
         assert_eq!(before, lines_of(&p, &f), "{seed}");
         let after = moved(&p, &[], &f);
         let other = |got: &[String]| -> Vec<String> {
-            let line =
-                |l: &&String| l.contains("call") || l.contains("update") || l.starts_with("ret");
-            got.iter().filter(line).map(|l| named_only(l)).collect()
+            let lines = got.iter().filter_map(|l| match l.split_once(" = ") {
+                // It may be made again in the place of an update.
+                Some((bind, rhs)) if rhs.starts_with("update") || rhs.starts_with("ctor") => {
+                    Some(bind.to_string())
+                }
+                _ if l.contains("call") || l.starts_with("ret") => Some(named_only(l)),
+                _ => None,
+            });
+            lines.collect()
         };
         assert_eq!(other(&before), other(&after), "{seed}\n{f}");
         let ends = |got: &[String], cell: LocalId| {
@@ -1050,6 +1071,12 @@ fn nothing_ends_later_for_being_moved() {
             Some(other(&got[..gone]).len())
         };
         for cell in &cells {
+            // What goes back to a record that is made again was in it all the time.
+            let goes_back = |l: &&String| l.contains("ctor") && gives_up(l, &cell.id.to_string());
+            if after.iter().any(|l| goes_back(&l)) {
+                again += 1;
+                continue;
+            }
             // A field that nothing reads may not be there at all.
             let (Some(was), Some(is)) = (ends(&before, cell.id), ends(&after, cell.id)) else {
                 continue;
@@ -1069,8 +1096,8 @@ fn nothing_ends_later_for_being_moved() {
         assert!(copies(&after) <= copies(&before), "{seed}");
         freed += usize::from(copies(&after) < copies(&before));
     }
-    let found = [opened, earlier, over_calls, freed];
-    let enough = found.iter().zip([300, 500, 300, 100]);
+    let found = [opened, earlier, over_calls, freed, again];
+    let enough = found.iter().zip([300, 500, 300, 100, 50]);
     assert!(enough.into_iter().all(|(n, least)| *n > least), "{found:?}");
 }
 

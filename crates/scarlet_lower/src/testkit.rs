@@ -8,6 +8,10 @@ use crate::typed_ir::{RTy, ResolvedPool, Shapes};
 use scarlet_ir::TypeId;
 use scarlet_ir::tivec::TiVec;
 
+/// What stands for the type that nothing is known of. The first type of a test's pool is one that may be a
+/// cell.
+pub(crate) const ANY: RTy = RTy(0);
+
 /// [`rc::count`](crate::rc::count) of a function that nothing can be lent to and that lends nothing,
 /// where every value's end may be seen.
 pub(crate) fn count_alone(
@@ -20,6 +24,7 @@ pub(crate) fn count_alone(
     let quiet = &mut |_| Ok(false);
     let types = Types {
         pool,
+        any: ANY,
         shapes,
         quiet,
     };
@@ -40,7 +45,7 @@ pub(crate) fn count_of(
         lending,
         this: None,
     };
-    crate::rc::count(types, locals, reached, f, calls)
+    crate::rc::count(types, locals.clone(), reached, f, calls)
 }
 
 #[path = "rc/tests/ownership.rs"]

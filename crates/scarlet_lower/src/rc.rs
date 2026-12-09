@@ -29,6 +29,11 @@
 //! front of the write ([`Counter::gather`]), when nobody can tell that the constructor ends there.
 //! It may also stand behind an update of the constructor, which could be written in place if it
 //! were the last to read it. Such a read is moved to in front of the update.
+//!
+//! Where an update is the last use of a record, it may be cheaper to take the record apart in front
+//! of it and to make a new one behind ([`Counter::made_again`]). It is when several fields are read
+//! in front of the update too, and when what it replaces is itself taken apart there: the record
+//! holds that no more then, so it is taken apart as what nothing else holds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +43,7 @@ use super::{
     PrimOp, ProbeOp, Takes, Use, VariantRef,
 };
 use crate::borrow::{Lending, Version};
+use crate::nodes;
 use crate::program::InternalLinkError;
 use crate::tail_args::reads;
 use crate::typed_ir::{RTy, ResolvedPool, Shape, Shapes};
@@ -57,10 +63,40 @@ pub(crate) const LOCALS: usize = 200;
 /// The most fields of a cell that a backend has a short way to take apart.
 const SHORT: usize = 8;
 
+/// About how many machine instructions a backend runs for each of these, to choose between a record
+/// that is updated in place and one that is taken apart and made again.
+mod price {
+    /// Reading one field.
+    pub(super) const READ: usize = 30;
+
+    /// Taking a constructor of `fields` fields apart and making one.
+    pub(super) fn made_again(fields: usize) -> usize {
+        fields.saturating_mul(8).saturating_add(56)
+    }
+
+    /// Setting `sets` fields in place.
+    pub(super) fn update(sets: usize) -> usize {
+        match sets {
+            0 | 1 => 40,
+            2 => 70,
+            3 => 100,
+            _ => 130,
+        }
+    }
+
+    /// Taking a cell apart that the record holds too, and giving it up where the record is updated.
+    pub(super) const HELD: usize = 120;
+
+    /// How much is to be gained. A price may be wrong by so much.
+    pub(super) const LEAST: usize = 10;
+}
+
 /// What the types of a program say.
 pub(crate) struct Types<'t> {
     /// Which can be cells.
     pub pool: &'t ResolvedPool,
+    /// One that nothing is known of.
+    pub any: RTy,
     /// Which of their constructors are.
     pub shapes: &'t Shapes,
     /// Whether nobody can tell when a value of one ends.
@@ -72,7 +108,7 @@ pub(crate) struct Types<'t> {
 /// [always reached](CoreExpr::always_reached).
 pub(crate) fn count(
     types: Types<'_>,
-    locals: &TiVec<LocalId, RTy>,
+    locals: TiVec<LocalId, RTy>,
     reached: &BTreeSet<JoinId>,
     f: CoreFn,
     calls: Calls<'_>,
@@ -81,19 +117,24 @@ pub(crate) fn count(
     let lent = lent.unwrap_or_default();
     let Types {
         pool,
+        any,
         shapes,
         quiet,
     } = types;
     let mut cx = Counter {
         pool,
+        any,
         shapes,
         quiet,
-        locals,
-        gathered: match locals.into_iter().nth(LOCALS) {
-            Some(_) => 0,
-            None if calls_one(&f.body) => 1,
-            None => GATHERED,
+        gathered: match is_wide(&locals) {
+            true => 0,
+            false if calls_one(&f.body) => 1,
+            false => GATHERED,
         },
+        locals,
+        part_of: BTreeMap::new(),
+        updates: updates_one(&f.body),
+        unread: BTreeSet::new(),
         reached,
         lent,
         calls,
@@ -146,8 +187,16 @@ type Live = BTreeSet<LocalId>;
 struct Counter<'p> {
     pool: &'p ResolvedPool,
     shapes: &'p Shapes,
+    any: RTy,
     quiet: &'p mut dyn FnMut(RTy) -> Result<bool, InternalLinkError>,
-    locals: &'p TiVec<LocalId, RTy>,
+    locals: TiVec<LocalId, RTy>,
+    /// The field that each local is which is one, and what it is of, in a function that updates
+    /// anything.
+    part_of: BTreeMap<LocalId, (u16, LocalId)>,
+    updates: bool,
+    /// The locals that nothing reads and that a cell is taken apart into all the same. A backend
+    /// has a shorter way for a cell when it wants all of its fields.
+    unread: BTreeSet<LocalId>,
     /// The most reads of one cell that are moved together.
     gathered: usize,
     /// The joins that every way through their body comes to.
@@ -200,15 +249,21 @@ impl Read {
 }
 
 impl Frame {
-    /// The field of `cell` that it reads, when that is what it does.
-    fn field_of(&self, cell: LocalId) -> Option<u16> {
+    /// The field that it reads, what that is of, and what it is then, when that is what it does.
+    fn reads(&self) -> Option<(u16, LocalId, LocalId)> {
         match self {
-            Frame::Let { rhs, .. } => {
+            Frame::Let { bind, rhs } => {
                 let (field, of) = read_of(rhs)?;
-                (of == cell).then_some(field)
+                Some((field, of, bind.id))
             }
             Frame::LetParts { .. } | Frame::SetGlobal { .. } | Frame::Join { .. } => None,
         }
+    }
+
+    /// The field of `cell` that it reads, when that is what it does.
+    fn field_of(&self, cell: LocalId) -> Option<u16> {
+        let (field, of, _) = self.reads()?;
+        (of == cell).then_some(field)
     }
 
     /// Whether it updates `cell`, and reads it for nothing else.
@@ -232,6 +287,17 @@ impl Frame {
             Frame::SetGlobal { .. } => false,
         }
     }
+}
+
+/// A part of a record that a run of lines reads fields of.
+struct Part {
+    /// The field of the record that it is.
+    field: u16,
+    /// One of the reads, and the fields that all of them are of.
+    read: Read,
+    reads: BTreeSet<u16>,
+    /// Where the first of them is.
+    first: usize,
 }
 
 /// What a line of a spine becomes.
@@ -291,8 +357,10 @@ impl Counter<'_> {
                 Err(end) => break end,
             }
         };
+        self.note_parts(&spine);
         let (mut out, mut live) = self.end(end)?;
-        while let Some(frame) = spine.pop() {
+        while let Some(mut frame) = spine.pop() {
+            self.made_again(&mut frame, &mut spine, &live)?;
             let run = match self.part_read(&frame)? {
                 Some(last) => self.opens(last, &mut spine, &live)?,
                 None => vec![Node::Frame(frame)],
@@ -302,6 +370,159 @@ impl Counter<'_> {
             }
         }
         Ok((out, live))
+    }
+
+    fn note_parts(&mut self, spine: &[Frame]) {
+        if !self.updates {
+            return;
+        }
+        let reads = spine.iter().filter_map(Frame::reads);
+        self.part_of
+            .extend(reads.map(|(field, of, is)| (is, (field, of))));
+    }
+
+    /// When `frame`, which is behind `spine` and has `live` live behind it, updates a record that
+    /// ends there, and it is cheaper to take the record apart and to make a new one, have it make the
+    /// new one. `spine` has a read of each field that is kept then. Those stand together with the
+    /// reads of the record that it had, so they become one [`Node::Open`]. It is done when the
+    /// record ends quietly, and over no call.
+    fn made_again(
+        &mut self,
+        frame: &mut Frame,
+        spine: &mut Vec<Frame>,
+        live: &Live,
+    ) -> Result<(), InternalLinkError> {
+        let Frame::Let {
+            bind,
+            rhs:
+                Atom::Update {
+                    base,
+                    variant,
+                    sets,
+                },
+        } = &*frame
+        else {
+            return Ok(());
+        };
+        let (bind, record, variant) = (*bind, *base, *variant);
+        let ends = frame.updates(record) && !self.is_live(live, record);
+        let shape = self.shapes.of(variant.type_id);
+        let all = shape.and_then(|shape| shape.fields(variant.variant_idx));
+        let Some(all) = all.filter(|all| ends && *all <= SHORT) else {
+            return Ok(());
+        };
+        let ty = self.ty(record)?;
+        let only = self.shapes.only(self.pool, ty)? == Some(variant);
+        if !only || is_wide(&self.locals) || !(self.quiet)(ty)? {
+            return Ok(());
+        }
+        let set = |field: u16| sets.iter().find(|(i, _)| *i == field).map(|(_, l)| *l);
+        // Where the reads go, and the local that each field is which is read there.
+        let mut at = spine.len();
+        let mut have: BTreeMap<u16, LocalId> = BTreeMap::new();
+        let mut reads = 0usize;
+        // The parts of the record that fields are read of, and what is named for anything else.
+        let mut parts: BTreeMap<LocalId, Part> = BTreeMap::new();
+        let mut named: Live = sets.iter().map(|(_, l)| *l).collect();
+        for (i, frame) in spine.iter().enumerate().rev() {
+            let Frame::Let { bind, rhs } = frame else {
+                break;
+            };
+            if let Some(field) = frame.field_of(record) {
+                have.insert(field, bind.id);
+                reads = reads.saturating_add(1);
+                at = i;
+                continue;
+            }
+            if frame.calls() || self.lets_by(frame, record).is_none() {
+                break;
+            }
+            let part = self.part_read(frame)?;
+            let of = part.and_then(|read| self.part_of.get(&read.cell).copied());
+            match (part, of) {
+                (Some(read), Some((field, of))) if of == record && set(field).is_some() => {
+                    let part = parts.entry(read.cell).or_insert_with(|| Part {
+                        field,
+                        read,
+                        reads: BTreeSet::new(),
+                        first: i,
+                    });
+                    part.reads.insert(read.field);
+                    part.first = i;
+                }
+                _ => rhs.for_each_operand(|l| {
+                    named.insert(l);
+                }),
+            }
+        }
+        // The fields that are set and hold what is taken apart in front, with their types.
+        let mut held: BTreeMap<u16, RTy> = BTreeMap::new();
+        for (cell, part) in parts {
+            let ends = !named.contains(&cell) && !self.is_live(live, cell);
+            let opened = part.read.by_case || self.pays(part.read.variant, part.reads.len());
+            if ends && opened {
+                held.insert(part.field, self.ty(cell)?);
+                at = at.min(part.first);
+            }
+        }
+        let old = price::update(sets.len())
+            .saturating_add(reads.saturating_mul(price::READ))
+            .saturating_add(held.len().saturating_mul(price::HELD));
+        if price::made_again(all).saturating_add(price::LEAST) >= old {
+            return Ok(());
+        }
+        let there = |field: u16| set(field).or_else(|| have.get(&field).copied());
+        let each = (0..=u16::MAX).take(all);
+        // A backend has no short way to make one that shares a part with what comes behind.
+        let given: Vec<(LocalId, Takes)> = each
+            .clone()
+            .filter_map(|field| Some((there(field)?, Takes::Keeps)))
+            .collect();
+        let shares = |x: &Use| x.pass == Pass::Copy;
+        if self.passes(&given, live)?.iter().any(shares) {
+            return Ok(());
+        }
+        held.retain(|field, _| !have.contains_key(field));
+        // The fields that are read for this, and the type of each.
+        let more: BTreeMap<u16, RTy> = each
+            .clone()
+            .filter_map(|field| match there(field) {
+                None => Some((field, self.any)),
+                Some(_) => Some((field, *held.get(&field)?)),
+            })
+            .collect();
+        if !self.pays(variant, have.len().saturating_add(more.len())) {
+            return Ok(());
+        }
+        let mut kept = Vec::with_capacity(more.len());
+        let mut fields = Vec::with_capacity(all);
+        for field in each {
+            let mut part = there(field);
+            if let Some(ty) = more.get(&field) {
+                let Ok(id) = self.locals.push(*ty) else {
+                    return Ok(());
+                };
+                if part.is_some() {
+                    self.unread.insert(id);
+                }
+                part = part.or(Some(id));
+                kept.push(Frame::Let {
+                    bind: CoreBind::new(id, *ty),
+                    rhs: Atom::prim(PrimOp::Field(field), vec![record]),
+                });
+            }
+            fields.extend(part);
+        }
+        let behind = spine.split_off(at);
+        let (reads, rest): (Vec<Frame>, Vec<Frame>) = behind
+            .into_iter()
+            .partition(|frame| frame.field_of(record).is_some());
+        spine.extend(reads);
+        spine.extend(kept);
+        spine.extend(rest);
+        let rhs = Atom::Ctor { variant, fields };
+        *frame = Frame::Let { bind, rhs };
+        Ok(())
     }
 
     /// `node`, in front of `out`, where `live` is live. Leaves in `live` what is
@@ -361,25 +582,42 @@ impl Counter<'_> {
                     body: Box::new(body),
                 }
             }
-            // A field that nothing reads goes with the cell.
             Node::Open {
                 cell,
                 variant,
-                mut fields,
-            } => {
-                fields.retain(|(_, bind)| live.remove(&bind.id));
-                self.read(live, cell);
-                if fields.is_empty() {
-                    return self.drops([cell], out);
-                }
-                CoreExpr::Open {
-                    rc: (),
-                    cell,
-                    variant,
-                    fields,
-                    body: Box::new(out),
-                }
-            }
+                fields,
+            } => return self.open(cell, variant, fields, out, live),
+        })
+    }
+
+    /// [`Self::node`] of a [`Node::Open`]. A field that nothing reads goes with the cell, but for
+    /// those in [`Self::unread`].
+    fn open(
+        &self,
+        cell: LocalId,
+        variant: VariantRef,
+        mut fields: Vec<(u16, CoreBind)>,
+        out: Body,
+        live: &mut Live,
+    ) -> Result<Body, InternalLinkError> {
+        let mut ended = Vec::new();
+        fields.retain(|(_, bind)| {
+            let read = live.remove(&bind.id);
+            let unread = !read && self.unread.contains(&bind.id);
+            ended.extend(unread.then_some(bind.id));
+            read || unread
+        });
+        let out = self.drops(ended, out)?;
+        self.read(live, cell);
+        if fields.is_empty() {
+            return self.drops([cell], out);
+        }
+        Ok(CoreExpr::Open {
+            rc: (),
+            cell,
+            variant,
+            fields,
+            body: Box::new(out),
         })
     }
 
@@ -1136,6 +1374,11 @@ fn read_of(rhs: &Atom) -> Option<(u16, LocalId)> {
     }
 }
 
+/// Whether a function has more than [`LOCALS`] of them.
+fn is_wide(locals: &TiVec<LocalId, RTy>) -> bool {
+    locals.into_iter().nth(LOCALS).is_some()
+}
+
 /// Whether `e` calls a function and goes on behind that.
 fn calls_one(e: &CoreExpr) -> bool {
     let mut work = vec![e];
@@ -1167,6 +1410,21 @@ fn calls_one(e: &CoreExpr) -> bool {
         }
     }
     false
+}
+
+/// Whether `e` updates anything.
+fn updates_one(e: &CoreExpr) -> bool {
+    let mut updates = false;
+    nodes::each_ref(e, &mut |e| {
+        updates |= matches!(
+            e,
+            CoreExpr::Let {
+                rhs: Atom::Update { .. },
+                ..
+            }
+        );
+    });
+    updates
 }
 
 /// Whether `rhs` may write to one of `parts`. What only stores one does not.

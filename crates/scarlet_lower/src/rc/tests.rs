@@ -1,13 +1,14 @@
 use super::*;
 use crate::testkit::ownership::{self, Body};
 use crate::testkit::{
-    FIELDS, bind, bound, count_alone, count_of, ctor, field, func, iff, join, jump, local, probe,
-    ret, switch, switch_on, tail_call, variant,
+    ANY, FIELDS, bind, bound, count_alone, count_of, ctor, field, func, iff, join, jump, local,
+    probe, ret, switch, switch_on, tail_call, variant,
 };
 use crate::{Callee, CaptureIdx, ConstId, FuncIdx, GlobalSlot, Load};
 use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
 
+mod again;
 mod changes;
 mod lend;
 mod records;
@@ -105,6 +106,9 @@ fn fields(ty: TypeId) -> Vec<usize> {
         TypeId(53) => vec![2, 2],
         TypeId(54) => vec![9],
         TypeId(55) => vec![20],
+        TypeId(56) => vec![2],
+        TypeId(57) => vec![3],
+        TypeId(58) => vec![7],
         _ => Vec::new(),
     }
 }
@@ -1691,16 +1695,19 @@ fn what_is_live_around_a_join_is_found_either_way() {
         if f.body.to_string().contains("no arm") {
             return;
         }
-        let types = types_of(f);
         let shapes = shapes();
         let lending = &mut Lending::new(p, std::iter::empty(), &Default::default())
             .expect("there is room for none");
         let this = None;
         let mut cx = Counter {
             pool: p,
+            any: ANY,
             shapes: &shapes,
             quiet: &mut |_| Ok(false),
-            locals: &types,
+            locals: types_of(f),
+            part_of: BTreeMap::new(),
+            updates: false,
+            unread: BTreeSet::new(),
             gathered: 0,
             reached: &BTreeSet::new(),
             calls: Calls { lending, this },

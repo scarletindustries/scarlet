@@ -530,13 +530,15 @@ impl<'a> Ids<'a> {
     }
 
     /// Everything handed out, once no more types will be.
-    fn freeze(self) -> Frozen<'a> {
-        Frozen {
+    fn freeze(mut self) -> Result<Frozen<'a>, LinkError> {
+        let any = self.pool.mk_bound(self.rtys.vars);
+        Ok(Frozen {
             defs: self.defs,
             pool: self.pool,
+            any: any.map_err(|_| LinkError::TooMany(Table::Types))?,
             type_names: self.type_names,
             consts: self.consts,
-        }
+        })
     }
 }
 
@@ -557,6 +559,8 @@ fn repr_of(def: &TypeDef) -> Option<Repr> {
 struct Frozen<'a> {
     defs: &'a dyn TypeDefs,
     pool: ResolvedPool,
+    /// A type that nothing is known of.
+    any: RTy,
     type_names: Vec<TypeName>,
     consts: Consts,
 }
@@ -987,7 +991,7 @@ impl Finished {
     fn counted(self, types: rc::Types<'_>, calls: rc::Calls<'_>) -> Result<LoweredFn, LinkError> {
         let version = calls.this.filter(|this| !this.lent.none());
         let borrows = version.map(|Version { of, lent }| Borrows { of, lent });
-        let core = rc::count(types, &self.locals, &self.reached, self.core, calls)?;
+        let core = rc::count(types, self.locals, &self.reached, self.core, calls)?;
         Ok(LoweredFn {
             module: self.module,
             name: self.name,
@@ -1288,7 +1292,7 @@ pub(crate) fn typed<'a>(
         abi,
         main,
         globals: symbols.globals,
-        frozen: ids.freeze(),
+        frozen: ids.freeze()?,
     })
 }
 
@@ -1335,7 +1339,7 @@ pub fn build_program(
     let frozen = &typed.frozen;
     let name = |id| frozen.name(id);
     let quiet = &mut Quiet::new(&frozen.pool, frozen.defs, &name);
-    let (fns, mut inits) = counted(quiet, &shapes, all, finished, finished_tops)?;
+    let (fns, mut inits) = counted(quiet, frozen.any, &shapes, all, finished, finished_tops)?;
     let mut toplevel = inits.pop().ok_or(InternalLinkError::NoEntryModule)?;
     toplevel.name = "__main__".to_string();
 
@@ -1418,6 +1422,7 @@ fn workers(
 /// them that calls lend to.
 fn counted(
     quiet: &mut Quiet<'_>,
+    any: RTy,
     shapes: &Shapes,
     all: usize,
     mut fns: BTreeMap<FuncIdx, Finished>,
@@ -1438,6 +1443,7 @@ fn counted(
         let this = None;
         let types = rc::Types {
             pool,
+            any,
             shapes,
             quiet,
         };
@@ -1457,6 +1463,7 @@ fn counted(
         let this = Some(this);
         let types = rc::Types {
             pool,
+            any,
             shapes,
             quiet,
         };

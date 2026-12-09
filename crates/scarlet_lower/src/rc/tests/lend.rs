@@ -31,10 +31,11 @@ fn together(pool: &ResolvedPool, fns: &[CoreFn]) -> Vec<LoweredFn> {
         let calls = Calls { lending, this };
         let types = Types {
             pool,
+            any: ANY,
             shapes: &shapes(),
             quiet: &mut |_| Ok(false),
         };
-        let core = count(types, &types_of(f), &reached, f.clone(), calls);
+        let core = count(types, types_of(f), &reached, f.clone(), calls);
         let borrows = (!lent.none()).then_some(Borrows { of, lent });
         let core = core.expect("every local is typed");
         out.push(LoweredFn {

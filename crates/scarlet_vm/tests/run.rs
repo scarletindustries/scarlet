@@ -2518,7 +2518,8 @@ fn a_record_that_nothing_else_holds_is_updated_where_it_is() {
 /// and so is one out of a call, out of a match that took apart what held it, and
 /// one that an arm has shown to be its variant. Any other is copied, and what was
 /// copied is as it was. Of two records, one in the other, the outer is made again
-/// in the space of the old one and the inner is written where it is.
+/// in the space of the old one and the inner is written where it is. One that is read a few
+/// times in front of the update is made again too.
 #[test]
 fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
     let src = |step: &str| {
@@ -2540,7 +2541,8 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
     };
     for (step, cells, shown) in [
         ("O(..o, n: n)", 0, "0 b [0] 0.5 1"),
-        ("O(..o, n: o.n + o.p.a + n)", 0, "0 b [0] 0.5 500501"),
+        ("O(..o, n: o.n + n)", 0, "0 b [0] 0.5 500501"),
+        ("O(..o, n: o.n + o.p.a + n)", 1000, "0 b [0] 0.5 500501"),
         ("O(..o, p: P(..o.p, a: n))", 1000, "1 b [0] 0.5 0"),
         (
             "match o {\n O(p, k) -> O(P(..p, a: n, d: 1.5), k + 1)\n }",
@@ -2593,6 +2595,71 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
          }\n",
         "0\nA(\n  1001,\n  [5],\n  3\n)\nB(\n  [6],\n  2002,\n  3\n)\n",
     );
+}
+
+/// A record that is read and updated is taken apart and made again, whether something else holds it
+/// or not. Where what it is set to comes out of what it holds, the record is first.
+#[test]
+fn a_record_that_is_read_and_updated_is_made_again() {
+    let types = "type L {\n\tE\n\tC(h Int, t L)\n}\n\
+                 type R {\n\ta L\n\tb Int\n\tc String\n\td Array(Int)\n\te Float\n}\n\
+                 fn list(n Int, l L) L { if n == 0 { l } else { list(n - 1, C(n, l)) } }\n\
+                 fn sum(l L, n Int) Int {\n\tmatch l {\n\t\tE -> n\n\t\tC(h, t) -> sum(t, n + h)\n\t}\n}\n\
+                 fn text(r R) String { \"${sum(r.a, 0)} ${r.b} ${r.c} ${r.d} ${r.e}\" }\n\
+                 fn new(n Int) R { R(list(n, E), n, \"c${n}\", [n, n], 0.5) }\n";
+    let program = |step: &str, kept: &str| {
+        let n = if step.contains("+ n") { "n" } else { "_n" };
+        format!(
+            "{types}fn step({n} Int, r R) R {{\n\t{step}\n}}\n\
+             fn go(n Int, r R, all Array(R)) R {{\n\
+             \tif n == 0 {{\n\t\tprintln(all |> array::map(text))\n\t\tr\n\t}} else {{\n\
+             \t\tgo(n - 1, step(n, r), {kept})\n\t}}\n}}\n\
+             pub fn main() {{ println(text(go(3, new(4), []))) }}\n"
+        )
+    };
+    let reads = "R(..r, b: r.b + string::length(r.c) + array::length(r.d) + n)";
+    let takes = "match r.a {\n\t\tE -> r\n\t\tC(_, t) -> R(..r, a: t)\n\t}";
+    let puts = "match r.a {\n\t\tE -> r\n\t\tC(h, t) -> R(..r, a: C(h, C(h + n, t)))\n\t}";
+    let parts = "R(..r, a: C(array::length(r.d), r.a), b: r.b + string::length(r.c) + n)";
+    for (step, kept, want) in [
+        (reads, "all", "[]\n10 22 c4 [4, 4] 0.5\n"),
+        (
+            reads,
+            "[r, ..all]",
+            "[10 17 c4 [4, 4] 0.5, 10 11 c4 [4, 4] 0.5, 10 4 c4 [4, 4] 0.5]\n10 22 c4 [4, 4] 0.5\n",
+        ),
+        (takes, "all", "[]\n4 4 c4 [4, 4] 0.5\n"),
+        (
+            takes,
+            "[r, ..all]",
+            "[7 4 c4 [4, 4] 0.5, 9 4 c4 [4, 4] 0.5, 10 4 c4 [4, 4] 0.5]\n4 4 c4 [4, 4] 0.5\n",
+        ),
+        (puts, "all", "[]\n19 4 c4 [4, 4] 0.5\n"),
+        (
+            puts,
+            "[r, ..all]",
+            "[17 4 c4 [4, 4] 0.5, 14 4 c4 [4, 4] 0.5, 10 4 c4 [4, 4] 0.5]\n19 4 c4 [4, 4] 0.5\n",
+        ),
+        (parts, "all", "[]\n16 16 c4 [4, 4] 0.5\n"),
+    ] {
+        let src = format!(
+            "import scarlet/array\nimport scarlet/string\n{}",
+            program(step, kept)
+        );
+        prints_audited(&src, want);
+        let program = compile(&apart(&src));
+        let mut steps = (&program.fns).into_iter().filter(|f| f.name == "step");
+        let core = steps.next().expect("it is there").core.to_string();
+        assert!(!core.contains("= update"), "{core}");
+        let at = |what: &str| {
+            core.find(what)
+                .unwrap_or_else(|| panic!("no {what} in {core}"))
+        };
+        let (_, behind) = core.split_at(at("open %1 "));
+        if step == takes {
+            assert_eq!(behind.matches("open %").count(), 2, "{core}");
+        }
+    }
 }
 
 /// A record may be set in one of its own fields. It is copied, so nothing holds

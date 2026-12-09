@@ -26,6 +26,20 @@ None needs the owner or a new VM instruction. "Built" is a prototype on the whol
 | 45. Step 39 over branches | Open the record in front of a branch when every way on updates or drops it (towers). Then over a call of a loop that calls nothing (nbody), only if no recursion's frame gets wider. | By hand, on top of 39 to 44: towers 9.5% (8), nbody 6.9% (1). 0.7% is the most. Count on half. | Medium. It is the gate that went wrong before. Prototype first. | towers gains under 5%. Leave out nbody's half if its cycles do not move. |
 | 46. Record fields as arguments | Where a function takes its record apart and nothing more is held over a call, pass the fields. It must also fire on a call's result, or permute gets nothing. | By hand, on top of 39 to 44: permute 15.7%, 0.7% | Medium. Over 150 lines, mostly for one row. Prototype first. | permute gains under 8% |
 
+## What happened
+
+The gains are the final binary of each step against the one before it, less the empty program.
+
+### Step 39
+
+Built, and kept: nbody 11.2% (cycles 7), towers 7.1% (cycles 13), 0.85% of the geomean. No other row moved.
+
+- **The price was fitted again**, on loops over records of 2 to 8 fields with 1 to 3 set and 0 to 8 read, of numbers, strings and lists, held by one and by two. With the prototype's price a record of 8 fields with two set was up to 35% dearer. A field that is set to something the program goes on using was still up to 22% dearer, because only a constructor that takes all of its parts has a short instruction. Such a record is now updated as before. Of 2,500 such loops made at random none is dearer by more than half a percent now, and a record that is read four times and has three fields set is 15 to 37% cheaper.
+- **What is replaced counts only when it is taken apart for good.** The prototype also counted a list that is read and put back, which was up to 21% dearer.
+- **No table of types.** A local that is made here only goes from the `Open` to the `Ctor`, so nothing has to be known of its type.
+- **Cells made go up**, as they must: an update in place makes none. The space is the old record's, so the peak is the same.
+- **For step 45:** a record that is put together again out of reads, with no `Update` (as `update.rs` leaves one whose new values take long), still opens what it replaces before itself. Turning that round is the same gain.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*
