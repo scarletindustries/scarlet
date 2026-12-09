@@ -58,6 +58,13 @@ Built, and kept: json 6.5% (cycles 6), 0.30% of the geomean. No other row moved.
 - **A tuple of more than eight is left alone**: one that is held was 5% dearer.
 - **So is a tuple in a record that is kept.** The VM reads that and its parts with no count (`FieldLent`), and opening it was up to 19% dearer.
 
+### Step 42
+
+Built, and kept: bounce 10.3% (cycles 12), 0.49% of the geomean. No other row moved.
+
+- **Why the prototype got half:** it copied what is behind a join once for each way, as `told.rs` does for a case. bounce has three ways to each of two joins, and what is behind the first is the rest of the loop. So the limits only let the second through, and with bigger ones the copies of the second were too much. Two of the three ways give the same Bool. Now what is behind is there once for each Bool, which is one copy more and not two, and the hand version's 10% is all there.
+- **The limit for it is 64 nodes** in the place of 48. bounce's loop has about 50.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*

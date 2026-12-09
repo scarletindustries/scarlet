@@ -964,48 +964,136 @@ fn a_function_does_the_same_after_each_walk() {
     }
 }
 
-/// Where each way to a join gets what is behind it for itself, a function does the same, with that
-/// as it is and once it has been walked over.
+/// `f`, which was made of `core`, does what that does, as it is and after each time it has been walked over.
+/// Gives what the walks did.
+fn does_the_same(seed: u64, core: &CoreFn, mut f: Lowered) -> Done {
+    let (pool, shapes) = (pool(), shapes());
+    let mut dice = Dice(seed << 8 | 1);
+    let args = || PARAMS.iter().map(|(_, ty)| value(&mut dice, *ty)).collect();
+    let given: Vec<Vec<Val>> = std::iter::repeat_with(args).take(6).collect();
+    let mut consts = consts();
+    let want: Vec<_> = given
+        .iter()
+        .map(|args| run(std::slice::from_ref(core), &consts, args).0)
+        .collect();
+    let around = Around {
+        pool: &pool,
+        shapes: &shapes,
+        quiet: QUIET,
+    };
+    let mut after = vec![f.core.clone()];
+    // A copy may have a case in it that cannot be, until it has been walked over.
+    let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
+        counted(&pool, locals, core, Body::Function);
+        after.push(core.clone());
+    };
+    let done = walks(around, &mut consts, &mut f, Body::Settled, None, &mut each);
+    for now in &after {
+        for (args, want) in given.iter().zip(&want) {
+            let got = run(std::slice::from_ref(now), &consts, args).0;
+            assert_eq!(got, *want, "{seed}: {args:?}\n{core}{now}");
+        }
+    }
+    done
+}
+
+/// Where each way to a join gets what is behind it for itself, or each Bool that the ways give does, a function
+/// does the same, with that as it is and once it has been walked over.
 #[test]
 fn a_function_does_the_same_with_what_is_behind_a_join_on_each_way() {
-    let (pool, shapes) = (pool(), shapes());
-    let (mut copied, mut told) = (0, 0);
+    let [mut by_case, mut told, mut by_bool, mut known] = [0; 4];
     for seed in 0..12_000 {
         let core = function(seed);
         let mut f = lowered(core.clone());
-        let asks = crate::told::asks_again(&core.body);
+        let asks = |bools: bool| {
+            let asks = crate::told::asks_again(&core.body, &|_| Ok(bools));
+            asks.expect("nothing is asked of a type")
+        };
         if !crate::told::copy(&mut f, &mut |_| Ok(true)).expect("it is well made") {
             continue;
         }
-        assert!(asks, "{core}");
-        copied += 1;
-        let mut dice = Dice(seed << 8 | 1);
-        let args = || PARAMS.iter().map(|(_, ty)| value(&mut dice, *ty)).collect();
-        let given: Vec<Vec<Val>> = std::iter::repeat_with(args).take(6).collect();
-        let mut consts = consts();
-        let want: Vec<_> = given
-            .iter()
-            .map(|args| run(std::slice::from_ref(&core), &consts, args).0)
-            .collect();
-        let around = Around {
-            pool: &pool,
-            shapes: &shapes,
-            quiet: QUIET,
-        };
-        let mut after = vec![f.core.clone()];
-        // A copy may have a case in it that cannot be, until it has been walked over.
-        let mut each = |core: &CoreFn, locals: &TiVec<LocalId, RTy>| {
-            counted(&pool, locals, core, Body::Function);
-            after.push(core.clone());
-        };
-        let done = walks(around, &mut consts, &mut f, Body::Settled, None, &mut each);
-        told += usize::from(done.rules.times(Rule::KnownVariant) > 0);
-        for now in &after {
-            for (args, want) in given.iter().zip(&want) {
-                let got = run(std::slice::from_ref(now), &consts, args).0;
-                assert_eq!(got, *want, "{seed}: {args:?}\n{core}{now}");
+        assert!(asks(true), "{core}");
+        let done = does_the_same(seed, &core, f);
+        match asks(false) {
+            true => {
+                by_case += 1;
+                told += usize::from(done.rules.times(Rule::KnownVariant) > 0);
+            }
+            false => {
+                by_bool += 1;
+                known += usize::from(done.rules.times(Rule::KnownBool) > 0);
             }
         }
     }
-    assert!(copied > 100 && told > 50, "{copied} {told}");
+    let found = [by_case, told, by_bool, known];
+    let enough = found.iter().zip([100, 50, 100, 100]);
+    assert!(enough.into_iter().all(|(n, least)| *n > least), "{found:?}");
+}
+
+/// A function that makes a cell in front of a branch, which one way only updates.
+fn parted(seed: u64) -> CoreFn {
+    let mut m = Maker::new(Dice(seed << 20 | 3), 60);
+    let mut out = Vec::new();
+    let conds = [m.local(BOOL, &mut out), m.local(BOOL, &mut out)];
+    let cell = match m.dice.one_in(2) {
+        true => m.bind(S),
+        false => m.bind(V),
+    };
+    let (of, parts) = match cell.ty {
+        S => (s(), vec![INT, ANY]),
+        _ => (v(0), vec![INT, ANY, BOOL]),
+    };
+    let parts: Vec<u32> = parts.into_iter().map(|ty| m.local(ty, &mut out)).collect();
+    out.push((cell.id.0, cell.ty, made(of, &parts)));
+    if m.dice.one_in(3) {
+        m.made(PAIR, &mut out);
+    }
+    let mut lines = Vec::new();
+    let scope = m.scope.clone();
+    let set = match m.dice.one_in(2) {
+        true => (0, m.local(INT, &mut lines)),
+        false => (1, m.local(ANY, &mut lines)),
+    };
+    let new = m.bind(cell.ty);
+    lines.push((new.id.0, cell.ty, update(cell.id.0, of, &[set])));
+    m.scope.push((new.id.0, cell.ty));
+    let updates = all(lines, m.branch(2));
+    // The others may do with it what they like.
+    m.scope = scope;
+    m.scope.push((cell.id.0, cell.ty));
+    if cell.ty == V {
+        m.known.insert(cell.id.0, of.variant_idx);
+    }
+    let mut ways = [updates, m.branch(2)];
+    if m.dice.one_in(3) {
+        let inner = m.branch(1);
+        let [updates, _] = &mut ways;
+        let outer = std::mem::replace(updates, CoreExpr::NoArm);
+        *updates = iff(conds[1], outer, inner);
+    }
+    if m.dice.one_in(2) {
+        ways.reverse();
+    }
+    let [then, els] = ways;
+    let params = PARAMS.iter().map(|(id, ty)| bind(*id, *ty)).collect();
+    func(params, all(out, iff(conds[0], then, els)), ANY)
+}
+
+/// So it does where a cell is made in each way on that reads it.
+#[test]
+fn a_function_does_the_same_with_a_cell_made_on_each_way() {
+    let (mut copied, mut merged) = (0, 0);
+    for seed in 0..3_000 {
+        let core = parted(seed);
+        let mut f = lowered(core.clone());
+        let may = crate::sink::may_copy(&core.body);
+        if !crate::sink::copy(&mut f, &mut |_| Ok(true)).expect("it is well made") {
+            continue;
+        }
+        assert!(may, "{core}");
+        copied += 1;
+        let done = does_the_same(seed, &core, f);
+        merged += usize::from(done.rules.times(Rule::Merged) > 0);
+    }
+    assert!(copied > 1_000 && merged > 200, "{copied} {merged}");
 }

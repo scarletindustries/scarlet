@@ -1075,7 +1075,12 @@ impl<'t> Middle<'t, '_> {
 
     /// `simple` with each question asked once ([`told`]), when that is for the better.
     fn told(&mut self, simple: Lowered, mut done: Done) -> Result<(Lowered, Done), LinkError> {
-        if !told::asks_again(&simple.core.body) {
+        let bool = self.typed.prelude.ctors.true_.type_id;
+        let is_bool = |ty| {
+            let id = self.typed.pool().con_id(ty);
+            Ok(id.map_err(InternalLinkError::from)? == Some(bool))
+        };
+        if !told::asks_again(&simple.core.body, &is_bool)? {
             return Ok((simple, done));
         }
         let mut copied = simple.clone();

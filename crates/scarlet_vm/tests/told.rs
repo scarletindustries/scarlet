@@ -179,3 +179,35 @@ pub fn main() { go(0) }
     let alone = src.replace("0 | 1", "0").replace("2 | 3", "2");
     assert!(run(&alone).2 > 0);
 }
+
+/// A Bool that the ways give is not asked behind them, whichever of them know it.
+#[test]
+fn a_bool_that_is_given_is_not_asked() {
+    let of = |ways: &str| {
+        format!(
+            "fn step(n Int, hits Int, sum Int) (Int, Int) {{\n\
+             \tif n == 0 {{ (hits, sum) }} else {{\n\
+             \t\tx = n * 7 % 11\n\
+             \t\t(y, hit) = {ways}\n\
+             \t\tmore = sum * 3 % 1000 + y\n\
+             \t\tif hit {{ step(n - 1, hits + 1, more) }} else {{ step(n - 1, hits, more) }}\n\
+             \t}}\n}}\n\
+             pub fn main() {{\n\t(h, s) = step(100, 0, 0)\n\tprintln(\"${{h}} ${{s}}\")\n}}\n"
+        )
+    };
+    let asked = |counts: &Counts| {
+        let op = counts.ops.iter().find(|(op, _)| *op == "JumpIfFalse");
+        op.map_or(0, |(_, n)| *n)
+    };
+    let all = of("if x > 8 { (8, True) } else if x < 2 { (2, True) } else { (x, False) }");
+    let (out, counts, told) = run(&all);
+    assert_eq!(out, "36 522\n");
+    assert!(told > 0);
+    assert_eq!(asked(&counts), 0);
+    // One of them works it out.
+    let some = of("if x > 8 { (8, True) } else if x < 2 { (2, x % 2 == 0) } else { (x, False) }");
+    let (out, counts, told) = run(&some);
+    assert_eq!(out, "27 522\n");
+    assert!(told > 0);
+    assert!(asked(&counts) < 30, "{}", asked(&counts));
+}
