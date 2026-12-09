@@ -1040,10 +1040,37 @@ impl<'t> Middle<'t, '_> {
     /// [`Self::told`] of `simple`, with each cell made where it is read and what makes a binary of an Int to
     /// put it behind another left out.
     fn settled(&mut self, simple: Lowered, done: Done) -> Result<(Lowered, Done), LinkError> {
+        let (simple, done) = self.made_in_each_way(simple, done)?;
         let (mut simple, done) = self.told(simple, done)?;
         append::ints(&mut simple.core.body);
         sink::sink(&mut simple, &mut |ty| self.ends_quietly(ty))?;
         Ok((simple, done))
+    }
+
+    /// `simple` with a cell that is updated made in each way on that reads it ([`sink::copy`]), when
+    /// there is an update less for it.
+    fn made_in_each_way(
+        &mut self,
+        simple: Lowered,
+        mut done: Done,
+    ) -> Result<(Lowered, Done), LinkError> {
+        if !sink::may_copy(&simple.core.body) {
+            return Ok((simple, done));
+        }
+        let mut copied = simple.clone();
+        if !sink::copy(&mut copied, &mut |ty| self.ends_quietly(ty))? {
+            return Ok((simple, done));
+        }
+        let again = self.typed.frozen.simplify(self.shapes, |around, consts| {
+            simplify::simplify(around, consts, &mut copied, Body::Settled, None)
+        });
+        Ok(match again? {
+            Outcome::Done(again) if again.rules.times(Rule::Merged) > 0 => {
+                done.rules.add(&again.rules);
+                (copied, done)
+            }
+            Outcome::Done(_) | Outcome::Full { .. } => (simple, done),
+        })
     }
 
     /// `simple` with each question asked once ([`told`]), when that is for the better.

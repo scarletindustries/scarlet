@@ -1380,7 +1380,7 @@ fn is_wide(locals: &TiVec<LocalId, RTy>) -> bool {
 }
 
 /// Whether `e` calls a function and goes on behind that.
-fn calls_one(e: &CoreExpr) -> bool {
+pub(crate) fn calls_one(e: &CoreExpr) -> bool {
     let mut work = vec![e];
     while let Some(e) = work.pop() {
         match e {

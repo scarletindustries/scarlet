@@ -312,3 +312,181 @@ fn blocks_are_in_order() {
         assert_eq!(next, all.end(at));
     }
 }
+
+/// What [`copy`] makes of `body`, and whether it was asked to.
+fn copied(body: CoreExpr) -> Option<String> {
+    let ty = |l| if l < 50 { T } else { LOUD };
+    let may = may_copy(&body);
+    let mut f = Lowered {
+        core: func(vec![bind(0, T), bind(1, T), bind(2, T)], body, T),
+        locals: (0..60).map(ty).collect(),
+        joins: 10,
+        walked_back: false,
+        within: Default::default(),
+    };
+    let copied = copy(&mut f, &mut |ty| Ok(ty != LOUD)).expect("it is well made");
+    assert!(may || !copied);
+    copied.then(|| f.core.to_string())
+}
+
+/// `let id` be an update of `base` that sets its first field to %1, in front of `body`.
+fn update(id: u32, base: u32, body: CoreExpr) -> CoreExpr {
+    let rhs = Atom::Update {
+        base: LocalId(base),
+        variant: crate::testkit::variant(),
+        sets: vec![(0, LocalId(1))],
+    };
+    line(id, rhs, body)
+}
+
+/// A cell that one way updates and another reads is made in each, under a name of its own.
+#[test]
+fn a_cell_that_is_updated_is_made_in_each_way() {
+    let cell = |id, rest| line(id, ctor(&[1, 2]), rest);
+    let updates = |of| update(6, of, ret(6));
+    let got = copied(cell(5, iff(0, updates(5), ret(5))));
+    let want = iff(0, cell(5, updates(5)), cell(60, ret(60)));
+    assert_eq!(got, Some(same(want)));
+    let got = copied(cell(5, iff(0, ret(5), updates(5))));
+    let want = iff(0, cell(5, ret(5)), cell(60, updates(60)));
+    assert_eq!(got, Some(same(want)));
+    // Both do.
+    let more = |of| update(7, of, ret(7));
+    let got = copied(cell(5, iff(0, updates(5), more(5))));
+    let want = iff(0, cell(5, updates(5)), cell(60, more(60)));
+    assert_eq!(got, Some(same(want)));
+    // A way that does not read it does not make it.
+    let three = |a, b, c| {
+        let cases = Cases::Int(vec![(vec![0], a), (vec![1], b)]);
+        switch_on(0, cases, Some(c))
+    };
+    let got = copied(cell(5, three(ret(5), ret(2), updates(5))));
+    let want = three(cell(5, ret(5)), ret(2), cell(60, updates(60)));
+    assert_eq!(got, Some(same(want)));
+    // What works something out may be in between, and a probe may be the branch.
+    let asks = |rest| line(8, op(PrimOp::IntEq, &[0, 2]), rest);
+    let ask = |hit, miss| probe(ProbeOp::ArrayGet, &[0, 2], Some(bind(9, T)), hit, miss);
+    let got = copied(cell(5, asks(ask(updates(5), ret(5)))));
+    let want = asks(ask(cell(5, updates(5)), cell(60, ret(60))));
+    assert_eq!(got, Some(same(want)));
+    // So it is at the next branch that it comes to.
+    let got = copied(cell(5, iff(0, ret(5), iff(1, updates(5), ret(5)))));
+    let inner = iff(1, cell(60, updates(60)), cell(61, ret(61)));
+    assert_eq!(got, Some(same(iff(0, cell(5, ret(5)), inner))));
+}
+
+#[test]
+fn some_cells_are_not_copied() {
+    let cell = |rest| line(5, ctor(&[1, 2]), rest);
+    let updates = || update(6, 5, ret(6));
+    let stays = |body: CoreExpr| assert_eq!(copied(body), None);
+    // One way reads it, or nothing updates it, or what does reads it for something else too.
+    stays(cell(iff(0, updates(), ret(2))));
+    stays(cell(iff(0, ret(5), ret(5))));
+    stays(cell(iff(0, update(6, 5, join_of(5, 6)), ret(5))));
+    let own = Atom::Update {
+        base: LocalId(5),
+        variant: crate::testkit::variant(),
+        sets: vec![(0, LocalId(5))],
+    };
+    stays(cell(iff(0, line(6, own, ret(6)), ret(5))));
+    // The branch asks of it, or something in between reads it or does more than work something out.
+    stays(cell(iff(5, updates(), ret(5))));
+    stays(cell(line(
+        7,
+        op(PrimOp::Field(0), &[5]),
+        iff(0, updates(), ret(5)),
+    )));
+    stays(cell(line(7, call(&[0]), iff(0, updates(), ret(5)))));
+    // It holds what may be seen to end, or is no constructor.
+    stays(line(5, ctor(&[1, 50]), iff(0, updates(), ret(5))));
+    stays(line(5, call(&[1]), iff(0, updates(), ret(5))));
+    // It comes to no branch.
+    stays(cell(updates()));
+    stays(cell(join(
+        0,
+        vec![],
+        iff(0, jump(0, &[]), jump(0, &[])),
+        updates(),
+    )));
+}
+
+/// What the cell is made of is held up to the update, so a call may not be in front of that.
+#[test]
+fn a_cell_is_not_copied_where_it_is_updated_behind_a_call() {
+    let cell = |rest| line(5, ctor(&[1, 2]), rest);
+    let updates = || update(6, 5, ret(6));
+    let goes = |way: CoreExpr| copied(cell(iff(0, way, ret(5)))).is_some();
+    let calls = |rest| line(20, call(&[2]), rest);
+    assert!(goes(updates()));
+    assert!(goes(update(6, 5, calls(ret(6)))));
+    assert!(!goes(calls(updates())));
+    let parts = |rest| CoreExpr::LetParts {
+        binds: vec![bind(20, T), bind(21, T)],
+        callee: Callee::Known(FuncIdx(0)),
+        args: vec![LocalId(2)],
+        body: Box::new(rest),
+    };
+    assert!(!goes(parts(updates())));
+    assert!(goes(join(0, vec![], jump(0, &[]), updates())));
+    assert!(!goes(join(0, vec![], calls(jump(0, &[])), updates())));
+    assert!(goes(join(
+        0,
+        vec![],
+        update(6, 5, jump(0, &[])),
+        calls(ret(2))
+    )));
+    // It may be where it is not updated, and where one way does that every other is looked at too.
+    let other = |way| copied(cell(iff(0, updates(), way))).is_some();
+    assert!(other(calls(ret(5))));
+    assert!(!other(calls(update(7, 5, ret(7)))));
+}
+
+/// So many ways on, so long a way and so many cells, and no more.
+#[test]
+fn few_cells_are_copied() {
+    let cell = |id, rest| line(id, ctor(&[1, 2]), rest);
+    let cases = |n: i64| {
+        let arms = (0..n).map(|i| (vec![i], ret(5))).collect();
+        let cases = Cases::Int(arms);
+        cell(5, switch_on(0, cases, Some(update(6, 5, ret(6)))))
+    };
+    let most = i64::try_from(WAYS).expect("a few");
+    assert!(copied(cases(most - 1)).is_some());
+    assert_eq!(copied(cases(most)), None);
+    let long = |n: usize| {
+        let lines = (0..n).map(|i| 100 + u32::try_from(i).expect("a few"));
+        let way = lines.fold(ret(5), |e, id| line(id, op(PrimOp::Not, &[2]), e));
+        cell(5, iff(0, update(6, 5, ret(6)), way))
+    };
+    assert!(copied(long(NODES - 1)).is_some());
+    assert_eq!(copied(long(NODES)), None);
+    // Each of them is behind the branch of the one in front.
+    let many = |n: u32| {
+        (0..n).fold(ret(2), |e, i| {
+            let id = 200 + 10 * i;
+            cell(
+                id,
+                iff(0, update(id + 1, id, ret(id + 1)), join_then(id, id + 2, e)),
+            )
+        })
+    };
+    let made = |n: u32| {
+        let text = copied(many(n)).expect("the first is");
+        text.matches("= ctor").count()
+    };
+    let most = u32::try_from(CELLS).expect("a few");
+    assert_eq!(made(3), 6);
+    // One is looked at again in the way that it was copied to.
+    let all = made(most + 20);
+    assert!(
+        all < usize::try_from(most + 20 + most).expect("a few"),
+        "{all}"
+    );
+    assert!(all > usize::try_from(most + 20).expect("a few"), "{all}");
+}
+
+/// A call with `a`, which gives `id`, in front of `rest`.
+fn join_then(a: u32, id: u32, rest: CoreExpr) -> CoreExpr {
+    line(id, call(&[a]), rest)
+}

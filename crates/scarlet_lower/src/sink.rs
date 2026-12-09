@@ -1,4 +1,6 @@
-//! Cells that only one way on from a branch reads.
+//! Cells that are made in front of a branch and read behind it.
+//!
+//! # One way on reads it
 //!
 //! In `result::replace_err(r, Wrong(at))` the `Wrong` is made before it is known whether `r` is an
 //! error, and where it is none it is only given up again. Here what makes such a cell is moved into the
@@ -8,20 +10,35 @@
 //! value is held for it that nothing else holds, and no frame gets wider. And where the cell would have
 //! been given up what it is made of is, so it is moved only when nobody can tell when that ends
 //! ([`crate::quiet`]).
+//!
+//! # Several do
+//!
+//! One way on may do nothing with a cell but update it. It could make the new one to begin with, but for the
+//! other ways, which read the cell that is updated. So each way on that reads the cell makes it for itself
+//! ([`copy`]), of which one runs, and the simplifier then makes the cell and its update one. What the cell is
+//! made of is held up to the update, so there may be no call in front of that, and no frame gets wider.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::spine::{End, Frame, peel};
-use super::{Atom, CoreExpr, LocalId, PrimOp, nodes};
+use super::{Atom, CoreBind, CoreExpr, LocalId, PrimOp, nodes};
 use crate::lower::Lowered;
-use crate::program::{InternalLinkError, LinkError};
+use crate::program::{InternalLinkError, LinkError, Table};
+use crate::rc::calls_one;
 use crate::simplify::has_no_effect;
+use crate::told::few;
 use crate::typed_ir::RTy;
 
 /// The most lines in front of a branch that are looked at. A line that is moved is looked at again at each
 /// branch that it comes to, so this is what bounds the pass: it takes time in proportion to the
 /// function's length, however deep its branches are.
 const MOST: usize = 64;
+
+/// The most cells of a function that are looked at to be copied, the most ways on that one is copied to, and
+/// the most nodes of such a way. Together they bound what [`copy`] does in a function, and what it makes.
+const CELLS: usize = 12;
+const WAYS: usize = 4;
+const NODES: usize = 400;
 
 /// Move each cell of `f` that can be. `quiet` says whether nobody can tell when a value of a type ends.
 pub(crate) fn sink(
@@ -51,6 +68,180 @@ pub(crate) fn sink(
         work.extend(after_mut(e).into_iter().rev());
     }
     Ok(())
+}
+
+/// Make each cell of `f` that several ways on from a branch read in each of those ways, where one of them does
+/// nothing with it but update it. Says whether there was any.
+pub(crate) fn copy(
+    f: &mut Lowered,
+    quiet: &mut dyn FnMut(RTy) -> Result<bool, LinkError>,
+) -> Result<bool, LinkError> {
+    let mut updated = updated(&f.core.body);
+    let (locals, within) = (&mut f.locals, &mut f.within);
+    let (mut left, mut copied) = (CELLS, false);
+    nodes::try_each(&mut f.core.body, &mut |e| {
+        let CoreExpr::Let { bind, rhs, body } = e else {
+            return Ok(());
+        };
+        if !makes_cell(rhs) || !updated.contains(&bind.id) {
+            return Ok(());
+        }
+        let Some(less) = left.checked_sub(1) else {
+            return Ok(());
+        };
+        left = less;
+        let cell = bind.id;
+        let ends_quietly = &mut |l: LocalId| {
+            let ty = locals.get(l).copied();
+            quiet(ty.ok_or(InternalLinkError::UntypedLocal(l))?)
+        };
+        if !is_copied(body, cell) || !all(&operands(rhs), ends_quietly)? {
+            return Ok(());
+        }
+        copied = true;
+        let (bind, rhs) = (*bind, rhs.clone());
+        let mut rest = std::mem::replace(&mut **body, CoreExpr::NoArm);
+        // The first has the name that it had.
+        let mut name = Some(cell);
+        for way in after_mut(&mut rest) {
+            if reads_of(way, cell) == 0 {
+                continue;
+            }
+            let own = match name.take() {
+                Some(own) => own,
+                None => {
+                    let own = locals.push(bind.ty);
+                    let own = own.map_err(|_| LinkError::TooMany(Table::Locals))?;
+                    if let Some(levels) = within.get(&cell).cloned() {
+                        within.insert(own, levels);
+                    }
+                    updated.insert(own);
+                    let renamed = |l| if l == cell { own } else { l };
+                    nodes::each(way, &mut |e| nodes::rename(e, &renamed));
+                    own
+                }
+            };
+            let made = Frame::Let {
+                bind: CoreBind::new(own, bind.ty),
+                rhs: rhs.clone(),
+            };
+            let inner = std::mem::replace(way, CoreExpr::NoArm);
+            *way = made.wrap(inner);
+        }
+        *e = rest;
+        Ok(())
+    })?;
+    Ok(copied)
+}
+
+/// Whether [`copy`] may find something in `e`.
+pub(crate) fn may_copy(e: &CoreExpr) -> bool {
+    let (mut made, mut updated) = (Vec::new(), BTreeSet::new());
+    nodes::each_ref(e, &mut |e| {
+        if let CoreExpr::Let { bind, rhs, body } = e
+            && makes_cell(rhs)
+        {
+            made.push((bind.id, &**body));
+        }
+        updated.extend(base_of(e));
+    });
+    made.retain(|(cell, _)| updated.contains(cell));
+    let mut first = made.into_iter().take(CELLS);
+    first.any(|(cell, body)| is_copied(body, cell))
+}
+
+/// The locals that are updated in `e`.
+fn updated(e: &CoreExpr) -> BTreeSet<LocalId> {
+    let mut all = BTreeSet::new();
+    nodes::each_ref(e, &mut |e| {
+        all.extend(base_of(e));
+    });
+    all
+}
+
+/// What the node `e` updates.
+fn base_of(e: &CoreExpr) -> Option<LocalId> {
+    let CoreExpr::Let {
+        rhs: Atom::Update { base, .. },
+        ..
+    } = e
+    else {
+        return None;
+    };
+    Some(*base)
+}
+
+/// How often `e` reads `l`.
+fn reads_of(e: &CoreExpr, l: LocalId) -> usize {
+    let mut n = 0usize;
+    nodes::each_ref(e, &mut |e| {
+        nodes::reads(e, &mut |x| n = n.saturating_add(usize::from(x == l)));
+    });
+    n
+}
+
+/// Whether `cell`, which is made in front of `e`, is to be made in each way on from the branch that `e` comes
+/// to.
+fn is_copied(e: &CoreExpr, cell: LocalId) -> bool {
+    let mut end = e;
+    while let CoreExpr::Let { rhs, body, .. } = end {
+        if !has_no_effect(rhs) || operands(rhs).contains(&cell) {
+            return false;
+        }
+        end = body;
+    }
+    let mut asked = false;
+    nodes::reads(end, &mut |l| asked |= l == cell);
+    let ways = ways(end);
+    if asked || ways.len() > WAYS || ways.iter().any(|way| few(way, NODES, |_| false).is_none()) {
+        return false;
+    }
+    let (mut reading, mut updating) = (0usize, false);
+    for way in ways {
+        let n = reads_of(way, cell);
+        reading = reading.saturating_add(usize::from(n > 0));
+        if n != 1 {
+            updating |= n > 1 && is_copied(way, cell);
+            continue;
+        }
+        let mut updates = false;
+        nodes::each_ref(way, &mut |e| updates |= base_of(e) == Some(cell));
+        if updates && is_read_behind_a_call(way, cell) {
+            return false;
+        }
+        updating |= updates;
+    }
+    reading > 1 && updating
+}
+
+/// Whether `e` reads `l` behind a call that it makes.
+fn is_read_behind_a_call(e: &CoreExpr, l: LocalId) -> bool {
+    let mut read = false;
+    nodes::each_ref(e, &mut |e| {
+        let behind = match e {
+            CoreExpr::Let {
+                rhs: Atom::Call { .. },
+                body,
+                ..
+            }
+            | CoreExpr::LetParts { body, .. } => Some(body),
+            CoreExpr::Join { cont, body, .. } if calls_one(body) => Some(cont),
+            CoreExpr::Let { .. }
+            | CoreExpr::Join { .. }
+            | CoreExpr::SetGlobal { .. }
+            | CoreExpr::Switch { .. }
+            | CoreExpr::If { .. }
+            | CoreExpr::Probe { .. }
+            | CoreExpr::NoArm
+            | CoreExpr::Ret(_)
+            | CoreExpr::RetParts(_)
+            | CoreExpr::TailCall { .. }
+            | CoreExpr::Jump { .. } => None,
+            CoreExpr::Drop { rc, .. } | CoreExpr::Open { rc, .. } => match *rc {},
+        };
+        read |= behind.is_some_and(|e| reads_of(e, l) > 0);
+    });
+    read
 }
 
 /// The blocks of `e`: `e` itself, and each expression that comes after a block's lines. Each is in

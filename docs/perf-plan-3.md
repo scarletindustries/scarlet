@@ -40,6 +40,15 @@ Built, and kept: nbody 11.2% (cycles 7), towers 7.1% (cycles 13), 0.85% of the g
 - **Cells made go up**, as they must: an update in place makes none. The space is the old record's, so the peak is the same.
 - **For step 45:** a record that is put together again out of reads, with no `Update` (as `update.rs` leaves one whose new values take long), still opens what it replaces before itself. Turning that round is the same gain.
 
+### Step 40
+
+Built, and kept: permute 12.7% (cycles 9), 0.58% of the geomean. No other row moved. permute makes a quarter fewer cells.
+
+- **What pays is an update and nothing else.** The simplifier already knows the fields of a cell in front of a branch, so a way that only reads fields does not need a cell of its own. It joins a cell with its update only where that is all that reads the cell, and that is what copying it gives.
+- **The frame rule is the step's own.** The simplifier joins a cell with an update over a call too, and then holds the cell's parts over that call. So a cell whose update stands behind a call is not copied.
+- **Compile time.** Looking costs one walk over a function. Only a function that has such a cell is cloned and simplified again. Compiling takes up to 0.7% more with all six steps (`scarlet dis` of six programs).
+- **For later:** `s = S(..)` in front of `if n % 2 == 0` is left as it is, because an Int operation may stop the run and nothing is moved past it.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*

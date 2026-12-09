@@ -1,4 +1,5 @@
-//! Constructors and tuples that one way on from a branch reads are made there.
+//! Constructors and tuples that one way on from a branch reads are made there, and those that several
+//! read and one updates are made in each.
 
 use scarlet_vm::{Audit, OsHost};
 
@@ -44,4 +45,37 @@ fn a_cell_that_is_not_read_is_not_made() {
 #[test]
 fn a_cell_that_may_hold_a_handle_is_made_where_it_is_written() {
     assert!(kept_by_few("Held", "Held(f, n)") > 1000);
+}
+
+/// A loop of 1,000 turns that makes a record in each, which one turn in two updates. What it prints, and
+/// how many updates its functions have.
+fn updated_by_some(way: &str, other: &str) -> (String, usize) {
+    let src = format!(
+        "type S {{\n\ta Int\n\tb Int\n\tc String\n}}\n\
+         fn of(s S) Int {{ if s.a < 0 {{ of(S(..s, a: 1)) }} else {{ s.a + s.b }} }}\n\
+         fn step(n Int, c String) S {{\n\
+         \teven = n % 2 == 0\n\ts = S(n, n + 1, c)\n\
+         \tif even {{ {way} }} else {{ {other} }}\n}}\n\
+         fn go(n Int, sum Int, c String) Int {{\n\
+         \tif n == 0 {{ sum }} else {{\n\t\ts = step(n, c)\n\t\tgo(n - 1, sum + s.a * 3 + s.b, s.c)\n\t}}\n}}\n\
+         pub fn main() {{ println(go(1000, 0, \"c\")) }}\n"
+    );
+    let result = scarlet_core::compile::compile_text(&src, None);
+    let program = result.into_runnable().expect("a clean compile is runnable");
+    let steps = (&program.fns).into_iter().filter(|f| f.name == "step");
+    let updates = steps.map(|f| f.core.to_string().matches("= update").count());
+    (run(&src).0, updates.sum())
+}
+
+#[test]
+fn a_record_that_one_way_updates_is_made_once() {
+    assert_eq!(
+        updated_by_some("S(..s, b: n * 7)", "s"),
+        ("3505500\n".to_string(), 0)
+    );
+    // It is updated behind a call.
+    assert_eq!(
+        updated_by_some("s", "S(..s, b: of(S(n, 1, c)))"),
+        ("2003000\n".to_string(), 1)
+    );
 }

@@ -122,7 +122,11 @@ fn branches_on(e: &CoreExpr) -> Option<LocalId> {
 }
 
 /// How many nodes `e` has, and whether one `is` it, when there are no more than `most`.
-fn few(e: &CoreExpr, most: usize, is: impl Fn(&CoreExpr) -> bool) -> Option<(usize, bool)> {
+pub(crate) fn few(
+    e: &CoreExpr,
+    most: usize,
+    is: impl Fn(&CoreExpr) -> bool,
+) -> Option<(usize, bool)> {
     let (mut n, mut found) = (0usize, false);
     let mut work = vec![e];
     while let Some(e) = work.pop() {
