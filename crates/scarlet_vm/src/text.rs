@@ -519,6 +519,103 @@ impl<'t> Tries<'t> {
     }
 }
 
+/// The most bytes of a text that [`Near`] searches, for one byte and for more.
+const NEAR_ONE: usize = 32;
+const NEAR: usize = 64;
+
+/// Every place where a needle of one to eight bytes is in a short text, front to back. It looks at a
+/// whole word of the text at once, where a search that is made for long ones goes byte by byte or
+/// has to be worked out first. `ONE` is whether the needle has one byte.
+struct Near<'t, const ONE: bool> {
+    text: Text<'t>,
+    needle: u64,
+    len: usize,
+    /// The word of the text that is looked at, and the bytes of it that the needle may start on and
+    /// that are still to be tried. Each is a bit, the highest of its byte.
+    word: usize,
+    tries: u64,
+}
+
+impl<'t, const ONE: bool> Near<'t, ONE> {
+    /// The search for `needle` in `text`, when it is one of these.
+    #[inline(always)]
+    fn of(text: Text<'t>, needle: Text<'_>) -> Option<Near<'t, ONE>> {
+        let ([word], true) = (needle.words, (needle.len == 1) == ONE) else {
+            return None;
+        };
+        if text.len > if ONE { NEAR_ONE } else { NEAR } {
+            return None;
+        }
+        let mut near = Near {
+            text,
+            needle: *word,
+            len: needle.len,
+            word: 0,
+            tries: 0,
+        };
+        near.tries = text.words.first().map_or(0, |w| near.starts(*w));
+        Some(near)
+    }
+
+    /// The bytes of `word`, which is the one that is looked at, that the needle may start on: they
+    /// are its first, and its last is as far behind them as it has to be.
+    #[inline(always)]
+    fn starts(&self, word: u64) -> u64 {
+        let first = same(word, self.needle);
+        if ONE || first == 0 {
+            return first;
+        }
+        let behind = self.len.wrapping_sub(1);
+        let last = self.needle >> ((behind << 3) & 63);
+        let at = self.word.wrapping_mul(8).wrapping_add(behind);
+        first & same(self.text.word(at, 8), last)
+    }
+
+    /// Go on at byte `at`, which is behind what was found last.
+    #[inline(always)]
+    fn go_to(&mut self, at: usize) {
+        let word = at >> 3;
+        if word != self.word {
+            self.word = word;
+            self.tries = self.text.words.get(word).map_or(0, |w| self.starts(*w));
+        }
+        self.tries &= u64::MAX << ((at & 7) << 3);
+    }
+}
+
+/// The bytes of `word` that are the first of `of`, as the highest bit of each.
+#[inline(always)]
+fn same(word: u64, of: u64) -> u64 {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let x = word ^ (of & 0xff).wrapping_mul(0x0101_0101_0101_0101);
+    // A byte of `x` that is zero is the only one that this leaves without its highest bit.
+    !((x & LOW).wrapping_add(LOW) | x | LOW)
+}
+
+impl<const ONE: bool> Iterator for Near<'_, ONE> {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            while self.tries == 0 {
+                self.word = self.word.wrapping_add(1);
+                self.tries = self.starts(*self.text.words.get(self.word)?);
+            }
+            let byte = (self.tries.trailing_zeros() >> 3) as usize;
+            self.tries &= self.tries.wrapping_sub(1);
+            let at = self.word.wrapping_mul(8).wrapping_add(byte);
+            // What is behind the text is no part of it, and nothing behind this place is.
+            if at.wrapping_add(self.len) > self.text.len {
+                return None;
+            }
+            if ONE || self.text.word(at, self.len) == self.needle {
+                return Some(at);
+            }
+        }
+    }
+}
+
 /// Where `needle`, which has two bytes or more, first is in `text`, which is no shorter.
 #[inline(never)]
 fn search(text: &[u8], needle: &[u8]) -> Option<usize> {
@@ -593,6 +690,12 @@ impl<'h> Text<'h> {
 
     /// Whether `needle` is somewhere in it. One with no bytes is.
     pub(crate) fn contains(self, needle: Text<'_>) -> bool {
+        if let Some(mut near) = Near::<true>::of(self, needle) {
+            return near.next().is_some();
+        }
+        if let Some(mut near) = Near::<false>::of(self, needle) {
+            return near.next().is_some();
+        }
         match needle.bytes() {
             [] => true,
             [b] => memchr::memchr(*b, self.bytes()).is_some(),
@@ -611,6 +714,24 @@ impl<'h> Text<'h> {
         mut found: impl FnMut(Range<usize>) -> Result<(), E>,
     ) -> Result<usize, E> {
         let mut start = 0;
+        if on.len > self.len {
+            return Ok(start);
+        }
+        if let Some(near) = Near::<true>::of(self, on) {
+            for at in near {
+                found(start..at)?;
+                start = at.wrapping_add(1);
+            }
+            return Ok(start);
+        }
+        if let Some(mut near) = Near::<false>::of(self, on) {
+            while let Some(at) = near.next() {
+                found(start..at)?;
+                start = at.wrapping_add(on.len);
+                near.go_to(start);
+            }
+            return Ok(start);
+        }
         match on.bytes() {
             [] => {
                 for (at, b) in self.bytes().iter().enumerate().skip(1) {
@@ -626,7 +747,7 @@ impl<'h> Text<'h> {
                     start = at.saturating_add(1);
                 }
             }
-            on if on.len() >= self.len => {
+            on if on.len() == self.len => {
                 if on == self.bytes() {
                     found(0..0)?;
                     start = self.len;

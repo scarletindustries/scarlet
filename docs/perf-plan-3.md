@@ -65,6 +65,15 @@ Built, and kept: bounce 10.3% (cycles 12), 0.49% of the geomean. No other row mo
 - **Why the prototype got half:** it copied what is behind a join once for each way, as `told.rs` does for a case. bounce has three ways to each of two joins, and what is behind the first is the rest of the loop. So the limits only let the second through, and with bigger ones the copies of the second were too much. Two of the three ways give the same Bool. Now what is behind is there once for each Bool, which is one copy more and not two, and the hand version's 10% is all there.
 - **The limit for it is 64 nodes** in the place of 48. bounce's loop has about 50.
 
+### Step 43
+
+Built, and kept: strings 10.1% (cycles 11), json 4.5% (cycles 4), bounce 1.3%, richards 0.6%, 0.75% of the geomean. No row lost.
+
+- **The stack is most of it.** With a function for each, strings gained 4.7% and json 4.4% before anything else was done. json's part is probably mostly `binary::slice_bits`, which no longer makes a value that may be a big Int of each bound. That part was not measured alone.
+- **The dispatcher only jumps**, so there is one jump by a table for all those that have a function. There are 23 of them and not nine: every cheap one that was left behind a second jump was 3% dearer, and now none is.
+- **Searching by words** gave strings 4.2% more, and keeping up to eight pieces on the stack 1%. The first try of the search was 75% dearer for `aaaaaaab` in 64 times `a`, so it also asks for the needle's last byte. For one byte it stops at 32, where `memchr` is as good. A needle that overlaps itself was up to 35% dearer to split at, as eight spaces are in an indented line, until the search went on behind each place that it found.
+- **`ArraySplit` was not touched.** Taking `[k, v]` apart is still about 260.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*

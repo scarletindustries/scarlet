@@ -1408,6 +1408,36 @@ fn a_string_built_in_on_no_string_stops_the_run() {
     });
 }
 
+/// The bounds of a slice are Ints, small or big, and anything else stops the run.
+#[test]
+fn a_slice_by_what_is_no_int_stops_the_run() {
+    on_a_machine(|m| {
+        let owner = crate::binary::from_bytes(&mut m.rest.heap, b"bytes").expect("room");
+        let bytes = Value::cell(owner);
+        let small = Value::int(8).expect("it is small");
+        let big = bigint::int(&mut m.rest.heap, i64::MAX).expect("room");
+        for v in [Value::NIL, Value::float(3.0), bytes] {
+            let wrong = int::read(&m.rest.heap, v).err().expect("it is no Int");
+            for bounds in [[v, small], [small, v], [v, big], [big, v]] {
+                let args = [bytes, bounds[0], bounds[1]];
+                let got = built_in(m, Intrinsic::BinarySliceBits, &args).map(Value::bits);
+                assert_eq!(got, Err(wrong.clone().into()), "{v:?}");
+            }
+        }
+        for bounds in [[big, small], [small, big], [big, big]] {
+            let args = [bytes, bounds[0], bounds[1]];
+            let got = built_in(m, Intrinsic::BinarySliceBits, &args).expect("it runs");
+            assert!(
+                m.rest
+                    .heap
+                    .ctor_of(got.as_cell().expect("a cell"))
+                    .is_some()
+            );
+            m.rest.release(got).expect("it is there");
+        }
+    });
+}
+
 /// A string that is not UTF-8, which no program makes, stops the run where its characters
 /// are asked for.
 #[test]

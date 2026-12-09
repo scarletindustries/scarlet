@@ -2597,6 +2597,62 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
     );
 }
 
+/// Operations on bits are the same for big Ints, for small ones and for one of each.
+#[test]
+fn bits_of_big_ints_are_bits() {
+    let show = |a: &str, b: &str| {
+        format!(
+            "import scarlet/int\n\
+             fn of(n Int) Int {{ if n == 1 {{ of(2) }} else {{ n }} }}\n\
+             pub fn main() {{\n\ta = of({a})\n\tb = of({b})\n\
+             \tprintln(\"${{int::bitwise_and(a, b)}} ${{int::bitwise_or(a, b)}} ${{int::bitwise_xor(a, b)}} ${{int::bitwise_not(a)}}\")\n}}\n"
+        )
+    };
+    let big = "34359738368 * 34359738368";
+    let more = "34359738368 * 34359738368 + 5";
+    for (a, b, want) in [
+        ("12", "10", "8 14 6 -13\n"),
+        (
+            big,
+            more,
+            "1180591620717411303424 1180591620717411303429 5 -1180591620717411303425\n",
+        ),
+        (
+            more,
+            "7",
+            "5 1180591620717411303431 1180591620717411303426 -1180591620717411303430\n",
+        ),
+        (
+            "7",
+            more,
+            "5 1180591620717411303431 1180591620717411303426 -8\n",
+        ),
+    ] {
+        prints_audited(&show(a, b), want);
+    }
+}
+
+/// A string is cut into any number of pieces, short and long, with nothing left over.
+#[test]
+fn a_string_is_cut_into_pieces() {
+    for n in [1, 2, 7, 8, 9, 15, 16, 17, 40] {
+        for piece in ["", "x", "twelve bytes", "seventeen bytes.."] {
+            for on in [",", "--", ", then "] {
+                let text = vec![piece; n].join(on);
+                let src = format!(
+                    "import scarlet/array\nimport scarlet/string\n\
+                     pub fn main() {{\n\
+                     \ts = string::join([\"{text}\", \"\"], \"\")\n\
+                     \tall = string::split(s, \"{on}\")\n\
+                     \tprintln(\"${{array::length(all)}} ${{array::all(all, fn(p) p == \"{piece}\")}}\")\n\
+                     }}\n"
+                );
+                assert_eq!(run(&src).as_deref(), Ok(&*format!("{n} True\n")), "{src}");
+            }
+        }
+    }
+}
+
 /// A tuple is taken apart by one instruction, whether something else holds it or not, and one that may
 /// hold a handle by a read of each part.
 #[test]

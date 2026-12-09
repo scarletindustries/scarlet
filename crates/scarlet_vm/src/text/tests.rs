@@ -440,28 +440,104 @@ fn only_a_few_places_are_tried() {
     }
 }
 
+/// Every place of `needle` in `text` that the search by words finds, if it is one for that.
+fn near(text: &str, needle: &str) -> Option<Vec<usize>> {
+    let (heap, texts, needles) = all_four(text, needle);
+    let all = texts.into_iter().zip(needles).map(|(s, n)| {
+        let (s, n) = (of(&heap, s)?, of(&heap, n)?);
+        let one = Near::<true>::of(s, n).map(Iterator::collect);
+        let more = Near::<false>::of(s, n).map(Iterator::collect);
+        assert!(one.is_none() || more.is_none());
+        one.or(more)
+    });
+    let all: Vec<Option<Vec<usize>>> = all.collect();
+    assert_eq!(all[0], all[1], "{text:?} {needle:?}");
+    all.into_iter().next().flatten()
+}
+
+/// The search by words finds a needle of up to eight bytes at each place where it is, though it lies
+/// over one found before it, and is for short texts alone. A zero byte is one like any other, and
+/// those behind a text are none of it.
+#[test]
+fn a_short_text_is_searched_by_words() {
+    let mut seed = 7u32;
+    let mut below = |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % n
+    };
+    let letters = ["a", "b", "\0", "é", "\u{7f}", "aa"];
+    let mut found = 0;
+    for round in 0..6_000 {
+        let mut some = |n: u32| -> String {
+            let one = |_| letters[below(letters.len() as u32) as usize];
+            (0..n).map(one).collect()
+        };
+        let text = some(round % 60);
+        let needle = some(round / 60 % 9);
+        let places = |(text, needle): (&[u8], &[u8])| -> Vec<usize> {
+            let all = text.windows(needle.len()).enumerate();
+            all.filter(|(_, w)| *w == needle)
+                .map(|(at, _)| at)
+                .collect()
+        };
+        let most = match needle.len() {
+            1 => NEAR_ONE,
+            2..=8 => NEAR,
+            _ => {
+                assert_eq!(near(&text, &needle), None, "{text:?} {needle:?}");
+                continue;
+            }
+        };
+        let want = (text.len() <= most).then(|| places((text.as_bytes(), needle.as_bytes())));
+        found += want.as_ref().map_or(0, Vec::len);
+        assert_eq!(near(&text, &needle), want, "{text:?} {needle:?}");
+    }
+    assert!(found > 2_000, "{found}");
+    for (text, needle) in [("a", "a\0"), ("aaaaaaaa", "a\0"), ("", "\0"), ("b", "\0")] {
+        assert_eq!(near(text, needle), Some(vec![]), "{text:?} {needle:?}");
+    }
+}
+
+/// `text` is cut at each `needle` as Rust cuts it.
+fn is_split(text: &str, needle: &str) {
+    let want: Vec<&str> = match needle {
+        "" => text
+            .char_indices()
+            .map(|(at, c)| &text[at..at + c.len_utf8()])
+            .collect(),
+        needle => text.split(needle).collect(),
+    };
+    let (heap, texts, needles) = all_four(text, needle);
+    for (s, n) in texts.into_iter().zip(needles) {
+        let (s, n) = (
+            of(&heap, s).expect("a string"),
+            of(&heap, n).expect("a string"),
+        );
+        let mut cuts = Cuts::new();
+        s.split(n, &mut cuts).expect("room");
+        let got: Vec<&str> = cuts.into_iter().map(|at| &text[at]).collect();
+        assert_eq!(got, want, "{text:?} {needle:?}");
+    }
+}
+
 /// The pieces between one needle and the next are those Rust gives.
 #[test]
 fn a_text_is_split_where_the_needle_is() {
     for text in searched() {
         for needle in needles(&text) {
-            let want: Vec<&str> = match needle.as_str() {
-                "" => text
-                    .char_indices()
-                    .map(|(at, c)| &text[at..at + c.len_utf8()])
-                    .collect(),
-                needle => text.split(needle).collect(),
-            };
-            let (heap, texts, needles) = all_four(&text, &needle);
-            for (s, n) in texts.into_iter().zip(needles) {
-                let (s, n) = (
-                    of(&heap, s).expect("a string"),
-                    of(&heap, n).expect("a string"),
-                );
-                let mut cuts = Cuts::new();
-                s.split(n, &mut cuts).expect("room");
-                let got: Vec<&str> = cuts.into_iter().map(|at| &text[at]).collect();
-                assert_eq!(got, want, "{text:?} {needle:?}");
+            is_split(&text, &needle);
+        }
+    }
+    // A needle that lies over itself, in a text that has it one behind the other.
+    for needle in [
+        "aa", "aaa", "aaaaaaaa", "abab", "aabaa", "abaaba", "aaaaaaab",
+    ] {
+        for of in ["a", "ab", "aab", needle] {
+            for n in 0..=66 {
+                let text: String = of.chars().cycle().take(n).collect();
+                for text in [text.clone(), format!("b{text}"), format!("{text}b")] {
+                    is_split(&text, needle);
+                }
             }
         }
     }

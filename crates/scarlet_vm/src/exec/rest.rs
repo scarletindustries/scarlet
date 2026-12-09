@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use num_bigint::Sign;
+use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
 use scarlet_ir::core_ir::{ConstId, FuncIdx, HttpTypes, IoErrors, JsonTypes};
 use scarlet_ir::intrinsic::Intrinsic;
@@ -65,6 +65,9 @@ pub(super) struct Rest<'c, 'h> {
     pub(super) heap: Heap,
 }
 
+/// The most pieces of a string that are put on the stack before there is an array of them.
+const FEW_PIECES: usize = 8;
+
 /// The most elements that one call of `array__push_copies` adds. `array.sca` calls it
 /// again for the rest.
 const COPIES: usize = 1024;
@@ -96,10 +99,233 @@ impl<'c> Rest<'c, '_> {
         &self.code.lists
     }
 
-    /// What built-in `i` gives for the values in `args`, which it only reads.
+    /// What built-in `i` gives for the values in `regs`, which it only reads.
     /// The loader checked how many there are (`code::built`). The result
     /// holds its own reference.
+    // Those that loops call are functions of their own, so that what the others need of the stack is
+    // not asked for by them. This only finds their values and jumps.
+    #[inline(never)]
     pub(super) fn builtin(
+        &mut self,
+        i: Intrinsic,
+        frame: &[Value; WINDOW],
+        regs: &[Reg],
+    ) -> Result<Value, Stop> {
+        let args = Operands { frame, regs };
+        match i {
+            Intrinsic::StringSplit => self.string_split(args.get(0), args.get(1)),
+            Intrinsic::StringLength => self.string_length(args.get(0)),
+            Intrinsic::StringContains => self.string_contains(args.get(0), args.get(1)),
+            Intrinsic::StringTrim => self.string_trim(args.get(0)),
+            Intrinsic::StringReplace => self.string_replace(args.get(0), args.get(1), args.get(2)),
+            Intrinsic::ArrayLength => self.array_length(args.get(0)),
+            Intrinsic::IntFromString => self.int_from_string(args.get(0)),
+            Intrinsic::IntToString => self.int_to_string(args.get(0)),
+            Intrinsic::IntBitwiseAnd => self.int_and(args.get(0), args.get(1)),
+            Intrinsic::IntBitwiseOr => self.int_or(args.get(0), args.get(1)),
+            Intrinsic::IntBitwiseXor => self.int_xor(args.get(0), args.get(1)),
+            Intrinsic::IntBitwiseNot => self.int_not(args.get(0)),
+            Intrinsic::FloatFloor => self.whole(args.get(0), f64::floor),
+            Intrinsic::FloatCeil => self.whole(args.get(0), f64::ceil),
+            Intrinsic::FloatRound => self.whole(args.get(0), f64::round),
+            Intrinsic::FloatTruncate => self.whole(args.get(0), f64::trunc),
+            Intrinsic::BinaryFromString => self.binary_of(args.get(0)),
+            Intrinsic::BinaryToString => self.binary_to_string(args.get(0)),
+            Intrinsic::BinaryBitSize => self.bit_size(args.get(0)),
+            Intrinsic::BinaryByteSize => self.byte_size(args.get(0)),
+            Intrinsic::BinarySliceBits => {
+                self.binary_slice_bits(args.get(0), args.get(1), args.get(2))
+            }
+            Intrinsic::MapHas => self.map_has(args.get(0), args.get(1)),
+            Intrinsic::MapSize => self.map_size(args.get(0)),
+            other => self.other_builtin(other, frame, regs),
+        }
+    }
+
+    // Adjacent delimiters give empty pieces, and an empty `on` gives
+    // one piece per Unicode scalar value (`string.sca`).
+    #[inline(never)]
+    fn string_split(&mut self, v: Value, on: Value) -> Result<Value, Stop> {
+        let mut cuts = Cuts::new();
+        match (text::of(&self.heap, v), text::of(&self.heap, on)) {
+            (Some(s), Some(on)) => s.split(on, &mut cuts).map_err(fault)?,
+            (s, _) => return Err(not_a_string(if s.is_none() { v } else { on })),
+        }
+        self.pieces(v, &cuts)
+    }
+
+    #[inline(never)]
+    fn string_length(&mut self, v: Value) -> Result<Value, Stop> {
+        match text::of(&self.heap, v).map(Text::scalars) {
+            Some(n) => bigint::int(&mut self.heap, n).map_err(fault),
+            None => Err(not_a_string(v)),
+        }
+    }
+
+    #[inline(never)]
+    fn string_contains(&mut self, v: Value, part: Value) -> Result<Value, Stop> {
+        match (text::of(&self.heap, v), text::of(&self.heap, part)) {
+            (Some(s), Some(part)) => Ok(Value::bool(s.contains(part))),
+            (s, _) => Err(not_a_string(if s.is_none() { v } else { part })),
+        }
+    }
+
+    #[inline(never)]
+    fn string_trim(&mut self, v: Value) -> Result<Value, Stop> {
+        match text::of(&self.heap, v).map(Text::trimmed) {
+            Some(Ok(kept)) => text::piece(&mut self.heap, v, kept).map_err(fault),
+            Some(Err(_)) => Err(Stop::broken(Broken::NotUtf8)),
+            None => Err(not_a_string(v)),
+        }
+    }
+
+    #[inline(never)]
+    fn string_replace(&mut self, v: Value, pattern: Value, new: Value) -> Result<Value, Stop> {
+        replace(&mut self.heap, v, pattern, new)
+    }
+
+    #[inline(never)]
+    fn array_length(&mut self, v: Value) -> Result<Value, Stop> {
+        match array::seq(&self.heap, v) {
+            Some(seq) => {
+                let n = seq.len(&self.heap);
+                bigint::int(&mut self.heap, n).map_err(fault)
+            }
+            None => Err(not_an_array(v).into()),
+        }
+    }
+
+    #[inline(never)]
+    fn int_from_string(&mut self, v: Value) -> Result<Value, Stop> {
+        match int::parse(&mut self.heap, v)? {
+            Some(n) => match self.ok(n) {
+                Ok(ok) => Ok(ok),
+                Err(stop) => Err(self.give_back([n], stop)),
+            },
+            None => self.err_nil(),
+        }
+    }
+
+    #[inline(never)]
+    fn int_to_string(&mut self, v: Value) -> Result<Value, Stop> {
+        Ok(Value::cell(int::string(&mut self.heap, v)?))
+    }
+
+    // These treat an Int as an endless row of two's-complement bits
+    // (`int.sca`). Two small Ints give a small answer, since these never widen.
+    #[inline(never)]
+    fn int_and(&mut self, a: Value, b: Value) -> Result<Value, Stop> {
+        match (a.small_int(), b.small_int()) {
+            (Some(a), Some(b)) => bigint::int(&mut self.heap, a & b).map_err(fault),
+            (Some(_) | None, Some(_) | None) => self.big_bits(a, b, |a, b| a & b),
+        }
+    }
+
+    #[inline(never)]
+    fn int_or(&mut self, a: Value, b: Value) -> Result<Value, Stop> {
+        match (a.small_int(), b.small_int()) {
+            (Some(a), Some(b)) => bigint::int(&mut self.heap, a | b).map_err(fault),
+            (Some(_) | None, Some(_) | None) => self.big_bits(a, b, |a, b| a | b),
+        }
+    }
+
+    #[inline(never)]
+    fn int_xor(&mut self, a: Value, b: Value) -> Result<Value, Stop> {
+        match (a.small_int(), b.small_int()) {
+            (Some(a), Some(b)) => bigint::int(&mut self.heap, a ^ b).map_err(fault),
+            (Some(_) | None, Some(_) | None) => self.big_bits(a, b, |a, b| a ^ b),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn big_bits(
+        &mut self,
+        a: Value,
+        b: Value,
+        op: fn(BigInt, BigInt) -> BigInt,
+    ) -> Result<Value, Stop> {
+        let n = op(self.int_of(a)?.big(), self.int_of(b)?.big());
+        bigint::value(&mut self.heap, n).map_err(fault)
+    }
+
+    #[inline(never)]
+    fn int_not(&mut self, v: Value) -> Result<Value, Stop> {
+        match self.int_of(v)? {
+            Int::Small(n) => bigint::int(&mut self.heap, !n).map_err(fault),
+            Int::Big(n) => bigint::value(&mut self.heap, !n).map_err(fault),
+        }
+    }
+
+    /// The Float `v` as a whole number, as `round` has it.
+    #[inline(never)]
+    fn whole(&mut self, v: Value, round: fn(f64) -> f64) -> Result<Value, Stop> {
+        let whole = round(float::read(v)?);
+        float::to_int(&mut self.heap, whole).map_err(fault)
+    }
+
+    #[inline(never)]
+    fn binary_to_string(&mut self, v: Value) -> Result<Value, Stop> {
+        match binary::to_string(&mut self.heap, v)? {
+            Some(text) => self.ok(Value::cell(text)),
+            None => self.err_nil(),
+        }
+    }
+
+    #[inline(never)]
+    fn bit_size(&mut self, v: Value) -> Result<Value, Stop> {
+        let n = self.binary(v)?.len;
+        bigint::int(&mut self.heap, n).map_err(fault)
+    }
+
+    #[inline(never)]
+    fn byte_size(&mut self, v: Value) -> Result<Value, Stop> {
+        let n = self.binary(v)?.len.div_ceil(8);
+        bigint::int(&mut self.heap, n).map_err(fault)
+    }
+
+    // A negative bound, or one past the end, is `Err(Nil)`, never a
+    // short read (`binary.sca`).
+    #[inline(never)]
+    fn binary_slice_bits(&mut self, v: Value, at: Value, take: Value) -> Result<Value, Stop> {
+        let Some(b) = binary::bits(&self.heap, v) else {
+            return Err(not_binary(v));
+        };
+        let window = match (at.small_int(), take.small_int()) {
+            (Some(at), Some(take)) => {
+                let window = u64::try_from(at).ok().zip(u64::try_from(take).ok());
+                window.filter(|(at, take)| at.checked_add(*take).is_some_and(|end| end <= b.len))
+            }
+            // A big Int is past any end.
+            (Some(_) | None, Some(_) | None) => {
+                self.int_of(at)?;
+                self.int_of(take)?;
+                None
+            }
+        };
+        match window {
+            Some((at, take)) => {
+                let cut = binary::slice(&mut self.heap, b, at, take).map_err(fault)?;
+                self.ok(Value::cell(cut))
+            }
+            None => self.err_nil(),
+        }
+    }
+
+    #[inline(never)]
+    fn map_has(&mut self, v: Value, key: Value) -> Result<Value, Stop> {
+        let m = self.map(v)?;
+        Ok(Value::bool(map::get(&self.heap, m, key).is_some()))
+    }
+
+    #[inline(never)]
+    fn map_size(&mut self, v: Value) -> Result<Value, Stop> {
+        Ok(map::size(&self.heap, self.map(v)?))
+    }
+
+    /// [`Self::builtin`] for all the others.
+    #[inline(never)]
+    fn other_builtin(
         &mut self,
         i: Intrinsic,
         frame: &[Value; WINDOW],
@@ -116,19 +342,6 @@ impl<'c> Rest<'c, '_> {
             }
             Intrinsic::InternalStringsAppendedInPlace => {
                 let n = self.heap.grown();
-                bigint::int(&mut self.heap, n).map_err(fault)
-            }
-            Intrinsic::BinaryFromString => self.binary_of(v),
-            Intrinsic::BinaryToString => match binary::to_string(&mut self.heap, v)? {
-                Some(text) => self.ok(Value::cell(text)),
-                None => self.err_nil(),
-            },
-            Intrinsic::BinaryBitSize => {
-                let n = self.binary(v)?.len;
-                bigint::int(&mut self.heap, n).map_err(fault)
-            }
-            Intrinsic::BinaryByteSize => {
-                let n = self.binary(v)?.len.div_ceil(8);
                 bigint::int(&mut self.heap, n).map_err(fault)
             }
             // The ASCII built-ins read whole bytes only, as the old VM's did.
@@ -184,40 +397,10 @@ impl<'c> Rest<'c, '_> {
                 let base = self.radix(args.get(1))?;
                 Ok(Value::cell(int::binary(&mut self.heap, v, base)?))
             }
-            // A negative bound, or one past the end, is `Err(Nil)`, never a
-            // short read (`binary.sca`).
-            Intrinsic::BinarySliceBits => {
-                let b = self.binary(v)?;
-                let (at, take) = (self.int_of(args.get(1))?, self.int_of(args.get(2))?);
-                let window = match (at, take) {
-                    (Int::Small(at), Int::Small(take)) if at >= 0 && take >= 0 => {
-                        let (at, take) = (at.unsigned_abs(), take.unsigned_abs());
-                        let fits = at.checked_add(take).is_some_and(|end| end <= b.len);
-                        fits.then_some((at, take))
-                    }
-                    _ => None,
-                };
-                match window {
-                    Some((at, take)) => {
-                        let cut = binary::slice(&mut self.heap, b, at, take).map_err(fault)?;
-                        self.ok(Value::cell(cut))
-                    }
-                    None => self.err_nil(),
-                }
-            }
             Intrinsic::StringInspect => {
                 let text = self.show(v)?;
                 Ok(Value::cell(self.heap.string(&text).map_err(fault)?))
             }
-            // Adjacent delimiters give empty pieces, and an empty `on` gives
-            // one piece per Unicode scalar value (`string.sca`).
-            Intrinsic::StringSplit => {
-                let mut cuts = Cuts::new();
-                let (s, on) = (self.text(v)?, self.text(args.get(1))?);
-                s.split(on, &mut cuts).map_err(fault)?;
-                self.pieces(v, &cuts)
-            }
-            Intrinsic::StringReplace => replace(&mut self.heap, v, args.get(1), args.get(2)),
             Intrinsic::StringJoin => self.join(v, Some(args.get(1))),
             Intrinsic::StringConcat => self.join(v, None),
             Intrinsic::BinaryConcat => match self.stored_array(v)? {
@@ -226,52 +409,11 @@ impl<'c> Rest<'c, '_> {
                     binary::concat(&mut self.heap, parts)
                 }
             },
-            Intrinsic::StringContains => {
-                let found = self.text(v)?.contains(self.text(args.get(1))?);
-                Ok(Value::bool(found))
-            }
-            Intrinsic::StringTrim => {
-                let kept = self.text(v)?.trimmed();
-                let kept = kept.map_err(|_| Stop::broken(Broken::NotUtf8))?;
-                text::piece(&mut self.heap, v, kept).map_err(fault)
-            }
             Intrinsic::StringToGraphemes => {
                 let mut cuts = Cuts::new();
                 text::graphemes(self.utf8(v)?, &mut cuts).map_err(fault)?;
                 self.pieces(v, &cuts)
             }
-            Intrinsic::IntFromString => match int::parse(&mut self.heap, v)? {
-                Some(n) => match self.ok(n) {
-                    Ok(ok) => Ok(ok),
-                    Err(stop) => Err(self.give_back([n], stop)),
-                },
-                None => self.err_nil(),
-            },
-            // These treat an Int as an endless row of two's-complement bits
-            // (`int.sca`).
-            Intrinsic::IntBitwiseAnd | Intrinsic::IntBitwiseOr | Intrinsic::IntBitwiseXor => {
-                let (a, b) = (self.int_of(v)?, self.int_of(args.get(1))?);
-                // Two small Ints give a small answer, since these never widen.
-                if let (Int::Small(a), Int::Small(b)) = (&a, &b) {
-                    let n = match i {
-                        Intrinsic::IntBitwiseAnd => a & b,
-                        Intrinsic::IntBitwiseOr => a | b,
-                        _ => a ^ b,
-                    };
-                    return bigint::int(&mut self.heap, n).map_err(fault);
-                }
-                let (a, b) = (a.big(), b.big());
-                let n = match i {
-                    Intrinsic::IntBitwiseAnd => a & b,
-                    Intrinsic::IntBitwiseOr => a | b,
-                    _ => a ^ b,
-                };
-                bigint::value(&mut self.heap, n).map_err(fault)
-            }
-            Intrinsic::IntBitwiseNot => match self.int_of(v)? {
-                Int::Small(n) => bigint::int(&mut self.heap, !n).map_err(fault),
-                Int::Big(n) => bigint::value(&mut self.heap, !n).map_err(fault),
-            },
             // A negative count shifts the other way.
             Intrinsic::IntBitwiseShiftLeft | Intrinsic::IntBitwiseShiftRight => {
                 let x = self.int_of(v)?.big();
@@ -279,14 +421,6 @@ impl<'c> Rest<'c, '_> {
                 let left = (i == Intrinsic::IntBitwiseShiftLeft) != (count.sign() == Sign::Minus);
                 let n = shift(x, left, &count.magnitude().clone().into())?;
                 bigint::value(&mut self.heap, n).map_err(fault)
-            }
-            Intrinsic::StringLength => {
-                let n = self.text(v)?.scalars();
-                bigint::int(&mut self.heap, n).map_err(fault)
-            }
-            Intrinsic::ArrayLength => {
-                let n = self.seq(v)?.len(&self.heap);
-                bigint::int(&mut self.heap, n).map_err(fault)
             }
             Intrinsic::ArrayPushCopies => self.push_copies(frame, regs),
             // A wait too long for a `u64` of milliseconds is still one nobody
@@ -681,11 +815,6 @@ impl<'c> Rest<'c, '_> {
                 Int::Big(_) => u8::MAX,
             })),
             Intrinsic::MapNew => Ok(Value::cell(map::empty(&mut self.heap).map_err(fault)?)),
-            Intrinsic::MapHas => {
-                let m = self.map(v)?;
-                Ok(Value::bool(map::get(&self.heap, m, args.get(1)).is_some()))
-            }
-            Intrinsic::MapSize => Ok(map::size(&self.heap, self.map(v)?)),
             Intrinsic::MapKeys | Intrinsic::MapValues | Intrinsic::MapToList => {
                 let entries = map::entries(&self.heap, self.map(v)?);
                 let mut items = Vec::with_capacity(entries.len());
@@ -701,19 +830,6 @@ impl<'c> Rest<'c, '_> {
                     items.push(item);
                 }
                 array::from_values(&mut self.heap, &items).map_err(fault)
-            }
-            Intrinsic::FloatFloor
-            | Intrinsic::FloatCeil
-            | Intrinsic::FloatRound
-            | Intrinsic::FloatTruncate => {
-                let f = float::read(v)?;
-                let whole = match i {
-                    Intrinsic::FloatFloor => f.floor(),
-                    Intrinsic::FloatCeil => f.ceil(),
-                    Intrinsic::FloatRound => f.round(),
-                    _ => f.trunc(),
-                };
-                float::to_int(&mut self.heap, whole).map_err(fault)
             }
             // `units * 10^-scale`, rounded once. Rust's parser rounds to the
             // nearest Float, subnormals included, and `Value::float` stops one
@@ -741,10 +857,6 @@ impl<'c> Rest<'c, '_> {
             Intrinsic::FloatToString => {
                 let text = float::text(float::read(v)?);
                 Ok(Value::cell(self.heap.string(&text).map_err(fault)?))
-            }
-            Intrinsic::IntToString => {
-                let cell = int::string(&mut self.heap, v)?;
-                Ok(Value::cell(cell))
             }
             Intrinsic::AddressParse
             | Intrinsic::NetResolve
@@ -958,7 +1070,7 @@ impl<'c> Rest<'c, '_> {
     /// The string `v`.
     #[inline]
     fn text(&self, v: Value) -> Result<Text<'_>, Stop> {
-        text::of(&self.heap, v).ok_or_else(|| Stop::broken(Broken::NotString(v.view())))
+        text::of(&self.heap, v).ok_or_else(|| not_a_string(v))
     }
 
     /// The string `v`, as Rust has one. Every string the VM makes is UTF-8.
@@ -978,18 +1090,40 @@ impl<'c> Rest<'c, '_> {
     }
 
     /// A new array of the pieces `cuts` of the string `v`.
+    #[inline(always)]
     fn pieces(&mut self, v: Value, cuts: &[Range<usize>]) -> Result<Value, Stop> {
+        let mut few = [Value::NIL; FEW_PIECES];
+        match few.get_mut(..cuts.len()) {
+            Some(items) => self.cut(v, cuts, items),
+            None => self.many_pieces(v, cuts),
+        }
+    }
+
+    #[inline(never)]
+    fn many_pieces(&mut self, v: Value, cuts: &[Range<usize>]) -> Result<Value, Stop> {
         let mut items: SmallVec<[Value; 16]> = SmallVec::new();
         if items.try_reserve_exact(cuts.len()).is_err() {
             return Err(fault(Fault::Full));
         }
-        for at in cuts {
+        items.resize(cuts.len(), Value::NIL);
+        self.cut(v, cuts, &mut items)
+    }
+
+    /// The same, with room for the pieces in `items`.
+    #[inline(always)]
+    fn cut(&mut self, v: Value, cuts: &[Range<usize>], items: &mut [Value]) -> Result<Value, Stop> {
+        let mut made = 0usize;
+        for (at, item) in cuts.iter().zip(items.iter_mut()) {
             match text::piece(&mut self.heap, v, at.clone()) {
-                Ok(piece) => items.push(piece),
-                Err(why) => return Err(self.give_back(items, fault(why))),
+                Ok(piece) => *item = piece,
+                Err(why) => {
+                    let made = items.iter().copied().take(made);
+                    return Err(self.give_back(made, fault(why)));
+                }
             }
+            made = made.wrapping_add(1);
         }
-        array::from_values(&mut self.heap, &items).map_err(fault)
+        array::from_values(&mut self.heap, items).map_err(fault)
     }
 
     /// The strings of the array `v`, with `between` between every two.
@@ -1960,6 +2094,12 @@ fn inside(at: u64, len: u64, bits: u64) -> Result<(), Stop> {
         Some(end) if end <= bits => Ok(()),
         Some(_) | None => Err(Stop::broken(Broken::ReadPastEnd { at, len, bits })),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn not_a_string(v: Value) -> Stop {
+    Stop::broken(Broken::NotString(v.view()))
 }
 
 /// The stop for a binary operation on `v`, which is no binary.
