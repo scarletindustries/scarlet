@@ -33,7 +33,10 @@
 //! Where an update is the last use of a record, it may be cheaper to take the record apart in front
 //! of it and to make a new one behind ([`Counter::made_again`]). It is when several fields are read
 //! in front of the update too, and when what it replaces is itself taken apart there: the record
-//! holds that no more then, so it is taken apart as what nothing else holds.
+//! holds that no more then, so it is taken apart as what nothing else holds. What is read in front of a
+//! branch may be such a part too, so a record may be taken apart in front of one ([`ahead`]).
+
+mod ahead;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,6 +89,17 @@ mod price {
 
     /// Taking a cell apart that the record holds too, and giving it up where the record is updated.
     pub(super) const HELD: usize = 120;
+
+    /// Taking a constructor of `fields` fields apart that something else holds too.
+    pub(super) fn apart(fields: usize) -> usize {
+        fields.saturating_mul(10).saturating_add(28)
+    }
+
+    /// Cutting the first elements off an array that the record holds too.
+    pub(super) const CUT: usize = 300;
+
+    /// Giving up a value.
+    pub(super) const DROP: usize = 13;
 
     /// How much is to be gained. A price may be wrong by so much.
     pub(super) const LEAST: usize = 10;
@@ -350,22 +364,13 @@ impl Counter<'_> {
     /// `e` with its counts, and the locals from outside it that it reads, which are for
     /// what is around it to hold. The spine is walked in a loop, so a long straight-line
     /// body, or a long chain of joins, doesn't recurse on the Rust stack.
-    fn expr(&mut self, mut e: CoreExpr) -> Result<(Body, Live), InternalLinkError> {
-        let mut spine: Vec<Frame> = Vec::new();
-        let end = loop {
-            match peel(e) {
-                Ok((frame, rest)) => {
-                    spine.push(frame);
-                    e = rest;
-                }
-                Err(end) => break end,
-            }
-        };
+    fn expr(&mut self, e: CoreExpr) -> Result<(Body, Live), InternalLinkError> {
+        let (mut spine, end) = self.peeled(e)?;
         self.note_parts(&spine);
         let (mut out, mut live) = self.end(end)?;
         while let Some(mut frame) = spine.pop() {
             self.made_again(&mut frame, &mut spine, &live)?;
-            let run = match self.part_read(&frame)? {
+            let run = match self.part_read_by(&frame)? {
                 Some(last) => self.opens(last, &mut spine, &live)?,
                 None => vec![Node::Frame(frame)],
             };
@@ -374,6 +379,26 @@ impl Counter<'_> {
             }
         }
         Ok((out, live))
+    }
+
+    /// `e` as a spine and what that ends in, with the records taken apart that are taken apart
+    /// [ahead](Self::ahead) of it.
+    fn peeled(&mut self, mut e: CoreExpr) -> Result<(Vec<Frame>, End), InternalLinkError> {
+        let mut spine = Vec::new();
+        let mut looked = false;
+        loop {
+            match peel(e) {
+                Ok((frame, rest)) => {
+                    spine.push(frame);
+                    e = rest;
+                }
+                Err(end) if looked => return Ok((spine, end)),
+                Err(end) => {
+                    e = self.ahead(&mut spine, end.expr())?;
+                    looked = true;
+                }
+            }
+        }
     }
 
     fn note_parts(&mut self, spine: &[Frame]) {
@@ -410,16 +435,12 @@ impl Counter<'_> {
         };
         let (bind, record, variant) = (*bind, *base, *variant);
         let ends = frame.updates(record) && !self.is_live(live, record);
-        let shape = self.shapes.of(variant.type_id);
-        let all = shape.and_then(|shape| shape.fields(variant.variant_idx));
-        let Some(all) = all.filter(|all| ends && *all <= SHORT) else {
-            return Ok(());
-        };
-        let ty = self.ty(record)?;
-        let only = self.shapes.only(self.pool, ty)? == Some(variant);
-        if !only || is_wide(&self.locals) || !(self.quiet)(ty)? {
+        if !ends || is_wide(&self.locals) {
             return Ok(());
         }
+        let Some((_, all)) = self.record(record)?.filter(|(only, _)| *only == variant) else {
+            return Ok(());
+        };
         let set = |field: u16| sets.iter().find(|(i, _)| *i == field).map(|(_, l)| *l);
         // Where the reads go, and the local that each field is which is read there.
         let mut at = spine.len();
@@ -441,7 +462,7 @@ impl Counter<'_> {
             if frame.calls() || self.lets_by(frame, record).is_none() {
                 break;
             }
-            let part = self.part_read(frame)?;
+            let part = self.part_read(bind, rhs)?;
             let of = part.and_then(|read| self.part_of.get(&read.cell).copied());
             match (part, of) {
                 (Some(read), Some((field, of))) if of == record && set(field).is_some() => {
@@ -527,6 +548,21 @@ impl Counter<'_> {
         let rhs = Atom::Ctor { variant, fields };
         *frame = Frame::Let { bind, rhs };
         Ok(())
+    }
+
+    /// The constructor that `l` is and how many fields it has, when its type has no other, a backend has a
+    /// short way to take it apart and nobody can tell when it ends.
+    fn record(&mut self, l: LocalId) -> Result<Option<(VariantRef, usize)>, InternalLinkError> {
+        let ty = self.ty(l)?;
+        let Some(variant) = self.shapes.only(self.pool, ty)? else {
+            return Ok(None);
+        };
+        let shape = self.shapes.of(variant.type_id);
+        let all = shape.and_then(|shape| shape.fields(variant.variant_idx));
+        match all.filter(|all| *all <= SHORT) {
+            Some(all) if (self.quiet)(ty)? => Ok(Some((variant, all))),
+            Some(_) | None => Ok(None),
+        }
     }
 
     /// `node`, in front of `out`, where `live` is live. Leaves in `live` what is
@@ -771,13 +807,22 @@ impl Counter<'_> {
         Ok(passes)
     }
 
-    /// The read of a field that `frame` is, when it is one of a tuple, or of a cell whose constructor is
+    /// [`Self::part_read`] of `frame`.
+    fn part_read_by(&mut self, frame: &Frame) -> Result<Option<Read>, InternalLinkError> {
+        match frame {
+            Frame::Let { bind, rhs } => self.part_read(bind, rhs),
+            Frame::LetParts { .. } | Frame::SetGlobal { .. } | Frame::Join { .. } => Ok(None),
+        }
+    }
+
+    /// The read of a field that `rhs` is, when `bind` is it and it is one of a tuple, or of a cell whose constructor is
     /// known. Its type says it only of a cell that ends quietly, because a run of reads ends its cells
     /// in another order than the reads by themselves would.
-    fn part_read(&mut self, frame: &Frame) -> Result<Option<Read>, InternalLinkError> {
-        let Frame::Let { bind, rhs } = frame else {
-            return Ok(None);
-        };
+    fn part_read(
+        &mut self,
+        bind: &CoreBind,
+        rhs: &Atom,
+    ) -> Result<Option<Read>, InternalLinkError> {
         let Some((field, cell)) = read_of(rhs) else {
             return Ok(None);
         };
@@ -818,7 +863,7 @@ impl Counter<'_> {
     ) -> Result<Vec<Node>, InternalLinkError> {
         let mut run = vec![last];
         while let Some(frame) = spine.last()
-            && let Some(read) = self.part_read(frame)?
+            && let Some(read) = self.part_read_by(frame)?
         {
             run.push(read);
             spine.pop();
@@ -1014,7 +1059,7 @@ impl Counter<'_> {
         let passed = spine.iter().skip(at);
         fields.extend(passed.filter_map(|frame| frame.field_of(cell)));
         for frame in spine.iter().take(at).rev() {
-            let Some(read) = self.part_read(frame)? else {
+            let Some(read) = self.part_read_by(frame)? else {
                 break;
             };
             if read.cell == cell {

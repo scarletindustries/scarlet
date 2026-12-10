@@ -1249,7 +1249,7 @@ fn held(got: &[String]) -> Vec<usize> {
 }
 
 /// The locals that `lines` name.
-fn words(lines: &[String]) -> BTreeSet<String> {
+pub(super) fn words(lines: &[String]) -> BTreeSet<String> {
     let split = |l: &String| -> Vec<String> {
         let words = l.split(|c: char| !(c.is_alphanumeric() || c == '%'));
         let named = words.filter(|w| w.starts_with('%'));

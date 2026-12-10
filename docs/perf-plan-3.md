@@ -86,6 +86,18 @@ Built, and kept: binary_trees 5.2% (cycles 9), cfold 3.2% (cycles 2), deriv 3.1%
 - **A loop's constants are found first.** A constant in a copy is there twice, so the loop made it again in each turn (up to 8% dearer).
 - **Nothing is copied up to an `ArraySet` and the like.** They go on when they find what they look for, so no jump is left out.
 
+### Step 45
+
+Built, and kept: towers 8.5% (cycles 10 to 15, as the build has it), 0.38% of the geomean. No other row moved.
+
+- **What pays is `match t.top { Disk(_, next) -> T(..t, top: next), .. }`.** The read in front of the branch counted what the branch then took apart. Now the record is opened there, so a count, a drop and a read are gone.
+- **No way is dearer, by the price.** Taking `push_disk` apart too, as the hand version did, is 1% fewer instructions of towers and more cycles, and the price leaves it alone. Of 1,460 small programs made at random 340 changed. All of them are cheaper but ten, which are loops that are over at once on a record that something else holds too. Those take up to half as much again. A way out of a loop may lose what a turn gains, so a loop that goes round once never loses.
+- **Every field is taken out.** An `Open` of some fields was up to 45 instructions dearer than one of all and a `Drop`. Step 39 still opens some.
+- **Arrays gain the most.** In `match s.queue { [x, ..rest] -> go(S(..s, queue: rest)), [] -> .. }` the record held the queue while it was cut, so each turn copied. That loop runs 2.8 times fewer instructions and makes half the cells. No row of the board does it.
+- **nbody's half was left out.** By hand it is 6.9% fewer instructions and 0.7% fewer cycles.
+- **For later:** a way that keeps the record whole, as `[] -> s` does, stops it. That way would have to make the record again, and where something else holds it that is one more.
+- **About cycles:** two builds that ran the same VM instructions for towers, from compilers that differ in one line, were 20% apart. So compare programs on one binary, or several builds.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*

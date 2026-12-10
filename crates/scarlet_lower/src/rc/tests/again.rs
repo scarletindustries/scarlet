@@ -4,7 +4,7 @@ use super::records::{moved, quietly, read, spine, tuple};
 use super::*;
 
 /// An update of %`base`, a record of type `id`, that sets each of `sets`, a field and a local.
-fn update(id: i32, base: u32, sets: &[(u16, u32)]) -> Atom {
+pub(super) fn update(id: i32, base: u32, sets: &[(u16, u32)]) -> Atom {
     Atom::Update {
         base: local(base),
         variant: VariantRef {
@@ -15,7 +15,7 @@ fn update(id: i32, base: u32, sets: &[(u16, u32)]) -> Atom {
     }
 }
 
-fn int_add(a: u32, b: u32) -> Atom {
+pub(super) fn int_add(a: u32, b: u32) -> Atom {
     Atom::prim(PrimOp::IntAdd, vec![local(a), local(b)])
 }
 

@@ -9,6 +9,7 @@ use scarlet_ir::TypeId;
 use scarlet_ir::rty::{PrimIds, Repr};
 
 mod again;
+mod ahead;
 mod changes;
 mod lend;
 mod records;
