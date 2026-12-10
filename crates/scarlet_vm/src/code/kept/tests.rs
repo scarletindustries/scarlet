@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use scarlet_ir::core_ir::Lent;
+use scarlet_ir::core_ir::{Lent, Origin, Program};
 
 use super::super::ins::{
     Arg, ArgList, Args, Callee, Calls, Ins, Lists, OwnBack, OwnRoom, TailGives, Taken, WhyId,
@@ -192,4 +192,74 @@ fn lent(code: &Code, ins: &Ins<Reg>) -> usize {
         }
     });
     last
+}
+
+/// A function that is handed the fields of a record keeps no more over its calls than the function that is handed the
+/// record, so a deep recursion takes no more of the stack.
+#[test]
+fn a_function_that_is_handed_fields_keeps_no_more() {
+    let keeps = |program: &Program| {
+        let code = load(program, Audit::Never).expect("the program loads");
+        let most = |f: FuncIdx| {
+            let entry = code.funcs.get(f).expect("it is there");
+            let calls = body(&code, entry).iter().filter(|i| i.calls());
+            calls.map(|i| i.own().expect("it says").len()).max()
+        };
+        let fns = (0..).map(FuncIdx).zip(&program.fns);
+        let pairs = fns.filter_map(|(f, of)| match of.origin {
+            Origin::Handed(of) => Some((most(f), most(of))),
+            Origin::Source | Origin::Clone(_) | Origin::Rest(_) => None,
+        });
+        pairs.collect::<Vec<_>>()
+    };
+    let recursion = |params: &str, turn: &str, end: &str| {
+        let src = format!(
+            "type S {{\n\ta Int\n\tb Int\n\tc Int\n\td Int\n}}\n\
+             fn step(s S, n Int) S {{ S(..s, a: s.a + n) }}\n\
+             fn f({params}) Int {{\n\tif n == 0 {{ s.a + s.b }} else {{ {turn} }}\n}}\n\
+             fn g({params}) Int {{\n\tif n == 0 {{ s.c + s.d }} else {{ {end} }}\n}}\n\
+             pub fn main() {{\n\ts = S(1, 2, 3, 4)\n\tprintln({})\n}}\n",
+            match params.starts_with('s') {
+                true => "f(s, 9)",
+                false => "f(9, s)",
+            }
+        );
+        keeps(&program(&src))
+    };
+    let mut seen = 0;
+    for (turn, end) in [
+        ("f(S(..s, a: s.b + n), n - 1) * 2", "0"),
+        ("g(S(..s, a: s.b + n), n - 1)", "n + f(step(s, n), n - 1)"),
+        ("n + g(step(s, n), n - 1)", "f(step(s, n), n - 1)"),
+        ("n + g(step(s, n), n - 1)", "n * f(step(s, n), n - 1)"),
+        ("n * n + g(step(s, n), n - 1)", "f(step(s, n), n - 1)"),
+    ] {
+        let first = recursion("s S, n Int", turn, end);
+        // The same with the record last.
+        let swap = |text: &str| {
+            let text = text.replace("(step(s, n), n - 1)", "(n - 1, step(s, n))");
+            text.replace("(S(..s, a: s.b + n), n - 1)", "(n - 1, S(..s, a: s.b + n))")
+        };
+        let last = recursion("n Int, s S", &swap(turn), &swap(end));
+        for (worker, own) in first.into_iter().chain(last) {
+            assert!(
+                worker <= own,
+                "{turn} and {end} keep {worker:?}, not {own:?}"
+            );
+            seen += usize::from(worker.is_some());
+        }
+    }
+    assert!(seen > 1, "{seen}");
+    let permute = keeps(&program(include_str!(
+        "../../../../../benches/permute/permute.sca"
+    )));
+    assert_eq!(permute.len(), 2);
+    for (worker, own) in permute {
+        assert!(worker.is_some() && worker <= own, "{worker:?} and {own:?}");
+    }
+    every_program(&mut |program, what| {
+        for (worker, own) in keeps(program) {
+            assert!(worker <= own, "{what} keeps {worker:?}, not {own:?}");
+        }
+    });
 }

@@ -210,6 +210,25 @@ fn a_rest_says_what_it_is_of() {
     assert!(out.contains("inlined tests 2, inlined itself 2"), "{out}");
 }
 
+/// A function that is handed the fields of a record says what it is a copy of.
+#[test]
+fn a_worker_says_what_it_is_handed() {
+    let p = Project::new("dis_handed");
+    let src = "type S {\n\ta Int\n\tb Int\n}\n\
+        fn go(s S, n Int) S { if n == 0 { s } else { go(S(..s, a: s.a + s.b), n - 1) } }\n\
+        pub fn main() {\n\tprintln(go(S(1, 2), 3).a)\n}\n";
+    p.write("handed.sca", src);
+    let out = Command::new(env!("CARGO_BIN_EXE_scarlet"))
+        .arg("dis")
+        .arg(p.dir.join("handed.sca"))
+        .output()
+        .expect("spawn scarlet");
+    let out = String::from_utf8_lossy(&out.stdout);
+    let of = "\n; fn#0 main.go that is handed the fields of a record\nfn main.go(%";
+    assert_eq!(out.matches(of).count(), 1, "{out}");
+    assert_eq!(out.matches("fn main.go(").count(), 2, "{out}");
+}
+
 /// A function that something is lent to says what it is a version of, and which parameters it is
 /// lent.
 #[test]

@@ -335,10 +335,10 @@ impl Reads {
 /// What is known of a function from where the program starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Place {
-    /// Whether calling it may come to call it again, by what names what. What is done
-    /// with a closure is not followed, so this is also so of a lambda that calls the
-    /// function that it is made in.
-    pub in_cycle: bool,
+    /// The cycle that it is in, as one of the functions of it, when calling it may come to call it
+    /// again by what names what. What is done with a closure is not followed, so a lambda that calls the
+    /// function that it is made in is in one too.
+    pub cycle: Option<FuncIdx>,
     /// Whether it is and no other function is in one with it.
     pub alone: bool,
     /// The ring that it is in, when others are in a cycle with it and all of them only call each
@@ -346,6 +346,12 @@ pub(crate) struct Place {
     pub ring: Option<Ring>,
     /// The one function that names it, when that is all that names it and it does once.
     pub only_in: Option<FuncIdx>,
+}
+
+impl Place {
+    pub(crate) fn in_cycle(self) -> bool {
+        self.cycle.is_some()
+    }
 }
 
 /// The most functions of a ring that may be put in each other.
@@ -378,7 +384,7 @@ impl CallGraph {
             next: 0,
             stack: Vec::new(),
             order: Vec::with_capacity(fns.len()),
-            in_cycle: vec![false; fns.len()],
+            cycles: vec![None; fns.len()],
             alone: vec![false; fns.len()],
             rings: vec![None; fns.len()],
         };
@@ -388,7 +394,7 @@ impl CallGraph {
         }
         let Walk {
             order,
-            in_cycle,
+            cycles,
             alone,
             rings,
             ..
@@ -410,9 +416,9 @@ impl CallGraph {
         }
         let starts = starts.iter().flat_map(|s| s.names.keys().copied());
         starts.chain(main).for_each(|f| name(f, None, 1));
-        let places = in_cycle.into_iter().zip(alone).zip(rings).zip(named);
-        let places = places.map(|(((in_cycle, alone), ring), named)| Place {
-            in_cycle,
+        let places = cycles.into_iter().zip(alone).zip(rings).zip(named);
+        let places = places.map(|(((cycle, alone), ring), named)| Place {
+            cycle,
             alone,
             ring,
             only_in: match named {
@@ -455,7 +461,7 @@ struct Walk<'g> {
     next: u32,
     stack: Vec<FuncIdx>,
     order: Vec<FuncIdx>,
-    in_cycle: Vec<bool>,
+    cycles: Vec<Option<FuncIdx>>,
     alone: Vec<bool>,
     rings: Vec<Option<Ring>>,
 }
@@ -534,8 +540,8 @@ impl<'g> Walk<'g> {
             if let Some(node) = self.nodes.get_mut(of.index()) {
                 node.on_stack = false;
             }
-            if let Some(slot) = self.in_cycle.get_mut(of.index()) {
-                *slot = cycle;
+            if let Some(slot) = self.cycles.get_mut(of.index()) {
+                *slot = cycle.then_some(f);
             }
             if let Some(slot) = self.alone.get_mut(of.index()) {
                 *slot = cycle && found.len() == 1;

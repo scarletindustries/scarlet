@@ -2539,8 +2539,8 @@ fn an_update_takes_what_is_not_read_again() {
          fn branch(p P, x Int) P {\n\
          \tif x > 1 { P(..p, b: x) } else { p }\n\
          }\n\
-         fn loops(p P, n Int) P {\n\
-         \tif n == 0 { p } else { loops(P(..p, b: p.a + 1), n - 1) }\n\
+         fn loops(p P, n Int, x Int, y Int, z Int) P {\n\
+         \tif n == x + y + z { p } else { loops(P(..p, b: p.a + 1), n - 1, x, y, z) }\n\
          }\n\
          pub fn main() {\n\
          \tp = P(1, 2, 3)\n\
@@ -2551,7 +2551,7 @@ fn an_update_takes_what_is_not_read_again() {
          \tprintln(own(p))\n\
          \tprintln(chain(p))\n\
          \tprintln(branch(p, 1))\n\
-         \tprintln(loops(p, 1))\n\
+         \tprintln(loops(p, 1, 0, 0, 0))\n\
          \tprintln(W(None, 1))\n\
          }\n",
     );

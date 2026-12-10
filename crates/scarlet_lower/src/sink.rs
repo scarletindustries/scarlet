@@ -215,7 +215,7 @@ fn is_copied(e: &CoreExpr, cell: LocalId) -> bool {
 }
 
 /// Whether `e` reads `l` behind a call that it makes.
-fn is_read_behind_a_call(e: &CoreExpr, l: LocalId) -> bool {
+pub(crate) fn is_read_behind_a_call(e: &CoreExpr, l: LocalId) -> bool {
     let mut read = false;
     nodes::each_ref(e, &mut |e| {
         let behind = match e {

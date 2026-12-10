@@ -32,6 +32,8 @@ The gains of a step are its build against the one before it, less the empty prog
 
 **All six together** run 0.965 of the machine instructions of the binary from before step 39, and 0.957 of the cycles. So the score goes from 0.543 to about 0.524. No row lost. The rows that gained 1% or more are permute 13.1%, bounce 12.0%, nbody 11.2%, json 10.8%, strings 9.8%, towers 7.1%, binary_trees 5.1%, cfold 3.2%, deriv 3.1% and tak 1.7%. The 75 programs of the tests and the examples print what they did. They take 0.2% more on average, which is mostly compiling and loading them, and 0.8% at most.
 
+**Steps 45 and 46** on top of those run 0.990 of the machine instructions, and the score goes from 0.523 to 0.518. The rows that moved are permute 14.2% and towers 8.5%. The 75 programs print what they did and take up to 3% more, which is compiling them.
+
 ### Step 39
 
 Built, and kept: nbody 11.2% (cycles 7), towers 7.1% (cycles 13), 0.85% of the geomean. No other row moved.
@@ -98,6 +100,21 @@ Built, and kept: towers 8.5% (cycles 10 to 15, as the build has it), 0.38% of th
 - **For later:** a way that keeps the record whole, as `[] -> s` does, stops it. That way would have to make the record again, and where something else holds it that is one more.
 - **About cycles:** two builds that ran the same VM instructions for towers, from compilers that differ in one line, were 20% apart. So compare programs on one binary, or several builds.
 
+### Step 46
+
+Built, and kept: permute 14.2% (cycles 10), 0.67% of the geomean. No other row moved.
+
+- **A worker, and not a changed function.** Only a call that makes the record for it hands over the fields. Every other goes to the function. So what is put where, and what a trace says, is decided before any of this. A loop that updated its record in place makes one cell, at its end.
+- **It had to fire on a join.** permute calls `swaps` with a record that one branch makes and another gets from a call. With only the calls that make the record themselves permute gained 7.9%. Every way to the join has to make the record or get it from the recursion: in `go(xs[i] or Node(..))` the record is held by the array too, and taking it apart made that loop up to 63% dearer.
+- **No frame is wider, and that takes a rule.** The fields are behind the other parameters, and a call that may come back holds parameters and nothing else. So most recursions that go on behind their call get nothing, as `x * 2 + go(rest, ..)` does, which would run up to 46% fewer instructions and take 10 to 30% more memory. That is question 2 again.
+- **A record that goes from call to call stays.** `walk(right, walk(left, S(..s, ..)))` updates its record in place. With a worker it made a cell for each left subtree, and took up to 28% more cycles.
+- **The types of the fields matter.** With fields of a type that nothing is known of, nothing may be moved or merged, and permute lost 10%.
+- **A loop over a record is what it is for**, and the board has only permute. Of 420 recursions made at random over records of two to four fields 64 changed, and those run 10 to 61% fewer machine instructions and take no more memory. Dearer are only loops that are hardly run: one that is over at once takes up to 12% more when its caller makes a record of four fields for it, and one that is handed a record, goes round once and gives it back up to 13%.
+- **Only where the function takes the record apart.** With records that are also handed to other functions richards lost 0.7%, because an update in place is cheaper than taking a record apart and making it.
+- **Compiling.** The cost is in line with the program: a chain of 3,200 loops that each get a worker takes 65% more to compile, about 0.4M machine instructions for each, and one that gets none takes 6% more. In a real program a worker takes 1M to 2M. A call from outside of the recursion is changed only in a function of no more than 80 nodes, because going over a long `main` again took up to 9M.
+- **For later:** a worker takes every field, also one that its body never reads. Behind `split` such a field is handed over twice.
+- **For question 2:** queens is refused by `is_light` in `handed.rs`, and by the rule that a record is not read behind a call. What it would hold is four registers for one.
+
 ## Questions for the owner
 
 1. **May the compiler join `map` and `fold` into one loop when both functions only compute?** Closures gains 14%, or 31% with `filter` (by hand). *Yes, if you want only one of these: real programs write this. It does name stdlib functions in the compiler.*
@@ -124,7 +141,7 @@ Yes to everything but question 7 would end at about 0.49. Yes to 1 and 2 only wo
 | row | now | after steps 39 to 44 | why |
 |---|---:|---:|---|
 | sieve | 1.85 | 1.85 | A write to 5,000 elements walks a tree, where LuaJIT does a plain store. 10% is compiling. |
-| permute | 1.19 | 1.04 | It spells its own swap as four checked array operations. Step 46 would make it 0.88. |
+| permute | 1.19 | 1.04 | It spells its own swap as four checked array operations. Step 46 made it 0.89. |
 | fannkuch | 1.10 | 1.10 | Array reads and writes are half of it, each with its checks, and the loops are calls (step 37). |
 | queens | 1.09 | 1.09 | It keeps the old board, so each write copies an array. |
 | nbody | 1.00 | 0.89 | It is level today, and step 39 puts it ahead. |

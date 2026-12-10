@@ -1461,7 +1461,7 @@ fn read_of(rhs: &Atom) -> Option<(u16, LocalId)> {
 }
 
 /// Whether a function has more than [`LOCALS`] of them.
-fn is_wide(locals: &TiVec<LocalId, RTy>) -> bool {
+pub(crate) fn is_wide(locals: &TiVec<LocalId, RTy>) -> bool {
     locals.into_iter().nth(LOCALS).is_some()
 }
 

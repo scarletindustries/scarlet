@@ -189,7 +189,7 @@ fn what_is_named_comes_first() {
     ];
     let g = graph(&fns, &[0]);
     assert_eq!(order(&g), [3, 1, 2, 0]);
-    assert!((0..5).all(|i| !g.place(FuncIdx(i)).in_cycle));
+    assert!((0..5).all(|i| !g.place(FuncIdx(i)).in_cycle()));
     let only_in = |i| g.place(FuncIdx(i)).only_in.map(|f| f.0);
     assert_eq!(
         [0, 1, 2, 3, 4].map(only_in),
@@ -236,7 +236,7 @@ fn a_cycle_is_what_leads_back() {
     let g = graph(&fns, &[0]);
     let cycles = |g: &CallGraph| {
         (0..6)
-            .filter(|i| g.place(FuncIdx(*i)).in_cycle)
+            .filter(|i| g.place(FuncIdx(*i)).in_cycle())
             .collect::<Vec<_>>()
     };
     assert_eq!(cycles(&g), [1, 2, 3, 5]);
@@ -319,7 +319,7 @@ fn a_long_chain_and_a_large_cycle_take_no_stack() {
             .collect();
         let g = graph(&chain, &[0]);
         assert_eq!(g.order.first(), Some(&FuncIdx(n - 1)));
-        assert!(!g.place(FuncIdx(5)).in_cycle);
+        assert!(!g.place(FuncIdx(5)).in_cycle());
         let cycle: Vec<Outline> = chain
             .into_iter()
             .zip(0u32..)
@@ -330,7 +330,7 @@ fn a_long_chain_and_a_large_cycle_take_no_stack() {
             })
             .collect();
         let g = graph(&cycle, &[0]);
-        assert!((0..n).all(|i| g.place(FuncIdx(i)).in_cycle));
+        assert!((0..n).all(|i| g.place(FuncIdx(i)).in_cycle()));
     });
     run.expect("a thread").join().expect("it ends");
 }

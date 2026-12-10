@@ -1184,6 +1184,8 @@ pub enum Origin {
     Clone(CloneOf),
     /// This function was split, and goes on as this one behind its tests.
     Rest(FuncIdx),
+    /// It is this function, but that it takes the fields of a record in the record's place.
+    Handed(FuncIdx),
 }
 
 /// The functions that some lines of a function are also in ([`LoweredFn::within`]).
@@ -1222,8 +1224,8 @@ pub struct CloneOf {
 #[derive(Debug, Clone)]
 pub struct Program {
     /// Every function, indexed by [`FuncIdx`]: declared ones, lambdas, the
-    /// eta wrappers elaboration minted, the clones and the rests of functions that were split, the
-    /// workers of functions that build a
+    /// eta wrappers elaboration minted, the clones and the rests of functions that were split, those that
+    /// are handed the fields of a record, the workers of functions that build a
     /// tuple ([`Results::Parts`]), and last the versions that calls lend to.
     pub fns: TiVec<FuncIdx, LoweredFn>,
     pub consts: Vec<Const>,

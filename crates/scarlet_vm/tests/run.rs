@@ -344,9 +344,11 @@ fn cells_and_words(src: &str, n: usize, want: &str) -> (usize, usize) {
 fn a_loop_takes_the_space_of_the_cell_it_just_gave_up() {
     let src = "type Pair {\n\
          \tPair(a Int, b Int)\n\
+         \tGone\n\
          }\n\
          fn spin(n Int, p Pair) Int {\n\
          \tmatch p {\n\
+         \t\tGone -> 0\n\
          \t\tPair(a, b) -> if n <= 0 then a + b else spin(n - 1, Pair(b, a + 1))\n\
          \t}\n\
          }\n\
@@ -1936,11 +1938,12 @@ fn a_write_keeps_every_element_counted() {
 /// before any field written after it. So in
 /// `State(..s, v: array::put(s.v, i, x))` the read of `s.v` is the last use
 /// of `s`, the record is given up before the write, and the write finds the
-/// array with one holder. Each turn then makes the new `State` and no array
-/// cell. Where the `..s` is written makes no difference, and neither does an
+/// array with one holder. Each turn then makes no array cell, and as it is handed
+/// the fields of the `State` that would be made for it, that is made at the end
+/// alone. Where the `..s` is written makes no difference, and neither does an
 /// argument before the write that reads `s`, or reading the array into a
 /// name of its own before the update, or taking the record apart with a
-/// `match`. Neither does an update inside an `if` whose value is used.
+/// `match`. With an update inside an `if` whose value is used, each turn makes a `State`.
 ///
 /// Nor does an argument written after the write that reads `s`, which is read in front of the
 /// write. One spelling copies the root and the nodes down to the slot at every write, 24,920 cells
@@ -2043,8 +2046,8 @@ fn a_record_update_gives_up_the_record_before_it_runs_the_new_fields() {
          \tprintln(sum(done.v, 0))\n\
          \tprintln(State(..done, check: 1).check)\n\
          }\n",
-        "37492500\n5000\n37492500\n5000\n37492500\n5000\n37497500\n5000\n37492500\n5000\n\
-         37497500\n5000\n37492500\n5000\n37497500\n24920\n5000\n37492500\n1\n",
+        "37492500\n1\n37492500\n1\n37492500\n1\n37497500\n1\n37492500\n1\n\
+         37497500\n1\n37492500\n5000\n37497500\n24920\n1\n37492500\n1\n",
     );
 }
 
@@ -2171,8 +2174,9 @@ fn a_record_update_runs_its_parts_in_the_order_written() {
 
 /// A field or a tuple element read off a name has nothing to run, as a name
 /// has not, so a base such as `..o.inner` may be written anywhere. Each turn
-/// makes the two records, or the tuple and the record, and no array cell,
-/// where it made 29,984 cells when the kept fields were read last.
+/// makes the inner record, or the tuple and the record, and no array cell,
+/// where it made 29,984 cells when the kept fields were read last. The outer
+/// record is made at the end, as a turn is handed its fields.
 #[test]
 fn a_nested_record_update_writes_in_place_wherever_its_spread_is() {
     prints(
@@ -2231,20 +2235,21 @@ fn a_nested_record_update_writes_in_place_wherever_its_spread_is() {
          \tprintln(internal::cells_made() - made)\n\
          \tprintln(sum(t.1.v, 0) + t.0)\n\
          }\n",
-        "37492501\n10000\n37492501\n10000\n10000\n37497500\n",
+        "37492501\n5001\n37492501\n5001\n10000\n37497500\n",
     );
 }
 
 /// A map held in a record is set in place the same way. In `by_key` the
 /// record is given up before the set, and the set finds the map with one
 /// holder: 1,000 sets of keys the map already has make the 1,000 records and
-/// the 1,000 tasks, and no map cell.
+/// the 1,000 tasks, and no map cell. Where the record is made for the next turn
+/// of the loop, that is handed its fields, and one record is made at the end.
 ///
 /// `by_task` is the same, with a value that is a cell bound before the update.
 /// Its drop comes after the set and before the map's.
 #[test]
 fn a_record_update_sets_a_map_it_holds_in_place() {
-    prints(
+    prints_each(
         "import scarlet/internal\n\
          import scarlet/map\n\
          type Task {\n\
@@ -2279,6 +2284,7 @@ fn a_record_update_sets_a_map_it_holds_in_place() {
          \tprintln(cells(keyed))\n\
          \tprintln(cells(tasked))\n\
          }\n",
+        "16\n1001\n16\n1001\n",
         "16\n2000\n16\n2000\n",
     );
 }
@@ -2289,7 +2295,7 @@ fn a_record_update_sets_a_map_it_holds_in_place() {
 /// and is as it was. The stdlib's loops make the map, the pairs they go over and no more.
 #[test]
 fn a_map_that_nothing_else_holds_is_edited_in_place() {
-    let want = |twice: u32| {
+    let want = |record: u32, twice: u32| {
         format!(
             "set 0 100 Some(7)\n\
          generic 0 100 Some(0)\n\
@@ -2297,7 +2303,7 @@ fn a_map_that_nothing_else_holds_is_edited_in_place() {
          drain 0 10 None\n\
          drain all 1 0 None\n\
          get and set 0 100 Some(8)\n\
-         record 101 100 Some(0)\n\
+         record {record} 100 Some(0)\n\
          function value 0 100 Some(0)\n\
          fold 2 101 Some(0)\n\
          held 20 100 Some(1100)\n\
@@ -2387,8 +2393,8 @@ fn a_map_that_nothing_else_holds_is_edited_in_place() {
          \tcells(\"from_list twice\", fn(_m) map::from_list([..ps, ..ps]))\n\
          }\n\
          ",
-        &want(67),
-        &want(69),
+        &want(2, 67),
+        &want(1, 69),
     );
 }
 
@@ -2529,11 +2535,12 @@ fn an_update_writes_a_record_in_place_when_nothing_else_holds_it() {
              type O {{\n\tp P\n\tn Int\n}}\n\
              fn made(n Int) P {{ P(n, \"b\", [n], 0.5) }}\n\
              fn step(n Int, o O) O {{\n\t{step}\n}}\n\
-             fn out(n Int, o O) O {{ if n == 0 {{ o }} else {{ out(n - 1, step(n, o)) }} }}\n\
+             fn out(n Int, o O, a Int, b Int, c Int, d Int) O {{\n\
+             \tif n == a + b + c + d {{ o }} else {{ out(n - 1, step(n, o), a, b, c, d) }}\n}}\n\
              pub fn main() {{\n\
-             \to = out(1, O(made(0), 0))\n\
+             \to = out(1, O(made(0), 0), 0, 0, 0, 0)\n\
              \tcells = internal::cells_made()\n\
-             \tq = out(1000, o)\n\
+             \tq = out(1000, o, 0, 0, 0, 0)\n\
              \tprintln(internal::cells_made() - cells)\n\
              \tprintln(\"${{q.p.a}} ${{q.p.b}} ${{q.p.c}} ${{q.p.d}} ${{q.n}}\")\n\
              }}\n"

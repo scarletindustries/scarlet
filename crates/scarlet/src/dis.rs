@@ -91,6 +91,10 @@ pub fn listing(program: &Program, shows: Shows<'_>) -> Option<String> {
                     let of = name(*of).unwrap_or_default();
                     let _ = writeln!(out, "; a rest of {of}");
                 }
+                Origin::Handed(of) => {
+                    let of = name(*of).unwrap_or_default();
+                    let _ = writeln!(out, "; {of} that is handed the fields of a record");
+                }
             }
             if let Some(Borrows { of, lent }) = f.borrows {
                 let params = f.core.params.iter().enumerate();

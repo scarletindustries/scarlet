@@ -309,7 +309,7 @@ impl Parts {
                 at,
                 may_turn: may_turn(this, &outline),
                 may_walk: may_walk(this, &outline),
-                deep: graph.place(this).in_cycle && !is_loop(this, &outline, &graph),
+                deep: graph.place(this).in_cycle() && !is_loop(this, &outline, &graph),
                 has_lambdas: lambdas.contains(&this) || outline.calls_param,
                 handed: handed.contains(&this),
                 ..Part::new(of.0, of.1, outline, held.most)
@@ -341,7 +341,7 @@ impl Parts {
             Some(Kind::Own) | None => return self.graph.place(f),
         };
         Place {
-            in_cycle,
+            cycle: in_cycle.then_some(f),
             alone: in_cycle,
             ring: None,
             only_in: None,
@@ -404,7 +404,7 @@ impl Parts {
         self.unrolled = self.unrolled.saturating_add(of.has.unrolled);
         let holds = &of.has.holds;
         let place = self.place(f);
-        let in_cycle = place.in_cycle;
+        let in_cycle = place.in_cycle();
         let in_ring = place.ring.is_some_and(|ring| !ring.stays);
         let Some(part) = self.parts.get_mut(f.index()) else {
             return;
@@ -448,7 +448,7 @@ impl Parts {
         let Some(part) = self.get(f) else {
             return false;
         };
-        if self.place(f).in_cycle {
+        if self.place(f).in_cycle() {
             return part.may_turn && Turns::of(&body.core, f).is_some();
         }
         let most = match part.has_lambdas {
@@ -777,7 +777,7 @@ fn split_up<P: Passes>(
     let Some(part) = parts.get(f) else {
         return Ok(simple);
     };
-    if !place.in_cycle || part.stops || part.turning.is_some() {
+    if !place.in_cycle() || part.stops || part.turning.is_some() {
         return Ok(simple);
     }
     let (first, module) = (parts.parts.len(), part.module.clone());
@@ -1116,7 +1116,7 @@ impl<'p> Host<'p> {
             Kind::Own | Kind::Head => None,
         };
         // A loop in what runs once is not worth it.
-        let once = parts.main == Some(of) && !parts.place(of).in_cycle;
+        let once = parts.main == Some(of) && !parts.place(of).in_cycle();
         // What a clone or a rest comes to be is not looked at again ([`is_loud`]), so it is plain.
         let own = matches!(part.kind, Kind::Own);
         Some(Host {
@@ -1237,7 +1237,7 @@ impl<'p> Host<'p> {
             let goes = mine || self.ring_with(f, part, last).is_some();
             return part.put(f, Rule::Tests).filter(|_| goes);
         }
-        if self.parts.place(f).in_cycle {
+        if self.parts.place(f).in_cycle() {
             let goes = self
                 .ring_with(f, part, last)
                 .is_some_and(|ring| !ring.stays);
@@ -1273,7 +1273,7 @@ impl<'p> Host<'p> {
             return part.put(f, Rule::OnceLambda);
         }
         let small = part.size.nodes <= part.most_copied();
-        let copied = !self.parts.place(f).in_cycle && small;
+        let copied = !self.parts.place(f).in_cycle() && small;
         copied.then(|| part.put(f, Rule::Lambda)).flatten()
     }
 
@@ -1403,7 +1403,7 @@ impl<'p> Host<'p> {
             && self.parts.get(f).is_some_and(|part| {
                 let mine = same_unit(self.module, &part.module);
                 let small = part.size.nodes <= part.most_copied();
-                mine && small && !part.stops && !self.parts.place(f).in_cycle
+                mine && small && !part.stops && !self.parts.place(f).in_cycle()
             })
     }
 
@@ -1603,7 +1603,7 @@ impl<'p> Host<'p> {
             return false;
         };
         let place = self.parts.place(own_at);
-        let copied = own.size.nodes <= SMALL && !place.in_cycle && place.only_in.is_none();
+        let copied = own.size.nodes <= SMALL && !place.in_cycle() && place.only_in.is_none();
         let nodes = self.nodes.saturating_add(part.size.nodes);
         if copied && at.halves > 0 && nodes > SMALL || own.handed && nodes > CLONE {
             return false;
@@ -1679,7 +1679,7 @@ fn handed(
     let mut handed: BTreeSet<FuncIdx> = to.filter_map(|hands| hands.closure).collect();
     let small = |f: &FuncIdx| {
         let outline = outlines.get(f.index());
-        outline.is_some_and(|of| of.size.nodes <= LAMBDA) && !graph.place(*f).in_cycle
+        outline.is_some_and(|of| of.size.nodes <= LAMBDA) && !graph.place(*f).in_cycle()
     };
     handed.retain(small);
     handed

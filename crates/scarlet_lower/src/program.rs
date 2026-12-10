@@ -47,7 +47,9 @@ use crate::simplify::{Body, Done, Outcome};
 use crate::specialise::{Key, Shape};
 use crate::split::{self, Split};
 use crate::typed_ir::{BindingId, Shapes, TempTys, TypedFn};
-use crate::{append, immediates, inline, lower, rc, simplify, sink, tail_args, told, unbox};
+use crate::{
+    append, handed, immediates, inline, lower, rc, simplify, sink, tail_args, told, unbox,
+};
 
 /// Where lowering reads a type's definition.
 pub trait TypeDefs {
@@ -1005,6 +1007,15 @@ impl Finished {
     }
 }
 
+/// A function that nothing more is put in.
+struct Settled {
+    name: String,
+    module: ModuleKey,
+    simple: Lowered,
+    done: Done,
+    origin: Origin,
+}
+
 /// The passes over a program's functions.
 struct Middle<'t, 'a> {
     typed: &'t mut Typed<'a>,
@@ -1012,7 +1023,7 @@ struct Middle<'t, 'a> {
     fns: &'t [Named],
     modules: &'t [&'t TypedModule],
     tops: &'t [TypedFn],
-    finished: BTreeMap<FuncIdx, Finished>,
+    settled: BTreeMap<FuncIdx, Settled>,
     finished_tops: Vec<Finished>,
     /// What [`Quiet`] says of the types that it was asked of.
     quiet: BTreeMap<RTy, bool>,
@@ -1034,6 +1045,108 @@ impl<'t> Middle<'t, '_> {
         Ok(match code {
             Code::Function(f) => (&self.named(f)?.body, Body::Function),
             Code::Top(i) => (self.top(i)?.1, Body::Toplevel),
+        })
+    }
+
+    /// Keep `f`, which came to be `simple`, until every function is settled.
+    fn settle(
+        &mut self,
+        f: FuncIdx,
+        name: String,
+        module: &ModuleKey,
+        origin: Origin,
+        (simple, done): (Lowered, Done),
+    ) -> Result<(), LinkError> {
+        let (simple, done) = self.settled(simple, done)?;
+        let module = module.clone();
+        let settled = Settled {
+            name,
+            module,
+            simple,
+            done,
+            origin,
+        };
+        self.settled.insert(f, settled);
+        Ok(())
+    }
+
+    /// Hand functions the fields of a record in its place ([`handed`]). The workers for that are numbered from
+    /// `first` on.
+    fn hand_over(&mut self, first: usize) -> Result<(), LinkError> {
+        let all = std::mem::take(&mut self.settled);
+        let funcs: handed::Funcs<'_> = all
+            .iter()
+            .map(|(f, of)| {
+                let (module, body) = (&of.module, &of.simple);
+                (*f, handed::Func { module, body })
+            })
+            .collect();
+        let frozen = &self.typed.frozen;
+        let name = |id| frozen.name(id);
+        let mut quiet = Quiet::new(&frozen.pool, frozen.defs, &name);
+        let types = handed::Types {
+            pool: &frozen.pool,
+            shapes: self.shapes,
+            quiet: &mut |ty| Ok(quiet.is(ty).map_err(InternalLinkError::from)?),
+        };
+        let plan = handed::Plan::new(types, &funcs, first)?;
+        let mut changed = Vec::new();
+        for (f, own) in &funcs {
+            changed.extend(plan.calls(*f, own.body)?.map(|body| (*f, *f, body)));
+        }
+        for (f, at) in plan.workers() {
+            let own = funcs.get(&f).ok_or(InternalLinkError::NoBody(f))?;
+            changed.push((at, f, plan.worker(f, own.body)?));
+        }
+        self.settled = all;
+        for (at, of, body) in changed {
+            let own = self.settled.get(&of);
+            let own = own.ok_or(InternalLinkError::NoBody(of))?;
+            let (name, module) = (own.name.clone(), own.module.clone());
+            let mut done = Done::default();
+            done.has.holds.clone_from(&own.done.has.holds);
+            let origin = match at == of {
+                true => {
+                    done.rules.add(&own.done.rules);
+                    own.origin.clone()
+                }
+                false => Origin::Handed(of),
+            };
+            let (simple, done) = self.simplified_again(body, done)?;
+            let (simple, done) = match at == of {
+                // There is more to lose in `rc`, which moves nothing in a function of so many locals.
+                true if rc::is_wide(&simple.locals) => continue,
+                true => (simple, done),
+                false => self.settled(simple, done)?,
+            };
+            let settled = Settled {
+                name,
+                module,
+                simple,
+                done,
+                origin,
+            };
+            self.settled.insert(at, settled);
+        }
+        Ok(())
+    }
+
+    /// `body` simplified, when nothing more is put in it.
+    fn simplified_again(
+        &mut self,
+        body: Lowered,
+        mut done: Done,
+    ) -> Result<(Lowered, Done), LinkError> {
+        let mut simple = body.clone();
+        let again = self.typed.frozen.simplify(self.shapes, |around, consts| {
+            simplify::simplify(around, consts, &mut simple, Body::Settled, None)
+        });
+        Ok(match again? {
+            Outcome::Done(again) => {
+                done.rules.add(&again.rules);
+                (simple, done)
+            }
+            Outcome::Full { .. } => (body, done),
         })
     }
 
@@ -1129,6 +1242,17 @@ impl<'t> Middle<'t, '_> {
         self.typed.finish(name, module, simple, within, done)
     }
 
+    /// Every function, with the rest of the passes over it.
+    fn all_finished(&mut self) -> Result<BTreeMap<FuncIdx, Finished>, LinkError> {
+        let settled = std::mem::take(&mut self.settled).into_iter();
+        let finished = settled.map(|(f, of)| {
+            let body = self.finished(of.name, &of.module, of.simple, of.done)?;
+            let origin = of.origin;
+            Ok((f, Finished { origin, ..body }))
+        });
+        finished.collect()
+    }
+
     fn clone_name(&self, key: &Key) -> Result<String, LinkError> {
         let shapes: Vec<&Shape> = key.with.iter().map(|(_, shape)| shape).collect();
         self.name_of(key.of, &shapes)
@@ -1190,9 +1314,7 @@ impl Passes for Middle<'_, '_> {
         match code {
             Code::Function(f) => {
                 let Named { name, module, .. } = self.named(f)?;
-                let (simple, done) = self.settled(simple, done)?;
-                let body = self.finished(name.clone(), module, simple, done)?;
-                self.finished.insert(f, body);
+                self.settle(f, name.clone(), module, Origin::Source, (simple, done))?;
             }
             Code::Top(i) => {
                 let (module, _) = self.top(i)?;
@@ -1214,15 +1336,12 @@ impl Passes for Middle<'_, '_> {
     ) -> Result<(), LinkError> {
         let Cloned { key, .. } = of;
         let name = self.clone_name(key)?;
-        let (simple, done) = self.settled(simple, done)?;
-        let body = self.finished(name, &key.module, simple, done)?;
         let with = key.with.iter().flat_map(|(_, shape)| shape.funcs());
         let origin = Origin::Clone(CloneOf {
             of: key.of,
             with: with.collect(),
         });
-        self.finished.insert(f, Finished { origin, ..body });
-        Ok(())
+        self.settle(f, name, &key.module, origin, (simple, done))
     }
 
     fn split(
@@ -1254,11 +1373,7 @@ impl Passes for Middle<'_, '_> {
         done: Done,
     ) -> Result<(), LinkError> {
         let Named { name, module, .. } = self.named(of)?;
-        let (simple, done) = self.settled(simple, done)?;
-        let body = self.finished(name.clone(), module, simple, done)?;
-        let origin = Origin::Rest(of);
-        self.finished.insert(f, Finished { origin, ..body });
-        Ok(())
+        self.settle(f, name.clone(), module, Origin::Rest(of), (simple, done))
     }
 }
 
@@ -1356,16 +1471,14 @@ pub fn build_program(
         fns: &fns,
         modules: &modules,
         tops: &tops,
-        finished: BTreeMap::new(),
+        settled: BTreeMap::new(),
         finished_tops: Vec::new(),
         quiet: BTreeMap::new(),
     };
     inline::each(parts, lowered, &mut middle)?;
-    let Middle {
-        mut finished,
-        mut finished_tops,
-        ..
-    } = middle;
+    middle.hand_over(fns.len().max(middle.settled.len()))?;
+    let mut finished = middle.all_finished()?;
+    let mut finished_tops = middle.finished_tops;
     let all = fns.len().max(finished.len());
     let all = workers(&typed.frozen.pool, &mut finished, &mut finished_tops, all)?;
     let frozen = &typed.frozen;
@@ -1465,7 +1578,7 @@ fn counted(
     let cores = cores.map(|f| fns.get(&f).map(|f| &f.core).ok_or(no_body(f)));
     let pool = quiet.pool;
     let head = |f: &Finished| match f.origin {
-        Origin::Rest(of) => Some(of),
+        Origin::Rest(of) | Origin::Handed(of) => Some(of),
         Origin::Source | Origin::Clone(_) => None,
     };
     let heads = fns.values().filter_map(head).collect();
